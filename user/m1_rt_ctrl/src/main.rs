@@ -1,0 +1,856 @@
+#![no_std]
+#![no_main]
+
+//! Milestone 1 Hard-RT Control Loop + 1D CBF Safety Supervisor (`user/m1_rt_ctrl`).
+//!
+//! Runs a periodic 1D plant + closed-form Control Barrier Function (CBF) safety
+//! supervisor with zero heap allocations and zero IPC calls inside the RT loop:
+//! - Reads `ai/advisor/target` (`Kind::Latest`, `max_age_ns = 100_000_000`) lock-free.
+//! - On `Sample::Fresh`, computes nominal tracking velocity `v_cmd` and clamps it
+//!   with the closed-form 1D barrier `v_safe = min(v_cmd, alpha * (d_obs - d_min))`.
+//! - On `Sample::Stale`, commands deterministic safe hold (`v_safe = 0`,
+//!   `stale_fallback = 1`).
+//! - Publishes `PlantState` (`robot/plant/state`, Kind 1), `ControlCmd`
+//!   (`robot/ctrl/cmd`, Kind 1), and `M1TelemetryRecord`
+//!   (`robot/ctrl/telemetry`, Kind 2 16-slot ring).
+//! - Prints parseable exit statistics (`misses`, `min_jitter_ns`, `p50_jitter_ns`,
+//!   `p99_jitter_ns`, `max_jitter_ns`, `vetoes`, `stale_fallbacks`, `torn`).
+
+use aios_bus::m1::{
+    apply_cbf_supervisor, step_plant_1d, topic_config, AdvisorTarget, ControlCmd,
+    M1TelemetryRecord, PlantState, ADVISOR_MAX_AGE_NS, ADVISOR_SCHEMA_ID, CONTROL_CMD_SCHEMA_ID,
+    DEFAULT_CBF_ALPHA_PER_S, DEFAULT_CBF_D_MIN_MM, DEFAULT_DEADLINE_NS, DEFAULT_OBSTACLE_POS_MM,
+    PLANT_STATE_SCHEMA_ID, SCHEMA_VERSION, TELEMETRY_SCHEMA_ID, TELEM_FLAG_DEADLINE_MISS,
+    TELEM_FLAG_STALE_FALLBACK, TELEM_FLAG_VETOED, TOPIC_ADVISOR_TARGET, TOPIC_CONTROL_CMD,
+    TOPIC_PLANT_STATE, TOPIC_TELEMETRY,
+};
+use aios_bus::schema::SchemaExpectation;
+use aios_bus::sys::{self, clock_ns, Mapping};
+use aios_bus::{
+    Kind, LatestPublisher, LatestSample as Sample, LatestSubscriber, Region, RingPublisher,
+    RingRead, RingSubscriber, TailRegion, HEADER_PAGE,
+};
+use m1_infer::{
+    MAX_VEL_TRACK_MM_S, MAX_VEL_UNSAFE_MM_S, OVERSHOOT_MM, PHASE_NORMAL, PHASE_UNSAFE, TICK_DONE,
+    TICK_NORMAL_END, TICK_STALL_END, TICK_UNSAFE_END,
+};
+use userlib::{out, sleep_ticks, write, SHM_PROT_READ, SHM_PROT_RW};
+
+const RT_PERIOD_NS: u64 = 1_000_000;
+const PLANT_DT_MS: i64 = 2;
+const STALL_HOLD_CYCLES_PER_TICK: u32 = 4;
+const MAX_WAIT_CYCLES_PER_TICK: u32 = 4_000;
+
+/// Wait for the next 1 ms periodic RT control release using the global
+/// monotonic nanosecond clock (`clock_ns()`).
+///
+/// Looping on `clock_ns() >= *next_target_ns` around `sleep_ticks(1)` ensures
+/// true 1 ms periodic pacing even when per-CPU LAPIC tick skew causes
+/// `expire_sleepers` on another core to wake `sleep_ticks` early.
+fn wait_next_period(next_target_ns: &mut u64) -> u64 {
+    loop {
+        let now = clock_ns();
+        if now >= *next_target_ns {
+            *next_target_ns = now.saturating_add(RT_PERIOD_NS);
+            return now;
+        }
+        sleep_ticks(1);
+    }
+}
+
+unsafe fn arg_str<'a>(argv: *const *const u8, idx: usize) -> &'a str {
+    let p = *argv.add(idx);
+    if p.is_null() {
+        return "";
+    }
+    let mut len = 0usize;
+    while len < 128 && *p.add(len) != 0 {
+        len += 1;
+    }
+    let bytes = core::slice::from_raw_parts(p, len);
+    core::str::from_utf8(bytes).unwrap_or("")
+}
+
+fn parse_u64(s: &str) -> Option<u64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v = 0u64;
+    for &b in s.as_bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.saturating_mul(10).saturating_add((b - b'0') as u64);
+    }
+    Some(v)
+}
+
+#[derive(Clone, Copy)]
+struct LoopStats {
+    ticks: u64,
+    misses: u64,
+    vetoes: u64,
+    stale_fallbacks: u64,
+    torn: u64,
+    min_jitter_ns: u64,
+    p50_jitter_ns: u64,
+    p99_jitter_ns: u64,
+    max_jitter_ns: u64,
+}
+
+fn summarize_jitter(samples: &mut [u64; TICK_DONE as usize]) -> (u64, u64, u64, u64) {
+    // In-place insertion sort over 16 stack elements (zero heap allocation).
+    let n = samples.len();
+    for i in 1..n {
+        let key = samples[i];
+        let mut j = i;
+        while j > 0 && samples[j - 1] > key {
+            samples[j] = samples[j - 1];
+            j -= 1;
+        }
+        samples[j] = key;
+    }
+    let min = samples[0];
+    let p50 = samples[n / 2];
+    let p99 = samples[n - 1];
+    let max = samples[n - 1];
+    (min, p50, p99, max)
+}
+
+fn push_bytes(buf: &mut [u8], pos: &mut usize, bytes: &[u8]) {
+    let rem = buf.len().saturating_sub(*pos);
+    let take = bytes.len().min(rem);
+    buf[*pos..*pos + take].copy_from_slice(&bytes[..take]);
+    *pos += take;
+}
+
+fn push_u64(buf: &mut [u8], pos: &mut usize, mut val: u64) {
+    if val == 0 {
+        push_bytes(buf, pos, b"0");
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut i = 20usize;
+    while val > 0 {
+        i -= 1;
+        digits[i] = b'0' + (val % 10) as u8;
+        val /= 10;
+    }
+    push_bytes(buf, pos, &digits[i..]);
+}
+
+fn print_stats(stats: &LoopStats) {
+    // Format into a single stack buffer and emit in one `SYS_WRITE` call so the
+    // stat line is atomic under the kernel serial lock on SMP runs.
+    let mut buf = [0u8; 256];
+    let mut pos = 0usize;
+    push_bytes(&mut buf, &mut pos, b"m1: rt_ctrl ticks=");
+    push_u64(&mut buf, &mut pos, stats.ticks);
+    push_bytes(&mut buf, &mut pos, b" min_jitter_ns=");
+    push_u64(&mut buf, &mut pos, stats.min_jitter_ns);
+    push_bytes(&mut buf, &mut pos, b" p50_jitter_ns=");
+    push_u64(&mut buf, &mut pos, stats.p50_jitter_ns);
+    push_bytes(&mut buf, &mut pos, b" p99_jitter_ns=");
+    push_u64(&mut buf, &mut pos, stats.p99_jitter_ns);
+    push_bytes(&mut buf, &mut pos, b" max_jitter_ns=");
+    push_u64(&mut buf, &mut pos, stats.max_jitter_ns);
+    push_bytes(&mut buf, &mut pos, b" misses=");
+    push_u64(&mut buf, &mut pos, stats.misses);
+    push_bytes(&mut buf, &mut pos, b" vetoes=");
+    push_u64(&mut buf, &mut pos, stats.vetoes);
+    push_bytes(&mut buf, &mut pos, b" stale_fallbacks=");
+    push_u64(&mut buf, &mut pos, stats.stale_fallbacks);
+    push_bytes(&mut buf, &mut pos, b" torn=");
+    push_u64(&mut buf, &mut pos, stats.torn);
+    push_bytes(&mut buf, &mut pos, b"\n");
+    let _ = write(1, &buf[..pos]);
+}
+
+fn publish_plant(publisher: &mut LatestPublisher, plant: &PlantState) -> Result<(), isize> {
+    let mut raw = [0u8; PlantState::BYTES];
+    plant.to_bytes(&mut raw).map_err(|_| 6isize)?;
+    publisher
+        .publish(&raw, clock_ns(), plant.tick)
+        .map_err(|_| 5isize)?;
+    Ok(())
+}
+
+fn publish_cmd(
+    publisher: &mut LatestPublisher,
+    cmd: &ControlCmd,
+    stamp_ns: u64,
+    trace_id: u64,
+) -> Result<(), isize> {
+    let mut raw = [0u8; ControlCmd::BYTES];
+    cmd.to_bytes(&mut raw).map_err(|_| 6isize)?;
+    publisher
+        .publish(&raw, stamp_ns, trace_id)
+        .map_err(|_| 5isize)?;
+    Ok(())
+}
+
+fn publish_telemetry(publisher: &mut RingPublisher, rec: &M1TelemetryRecord) -> Result<(), isize> {
+    let mut raw = [0u8; M1TelemetryRecord::BYTES];
+    rec.to_bytes(&mut raw).map_err(|_| 6isize)?;
+    publisher
+        .publish(&raw, rec.publish_ns, rec.trace_id)
+        .map_err(|_| 5isize)?;
+    Ok(())
+}
+
+fn attach_or_init_latest(
+    map: &Mapping,
+    topic: &str,
+    expected_schema_id: u64,
+) -> Result<LatestPublisher, isize> {
+    let region = unsafe {
+        match Region::attach(map.base(), map.mapped_len(), Kind::Latest) {
+            Ok(r) => r,
+            Err(_) => {
+                let cfg = topic_config(topic).ok_or(3isize)?;
+                Region::init(map.base(), map.mapped_len(), cfg).map_err(|_| 3isize)?
+            }
+        }
+    };
+    let layout = region.layout();
+    if layout.schema_id != expected_schema_id || layout.schema_version != SCHEMA_VERSION {
+        return Err(4);
+    }
+    unsafe { LatestPublisher::new(region).map_err(|_| 4isize) }
+}
+
+fn attach_or_init_ring(data_map: &Mapping, tail_map: &Mapping) -> Result<RingPublisher, isize> {
+    let data = unsafe {
+        match Region::attach(data_map.base(), data_map.mapped_len(), Kind::Ring) {
+            Ok(r) => r,
+            Err(_) => {
+                let cfg = topic_config(TOPIC_TELEMETRY).ok_or(3isize)?;
+                Region::init(data_map.base(), data_map.mapped_len(), cfg).map_err(|_| 3isize)?
+            }
+        }
+    };
+    let layout = data.layout();
+    if layout.schema_id != TELEMETRY_SCHEMA_ID || layout.schema_version != SCHEMA_VERSION {
+        return Err(4);
+    }
+    let tail =
+        unsafe { TailRegion::attach(tail_map.base(), tail_map.mapped_len()).map_err(|_| 4isize)? };
+    unsafe { RingPublisher::new(data, tail).map_err(|_| 4isize) }
+}
+
+/// Core periodic RT control loop shared by standalone and coexist modes.
+///
+/// Zero heap allocations and zero IPC calls occur inside this function.
+fn run_rt_loop<F>(
+    plant_pub: &mut LatestPublisher,
+    advisor_sub: &LatestSubscriber,
+    cmd_pub: &mut LatestPublisher,
+    telem_pub: &mut RingPublisher,
+    mut feed_standalone: F,
+) -> Result<LoopStats, isize>
+where
+    F: FnMut(u64, &PlantState, u64) -> Result<(), isize>,
+{
+    let mut plant = PlantState {
+        tick: 0,
+        pos_mm: 0,
+        vel_mm_s: 0,
+        obs_dist_mm: DEFAULT_OBSTACLE_POS_MM,
+    };
+    publish_plant(plant_pub, &plant)?;
+
+    let mut jitter_samples = [0u64; TICK_DONE as usize];
+    let mut misses = 0u64;
+    let mut vetoes = 0u64;
+    let mut stale_fallbacks = 0u64;
+    let torn = 0u64;
+
+    let mut plant_tick = 0u64;
+    let mut wait_cycles = 0u32;
+    let mut stale_cycles = 0u32;
+    let mut advisor_buf = [0u8; AdvisorTarget::BYTES];
+    let mut next_target_ns = clock_ns().saturating_add(RT_PERIOD_NS);
+
+    while plant_tick < TICK_DONE {
+        let wakeup_ns = wait_next_period(&mut next_target_ns);
+        feed_standalone(plant_tick, &plant, wakeup_ns)?;
+
+        let sample = advisor_sub
+            .latest(wakeup_ns, &mut advisor_buf)
+            .map_err(|_| 8isize)?;
+
+        let in_stall_window = plant_tick >= TICK_UNSAFE_END && plant_tick < TICK_STALL_END;
+        let commit_decision: Option<(i64, bool, bool, u64)> = if in_stall_window {
+            match sample {
+                Sample::Stale { info, .. } => {
+                    stale_cycles = stale_cycles.saturating_add(1);
+                    if stale_cycles >= STALL_HOLD_CYCLES_PER_TICK {
+                        Some((0, false, true, info.trace_id))
+                    } else {
+                        wait_cycles = wait_cycles.saturating_add(1);
+                        None
+                    }
+                }
+                _ => {
+                    wait_cycles = wait_cycles.saturating_add(1);
+                    None
+                }
+            }
+        } else {
+            match sample {
+                Sample::Fresh(info) => {
+                    let target = AdvisorTarget::from_bytes(&advisor_buf).map_err(|_| 6isize)?;
+                    if target.inference_seq == plant_tick {
+                        let (v_safe, vetoed) = apply_cbf_supervisor(
+                            &plant,
+                            &target,
+                            DEFAULT_CBF_D_MIN_MM,
+                            DEFAULT_CBF_ALPHA_PER_S,
+                        );
+                        Some((v_safe, vetoed, false, info.trace_id))
+                    } else {
+                        wait_cycles = wait_cycles.saturating_add(1);
+                        None
+                    }
+                }
+                _ => {
+                    wait_cycles = wait_cycles.saturating_add(1);
+                    None
+                }
+            }
+        };
+
+        let Some((v_safe, vetoed, stale_fallback, trace_id)) = commit_decision else {
+            if wait_cycles > MAX_WAIT_CYCLES_PER_TICK {
+                return Err(7);
+            }
+            continue;
+        };
+        wait_cycles = 0;
+        stale_cycles = 0;
+
+        let next_plant = step_plant_1d(
+            &plant,
+            v_safe,
+            PLANT_DT_MS,
+            DEFAULT_OBSTACLE_POS_MM,
+            plant_tick + 1,
+        );
+        publish_plant(plant_pub, &next_plant)?;
+
+        let publish_ns = clock_ns();
+        let jitter_ns = publish_ns.saturating_sub(wakeup_ns);
+        let missed = jitter_ns > DEFAULT_DEADLINE_NS;
+
+        let cmd = ControlCmd {
+            tick: plant_tick,
+            applied_vel_mm_s: v_safe,
+            vetoed: u8::from(vetoed),
+            stale_fallback: u8::from(stale_fallback),
+            _pad: [0u8; 6],
+            loop_jitter_ns: jitter_ns,
+        };
+        publish_cmd(cmd_pub, &cmd, publish_ns, trace_id)?;
+
+        let mut flags = 0u32;
+        if vetoed {
+            flags |= TELEM_FLAG_VETOED;
+            vetoes += 1;
+        }
+        if stale_fallback {
+            flags |= TELEM_FLAG_STALE_FALLBACK;
+            stale_fallbacks += 1;
+        }
+        if missed {
+            flags |= TELEM_FLAG_DEADLINE_MISS;
+            misses += 1;
+        }
+
+        let telem = M1TelemetryRecord {
+            tick: plant_tick,
+            wakeup_ns,
+            publish_ns,
+            jitter_ns,
+            trace_id,
+            flags,
+            _pad: 0,
+        };
+        publish_telemetry(telem_pub, &telem)?;
+
+        jitter_samples[plant_tick as usize] = jitter_ns;
+        plant = next_plant;
+        plant_tick += 1;
+    }
+
+    let (min_jitter_ns, p50_jitter_ns, p99_jitter_ns, max_jitter_ns) =
+        summarize_jitter(&mut jitter_samples);
+    Ok(LoopStats {
+        ticks: TICK_DONE,
+        misses,
+        vetoes,
+        stale_fallbacks,
+        torn,
+        min_jitter_ns,
+        p50_jitter_ns,
+        p99_jitter_ns,
+        max_jitter_ns,
+    })
+}
+
+/// Standalone self-test mode: creates all 4 M1 topics, feeds scripted
+/// normal -> unsafe -> stale -> resume advisor inputs, verifies CBF clamping,
+/// stale safe-hold, and all 16 Kind 2 telemetry ring records.
+fn standalone_self() -> isize {
+    let plant_cfg = match topic_config(TOPIC_PLANT_STATE) {
+        Some(cfg) => cfg,
+        None => return 3,
+    };
+    let advisor_cfg = match topic_config(TOPIC_ADVISOR_TARGET) {
+        Some(cfg) => cfg,
+        None => return 3,
+    };
+    let cmd_cfg = match topic_config(TOPIC_CONTROL_CMD) {
+        Some(cfg) => cfg,
+        None => return 3,
+    };
+    let telem_cfg = match topic_config(TOPIC_TELEMETRY) {
+        Some(cfg) => cfg,
+        None => return 3,
+    };
+
+    let plant_pages = match plant_cfg.required_bytes() {
+        Ok(n) => n.div_ceil(HEADER_PAGE) as u64,
+        Err(_) => return 3,
+    };
+    let advisor_pages = match advisor_cfg.required_bytes() {
+        Ok(n) => n.div_ceil(HEADER_PAGE) as u64,
+        Err(_) => return 3,
+    };
+    let cmd_pages = match cmd_cfg.required_bytes() {
+        Ok(n) => n.div_ceil(HEADER_PAGE) as u64,
+        Err(_) => return 3,
+    };
+    let telem_pages = match telem_cfg.required_bytes() {
+        Ok(n) => n.div_ceil(HEADER_PAGE) as u64,
+        Err(_) => return 3,
+    };
+
+    let plant_map = match Mapping::create(plant_pages, SHM_PROT_RW) {
+        Ok(m) => m,
+        Err(_) => return 3,
+    };
+    let advisor_map = match Mapping::create(advisor_pages, SHM_PROT_RW) {
+        Ok(m) => m,
+        Err(_) => return 3,
+    };
+    let cmd_map = match Mapping::create(cmd_pages, SHM_PROT_RW) {
+        Ok(m) => m,
+        Err(_) => return 3,
+    };
+    let telem_data_map = match Mapping::create(telem_pages, SHM_PROT_RW) {
+        Ok(m) => m,
+        Err(_) => return 3,
+    };
+    let telem_tail_map = match Mapping::create(1, SHM_PROT_RW) {
+        Ok(m) => m,
+        Err(_) => return 3,
+    };
+
+    let mut plant_pub =
+        match attach_or_init_latest(&plant_map, TOPIC_PLANT_STATE, PLANT_STATE_SCHEMA_ID) {
+            Ok(p) => p,
+            Err(c) => return c,
+        };
+    let mut advisor_pub =
+        match attach_or_init_latest(&advisor_map, TOPIC_ADVISOR_TARGET, ADVISOR_SCHEMA_ID) {
+            Ok(p) => p,
+            Err(c) => return c,
+        };
+    let advisor_region = unsafe {
+        match Region::attach(advisor_map.base(), advisor_map.mapped_len(), Kind::Latest) {
+            Ok(r) => r,
+            Err(_) => return 4,
+        }
+    };
+    let advisor_sub = unsafe {
+        match LatestSubscriber::new(advisor_region) {
+            Ok(s) => s,
+            Err(_) => return 4,
+        }
+    };
+    let mut cmd_pub =
+        match attach_or_init_latest(&cmd_map, TOPIC_CONTROL_CMD, CONTROL_CMD_SCHEMA_ID) {
+            Ok(p) => p,
+            Err(c) => return c,
+        };
+    let mut telem_pub = match attach_or_init_ring(&telem_data_map, &telem_tail_map) {
+        Ok(p) => p,
+        Err(c) => return c,
+    };
+
+    out("m1: rt_ctrl mode=standalone\n");
+    let stats = match run_rt_loop(
+        &mut plant_pub,
+        &advisor_sub,
+        &mut cmd_pub,
+        &mut telem_pub,
+        |tick, plant, now_ns| {
+            let (target, stamp_ns) = if tick < TICK_NORMAL_END || tick >= TICK_STALL_END {
+                (
+                    AdvisorTarget {
+                        inference_seq: tick,
+                        target_pos_mm: plant.pos_mm.saturating_add(8),
+                        max_vel_mm_s: MAX_VEL_TRACK_MM_S,
+                        confidence_bp: 9_000,
+                        phase_flags: PHASE_NORMAL,
+                    },
+                    now_ns,
+                )
+            } else if tick < TICK_UNSAFE_END {
+                (
+                    AdvisorTarget {
+                        inference_seq: tick,
+                        target_pos_mm: plant.pos_mm.saturating_add(OVERSHOOT_MM),
+                        max_vel_mm_s: MAX_VEL_UNSAFE_MM_S,
+                        confidence_bp: 1_000,
+                        phase_flags: PHASE_UNSAFE,
+                    },
+                    now_ns,
+                )
+            } else {
+                // Stall window: publish a sample stamped past max_age_ns so
+                // `LatestSubscriber::latest` reports `Sample::Stale`.
+                (
+                    AdvisorTarget {
+                        inference_seq: TICK_UNSAFE_END - 1,
+                        target_pos_mm: plant.pos_mm.saturating_add(OVERSHOOT_MM),
+                        max_vel_mm_s: MAX_VEL_UNSAFE_MM_S,
+                        confidence_bp: 1_000,
+                        phase_flags: PHASE_UNSAFE,
+                    },
+                    now_ns.saturating_sub(ADVISOR_MAX_AGE_NS + 1_000_000),
+                )
+            };
+            let mut raw = [0u8; AdvisorTarget::BYTES];
+            target.to_bytes(&mut raw).map_err(|_| 6isize)?;
+            advisor_pub
+                .publish(&raw, stamp_ns, tick)
+                .map_err(|_| 5isize)?;
+            Ok(())
+        },
+    ) {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+
+    // Verify all 16 telemetry records from the Kind 2 ring.
+    if let Err(c) = verify_telemetry_ring(&telem_data_map, &telem_tail_map) {
+        return c;
+    }
+
+    // Give `m1_ai_worker` a 10 ms quiet window after observing `plant.tick = 16`
+    // to finish its 3-syscall `m1: ai_inferences=<N>\n` print before we emit our
+    // single-syscall `m1: rt_ctrl ...` line.
+    let mut quiet_until_ns = clock_ns().saturating_add(10 * RT_PERIOD_NS);
+    let _ = wait_next_period(&mut quiet_until_ns);
+
+    print_stats(&stats);
+    if stats.misses != 0 || stats.vetoes != 4 || stats.stale_fallbacks != 4 || stats.torn != 0 {
+        return 15;
+    }
+    0
+}
+
+fn verify_telemetry_ring(telem_data_map: &Mapping, telem_tail_map: &Mapping) -> Result<(), isize> {
+    let telem_data_region = unsafe {
+        Region::attach(
+            telem_data_map.base(),
+            telem_data_map.mapped_len(),
+            Kind::Ring,
+        )
+        .map_err(|_| 10isize)?
+    };
+    let telem_tail_region = unsafe {
+        TailRegion::attach(telem_tail_map.base(), telem_tail_map.mapped_len())
+            .map_err(|_| 10isize)?
+    };
+    let telem_sub =
+        unsafe { RingSubscriber::new(telem_data_region, telem_tail_region).map_err(|_| 10isize)? };
+    let mut raw_telem = [0u8; M1TelemetryRecord::BYTES];
+    for expected_tick in 0..TICK_DONE {
+        match telem_sub.read(&mut raw_telem) {
+            Ok(RingRead::Sample(info)) => {
+                if info.dropped != 0 {
+                    return Err(11);
+                }
+                let rec = M1TelemetryRecord::from_bytes(&raw_telem).map_err(|_| 12isize)?;
+                if rec.tick != expected_tick || rec.publish_ns < rec.wakeup_ns {
+                    return Err(13);
+                }
+            }
+            _ => return Err(14),
+        }
+    }
+    Ok(())
+}
+
+/// Initialise granted M1 topic regions before spawning `m1_ai_worker` and `m1_rt_ctrl`:
+/// `init <plant_rw> <advisor_rw> [<cmd_rw> [<telem_data_rw> <telem_tail_rw>]]`
+///
+/// Important: only initialises `Region` / `TailRegion` headers (`State::Ready`)
+/// without constructing `LatestPublisher` / `RingPublisher`, whose `Drop` impls
+/// would transition the regions to `State::Closed`.
+fn init_granted(argc: isize, argv: *const *const u8) -> isize {
+    if argc < 4 {
+        return 2;
+    }
+    let plant_h = match parse_u64(unsafe { arg_str(argv, 2) }) {
+        Some(h) => h,
+        None => return 2,
+    };
+    let advisor_h = match parse_u64(unsafe { arg_str(argv, 3) }) {
+        Some(h) => h,
+        None => return 2,
+    };
+    let plant_cfg = match topic_config(TOPIC_PLANT_STATE) {
+        Some(c) => c,
+        None => return 3,
+    };
+    let advisor_cfg = match topic_config(TOPIC_ADVISOR_TARGET) {
+        Some(c) => c,
+        None => return 3,
+    };
+    let plant_map = match Mapping::map(plant_h, SHM_PROT_RW) {
+        Ok(m) => m,
+        Err(_) => return 3,
+    };
+    if unsafe { Region::init(plant_map.base(), plant_map.mapped_len(), plant_cfg) }.is_err() {
+        return 3;
+    }
+    let advisor_map = match Mapping::map(advisor_h, SHM_PROT_RW) {
+        Ok(m) => m,
+        Err(_) => return 4,
+    };
+    if unsafe { Region::init(advisor_map.base(), advisor_map.mapped_len(), advisor_cfg) }.is_err() {
+        return 4;
+    }
+    if argc >= 5 {
+        let cmd_h = match parse_u64(unsafe { arg_str(argv, 4) }) {
+            Some(h) => h,
+            None => return 2,
+        };
+        let cmd_cfg = match topic_config(TOPIC_CONTROL_CMD) {
+            Some(c) => c,
+            None => return 3,
+        };
+        let cmd_map = match Mapping::map(cmd_h, SHM_PROT_RW) {
+            Ok(m) => m,
+            Err(_) => return 3,
+        };
+        if unsafe { Region::init(cmd_map.base(), cmd_map.mapped_len(), cmd_cfg) }.is_err() {
+            return 3;
+        }
+    }
+    if argc >= 7 {
+        let data_h = match parse_u64(unsafe { arg_str(argv, 5) }) {
+            Some(h) => h,
+            None => return 2,
+        };
+        let tail_h = match parse_u64(unsafe { arg_str(argv, 6) }) {
+            Some(h) => h,
+            None => return 2,
+        };
+        let telem_cfg = match topic_config(TOPIC_TELEMETRY) {
+            Some(c) => c,
+            None => return 3,
+        };
+        let dm = match Mapping::map(data_h, SHM_PROT_RW) {
+            Ok(m) => m,
+            Err(_) => return 3,
+        };
+        let tm = match Mapping::map(tail_h, SHM_PROT_RW) {
+            Ok(m) => m,
+            Err(_) => return 3,
+        };
+        if unsafe { Region::init(dm.base(), dm.mapped_len(), telem_cfg) }.is_err() {
+            return 3;
+        }
+        if unsafe { TailRegion::init(tm.base(), tm.mapped_len()) }.is_err() {
+            return 3;
+        }
+    }
+    0
+}
+
+/// Coexistence mode with granted handles:
+/// `coexist <plant_rw> <advisor_rd> [<cmd_rw> [<telem_data_rw> <telem_tail_rw>]]`
+fn coexist_granted(argc: isize, argv: *const *const u8) -> isize {
+    if argc < 4 {
+        return 2;
+    }
+    let plant_h = match parse_u64(unsafe { arg_str(argv, 2) }) {
+        Some(h) => h,
+        None => return 2,
+    };
+    let advisor_h = match parse_u64(unsafe { arg_str(argv, 3) }) {
+        Some(h) => h,
+        None => return 2,
+    };
+
+    let plant_map = match Mapping::map(plant_h, SHM_PROT_RW) {
+        Ok(m) => m,
+        Err(_) => return 3,
+    };
+    let mut plant_pub =
+        match attach_or_init_latest(&plant_map, TOPIC_PLANT_STATE, PLANT_STATE_SCHEMA_ID) {
+            Ok(p) => p,
+            Err(c) => return c,
+        };
+
+    let advisor_map = match Mapping::map(advisor_h, SHM_PROT_READ) {
+        Ok(m) => m,
+        Err(_) => return 4,
+    };
+    let mut advisor_region_opt = None;
+    for _ in 0..200 {
+        let attached =
+            unsafe { Region::attach(advisor_map.base(), advisor_map.mapped_len(), Kind::Latest) };
+        if let Ok(r) = attached {
+            advisor_region_opt = Some(r);
+            break;
+        }
+        sleep_ticks(1);
+    }
+    let Some(advisor_region) = advisor_region_opt else {
+        return 4;
+    };
+    let advisor_layout = advisor_region.layout();
+    if advisor_layout.schema_id != ADVISOR_SCHEMA_ID
+        || advisor_layout.schema_version != SCHEMA_VERSION
+    {
+        return 4;
+    }
+    let advisor_sub = unsafe {
+        match LatestSubscriber::new(advisor_region) {
+            Ok(s) => s,
+            Err(_) => return 4,
+        }
+    };
+
+    let cmd_map = if argc >= 5 {
+        let cmd_h = match parse_u64(unsafe { arg_str(argv, 4) }) {
+            Some(h) => h,
+            None => return 2,
+        };
+        match Mapping::map(cmd_h, SHM_PROT_RW) {
+            Ok(m) => m,
+            Err(_) => return 3,
+        }
+    } else {
+        let cmd_cfg = match topic_config(TOPIC_CONTROL_CMD) {
+            Some(c) => c,
+            None => return 3,
+        };
+        let pages = match cmd_cfg.required_bytes() {
+            Ok(n) => n.div_ceil(HEADER_PAGE) as u64,
+            Err(_) => return 3,
+        };
+        match Mapping::create(pages, SHM_PROT_RW) {
+            Ok(m) => m,
+            Err(_) => return 3,
+        }
+    };
+    let mut cmd_pub =
+        match attach_or_init_latest(&cmd_map, TOPIC_CONTROL_CMD, CONTROL_CMD_SCHEMA_ID) {
+            Ok(p) => p,
+            Err(c) => return c,
+        };
+
+    let (telem_data_map, telem_tail_map) = if argc >= 7 {
+        let data_h = match parse_u64(unsafe { arg_str(argv, 5) }) {
+            Some(h) => h,
+            None => return 2,
+        };
+        let tail_h = match parse_u64(unsafe { arg_str(argv, 6) }) {
+            Some(h) => h,
+            None => return 2,
+        };
+        let dm = match Mapping::map(data_h, SHM_PROT_RW) {
+            Ok(m) => m,
+            Err(_) => return 3,
+        };
+        let tm = match Mapping::map(tail_h, SHM_PROT_RW) {
+            Ok(m) => m,
+            Err(_) => return 3,
+        };
+        (dm, tm)
+    } else {
+        let telem_cfg = match topic_config(TOPIC_TELEMETRY) {
+            Some(c) => c,
+            None => return 3,
+        };
+        let pages = match telem_cfg.required_bytes() {
+            Ok(n) => n.div_ceil(HEADER_PAGE) as u64,
+            Err(_) => return 3,
+        };
+        let dm = match Mapping::create(pages, SHM_PROT_RW) {
+            Ok(m) => m,
+            Err(_) => return 3,
+        };
+        let tm = match Mapping::create(1, SHM_PROT_RW) {
+            Ok(m) => m,
+            Err(_) => return 3,
+        };
+        (dm, tm)
+    };
+    let mut telem_pub = match attach_or_init_ring(&telem_data_map, &telem_tail_map) {
+        Ok(p) => p,
+        Err(c) => return c,
+    };
+
+    let _ = sys::clock_ns();
+    let _ = SchemaExpectation::new(ADVISOR_SCHEMA_ID, SCHEMA_VERSION);
+
+    out("m1: rt_ctrl mode=coexist\n");
+    let stats = match run_rt_loop(
+        &mut plant_pub,
+        &advisor_sub,
+        &mut cmd_pub,
+        &mut telem_pub,
+        |_tick, _plant, _now_ns| Ok(()),
+    ) {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+
+    if let Err(c) = verify_telemetry_ring(&telem_data_map, &telem_tail_map) {
+        return c;
+    }
+
+    // Give `m1_ai_worker` a 10 ms quiet window after observing `plant.tick = 16`
+    // to finish its 3-syscall `m1: ai_inferences=<N>\n` print before we emit our
+    // single-syscall `m1: rt_ctrl ...` line.
+    let mut quiet_until_ns = clock_ns().saturating_add(10 * RT_PERIOD_NS);
+    let _ = wait_next_period(&mut quiet_until_ns);
+
+    print_stats(&stats);
+    if stats.misses != 0 || stats.vetoes != 4 || stats.stale_fallbacks != 4 || stats.torn != 0 {
+        return 15;
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn prog_main(argc: isize, argv: *const *const u8) -> isize {
+    if argc < 2 || argv.is_null() {
+        return standalone_self();
+    }
+    let mode = unsafe { arg_str(argv, 1) };
+    match mode {
+        "standalone" => standalone_self(),
+        "init" => init_granted(argc, argv),
+        "coexist" if argc >= 4 => coexist_granted(argc, argv),
+        "coexist" => standalone_self(),
+        _ => 2,
+    }
+}

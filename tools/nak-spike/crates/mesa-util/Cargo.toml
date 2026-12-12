@@ -1,0 +1,11 @@
+[package]
+name = "mesa-util"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+mesa-util-bindings = { path = "../mesa-util-bindings" }
+mesa-util-proc = { path = "../mesa-util-proc" }

@@ -1,0 +1,22 @@
+[package]
+name = "aios-exfat"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "exFAT per the published Microsoft spec over aios-storage-block (no_std + alloc); implements aios-vfs::FileSystem"
+
+[dependencies]
+aios-storage-block = { path = "../block" }
+aios-vfs = { path = "../vfs" }
+
+[dev-dependencies]
+aios-fatfs = { path = "../fatfs" }
+# Self dev-dependency so integration tests (and the xtask fixture machine via
+# the `format` feature) can use the host-side formatter.
+aios-exfat = { path = ".", features = ["format"] }
+
+[features]
+default = []
+# Host-side `format()` for fixtures (xtask's exFAT test volumes). The kernel
+# never enables this; it only reads volumes made by other tools.
+format = []

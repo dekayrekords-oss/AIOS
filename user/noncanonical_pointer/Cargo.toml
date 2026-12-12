@@ -1,0 +1,12 @@
+[package]
+name = "noncanonical_pointer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "noncanonical_pointer"
+path = "src/main.rs"
+
+[dependencies]
+userlib = { path = "../userlib" }

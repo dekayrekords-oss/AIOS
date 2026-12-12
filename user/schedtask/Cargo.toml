@@ -1,0 +1,13 @@
+[package]
+name = "schedtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "schedtask"
+path = "src/main.rs"
+
+[dependencies]
+userlib = { path = "../userlib" }
+aios-decision-contracts = { path = "../../system/decision-engine/contracts" }

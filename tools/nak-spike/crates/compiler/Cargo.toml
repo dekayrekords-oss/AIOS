@@ -1,0 +1,15 @@
+[package]
+name = "compiler"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+mesa-util = { path = "../mesa-util" }
+mesa-util-proc = { path = "../mesa-util-proc" }
+
+[build-dependencies]
+bindgen = "0.72"
+cc = "1"

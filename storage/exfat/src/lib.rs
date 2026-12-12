@@ -1,0 +1,766 @@
+//! exFAT per the published Microsoft specification, over
+//! `aios-storage-block`, implementing `aios-vfs::FileSystem` (no_std +
+//! alloc).
+//!
+//! STORAGE-1: boot region + checksum (main, then backup), FAT chains,
+//! NoFatChain contiguous runs, directory entry sets with set-checksum
+//! verification, up-case table (compressed or not) with checksum
+//! verification, and the run-batched read path folded in from the
+//! model-load-path work: one multi-sector device request per contiguous
+//! cluster run instead of one per sector.
+//!
+//! The write path (stage 2) is implemented: create/write/grow/truncate/
+//! remove/create_dir through the allocation bitmap and FAT chains (every
+//! FAT mirror is updated), entry-set checksums and name hashes refreshed,
+//! and file sizes above 4 GiB are plain u64 throughout. This writer only
+//! ever creates chained allocations -- contiguity is never promised -- so
+//! growing a foreign NoFatChain file is refused with `Unsupported` rather
+//! than corrupted. On-disk values are never trusted: every field is
+//! bounds-checked before use (see `ondisk::BootSector::validate` and the
+//! cluster-link checks in `vol`).
+//!
+//! Host fixtures: `format::format` (behind `cfg(test)` or the `format`
+//! feature) byte-builds a spec-valid empty volume; `testdata/newfs-exfat-8m.img`
+//! is a real volume made by this Mac's `newfs_exfat` and populated through
+//! `mount_exfat`, used by `tests/newfs_fixture.rs`.
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+mod ondisk;
+mod tier;
+mod vol;
+
+#[cfg(any(test, feature = "format"))]
+pub mod format;
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use aios_storage_block::BoxBlockDevice;
+
+use crate::ondisk::ET_END;
+use aios_vfs::{
+    DirEntry, FileSystem, FileType, Handle, OpenFlags, Path, SeekFrom, Stat, VfsError,
+};
+
+pub use tier::TieredFs;
+pub use vol::{ExFatVol, FileInfo};
+
+/// Directory cursor used during path resolution: the root's data length is
+/// chain-determined (`len: None`); a subdirectory's comes from its stream
+/// entry.
+struct DirRef {
+    first: u32,
+    no_chain: bool,
+    len: Option<u64>,
+}
+
+struct OpenFile {
+    first: u32,
+    data_len: u64,
+    valid_len: u64,
+    no_chain: bool,
+    pos: u64,
+    writable: bool,
+    dirty: bool,
+    /// Where this file's entry set lives, so close() can publish the
+    /// final first-cluster/lengths there.
+    dir_first: u32,
+    dir_no_chain: bool,
+    dir_len: Option<u64>,
+    name: String,
+    /// Path of the directory holding the entry set — needed when a commit
+    /// must grow the directory (dir_append_published publishes a grown
+    /// subdirectory's new DataLength into its own entry via this path).
+    dir_path: Path,
+}
+
+pub struct ExFatFilesystem {
+    vol: ExFatVol,
+    open: BTreeMap<u64, OpenFile>,
+    next_handle: u64,
+}
+
+impl ExFatFilesystem {
+    /// Whether the underlying device accepts writes (read-only attachment
+    /// -> false). STORAGE-2's tier uses this to refuse mutating opens.
+    pub fn is_writable(&self) -> bool {
+        self.vol.is_writable()
+    }
+
+    pub fn open(dev: BoxBlockDevice) -> Result<Self, VfsError> {
+        let mut vol = ExFatVol::open(dev)?;
+        // STORAGE-6: mount-time repair, before serving. On a writable mount
+        // this reclaims crash-leaked clusters and finishes an interrupted
+        // rename-replace (duplicate names converge to the post-rename
+        // entry). A clean volume causes zero writes, and on a read-only
+        // device every repair write is refused, so the medium is never
+        // changed either way; repair errors are tolerated because the
+        // medium stays consistent and the repair is idempotent — the next
+        // mount simply retries.
+        let _ = vol.repair();
+        Ok(Self {
+            vol,
+            open: BTreeMap::new(),
+            next_handle: 1,
+        })
+    }
+
+    pub fn vol(&self) -> &ExFatVol {
+        &self.vol
+    }
+
+    /// Resolve `path`: with `want_dir` the last component must be a
+    /// directory, otherwise a file.
+    fn resolve(&mut self, path: &Path, want_dir: bool) -> Result<FileInfo, VfsError> {
+        let mut dir = DirRef {
+            first: self.vol.root_cluster(),
+            no_chain: false,
+            len: None,
+        };
+        let comps: Vec<&str> = path.components().collect();
+        if comps.is_empty() {
+            return if want_dir {
+                Ok(FileInfo {
+                    name: String::new(),
+                    is_dir: true,
+                    first_cluster: dir.first,
+                    data_len: 0,
+                    valid_len: 0,
+                    no_chain: false,
+                })
+            } else {
+                Err(VfsError::NotFile)
+            };
+        }
+        for (i, comp) in comps.iter().enumerate() {
+            let last = i == comps.len() - 1;
+            let found = self
+                .vol
+                .lookup(dir.first, dir.no_chain, dir.len, comp)?
+                .ok_or(VfsError::NotFound)?;
+            if found.is_dir {
+                if last && want_dir {
+                    return Ok(found);
+                }
+                dir = DirRef {
+                    first: found.first_cluster,
+                    no_chain: found.no_chain,
+                    len: Some(found.data_len),
+                };
+            } else if last && !want_dir {
+                return Ok(found);
+            } else {
+                return Err(VfsError::NotDir);
+            }
+        }
+        if want_dir {
+            Ok(FileInfo {
+                name: String::new(),
+                is_dir: true,
+                first_cluster: dir.first,
+                data_len: 0,
+                valid_len: 0,
+                no_chain: false,
+            })
+        } else {
+            Err(VfsError::NotFile)
+        }
+    }
+
+    /// Resolve `path`'s parent directory and final component name.
+    fn resolve_parent(&mut self, path: &Path) -> Result<(DirRef, String), VfsError> {
+        let name = path.file_name().ok_or(VfsError::InvalidPath)?.to_string();
+        let parent = path.parent().unwrap_or_else(Path::root);
+        let mut dir = DirRef {
+            first: self.vol.root_cluster(),
+            no_chain: false,
+            len: None,
+        };
+        for comp in parent.components() {
+            let found = self
+                .vol
+                .lookup(dir.first, dir.no_chain, dir.len, comp)?
+                .ok_or(VfsError::NotFound)?;
+            if !found.is_dir {
+                return Err(VfsError::NotDir);
+            }
+            dir = DirRef {
+                first: found.first_cluster,
+                no_chain: found.no_chain,
+                len: Some(found.data_len),
+            };
+        }
+        Ok((dir, name))
+    }
+
+    /// Publish a subdirectory's new DataLength into its own entry set (the
+    /// set lives in the subdirectory's parent, resolved from `dir_path`).
+    /// STORAGE-8: routed through commit_stream_switch — a plain
+    /// dir_update_stream rewrite of an entry set that straddles a sector
+    /// boundary is not one sector write and can tear (the directory would
+    /// fail the set checksum, vanish from lookup, and the mount-time repair
+    /// would free its whole subtree).
+    fn publish_dir_len(&mut self, dir_path: &Path, parent: &DirRef, new_len: u64) -> Result<(), VfsError> {
+        let (gp, name) = self.resolve_parent(dir_path)?;
+        let gp_path = dir_path.parent().unwrap_or_else(Path::root);
+        self.commit_stream_switch(
+            &gp,
+            &gp_path,
+            &name,
+            &vol::StreamFields {
+                first: parent.first,
+                valid_len: new_len,
+                no_chain: parent.no_chain,
+                data_len: new_len,
+                is_dir: true,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Append `set` to the directory at `parent` and, when that growth
+    /// changed the directory's DataLength, publish the new length in its own
+    /// entry set (subdirectories only; the root's length is
+    /// chain-determined). Returns the directory's (possibly grown)
+    /// DataLength.
+    fn dir_append_published(
+        &mut self,
+        parent: &DirRef,
+        parent_path: &Path,
+        set: &[u8],
+    ) -> Result<Option<u64>, VfsError> {
+        let mut dl = parent.len;
+        self.vol
+            .dir_append_set(parent.first, parent.no_chain, &mut dl, set)?;
+        if let (Some(old), Some(new)) = (parent.len, dl) {
+            if new != old {
+                self.publish_dir_len(parent_path, parent, new)?;
+            }
+        }
+        Ok(dl)
+    }
+
+    /// Commit a stream switch for the entry set `name` in the directory
+    /// `parent` (path `parent_path`): publish `new_first`, `new_valid_len`,
+    /// `new_no_chain`, `new_data_len` crash-atomically at sector granularity.
+    /// Returns the directory's (possibly grown) DataLength.
+    ///
+    /// STORAGE-7: two commit shapes, chosen by the entry set's geometry —
+    ///
+    /// * The whole set lies within ONE sector: rewrite it in place via
+    ///   `dir_update_stream` — a single atomic sector write covering every
+    ///   changed byte (checksum +2, flags +33, FirstCluster +52..56); keeps
+    ///   the primary timestamps.
+    /// * The set straddles a sector boundary: link-then-unlink — append a NEW
+    ///   set (same name, self-contained checksum, old timestamps carried
+    ///   over) through `dir_append_published`, so a subdirectory GROW
+    ///   publishes the new DataLength into its own entry BEFORE the old set
+    ///   is removed, then `dir_remove_set` the old one (first match; it
+    ///   precedes the appended one). A cut anywhere leaves the checksum-valid
+    ///   old set (OLD; new clusters leaked, reclaimed by repair) or a
+    ///   duplicate name, which the STORAGE-6 repair converges keeping the
+    ///   LAST entry — the appended one (NEW).
+    ///
+    /// The caller must free the old chain ONLY after this returns Ok.
+    fn commit_stream_switch(
+        &mut self,
+        parent: &DirRef,
+        parent_path: &Path,
+        name: &str,
+        fields: &vol::StreamFields,
+    ) -> Result<Option<u64>, VfsError> {
+        let (off, old_bytes, _info) =
+            self.vol
+                .dir_find_set(parent.first, parent.no_chain, parent.len, name)?;
+        let ss = self.vol.sector_size();
+        let off = off as u64;
+        let setlen = old_bytes.len() as u64;
+        if off / ss == (off + setlen - 1) / ss {
+            self.vol.dir_update_stream(
+                parent.first,
+                parent.no_chain,
+                parent.len,
+                name,
+                fields.first,
+                fields.valid_len,
+                fields.no_chain,
+                fields.data_len,
+            )?;
+            return Ok(parent.len);
+        }
+        let set = self.vol.build_file_set_preserving(name, fields, &old_bytes)?;
+        let dl = self.dir_append_published(parent, parent_path, &set)?;
+        self.vol
+            .dir_remove_set(parent.first, parent.no_chain, dl, name)?;
+        Ok(dl)
+    }
+}
+
+impl FileSystem for ExFatFilesystem {
+    fn stat(&mut self, path: &Path) -> Result<Stat, VfsError> {
+        if let Ok(d) = self.resolve(path, true) {
+            let _ = d;
+            return Ok(Stat {
+                len: 0,
+                file_type: FileType::Dir,
+            });
+        }
+        let info = self.resolve(path, false)?;
+        Ok(Stat {
+            len: info.data_len,
+            file_type: FileType::File,
+        })
+    }
+
+    fn open(&mut self, path: &Path, flags: OpenFlags) -> Result<Handle, VfsError> {
+        let (parent, name) = self.resolve_parent(path)?;
+        match self
+            .vol
+            .lookup(parent.first, parent.no_chain, parent.len, &name)?
+        {
+            Some(info) => {
+                if info.is_dir {
+                    // A name taken by a directory: historical AlreadyExists
+                    // for a create, IsDir for a plain open.
+                    return Err(if flags.create {
+                        VfsError::AlreadyExists
+                    } else {
+                        VfsError::IsDir
+                    });
+                }
+                let mut first = info.first_cluster;
+                let mut data_len = info.data_len;
+                let mut valid_len = info.valid_len;
+                let mut dirty = false;
+                if flags.truncate {
+                    // Free the whole allocation first; only then zero the
+                    // lengths, so a free failure leaves the old file intact.
+                    // Nothing is published on failure, so the error propagates
+                    // as-is (a device refusal is `Io`, not `CleanupFailed` --
+                    // that variant is for mutations already on the medium).
+                    if first != 0 {
+                        self.vol.free_chain(first, info.no_chain, info.data_len)?;
+                    }
+                    first = 0;
+                    data_len = 0;
+                    valid_len = 0;
+                    dirty = true;
+                }
+                let h = self.next_handle;
+                self.next_handle += 1;
+                self.open.insert(
+                    h,
+                    OpenFile {
+                        first,
+                        data_len,
+                        valid_len,
+                        no_chain: info.no_chain,
+                        pos: 0,
+                        writable: flags.write,
+                        dirty,
+                        dir_first: parent.first,
+                        dir_no_chain: parent.no_chain,
+                        dir_len: parent.len,
+                        name,
+                        dir_path: path.parent().unwrap_or_else(Path::root),
+                    },
+                );
+                Ok(Handle(h))
+            }
+            None => {
+                if !flags.create {
+                    return Err(VfsError::NotFound);
+                }
+                // Create an empty file: entry set with FirstCluster 0 and
+                // zero lengths, appended to the parent directory. The first
+                // write allocates the chain.
+                let set = self.vol.build_file_set(&name, false, 0, 0, 0, false)?;
+                let parent_path = path.parent().unwrap_or_else(Path::root);
+                let dl = self.dir_append_published(&parent, &parent_path, &set)?;
+                let h = self.next_handle;
+                self.next_handle += 1;
+                self.open.insert(
+                    h,
+                    OpenFile {
+                        first: 0,
+                        data_len: 0,
+                        valid_len: 0,
+                        no_chain: false,
+                        pos: 0,
+                        writable: flags.write,
+                        dirty: false,
+                        dir_first: parent.first,
+                        dir_no_chain: parent.no_chain,
+                        dir_len: dl,
+                        name,
+                        dir_path: path.parent().unwrap_or_else(Path::root),
+                    },
+                );
+                Ok(Handle(h))
+            }
+        }
+    }
+
+    fn read(&mut self, handle: Handle, buf: &mut [u8]) -> Result<usize, VfsError> {
+        let (first, data_len, valid_len, no_chain, pos) = {
+            let f = self.open.get(&handle.0).ok_or(VfsError::InvalidPath)?;
+            (f.first, f.data_len, f.valid_len, f.no_chain, f.pos)
+        };
+        let n = self
+            .vol
+            .read_stream(first, no_chain, data_len, valid_len, pos, buf)?;
+        self.open.get_mut(&handle.0).unwrap().pos += n as u64;
+        Ok(n)
+    }
+
+    fn write(&mut self, handle: Handle, buf: &[u8]) -> Result<usize, VfsError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let h = handle.0;
+        let (writable, first, no_chain, data_len, pos) = {
+            let f = self.open.get(&h).ok_or(VfsError::InvalidPath)?;
+            (f.writable, f.first, f.no_chain, f.data_len, f.pos)
+        };
+        if !writable {
+            return Err(VfsError::ReadOnly);
+        }
+        let end = pos
+            .checked_add(buf.len() as u64)
+            .ok_or(VfsError::OutOfRange)?;
+        // Grow the allocation first so every byte of the write lands inside
+        // it. Appends are already tear-free: the old length stays published
+        // until close, so a cut mid-append leaves the old content intact. A
+        // foreign NoFatChain file cannot be grown by linking -- the flag says
+        // its FAT cells are meaningless -- so that is Unsupported, not a
+        // silent corruption.
+        let mut first = if end > data_len {
+            if no_chain {
+                return Err(VfsError::Unsupported);
+            }
+            self.vol.grow_stream(first, data_len, end)?
+        } else {
+            first
+        };
+        if pos < data_len {
+            // STORAGE-7: overwriting bytes inside the existing length is
+            // copy-on-write. The changed clusters are written to newly
+            // allocated clusters, the chain switches in ONE sector write
+            // (FAT link for a mid-file overwrite, or an entry commit via
+            // dir_switch_stream — one sector when the entry set fits in one,
+            // link-then-unlink when it straddles, which the STORAGE-6 repair
+            // converges by keeping the appended entry), and only then are the
+            // old clusters freed -- so a power cut at any point leaves the
+            // file fully old or fully new, never torn. Leftovers (new
+            // clusters allocated but never switched in, or old clusters not
+            // yet freed) are leaks the STORAGE-6 repair reclaims at mount.
+            let ov_len = (end.min(data_len) - pos) as usize;
+            let (dir_first, dir_no_chain, dir_len, name, valid_len, dir_path) = {
+                let f = self.open.get(&h).unwrap();
+                (
+                    f.dir_first,
+                    f.dir_no_chain,
+                    f.dir_len,
+                    f.name.clone(),
+                    f.valid_len,
+                    f.dir_path.clone(),
+                )
+            };
+            let (nf, entry_switch, olds) =
+                self.vol
+                    .cow_prepare(first, no_chain, data_len, pos, &buf[..ov_len])?;
+            if entry_switch {
+                // Crash-atomic commit: publish the new FirstCluster (and
+                // clear NoFatChain for a whole-allocation COW) BEFORE
+                // freeing anything. The straddle arm goes through
+                // dir_append_published, so a subdirectory grow publishes
+                // the new DataLength into its own entry before the old set
+                // is removed.
+                let parent = DirRef {
+                    first: dir_first,
+                    no_chain: dir_no_chain,
+                    len: dir_len,
+                };
+                let dl = self.commit_stream_switch(
+                    &parent,
+                    &dir_path,
+                    &name,
+                    &vol::StreamFields {
+                        first: nf,
+                        valid_len,
+                        no_chain: false,
+                        data_len,
+                        is_dir: false,
+                    },
+                )?;
+                // Retarget the handle to the new chain NOW, before the old
+                // clusters are freed: a dirty close must never publish a
+                // cluster that free_clusters has started releasing.
+                let f = self.open.get_mut(&h).unwrap();
+                f.first = nf;
+                f.no_chain = false;
+                f.dir_len = dl;
+            }
+            self.vol.free_clusters(&olds)?;
+            self.vol.flush()?;
+            first = nf;
+            // A grown tail beyond the old length lands in the (new) chain;
+            // those bytes were never visible before, so writing them in
+            // place cannot tear.
+            if end > data_len {
+                self.vol
+                    .write_stream(first, false, end, data_len, &buf[ov_len..])?;
+            }
+        } else {
+            self.vol
+                .write_stream(first, no_chain, data_len.max(end), pos, buf)?;
+        }
+        let f = self.open.get_mut(&h).unwrap();
+        f.first = first;
+        if pos < data_len {
+            // The allocation is chained after a COW (a whole-allocation COW
+            // of a NoFatChain file clears the bit in the entry above).
+            f.no_chain = false;
+        }
+        f.data_len = f.data_len.max(end);
+        f.valid_len = f.valid_len.max(end);
+        f.dirty = true;
+        f.pos = end;
+        Ok(buf.len())
+    }
+
+    fn seek(&mut self, handle: Handle, pos: SeekFrom) -> Result<u64, VfsError> {
+        let (data_len, cur) = {
+            let f = self.open.get(&handle.0).ok_or(VfsError::InvalidPath)?;
+            (f.data_len, f.pos)
+        };
+        let next: i64 = match pos {
+            // Fails exactly when `p > i64::MAX`, the domain boundary.
+            SeekFrom::Start(p) => i64::try_from(p).map_err(|_| VfsError::OutOfRange)?,
+            SeekFrom::Current(d) => i64::try_from(cur)
+                .map_err(|_| VfsError::OutOfRange)?
+                .checked_add(d)
+                .ok_or(VfsError::OutOfRange)?,
+            SeekFrom::End(d) => i64::try_from(data_len)
+                .map_err(|_| VfsError::OutOfRange)?
+                .checked_add(d)
+                .ok_or(VfsError::OutOfRange)?,
+        };
+        if next < 0 {
+            return Err(VfsError::OutOfRange);
+        }
+        self.open.get_mut(&handle.0).unwrap().pos = next as u64;
+        Ok(next as u64)
+    }
+
+    fn close(&mut self, handle: Handle) -> Result<(), VfsError> {
+        // The handle is retired unconditionally; an Err below reports that
+        // publishing/flushing the metadata failed, not that the handle
+        // survived (per the FileSystem::close contract).
+        let f = self.open.remove(&handle.0).ok_or(VfsError::InvalidPath)?;
+        if f.dirty {
+            // Route through the same commit as write(): a plain
+            // dir_update_stream rewrite of an entry set that straddles a
+            // sector boundary is not one sector write and can tear (new
+            // checksum over the old stream entry).
+            let parent = DirRef {
+                first: f.dir_first,
+                no_chain: f.dir_no_chain,
+                len: f.dir_len,
+            };
+            self.commit_stream_switch(
+                &parent,
+                &f.dir_path,
+                &f.name,
+                &vol::StreamFields {
+                    first: f.first,
+                    valid_len: f.valid_len,
+                    no_chain: f.no_chain,
+                    data_len: f.data_len,
+                    is_dir: false,
+                },
+            )?;
+            self.vol.flush()?;
+        }
+        Ok(())
+    }
+
+    fn create_dir(&mut self, path: &Path) -> Result<(), VfsError> {
+        let (parent, name) = self.resolve_parent(path)?;
+        if self
+            .vol
+            .lookup(parent.first, parent.no_chain, parent.len, &name)?
+            .is_some()
+        {
+            return Err(VfsError::AlreadyExists);
+        }
+        // A new directory starts with one zeroed cluster holding just the
+        // end-of-directory marker; entries are appended from there.
+        let c = self.vol.alloc_cluster()?;
+        let cb = self.vol.cluster_bytes();
+        let mut cluster = vec![0u8; cb as usize];
+        cluster[0] = ET_END;
+        self.vol.write_cluster(c, &cluster)?;
+        let set = self.vol.build_file_set(&name, true, c, cb, cb, false)?;
+        let parent_path = path.parent().unwrap_or_else(Path::root);
+        self.dir_append_published(&parent, &parent_path, &set)?;
+        self.vol.flush()?;
+        Ok(())
+    }
+
+    fn read_dir(&mut self, path: &Path) -> Result<Vec<DirEntry>, VfsError> {
+        let info = self.resolve(path, true)?;
+        let len = if path.is_root() { None } else { Some(info.data_len) };
+        let entries = self.vol.list_dir(info.first_cluster, info.no_chain, len)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| DirEntry {
+                name: e.name,
+                file_type: if e.is_dir { FileType::Dir } else { FileType::File },
+                len: if e.is_dir { 0 } else { e.data_len },
+            })
+            .collect())
+    }
+
+    fn remove(&mut self, path: &Path) -> Result<(), VfsError> {
+        let (parent, name) = self.resolve_parent(path)?;
+        let info = self
+            .vol
+            .lookup(parent.first, parent.no_chain, parent.len, &name)?
+            .ok_or(VfsError::NotFound)?;
+        if info.is_dir {
+            // Same surface as fatfs: directories are not removable.
+            return Err(VfsError::IsDir);
+        }
+        // Step 1, the name: mark the entry set unused. A refusal here is a
+        // plain error -- the file is still fully present and fully named.
+        let info = self
+            .vol
+            .dir_remove_set(parent.first, parent.no_chain, parent.len, &name)?;
+        // Step 2, the space. The name is already gone and cannot be
+        // un-retired, so a failure here is CleanupFailed, not Io.
+        if info.first_cluster != 0 {
+            self.vol
+                .free_chain(info.first_cluster, info.no_chain, info.data_len)
+                .map_err(|_| VfsError::CleanupFailed)?;
+        }
+        self.vol.flush()?;
+        Ok(())
+    }
+
+    /// Rename `from` to `to`, replacing an existing non-directory at `to`.
+    ///
+    /// Semantics (link-then-unlink): the new name's entry set is appended to
+    /// the destination directory FIRST and written to the device before the
+    /// old name is unlinked, so a crash in between leaves the object visible
+    /// under both names — never lost, and `to` never shows half-written new
+    /// content (until the commit, name lookups resolve to the first entry,
+    /// i.e. the old one). A replaced destination's entry is retired and its
+    /// cluster chain freed only after the new name is durable. Directories
+    /// are never replaced and a file never changes type through rename.
+    ///
+    /// Two refusals happen before any device write: a directory renamed
+    /// into its own subtree (`InvalidInput` — it would be orphaned), and a
+    /// rename while the source has a live open handle (`Busy` — the handle
+    /// pins the old entry's directory and name, and close() would republish
+    /// stale lengths there after the unlink).
+    fn rename(&mut self, from: &Path, to: &Path) -> Result<(), VfsError> {
+        let (sparent, sname) = self.resolve_parent(from)?;
+        let (dparent, dname) = self.resolve_parent(to)?;
+        let sinfo = self
+            .vol
+            .lookup(sparent.first, sparent.no_chain, sparent.len, &sname)?
+            .ok_or(VfsError::NotFound)?;
+        // Case-only rename in the same directory: lookups are up-case
+        // insensitive, so this names the same entry — a no-op.
+        if sparent.first == dparent.first
+            && sparent.no_chain == dparent.no_chain
+            && self.vol.upcase_name(&sname) == self.vol.upcase_name(&dname)
+        {
+            return Ok(());
+        }
+        // Refuse a directory rename into its own subtree BEFORE any device
+        // write: resolving `to` walks into the source directory, so the new
+        // entry would land inside the very directory it unlinks — the call
+        // would return Ok and leave nothing pointing at it from outside.
+        // Compared component-wise, up-case, because lookups are up-case
+        // insensitive.
+        if sinfo.is_dir {
+            let from_comps: alloc::vec::Vec<&str> = from.components().collect();
+            let to_comps: alloc::vec::Vec<&str> = to.components().collect();
+            if to_comps.len() >= from_comps.len()
+                && from_comps
+                    .iter()
+                    .zip(to_comps.iter())
+                    .all(|(a, b)| self.vol.upcase_name(a) == self.vol.upcase_name(b))
+            {
+                return Err(VfsError::InvalidInput);
+            }
+        }
+        // Refuse while the source has a live handle: an OpenFile pins the
+        // entry's directory (dir_first) and name, and close() republishes
+        // its lengths there — after the source name is unlinked that update
+        // is NotFound and the entry left behind carries a stale length.
+        // Read-only check, still before any device write.
+        {
+            let s_up = self.vol.upcase_name(&sname);
+            let vol = &self.vol;
+            let open = &self.open;
+            if open.values().any(|f| {
+                f.dir_first == sparent.first
+                    && f.dir_no_chain == sparent.no_chain
+                    && vol.upcase_name(&f.name) == s_up
+            }) {
+                return Err(VfsError::Busy);
+            }
+        }
+        let dest = self
+            .vol
+            .lookup(dparent.first, dparent.no_chain, dparent.len, &dname)?;
+        if let Some(dinfo) = &dest {
+            if dinfo.is_dir {
+                return Err(VfsError::IsDir);
+            }
+            if dinfo.is_dir != sinfo.is_dir {
+                return Err(VfsError::AlreadyExists);
+            }
+        }
+        // Link: publish the new name first (device write via
+        // dir_append_published).
+        let set = self.vol.build_file_set(
+            &dname,
+            sinfo.is_dir,
+            sinfo.first_cluster,
+            sinfo.data_len,
+            sinfo.valid_len,
+            sinfo.no_chain,
+        )?;
+        let dparent_path = to.parent().unwrap_or_else(Path::root);
+        self.dir_append_published(&dparent, &dparent_path, &set)?;
+        // Retire the replaced destination (its entry precedes the new one in
+        // the directory, so dir_remove_set unlinks the old one first) and
+        // free its chain now that the new name is durable.
+        if let Some(dinfo) = dest {
+            self.vol
+                .dir_remove_set(dparent.first, dparent.no_chain, dparent.len, &dname)?;
+            if dinfo.first_cluster != 0 {
+                self.vol
+                    .free_chain(dinfo.first_cluster, dinfo.no_chain, dinfo.data_len)
+                    .map_err(|_| VfsError::CleanupFailed)?;
+            }
+        }
+        // Unlink the source name.
+        self.vol
+            .dir_remove_set(sparent.first, sparent.no_chain, sparent.len, &sname)?;
+        self.vol.flush()?;
+        Ok(())
+    }
+}
+
+

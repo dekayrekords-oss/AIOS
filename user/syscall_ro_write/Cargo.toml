@@ -1,0 +1,12 @@
+[package]
+name = "syscall_ro_write"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "syscall_ro_write"
+path = "src/main.rs"
+
+[dependencies]
+userlib = { path = "../userlib" }

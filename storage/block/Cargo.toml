@@ -1,0 +1,12 @@
+[package]
+name = "aios-storage-block"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Phase 4 block layer: device trait, MBR/GPT partition tables, test doubles (no_std + alloc)"
+
+[dependencies]
+
+[features]
+default = []
+

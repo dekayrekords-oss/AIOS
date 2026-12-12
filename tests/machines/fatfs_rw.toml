@@ -1,0 +1,18 @@
+name = "fatfs_rw"
+memory_mb = 1024
+cpus = 2
+machine = "pc"
+
+# The persistent-write checkpoint's machine: the standard writable scratch
+# + read-only scratch pair, plus the read-only fatfs fixture (kept enabled
+# so this profile also exercises the existing read-only rejection tests
+# against a real writable-mount sibling in the same run), plus a fourth,
+# disposable, empty, writable virtio-blk FAT32 device for SYS_FILE_CREATE/
+# SYS_FILE_WRITE. No expected_tests override: same test count as fatfs.toml
+# plus whatever write.* tests exist, since the write path emits only
+# [TEST:*] markers like everything else.
+[devices]
+virtio_block = true
+virtio_net = false
+virtio_fatfs = true
+virtio_fatfs_rw = true

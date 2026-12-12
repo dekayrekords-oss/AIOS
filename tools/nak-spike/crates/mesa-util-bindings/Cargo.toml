@@ -1,0 +1,11 @@
+[package]
+name = "mesa-util-bindings"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[build-dependencies]
+bindgen = "0.72"
+cc = "1"

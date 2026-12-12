@@ -1,0 +1,17 @@
+name = "gpu-sim-amd"
+memory_mb = 1024
+cpus = 2
+machine = "pc"
+
+# The gpu-sim device set (fatfs + read-only scratch + a third read-only
+# virtio-blk fixture, edu, pci-testdev) plus the AMD Raphael iGPU stand-in for
+# GPU-7 steps 7+. The stand-in only exists in the patched QEMU built by
+# scripts/build-qemu-amdgpu-standin.sh; this profile is meaningless with a
+# stock QEMU (QEMU rejects -device amd-gfx-standin, which is the signal).
+[devices]
+virtio_block = true
+virtio_net = false
+virtio_fatfs = true
+edu = true
+pci_testdev = true
+amd_gfx_standin = true

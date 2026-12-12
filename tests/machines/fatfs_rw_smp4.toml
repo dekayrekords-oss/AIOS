@@ -1,0 +1,30 @@
+name = "fatfs_rw_smp4"
+memory_mb = 2048
+cpus = 4
+machine = "pc"
+
+# The combined profile the acceptance brief asks for: the persistent-write
+# checkpoint's device set (the standard writable scratch + read-only scratch
+# pair, the read-only fatfs fixture, and the disposable empty writable FAT32
+# device for SYS_FILE_CREATE/SYS_FILE_WRITE) at four vCPUs rather than two.
+#
+# It exists because the `fatfs_rw` profile boots at cpus=2 and three cases
+# refuse to run below three CPUs -- `ipc_race.concurrent_final_release_across_cpus`,
+# `ipc_race.parked_receivers_closed_across_cpus` and `multicore.controlled_migration`.
+# Those three skips and the writable-storage legs have never been observed in one
+# guest, so neither half of the matrix could be closed by the other profile alone:
+# `smp4.toml` has the CPUs but no writable FAT32 device, and `fatfs_rw.toml` has the
+# device but two CPUs.
+#
+# Deliberate deltas, each one a move from a proven config rather than an invention:
+# `machine = "pc"` and the device set come from `fatfs_rw.toml`; the vCPU count and
+# the 1024 -> 2048 memory step come from the `smp2` -> `smp4` pair. `pc` at 2048 MB is
+# inside the range the find_rsdp fix covers: the recorded `pc` fault was at >= 2560.
+# No expected_tests override, same as `fatfs_rw.toml` -- the wall-clock budget is
+# derived from the markers the guest actually emits.
+
+[devices]
+virtio_block = true
+virtio_net = false
+virtio_fatfs = true
+virtio_fatfs_rw = true

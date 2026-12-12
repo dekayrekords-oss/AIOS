@@ -1,0 +1,8 @@
+name = "smp8"
+memory_mb = 4096
+cpus = 8
+machine = "q35"
+
+[devices]
+virtio_block = true
+virtio_net = true

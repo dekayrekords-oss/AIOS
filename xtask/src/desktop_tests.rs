@@ -1,0 +1,1032 @@
+//! Host tests for the DESKTOP-1 window manager and compositor.
+//!
+//! `kernel/src/desktop/wm.rs` is pure — no device, no `crate::` item, no global
+//! state beyond its own optional one — so it compiles into this host crate
+//! through `#[path]` exactly like `graphics/surface.rs`, and the rules the
+//! kernel runs are the rules asserted here: frame geometry, z-order, hit
+//! testing, damage accounting, clipping, drag-by-title-bar, focus and key
+//! routing.
+
+#![cfg(test)]
+#![allow(dead_code)]
+
+#[path = "../../kernel/src/desktop/wm.rs"]
+pub mod wm;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use aios_ps2kbd::{Action, Key, KeyEvent, Modifiers};
+use aios_text_render::PixelFormat;
+
+use wm::{
+    client_rect, title_bar_rect, Compositor, Rect, Rgb, ScreenInfo, Theme, Wallpaper, WinId,
+    WindowKind, WmError, BORDER, BUTTON_LEFT, DRAG_MIN_VISIBLE, MAX_DAMAGE_RECTS, MAX_WINDOWS,
+    TITLE_BAR_H, TITLE_MAX,
+};
+
+const FMT: PixelFormat = PixelFormat::GOP_BGR;
+
+fn screen(w: usize, h: usize) -> ScreenInfo {
+    ScreenInfo::new(w, h, FMT)
+}
+
+fn comp(w: usize, h: usize) -> Compositor {
+    Compositor::new(screen(w, h)).expect("screen accepted")
+}
+
+fn key(k: Key, action: Action, alt: bool) -> KeyEvent {
+    KeyEvent {
+        key: k,
+        action,
+        mods: Modifiers {
+            alt,
+            ..Modifiers::default()
+        },
+        extended: false,
+        make: 0,
+    }
+}
+
+/// The frame a window of `w` x `h` gets at `(x, y)`, and where its client is.
+#[test]
+fn geometry_is_frame_plus_decoration() {
+    let frame = Rect::new(10, 20, 100, 60);
+    assert_eq!(
+        title_bar_rect(frame),
+        Rect::new(11, 21, 98, TITLE_BAR_H as u32),
+        "the title bar sits inside the border"
+    );
+    assert_eq!(
+        client_rect(frame),
+        Rect::new(11, 41, 98, 60 - 2 * BORDER as u32 - TITLE_BAR_H as u32),
+        "the client starts below the title bar, inside the border"
+    );
+    // A frame one pixel too small has no client at all.
+    assert!(client_rect(Rect::new(0, 0, 2, TITLE_BAR_H as u32 + 2 * BORDER as u32)).is_empty());
+
+    // Half-open edges: adjacent rects tile without overlap.
+    let a = Rect::new(0, 0, 10, 10);
+    assert!(a.contains(0, 0) && a.contains(9, 9));
+    assert!(!a.contains(10, 0) && !a.contains(0, 10));
+    assert!(a.contains_rect(&Rect::new(2, 2, 4, 4)));
+    assert!(!a.contains_rect(&Rect::new(2, 2, 9, 4)));
+    assert_eq!(
+        a.intersect(&Rect::new(5, 5, 10, 10)),
+        Some(Rect::new(5, 5, 5, 5))
+    );
+    assert_eq!(a.intersect(&Rect::new(20, 20, 4, 4)), None);
+    assert_eq!(a.union(&Rect::new(5, 5, 10, 10)), Rect::new(0, 0, 15, 15));
+    assert_eq!(
+        a.union(&Rect::new(0, 0, 0, 0)),
+        a,
+        "an empty operand is ignored"
+    );
+}
+
+#[test]
+fn create_window_refuses_bad_geometry_and_caps_the_table() {
+    let mut c = comp(640, 480);
+    assert_eq!(
+        c.create_window("tiny", Rect::new(0, 0, 2, 2)),
+        Err(WmError::InvalidRect),
+        "a frame with no client area is refused"
+    );
+    assert_eq!(c.window_count(), 0, "a refusal leaves no window behind");
+
+    // A panel only needs one pixel.
+    let panel = c
+        .create_window_with("bar", Rect::new(0, 0, 1, 1), WindowKind::Panel)
+        .expect("1x1 panel");
+    assert_eq!(c.window_kind(panel), Some(WindowKind::Panel));
+    assert_eq!(c.window_client_rect(panel), Some(Rect::new(0, 0, 1, 1)));
+
+    // Ids are unique and never reused.
+    let a = c.create_window("a", Rect::new(0, 0, 64, 64)).unwrap();
+    let b = c.create_window("b", Rect::new(0, 0, 64, 64)).unwrap();
+    assert_ne!(a, b);
+    assert!(a.is_valid() && !WinId::INVALID.is_valid());
+    assert!(c.destroy_window(a));
+    let d = c.create_window("d", Rect::new(0, 0, 64, 64)).unwrap();
+    assert!(d != a && d != b, "an id is never handed out twice");
+
+    // The table is capped.
+    let mut c2 = comp(640, 480);
+    for i in 0..MAX_WINDOWS {
+        c2.create_window("w", Rect::new(0, 0, 32, 32))
+            .unwrap_or_else(|e| panic!("window {i} refused: {e:?}"));
+    }
+    assert_eq!(
+        c2.create_window("one too many", Rect::new(0, 0, 32, 32)),
+        Err(WmError::TooManyWindows)
+    );
+
+    // An absurd client surface is refused before anything is allocated.
+    let mut c3 = comp(640, 480);
+    assert_eq!(
+        c3.create_window("huge", Rect::new(0, 0, 4000, 4000)),
+        Err(WmError::OutOfMemory)
+    );
+    assert_eq!(c3.window_count(), 0, "a refusal leaves no window behind");
+
+    // A zero-sized or oversized screen is refused outright.
+    assert!(matches!(
+        Compositor::new(screen(0, 480)),
+        Err(WmError::ScreenTooLarge)
+    ));
+    assert!(matches!(
+        Compositor::new(screen(wm::MAX_SCREEN_W + 1, 480)),
+        Err(WmError::ScreenTooLarge)
+    ));
+}
+
+#[test]
+fn titles_truncate_on_a_char_boundary() {
+    let mut c = comp(320, 240);
+    let long = "é".repeat(TITLE_MAX); // 2 bytes each, so this is twice the cap
+    let w = c.create_window(&long, Rect::new(0, 0, 200, 100)).unwrap();
+    let title = c.window_title(w).unwrap();
+    assert!(title.len() <= TITLE_MAX, "title kept {} bytes", title.len());
+    assert!(title.chars().all(|ch| ch == 'é'), "no half character");
+
+    assert!(c.set_title(w, "short"));
+    assert_eq!(c.window_title(w), Some("short"));
+    assert!(!c.set_title(WinId(999), "nope"));
+}
+
+#[test]
+fn z_order_raise_and_hit_test() {
+    let mut c = comp(400, 300);
+    let a = c.create_window("a", Rect::new(0, 0, 200, 200)).unwrap();
+    let b = c.create_window("b", Rect::new(50, 50, 200, 200)).unwrap();
+    let d = c.create_window("d", Rect::new(100, 100, 100, 100)).unwrap();
+    assert_eq!(c.z_order(), vec![a, b, d], "newest on top");
+    assert_eq!(c.focused(), Some(d), "a new frame takes focus");
+
+    // Overlap resolves to the topmost window.
+    assert_eq!(c.window_at(120, 120), Some(d));
+    assert_eq!(c.window_at(60, 60), Some(b));
+    assert_eq!(c.window_at(10, 10), Some(a));
+    assert_eq!(c.window_at(390, 290), None);
+
+    assert!(c.raise(a));
+    assert_eq!(c.z_order(), vec![b, d, a]);
+    assert_eq!(
+        c.window_at(120, 120),
+        Some(a),
+        "the raised window wins the hit"
+    );
+    assert_eq!(c.focused(), Some(d), "raise does not move focus");
+
+    assert!(c.focus(b));
+    assert_eq!(c.z_order(), vec![d, a, b], "focus raises");
+    assert_eq!(c.focused(), Some(b));
+
+    assert!(c.destroy_window(b));
+    assert_eq!(c.z_order(), vec![d, a]);
+    assert_eq!(c.focused(), Some(a), "focus falls to the topmost frame");
+    assert!(c.destroy_window(a));
+    assert!(c.destroy_window(d));
+    assert_eq!(c.focused(), None, "no windows, no focus");
+}
+
+#[test]
+fn compose_paints_wallpaper_frames_and_client_pixels() {
+    let mut c = comp(320, 240);
+    c.set_wallpaper(Wallpaper::Solid(Rgb::rgb(10, 20, 30)));
+    let w = c
+        .create_window("hello", Rect::new(10, 10, 100, 60))
+        .unwrap();
+    let theme = Theme::DEFAULT;
+    let focused_border = theme.border_focused.to_pixel(FMT);
+    let focused_title = theme.title_bg_focused.to_pixel(FMT);
+    let client_bg = theme.client_bg.to_pixel(FMT);
+
+    let report = c.compose();
+    assert!(report.full, "the first compose is a full repaint");
+    assert_eq!(report.rect_count, 1);
+    assert_eq!(report.pixels, 320 * 240);
+
+    assert_eq!(
+        c.back_buffer_pixel(0, 0),
+        Some(Rgb::rgb(10, 20, 30).to_pixel(FMT))
+    );
+    assert_eq!(
+        c.back_buffer_pixel(10, 10),
+        Some(focused_border),
+        "frame corner is border"
+    );
+    assert_eq!(
+        c.back_buffer_pixel(11, 11),
+        Some(focused_title),
+        "title bar"
+    );
+    let client = client_rect(Rect::new(10, 10, 100, 60));
+    assert_eq!(
+        c.back_buffer_pixel(client.x as usize, client.y as usize),
+        Some(client_bg),
+        "client starts cleared to the theme background"
+    );
+
+    // Drawing into the surface shows up at the client origin, and only there.
+    let ink = Rgb::rgb(255, 0, 0).to_pixel(FMT);
+    c.with_window_surface(w, |s| {
+        assert_eq!((s.width(), s.height()), (98, 38));
+        s.fill_rect(0, 0, 4, 4, ink);
+    })
+    .expect("surface");
+    c.damage_window_rect(w, Rect::new(0, 0, 4, 4));
+    let report = c.compose();
+    assert_eq!(report.rect_count, 1);
+    assert_eq!(
+        report.pixels, 16,
+        "only the damaged client rect is recomposited"
+    );
+    assert_eq!(
+        c.back_buffer_pixel(client.x as usize, client.y as usize),
+        Some(ink)
+    );
+    assert_eq!(
+        c.back_buffer_pixel(client.x as usize + 4, client.y as usize),
+        Some(client_bg),
+        "the fill did not spill"
+    );
+
+    // A second window on top covers the first; z-order decides the pixels.
+    let top = c.create_window("top", Rect::new(20, 20, 100, 60)).unwrap();
+    c.compose();
+    assert_eq!(
+        c.back_buffer_pixel(20, 20),
+        Some(theme.border_focused.to_pixel(FMT))
+    );
+    assert!(c.destroy_window(top));
+    c.compose();
+    assert_eq!(c.focused(), Some(w), "focus falls back to the frame below");
+    assert_eq!(
+        c.back_buffer_pixel(10, 10),
+        Some(theme.border_focused.to_pixel(FMT)),
+        "and that frame is drawn focused, not unfocused"
+    );
+}
+
+#[test]
+fn off_screen_windows_are_clipped_not_written() {
+    let mut c = comp(200, 200);
+    let theme = Theme::DEFAULT;
+    c.set_wallpaper(Wallpaper::Solid(Rgb::BLACK));
+    // Half off the left edge: the visible half must still paint correctly.
+    let half = c
+        .create_window("half", Rect::new(-50, 10, 100, 60))
+        .unwrap();
+    c.compose();
+    // Entirely off-screen: nothing to paint, nothing to blit.
+    let gone = c
+        .create_window("gone", Rect::new(-500, -500, 100, 60))
+        .unwrap();
+    assert_eq!(c.window_client_rect(half).map(|r| r.x), Some(-49));
+    assert_eq!(c.window_client_rect(gone).map(|r| r.x), Some(-499));
+
+    let report = c.compose();
+    assert_eq!(
+        report.rect_count, 1,
+        "the fully off-screen window contributes no rect"
+    );
+    assert_eq!(
+        report.rects()[0],
+        wm::DamageRect {
+            x: 0,
+            y: 10,
+            w: 50,
+            h: 60
+        }
+    );
+
+    let bar = title_bar_rect(Rect::new(-50, 10, 100, 60));
+    assert!(bar.x < 0 && bar.right() > 0);
+    assert_eq!(
+        c.focused(),
+        Some(gone),
+        "the newest frame holds focus, off-screen or not"
+    );
+    assert_eq!(
+        c.back_buffer_pixel(0, bar.y as usize),
+        Some(theme.title_bg.to_pixel(FMT)),
+        "the visible part of an off-screen title bar is painted, unfocused"
+    );
+    // Every pixel of the back buffer is a legal word and the buffer is intact.
+    assert_eq!(c.back_buffer().len(), 200 * 200);
+    assert_eq!(c.back_buffer_pixel(200, 0), None);
+    assert_eq!(c.back_buffer_pixel(0, 200), None);
+}
+
+#[test]
+fn damage_is_reported_once_then_cleared() {
+    let mut c = comp(300, 200);
+    let w = c.create_window("w", Rect::new(10, 10, 80, 60)).unwrap();
+    let first = c.compose();
+    assert!(!first.is_empty());
+    let second = c.compose();
+    assert!(second.is_empty(), "compose clears the damage list");
+    assert_eq!(second.pixels, 0);
+
+    assert!(c.damage_window(w));
+    let third = c.compose();
+    assert_eq!(third.rect_count, 1);
+    assert_eq!(
+        third.rects()[0],
+        wm::DamageRect {
+            x: 10,
+            y: 10,
+            w: 80,
+            h: 60
+        }
+    );
+
+    c.damage_all();
+    let full = c.compose();
+    assert!(full.full && full.rect_count == 1 && full.pixels == 300 * 200);
+
+    assert!(
+        !c.damage_window(WinId(4242)),
+        "an unknown id damages nothing"
+    );
+}
+
+#[test]
+fn damage_rect_is_clipped_to_the_client_area() {
+    let mut c = comp(300, 200);
+    let w = c.create_window("w", Rect::new(10, 10, 80, 60)).unwrap();
+    c.compose();
+    let client = client_rect(Rect::new(10, 10, 80, 60));
+    // A rect that runs past the client is clipped, not painted past it.
+    c.damage_window_rect(w, Rect::new(client.w as i32 - 4, 0, 40, 40));
+    let report = c.compose();
+    assert_eq!(report.rect_count, 1);
+    let r = report.rects()[0];
+    assert_eq!(r.x as i32, client.right() - 4);
+    assert_eq!(r.w, 4, "clipped to the client's right edge");
+
+    // A rect entirely outside the client marks nothing.
+    c.damage_window_rect(w, Rect::new(1000, 1000, 4, 4));
+    assert!(c.compose().is_empty());
+    assert!(!c.damage_window_rect(WinId(7), Rect::new(0, 0, 1, 1)));
+}
+
+#[test]
+fn damage_list_merges_past_the_cap() {
+    let mut c = comp(400, 400);
+    c.compose();
+    for i in 0..(MAX_DAMAGE_RECTS as i32 + 8) {
+        c.damage_rect(Rect::new(i * 4, 0, 2, 2));
+    }
+    let report = c.compose();
+    assert_eq!(
+        report.rect_count, MAX_DAMAGE_RECTS,
+        "the report never exceeds the cap"
+    );
+    assert!(
+        report.dropped_rects > 0,
+        "the overflow was merged, and counted"
+    );
+}
+
+#[test]
+fn drag_by_the_title_bar_moves_and_clamps() {
+    let mut c = comp(400, 300);
+    let w = c.create_window("w", Rect::new(100, 100, 200, 100)).unwrap();
+    let bar = title_bar_rect(Rect::new(100, 100, 200, 100));
+
+    // Press inside the title bar starts a drag.
+    c.set_pointer(bar.x + 20, bar.y + 5);
+    let st = c.handle_pointer(0, 0, BUTTON_LEFT);
+    assert_eq!(st.drag, Some(w));
+    assert_eq!(st.hover, Some(w));
+
+    // Motion carries the window with the cursor.
+    c.handle_pointer(10, 5, BUTTON_LEFT);
+    assert_eq!(c.window_rect(w), Some(Rect::new(110, 105, 200, 100)));
+
+    // Release ends it; further motion moves only the cursor.
+    let st = c.handle_pointer(0, 0, 0);
+    assert_eq!(st.drag, None);
+    c.handle_pointer(10, 0, 0);
+    assert_eq!(c.window_rect(w), Some(Rect::new(110, 105, 200, 100)));
+
+    // Dragging up cannot hide the title bar off the top.
+    c.set_pointer(bar.x + 20, bar.y + 5);
+    c.handle_pointer(0, 0, BUTTON_LEFT);
+    c.handle_pointer(0, -1000, BUTTON_LEFT);
+    assert_eq!(c.window_rect(w).unwrap().y, 0, "clamped to the top edge");
+
+    // Dragging left keeps the grab point under the cursor, so the window stops
+    // when the cursor does — and a grab near the right end of the title bar is
+    // what actually reaches the DRAG_MIN_VISIBLE clamp.
+    c.handle_pointer(-1000, 0, BUTTON_LEFT);
+    let frame = c.window_rect(w).unwrap();
+    assert!(
+        frame.right() >= DRAG_MIN_VISIBLE,
+        "window slid off the left edge: right={}",
+        frame.right()
+    );
+    c.handle_pointer(0, 0, 0);
+    let frame = c.window_rect(w).unwrap();
+    c.set_pointer(frame.right() - 4, frame.y + 5);
+    c.handle_pointer(0, 0, BUTTON_LEFT);
+    c.handle_pointer(-1000, 0, BUTTON_LEFT);
+    assert_eq!(
+        c.window_rect(w).unwrap().x,
+        -(200 - DRAG_MIN_VISIBLE),
+        "clamped so DRAG_MIN_VISIBLE pixels stay reachable"
+    );
+
+    // Dragging down cannot push the title bar below the screen.
+    c.handle_pointer(0, 1000, BUTTON_LEFT);
+    assert_eq!(
+        c.window_rect(w).unwrap().y,
+        300 - TITLE_BAR_H,
+        "clamped so the title bar stays on screen"
+    );
+}
+
+#[test]
+fn press_focuses_and_raises_but_only_the_title_bar_drags() {
+    let mut c = comp(400, 300);
+    let a = c.create_window("a", Rect::new(0, 0, 200, 200)).unwrap();
+    let b = c.create_window("b", Rect::new(150, 150, 200, 200)).unwrap();
+    assert_eq!(c.focused(), Some(b));
+
+    // Press in a's client area: focus and raise, but no drag.
+    c.set_pointer(50, 100);
+    let st = c.handle_pointer(0, 0, BUTTON_LEFT);
+    assert_eq!(c.focused(), Some(a));
+    assert_eq!(c.z_order(), vec![b, a]);
+    assert_eq!(st.drag, None, "the client area does not start a drag");
+
+    // A press on empty desktop changes nothing.
+    c.handle_pointer(0, 0, 0);
+    c.set_pointer(390, 5);
+    let st = c.handle_pointer(0, 0, BUTTON_LEFT);
+    assert_eq!(st.hover, None);
+    assert_eq!(c.focused(), Some(a), "empty desktop leaves focus alone");
+
+    // Right and middle buttons are tracked and otherwise ignored.
+    let st = c.handle_pointer(0, 0, wm::BUTTON_RIGHT | wm::BUTTON_MIDDLE);
+    assert_eq!(st.buttons, wm::BUTTON_RIGHT | wm::BUTTON_MIDDLE);
+    assert_eq!(c.focused(), Some(a));
+    assert_eq!(st.drag, None);
+}
+
+#[test]
+fn panel_is_never_focused_dragged_or_keyed() {
+    let mut c = comp(400, 300);
+    let bar = c
+        .create_window_with("bar", Rect::new(0, 0, 400, 28), WindowKind::Panel)
+        .unwrap();
+    let w = c.create_window("w", Rect::new(20, 60, 200, 120)).unwrap();
+    assert_eq!(c.focused(), Some(w), "a panel never takes focus");
+    assert!(!c.focus(bar), "focusing a panel is refused");
+    assert_eq!(c.focused(), Some(w));
+    assert_eq!(c.window_client_rect(bar), Some(Rect::new(0, 0, 400, 28)));
+
+    // A press on the panel neither focuses nor drags it.
+    c.set_pointer(100, 10);
+    let st = c.handle_pointer(0, 0, BUTTON_LEFT);
+    assert_eq!(st.hover, Some(bar));
+    assert_eq!(st.drag, None);
+    assert_eq!(c.focused(), Some(w));
+    c.handle_pointer(20, 10, BUTTON_LEFT);
+    assert_eq!(
+        c.window_rect(bar),
+        Some(Rect::new(0, 0, 400, 28)),
+        "panels do not move"
+    );
+
+    // Keys never reach a panel, even with a handler registered.
+    assert!(c.set_key_handler(bar, |_, _| {}));
+    let ev = key(Key::A, Action::Press, false);
+    assert_eq!(c.handle_key(&ev), Some(w));
+    assert_eq!(c.pending_keys(bar), 0);
+}
+
+#[test]
+fn keys_go_to_the_focused_window_queue() {
+    let mut c = comp(400, 300);
+    let a = c.create_window("a", Rect::new(0, 0, 100, 100)).unwrap();
+    let b = c.create_window("b", Rect::new(0, 0, 100, 100)).unwrap();
+    assert_eq!(c.focused(), Some(b));
+
+    assert_eq!(c.handle_key(&key(Key::A, Action::Press, false)), Some(b));
+    assert_eq!(c.handle_key(&key(Key::B, Action::Press, false)), Some(b));
+    assert_eq!(c.pending_keys(b), 2);
+    assert_eq!(c.pending_keys(a), 0, "an unfocused window gets nothing");
+
+    let first = c.poll_key(b).expect("queued");
+    assert_eq!(first.key, Key::A);
+    assert_eq!(
+        c.poll_key_byte(b),
+        Some(b'b'),
+        "shell_byte translates the next key"
+    );
+    assert_eq!(c.poll_key(b), None, "the queue is drained");
+    assert_eq!(c.dropped_keys(b), 0);
+
+    // Focusing elsewhere redirects the next key.
+    c.focus(a);
+    assert_eq!(c.handle_key(&key(Key::C, Action::Press, false)), Some(a));
+    assert_eq!(c.pending_keys(a), 1);
+    assert!(c.clear_keys(a));
+    assert_eq!(c.pending_keys(a), 0);
+
+    // With no windows there is nowhere to route.
+    let mut empty = comp(100, 100);
+    assert_eq!(empty.handle_key(&key(Key::A, Action::Press, false)), None);
+}
+
+static HANDLER_CALLS: AtomicUsize = AtomicUsize::new(0);
+static HANDLER_LAST: AtomicUsize = AtomicUsize::new(0);
+
+fn counting_handler(win: WinId, ev: &KeyEvent) {
+    HANDLER_CALLS.fetch_add(1, Ordering::Relaxed);
+    HANDLER_LAST.store(win.raw() as usize, Ordering::Relaxed);
+    assert_eq!(ev.key, Key::A);
+}
+
+#[test]
+fn key_handler_receives_keys_and_the_queue_stays_empty() {
+    HANDLER_CALLS.store(0, Ordering::Relaxed);
+    let mut c = comp(200, 200);
+    let w = c.create_window("w", Rect::new(0, 0, 100, 100)).unwrap();
+    assert!(c.set_key_handler(w, counting_handler));
+    assert_eq!(c.handle_key(&key(Key::A, Action::Press, false)), Some(w));
+    assert_eq!(c.handle_key(&key(Key::A, Action::Repeat, false)), Some(w));
+    assert_eq!(HANDLER_CALLS.load(Ordering::Relaxed), 2);
+    assert_eq!(HANDLER_LAST.load(Ordering::Relaxed), w.raw() as usize);
+    assert_eq!(c.pending_keys(w), 0, "a handler window queues nothing");
+    assert_eq!(c.poll_key(w), None);
+}
+
+#[test]
+fn alt_tab_cycles_focus_and_is_not_delivered() {
+    let mut c = comp(300, 300);
+    let a = c.create_window("a", Rect::new(0, 0, 100, 100)).unwrap();
+    let b = c.create_window("b", Rect::new(0, 0, 100, 100)).unwrap();
+    let d = c.create_window("d", Rect::new(0, 0, 100, 100)).unwrap();
+    assert_eq!(c.focused(), Some(d));
+
+    let tab = key(Key::Tab, Action::Press, true);
+    assert_eq!(
+        c.handle_key(&tab),
+        Some(a),
+        "wraps from the top to the bottom"
+    );
+    assert_eq!(c.focused(), Some(a));
+    assert_eq!(c.handle_key(&tab), Some(b));
+    assert_eq!(c.handle_key(&tab), Some(d));
+    assert_eq!(c.focused(), Some(d));
+    assert_eq!(c.pending_keys(a) + c.pending_keys(b) + c.pending_keys(d), 0);
+
+    // Alt+Tab without Alt is an ordinary key and is delivered.
+    let plain_tab = key(Key::Tab, Action::Press, false);
+    assert_eq!(c.handle_key(&plain_tab), Some(d));
+    assert_eq!(c.pending_keys(d), 1);
+}
+
+#[test]
+fn cursor_is_painted_and_its_moves_are_damaged() {
+    let mut c = comp(200, 200);
+    c.set_wallpaper(Wallpaper::Solid(Rgb::BLACK));
+    c.set_pointer(50, 50);
+    c.compose();
+    assert!(!c.cursor_visible(), "hidden until a driver shows it");
+
+    c.set_cursor_visible(true);
+    let report = c.compose();
+    assert_eq!(
+        report.rect_count, 1,
+        "showing the cursor damages its sprite rect"
+    );
+    let fill = Theme::DEFAULT.cursor_fill.to_pixel(FMT);
+    let outline = Theme::DEFAULT.cursor_outline.to_pixel(FMT);
+    assert_eq!(
+        c.back_buffer_pixel(50, 50),
+        Some(outline),
+        "the tip is outline"
+    );
+    assert_eq!(c.back_buffer_pixel(51, 52), Some(fill), "the body is fill");
+    assert_eq!(c.back_buffer_pixel(60, 60), Some(Rgb::BLACK.to_pixel(FMT)));
+
+    // Moving damages both the old and the new sprite position.
+    c.handle_pointer(20, 0, 0);
+    let report = c.compose();
+    assert_eq!(report.rect_count, 2, "old and new cursor rects");
+    assert_eq!(c.back_buffer_pixel(51, 52), Some(Rgb::BLACK.to_pixel(FMT)));
+    assert_eq!(c.back_buffer_pixel(71, 52), Some(fill));
+
+    // The pointer is clamped to the screen.
+    let st = c.handle_pointer(-1000, -1000, 0);
+    assert_eq!((st.x, st.y), (0, 0));
+    let st = c.set_pointer(1000, 1000);
+    assert_eq!((st.x, st.y), (199, 199));
+
+    c.set_cursor_visible(false);
+    c.compose();
+    assert_eq!(c.back_buffer_pixel(51, 52), Some(Rgb::BLACK.to_pixel(FMT)));
+}
+
+#[test]
+fn wallpaper_gradient_runs_top_to_bottom() {
+    let mut c = comp(64, 64);
+    let top = Rgb::rgb(0, 0, 0);
+    let bottom = Rgb::rgb(255, 255, 255);
+    c.set_wallpaper(Wallpaper::VerticalGradient { top, bottom });
+    c.compose();
+    assert_eq!(c.back_buffer_pixel(0, 0), Some(top.to_pixel(FMT)));
+    assert_eq!(c.back_buffer_pixel(63, 63), Some(bottom.to_pixel(FMT)));
+    let mid = c.back_buffer_pixel(0, 32).unwrap();
+    let (r, _, _, _) = FMT.unpack(mid);
+    assert!(r > 100 && r < 160, "mid row is interpolated, got {r}");
+
+    c.set_wallpaper(Wallpaper::Checker {
+        a: Rgb::rgb(255, 0, 0),
+        b: Rgb::rgb(0, 0, 255),
+        cell: 4,
+    });
+    c.compose();
+    assert_eq!(
+        c.back_buffer_pixel(0, 0),
+        Some(Rgb::rgb(255, 0, 0).to_pixel(FMT))
+    );
+    assert_eq!(
+        c.back_buffer_pixel(4, 0),
+        Some(Rgb::rgb(0, 0, 255).to_pixel(FMT))
+    );
+    assert_eq!(
+        c.back_buffer_pixel(4, 4),
+        Some(Rgb::rgb(255, 0, 0).to_pixel(FMT))
+    );
+}
+
+static REENTRANT_DRAWS: AtomicUsize = AtomicUsize::new(0);
+
+/// A handler that calls back into the global `wm` — the only way a handler can
+/// draw or mark damage. This is what Dwight's MUST was about: it must not run
+/// inside the compositor borrow.
+fn reentrant_handler(win: WinId, _ev: &KeyEvent) {
+    let marked = wm::damage_window(win);
+    let drew = wm::with_window_surface(win, |s| {
+        s.fill_rect(0, 0, 2, 2, 0x00FF_00FF);
+        true
+    })
+    .unwrap_or(false);
+    if marked && drew {
+        REENTRANT_DRAWS.fetch_add(1, Ordering::Relaxed);
+    }
+    // Composing from inside the handler is legal for the same reason.
+    let _ = wm::compose();
+}
+
+#[test]
+fn title_bar_height_is_a_theme_hook() {
+    let mut c = comp(400, 300);
+    assert_eq!(c.title_bar_height(), TITLE_BAR_H, "the default");
+    assert!(c.set_title_bar_height(32));
+    assert_eq!(c.title_bar_height(), 32);
+    assert!(!c.set_title_bar_height(0), "zero is refused");
+    assert!(
+        !c.set_title_bar_height(wm::MAX_TITLE_BAR_H + 1),
+        "too tall is refused"
+    );
+    assert_eq!(c.title_bar_height(), 32, "a refusal changes nothing");
+
+    // The minimum frame height follows the bar: no client pixel, no window.
+    assert_eq!(
+        c.create_window("t", Rect::new(0, 0, 100, 34)),
+        Err(WmError::InvalidRect),
+        "a frame that leaves no room under a 32 px bar is refused"
+    );
+    let w = c.create_window("t", Rect::new(10, 10, 100, 80)).unwrap();
+    assert_eq!(
+        c.window_client_rect(w),
+        Some(Rect::new(11, 11 + 32, 98, 80 - 2 - 32)),
+        "the client starts below the taller bar"
+    );
+
+    // Painting and hit testing both use it.
+    c.set_wallpaper(Wallpaper::Solid(Rgb::BLACK));
+    c.compose();
+    let theme = Theme::DEFAULT;
+    assert_eq!(
+        c.back_buffer_pixel(11, 11 + 31),
+        Some(theme.title_bg_focused.to_pixel(FMT)),
+        "the bar is 32 px tall"
+    );
+    assert_eq!(
+        c.back_buffer_pixel(11, 11 + 32),
+        Some(theme.client_bg.to_pixel(FMT)),
+        "and the client starts right below it"
+    );
+    c.set_pointer(20, 11 + 30);
+    assert_eq!(
+        c.handle_pointer(0, 0, BUTTON_LEFT).drag,
+        Some(w),
+        "a press near the bottom of the taller bar still drags"
+    );
+    c.handle_pointer(0, 0, 0);
+    c.set_pointer(20, 11 + 33);
+    assert_eq!(
+        c.handle_pointer(0, 0, BUTTON_LEFT).drag,
+        None,
+        "a press below it does not"
+    );
+
+    // A window's surface is sized at creation, so the height is frozen while
+    // any window exists.
+    assert!(!c.set_title_bar_height(20), "refused while windows exist");
+    assert_eq!(c.title_bar_height(), 32);
+    assert!(c.destroy_window(w));
+    assert!(c.set_title_bar_height(20));
+}
+
+#[test]
+fn cursor_sprite_and_hotspot_are_theme_hooks() {
+    let mut c = comp(200, 200);
+    c.set_wallpaper(Wallpaper::Solid(Rgb::BLACK));
+    assert_eq!(c.cursor_sprite(), &wm::CURSOR_SPRITE, "the default arrow");
+    assert_eq!(c.cursor_hotspot(), (0, 0));
+
+    let block = [[2u8; wm::CURSOR_W]; wm::CURSOR_H];
+    assert!(c.set_cursor_sprite(&block));
+    assert!(c.set_cursor_hotspot(6, 9));
+    assert_eq!(c.cursor_hotspot(), (6, 9));
+    assert!(
+        !c.set_cursor_hotspot(-1, 0),
+        "outside the sprite is refused"
+    );
+    assert!(!c.set_cursor_hotspot(0, wm::CURSOR_H as i32));
+    assert_eq!(c.cursor_hotspot(), (6, 9), "a refusal changes nothing");
+
+    let mut bad = block;
+    bad[0][0] = 3;
+    assert!(!c.set_cursor_sprite(&bad), "a value above 2 is refused");
+    assert_eq!(c.cursor_sprite()[0][0], 2, "and the sprite is untouched");
+
+    c.set_pointer(50, 50);
+    c.set_cursor_visible(true);
+    c.compose();
+    let fill = Theme::DEFAULT.cursor_fill.to_pixel(FMT);
+    let black = Rgb::BLACK.to_pixel(FMT);
+    assert_eq!(
+        c.back_buffer_pixel(44, 41),
+        Some(fill),
+        "sprite (0,0) lands at pointer - hotspot"
+    );
+    assert_eq!(
+        c.back_buffer_pixel(54, 58),
+        Some(fill),
+        "the block's far corner"
+    );
+    assert_eq!(
+        c.back_buffer_pixel(56, 41),
+        Some(black),
+        "nothing past its right edge (44 + 12)"
+    );
+    assert_eq!(
+        c.back_buffer_pixel(44, 60),
+        Some(black),
+        "nothing past its bottom edge (41 + 19)"
+    );
+}
+
+#[test]
+fn global_is_single_owner_and_reusable() {
+    let s = screen(320, 240);
+    assert!(wm::init(s).is_ok());
+    assert!(wm::is_ready());
+    assert!(wm::init(s).is_ok(), "the same screen twice is a no-op");
+    assert_eq!(
+        wm::init(screen(640, 480)),
+        Err(WmError::AlreadyInitialised),
+        "a different screen is refused"
+    );
+    assert_eq!(wm::screen(), Some(s));
+
+    let w = wm::create_window("global", Rect::new(10, 10, 100, 60)).unwrap();
+    assert_eq!(wm::window_count(), 1);
+    assert_eq!(wm::focused(), Some(w));
+    assert_eq!(wm::window_title(w).as_deref(), Some("global"));
+    assert!(!wm::compose().is_empty());
+    assert!(wm::compose().is_empty());
+    assert!(wm::with_back_buffer(|back, scr| back.len() == scr.words()).unwrap());
+    assert_eq!(wm::handle_pointer(3, 4, 0).x, 3);
+
+    // A handler may call back into wm:: — the route is decided inside the
+    // borrow and the pointer is invoked after it has ended, so the callback's
+    // own borrow is unaliased. Before the fix this took a second `&mut` of the
+    // same cell; now a re-entrant entry would be refused and counted, so the
+    // counter proves the handler really ran outside the borrow.
+    let refusals_before = wm::reentrancy_refusals();
+    REENTRANT_DRAWS.store(0, Ordering::Relaxed);
+    assert!(wm::set_key_handler(w, reentrant_handler));
+    assert_eq!(wm::handle_key(&key(Key::A, Action::Press, false)), Some(w));
+    assert_eq!(
+        REENTRANT_DRAWS.load(Ordering::Relaxed),
+        1,
+        "the handler's damage and draw both landed"
+    );
+    assert_eq!(
+        wm::reentrancy_refusals(),
+        refusals_before,
+        "no re-entrant entry was refused"
+    );
+    assert_eq!(wm::pending_keys(w), 0, "a handler window queues nothing");
+    let client = wm::window_client_rect(w).expect("client rect");
+    assert_eq!(
+        wm::back_buffer_pixel(client.x as usize, client.y as usize),
+        Some(0x00FF_00FF),
+        "the pixels the handler drew are on screen"
+    );
+
+    assert!(wm::destroy_window(w));
+    assert_eq!(wm::window_count(), 0);
+}
+
+// ---------------------------------------------------------------- surfaces
+
+/// A `PixelAllocator` that counts what it hands out and gives back, and refuses
+/// once a word budget is spent — the seam the kernel fills with page-allocator
+/// frames, exercised here without a device.
+struct CountingPixels {
+    live: AtomicUsize,
+    allocs: AtomicUsize,
+    frees: AtomicUsize,
+    budget: usize,
+}
+
+impl CountingPixels {
+    const fn new(budget: usize) -> Self {
+        Self {
+            live: AtomicUsize::new(0),
+            allocs: AtomicUsize::new(0),
+            frees: AtomicUsize::new(0),
+            budget,
+        }
+    }
+
+    fn live(&self) -> usize {
+        self.live.load(Ordering::Relaxed)
+    }
+}
+
+impl wm::PixelAllocator for CountingPixels {
+    fn alloc(&self, words: usize) -> Option<wm::PixelBuf> {
+        if self.live() + words > self.budget {
+            return None;
+        }
+        self.live.fetch_add(words, Ordering::Relaxed);
+        self.allocs.fetch_add(1, Ordering::Relaxed);
+        wm::HEAP_PIXELS.alloc(words)
+    }
+
+    unsafe fn free(&self, buf: wm::PixelBuf) {
+        self.live.fetch_sub(buf.words(), Ordering::Relaxed);
+        self.frees.fetch_add(1, Ordering::Relaxed);
+        wm::HEAP_PIXELS.free(buf);
+    }
+}
+
+#[test]
+fn every_surface_comes_from_the_allocator_and_goes_back() {
+    static PIXELS: CountingPixels = CountingPixels::new(4 * 1024 * 1024);
+    let mut c = Compositor::new_with(screen(320, 200), &PIXELS).expect("screen accepted");
+    let back_words = 320 * 200;
+    assert_eq!(
+        PIXELS.live(),
+        back_words,
+        "the back buffer is the allocator's, not the heap's"
+    );
+
+    let a = c
+        .create_window("a", Rect::new(0, 0, 100, 80))
+        .expect("window a");
+    let b = c
+        .create_window("b", Rect::new(10, 10, 120, 90))
+        .expect("window b");
+    let both = PIXELS.live();
+    assert!(both > back_words, "two client surfaces were allocated");
+
+    assert!(c.destroy_window(a));
+    assert!(c.destroy_window(b));
+    assert_eq!(
+        PIXELS.live(),
+        back_words,
+        "destroying a window gives its surface back"
+    );
+    assert_eq!(
+        PIXELS.allocs.load(Ordering::Relaxed),
+        PIXELS.frees.load(Ordering::Relaxed) + 1,
+        "every allocation but the back buffer has been returned"
+    );
+}
+
+#[test]
+fn a_refused_surface_is_out_of_memory_and_leaves_nothing_behind() {
+    // Room for the back buffer and one small client, and no more.
+    static TIGHT: CountingPixels = CountingPixels::new(320 * 200 + 64 * 64);
+    let mut c = Compositor::new_with(screen(320, 200), &TIGHT).expect("screen accepted");
+    let before = TIGHT.live();
+    let first = c.create_window("fits", Rect::new(0, 0, 64, 64));
+    assert!(first.is_ok(), "the surface that fits is created");
+    let after_first = TIGHT.live();
+    assert!(
+        after_first > before,
+        "the first client surface was allocated"
+    );
+
+    let second = c.create_window("too big", Rect::new(0, 0, 200, 150));
+    assert_eq!(
+        second,
+        Err(WmError::OutOfMemory),
+        "a refused surface is a refusal, not a half-made window"
+    );
+    assert_eq!(
+        TIGHT.live(),
+        after_first,
+        "a refused allocation leaves the allocator exactly as it was"
+    );
+    assert_eq!(c.window_count(), 1, "and no window is left behind");
+}
+
+#[test]
+fn a_refused_back_buffer_refuses_the_compositor() {
+    static NONE: CountingPixels = CountingPixels::new(0);
+    assert_eq!(
+        Compositor::new_with(screen(320, 200), &NONE).err(),
+        Some(WmError::OutOfMemory),
+        "no back buffer, no compositor"
+    );
+    assert_eq!(NONE.live(), 0, "and nothing was allocated on the way out");
+}
+
+// ------------------------------------------------- keyboard path (DESKTOP-2)
+
+#[test]
+fn alt_tab_is_the_focus_chord_and_a_plain_tab_is_not() {
+    use wm::is_focus_chord;
+
+    assert!(is_focus_chord(&key(Key::Tab, Action::Press, true)));
+    assert!(is_focus_chord(&key(Key::Tab, Action::Repeat, true)));
+    assert!(
+        !is_focus_chord(&key(Key::Tab, Action::Release, true)),
+        "a release is not a chord"
+    );
+    assert!(
+        !is_focus_chord(&key(Key::Tab, Action::Press, false)),
+        "a plain Tab belongs to the launcher, not the window manager"
+    );
+    assert!(
+        !is_focus_chord(&key(Key::A, Action::Press, true)),
+        "Alt with another key is not the chord"
+    );
+}
+
+#[test]
+fn the_focus_chord_cycles_focus_and_is_never_queued() {
+    let mut c = comp(320, 200);
+    let a = c
+        .create_window("a", Rect::new(0, 0, 100, 80))
+        .expect("window a");
+    let b = c
+        .create_window("b", Rect::new(10, 10, 100, 80))
+        .expect("window b");
+    assert_eq!(c.focused(), Some(b), "the newest frame takes focus");
+
+    c.handle_key(&key(Key::Tab, Action::Press, true));
+    assert_eq!(c.focused(), Some(a), "Alt+Tab cycles to the next frame");
+    assert_eq!(c.pending_keys(a), 0);
+    assert_eq!(
+        c.pending_keys(b),
+        0,
+        "the chord is consumed, never queued for a window"
+    );
+}
+
+#[test]
+fn a_key_that_makes_no_byte_does_not_hide_the_key_behind_it() {
+    let mut c = comp(320, 200);
+    let w = c
+        .create_window("t", Rect::new(0, 0, 100, 80))
+        .expect("window");
+
+    // A release makes no byte; a press behind it does. `poll_key_byte` must
+    // keep taking events until one yields a byte, or the caller reads an idle
+    // keyboard while a real key is still queued.
+    c.handle_key(&key(Key::A, Action::Release, false));
+    c.handle_key(&key(Key::A, Action::Press, false));
+    assert_eq!(c.pending_keys(w), 2);
+
+    assert_eq!(c.poll_key_byte(w), Some(b'a'));
+    assert_eq!(
+        c.poll_key_byte(w),
+        None,
+        "and the queue is really empty afterwards"
+    );
+}

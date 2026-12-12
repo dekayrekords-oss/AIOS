@@ -1,0 +1,9 @@
+[package]
+name = "userlib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "userlib"
+path = "src/lib.rs"

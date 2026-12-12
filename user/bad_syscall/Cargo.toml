@@ -1,0 +1,12 @@
+[package]
+name = "bad_syscall"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bad_syscall"
+path = "src/main.rs"
+
+[dependencies]
+userlib = { path = "../userlib" }

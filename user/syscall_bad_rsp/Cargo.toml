@@ -1,0 +1,12 @@
+[package]
+name = "syscall_bad_rsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "syscall_bad_rsp"
+path = "src/main.rs"
+
+[dependencies]
+userlib = { path = "../userlib" }

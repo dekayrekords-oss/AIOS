@@ -1,0 +1,28 @@
+[package]
+name = "aios-kernel"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+description = "AIOS kernel (x86_64 UEFI, Phase 0-2)"
+
+[features]
+# Guest keyboard timing. Off unless `KBD_TELEMETRY=1` is passed to scripts/build.sh.
+# The recorder still starts disabled; the shell command `kbdtime on` arms it.
+kbd-telemetry = []
+
+[[bin]]
+name = "aios-kernel"
+path = "src/main.rs"
+
+[dependencies]
+aios-mm-heap = { path = "mm-heap" }
+aios-text-render = { path = "../desktop/text" }
+aios-ps2kbd = { path = "../drivers/ps2kbd" }
+aios-storage-block = { path = "../storage/block" }
+aios-virtio-block = { path = "../drivers/virtio-block" }
+aios-vfs = { path = "../storage/vfs" }
+aios-fatfs = { path = "../storage/fatfs" }
+aios-exfat = { path = "../storage/exfat" }
+aios-decision-contracts = { path = "../system/decision-engine/contracts" }
+uefi = { version = "0.33", features = ["alloc"] }
+log = { version = "0.4", default-features = false }

@@ -1,0 +1,12 @@
+[package]
+name = "syscall_null"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "syscall_null"
+path = "src/main.rs"
+
+[dependencies]
+userlib = { path = "../userlib" }

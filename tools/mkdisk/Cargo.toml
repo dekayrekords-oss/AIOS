@@ -1,0 +1,14 @@
+[package]
+name = "aios-mkdisk"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+description = "Host tool: create a FAT boot image containing the AIOS UEFI kernel"
+
+[dependencies]
+fatfs = "0.3"
+
+[dev-dependencies]
+# The integration tests read an image back with the same crate the tool
+# writes one with. Same version requirement, so Cargo.lock does not move.
+fatfs = "0.3"

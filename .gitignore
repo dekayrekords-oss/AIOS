@@ -1,0 +1,158 @@
+/target
+**/target
+disk.img
+*.qcow2
+scratch.img
+serial.log
+# Runtime artifacts produced by the test harness (preserved on failure); not
+# tracked — they are uploaded as CI build artifacts instead.
+/artifacts/baselines/aios-*.log
+/artifacts/baselines/aios-*.log.meta
+# The copied mutable state of a failed run (OVMF vars, scratch disk, qemu argv).
+/artifacts/baselines/aios-*.run/
+# Per-run logs and summaries written by scripts/soak-runs.sh.
+/artifacts/soak/
+/artifacts/opt/
+.github/workflows/*.local*
+.DS_Store
+## --- added by the qoder/combined-hardening-20260920 lane -------------------
+# This lane's ledgers, witnesses, TSVs and scripts are the evidence §6 and §8 of
+# QODER_LEDGER.md cite, so they are tracked. What is not tracked is the state a
+# guest run mutates: the disk images it writes, the OVMF variable store and the
+# child pid. Those are reproducible from the recorded run id and source digest.
+/artifacts/qoder-combined-20260920/*-runs/*/*.img
+/artifacts/qoder-combined-20260920/*-runs/*/*.fd
+/artifacts/qoder-combined-20260920/*-runs/*/qemu.pid
+# ...with one deliberate exception: the global `serial.log` rule above would hide
+# the boot transcripts that the memory-geometry and scaling tables were read
+# from, and a reviewer has to be able to re-derive them.
+!/artifacts/qoder-combined-20260920/*-runs/*/serial.log
+# Throwaway `git clone --no-hardlinks` targets used to measure cold-build cost
+# and reproducibility. Each carries its own .git plus a full target/, so they
+# must never be staged even by a path-limited `git add`.
+/artifacts/qoder-combined-20260920/m5-build-clone/
+/artifacts/qoder-combined-20260920/m5-xtask-clone-*/
+# A whole-image objdump (5.2 MB), regenerable from the built EFI by
+# extract-efi-fault.sh, which writes the cited slices as m5-efi-fault-*.txt.
+/artifacts/qoder-combined-20260920/m5-efi-dis.txt
+__pycache__/
+*.pyc
+# Heredoc commit messages and nohup spew from the background legs. Both are
+# inputs/outputs of a run, not run evidence: the witness files next to them
+# carry the assertions, and `git status` has to stay readable enough that a
+# dirty tree is a signal rather than noise.
+/artifacts/**/msg-*.txt
+/artifacts/**/*.nohup
+
+# The usage-guard negative control clones the lane with --no-hardlinks and
+# deletes the clone at the end; while a run is in flight the directory holds
+# a whole .git plus target/, so it must not be reachable by `git add -A`.
+/artifacts/qoder-combined-20260920/m6-negctl-clone/
+
+# Register 1.25 revalidation: the run dirs the interrupted-write checker and
+# the build certification leave behind hold a 48 MB disk image and firmware vars
+# per boot, and `run-m5-m6-builds.sh` rm -rf's its own clone. Their assertions
+# live in m7-revalidate/summary.txt and the *.witness files, so the bulk stays
+# out -- untracked bytes inside the worktree read as dirt (register 1.26).
+/artifacts/**/m7-iw-a-runs/
+/artifacts/**/m7-builds-clone/
+
+# Register 1.27: a re-run writes here rather than into the committed m7-accept/
+# evidence, and the second copy of a boot transcript is run spew, not proof.
+# The assertions from both are summarised in m7-revalidate/summary.txt.
+/artifacts/**/m7-accept-runs/
+/artifacts/**/m7-revalidate/rerun-serial-*.log
+# m7-closing.sh writes a fresh run dir per tag (register 1.27); the promoted capture is
+# an explicit copy to the tracked name m7-closing.txt.
+/artifacts/**/m7-closing-runs/
+/artifacts/**/m8-huge-census-runs/
+
+# The post-1.28 re-validation run: m7-revalidate.sh <tag>, and the two nested
+# legs whose tags it now derives from its own. Every name below is per-run spew
+# next to a promoted tracked copy (m7-revalidate/witness.log, m7-iw-a.witness,
+# m5-build-*.time); the promoted names stay tracked and are only ever rewritten
+# by an explicit cp.
+/artifacts/**/m7-revalidate-runs/
+/artifacts/**/m8-iw-*/
+/artifacts/**/m8-*-clone/
+
+# Narrowed a second time, and the measurement is in the ledger (§12.8): these two
+# lines also matched the promoted copies, not just the spew - `git check-ignore -v`
+# named m8-builds.witness, m8-builds-warm-a.time and m8-iw-post128.witness, which
+# are exactly the evidence the M5/M6 re-certification and the M3 interrupted-write
+# re-run at this identity had written. Register 1.27's rule is that a re-run must
+# not overwrite committed evidence; a tag in the filename already gives that, and
+# the directory rules above are what implement it. A `.time`/`.witness` sitting
+# directly in the artifact directory is tracked evidence by the convention set in
+# M1 (83 of them tracked at `87a32a1`), so it stays visible and is committed or
+# not on its own merits rather than by `git add -f` through an ignore rule.
+# m9-lintkinds.sh re-runs in place, and its per-leg cargo streams are regenerable
+# from the committed script at the same head: the .jsonl/.raw files are the
+# machine-readable backing for the committed .sites address lists, ~800 KB of
+# compiler JSON no reader opens. The witness (m9-lintkinds.txt) and the four .sites
+# lists are tracked. Ignoring the bulk is what keeps m7-closing.sh's porcelain==0
+# guard meaningful - it aborts on untracked lines too, so unignored spew would block
+# an identity re-derivation that has nothing to do with the spew.
+/artifacts/**/m9-lintkinds-*.jsonl
+/artifacts/**/m9-lintkinds-*.raw
+
+# R1's four cargo streams, for the same reason and by the same rule: the
+# selected lines are in m10-r1-tests.txt, the two recovery reports and the lint
+# delta are tracked, and these are the 140 KB of compiler/test spew they summarise.
+# m10-r1-iw-live.log stays tracked because it is 3 KB and is the only record of the
+# command line and exit status of the live two-boot experiment.
+/artifacts/**/m10-r1-clippy.jsonl
+/artifacts/**/m10-r1-build.log
+/artifacts/**/m10-r1-hosttest.log
+/artifacts/**/m10-r1-xtasktest.log
+
+# R3's census is the §14 instrument re-run (m11-r3b.sh, derived from
+# m9-lintkinds.sh by m11-r3b-derive.py), so its per-leg cargo streams take the
+# same rule as the m9 captures above: the witness m11-r3b.txt, the freshness
+# control m11-r3b-forced.txt and the four .sites address lists are tracked, and
+# these ~500 KB of compiler JSON stay host-resident. The gate leg also writes
+# m11-r3b-gate.raw, which is the -D warnings transcript behind that leg's rc.
+/artifacts/**/m11-r3b-*.jsonl
+/artifacts/**/m11-r3b-*.raw
+# R4's acceptance and interrupted-write runs (drivers m11-r4-acceptance.sh,
+# m11-r4-iw.sh, m11-r4-queue2.sh): the witnesses are promoted at the artifact
+# root as m11-r4-acceptance.witness, m11-r4iw.witness and m11-r4-queue2.witness,
+# with the acceptance's own manifest and the pre-registered prediction as
+# m11-r4-manifest.txt / m11-r4-prediction.txt, and the two recovery reports as
+# m11-r4iw-recovery-k{2,6}.txt. The run directories hold the 55 KB acceptance
+# stream and the IW captures and stay host-resident.
+/artifacts/**/m11-r4-runs/
+/artifacts/**/m11-r4-iw-runs/
+
+# R5/R6's gate legs (driver m11-r5-gates.sh): the witness is promoted as
+# m11-r5-gates.witness and the r6 build legs' witness and /usr/bin/time -v
+# captures as r6a.witness / r6a-*.time; the six per-leg .out streams stay
+# host-resident.
+/artifacts/**/m11-r5-runs/
+
+# r6a's fresh checkout (run-m5-m6-builds.sh's clone phase), the same rule as
+# m5-build-clone above: a whole working tree, reproducible from the commit.
+/artifacts/qoder-combined-20260920/r6a-clone/
+
+# Interrupted-write preserved volumes: generated binaries, not tracked (the
+# recovery report records their size and sha256; re-run to reproduce them).
+/artifacts/workbuddy-sync-20260928/**/*.img
+
+## --- added by the qoder/cand-gfx-20261007 recovery batch, 2026-10-10 ------
+# The Phase-4 read-back leg's primary evidence is the two boot transcripts inside
+# its retained run directory, and the global `serial.log` rule at line 6 hides
+# them. p4-356 binds the read-back to verifier/serial.log's sha256 AND to the raw
+# byte offset of the `RB: recovery_inspect` line inside that file (offset 464849,
+# ahead of the first `: write_slowly iter=` at 465769), and the offline negative
+# controls in p4-355 read those same paths. A reviewer has to be able to re-derive
+# both, so this is the same deliberate exception the combined-hardening lane wrote
+# above for its scale tables -- scoped to this one retained directory, not to the
+# basename everywhere, so ordinary per-run spew stays hidden.
+!/artifacts/qoder-recovery-20261010/p4-354-rb-leg-retained-*/writer/serial.log
+!/artifacts/qoder-recovery-20261010/p4-354-rb-leg-retained-*/verifier/serial.log
+
+# Landing 2026-11-28. New harness and lane run logs stay untracked.
+# A file that is already tracked is not affected; cite it before
+# `git add -f` if a later log is evidence.
+/artifacts/**/*.log
+/artifacts/**/*.log.meta

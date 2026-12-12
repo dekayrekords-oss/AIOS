@@ -1,0 +1,12 @@
+[package]
+name = "nx_execution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nx_execution"
+path = "src/main.rs"
+
+[dependencies]
+userlib = { path = "../userlib" }

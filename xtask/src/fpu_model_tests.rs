@@ -1,0 +1,163 @@
+//! Host unit tests for `kernel/src/fpu_model.rs`.
+//!
+//! Pulls in the exact `core`-only `fpu_model.rs` the kernel compiles and
+//! exhaustively tests CPUID capability policy, legacy `FXSAVE` fallback,
+//! oversized `XSAVE` rejection, BSP/AP CR0/CR4/XCR0 parity, `MXCSR` masking,
+//! and `XSTATE_BV`/`XCOMP_BV` sanitization.
+
+#[path = "../../kernel/src/fpu_model.rs"]
+mod fpu_model;
+
+use fpu_model::{
+    apply_cr4_policy, compute_simd_policy, cpu_fpu_parity_ok, effective_mxcsr_mask, normalize_cr0,
+    CpuidSimdRaw, FpuSaveArea, SimdPolicy, CPU_FEAT_AVX, CPU_FEAT_AVX2, CPU_FEAT_AVX_SAVED,
+    CPU_FEAT_F16C, CPU_FEAT_SSE2, CPU_FEAT_SSE4_1, CPU_FEAT_SSSE3, CPU_FEAT_XSAVE, CR0_EM, CR0_MP,
+    CR0_NE, CR0_TS, CR4_OSFXSR, CR4_OSXMMEXCPT, CR4_OSXSAVE, FCW_DEFAULT, FXSAVE_BYTES,
+    MXCSR_DEFAULT, MXCSR_FALLBACK_MASK, SAVE_AREA_BYTES, XCOMP_BV_OFFSET, XCR0_AVX, XCR0_SSE,
+    XCR0_X87, XSTATE_BV_OFFSET,
+};
+
+#[test]
+fn rejects_cpu_without_baseline_sse2() {
+    let raw = CpuidSimdRaw {
+        max_leaf: 1,
+        ecx1: 0,
+        edx1: (1 << 24) | (1 << 25), // FXSR + SSE, missing SSE2
+        ebx7: 0,
+        xcr0_supported_lo: 0,
+        xsave_enabled_bytes: 0,
+    };
+    assert!(compute_simd_policy(raw).is_err());
+}
+
+#[test]
+fn legacy_pre_avx_uses_fxsave_and_clears_osxsave() {
+    let raw = CpuidSimdRaw {
+        max_leaf: 1,
+        ecx1: (1 << 9) | (1 << 19), // SSSE3 + SSE4.1, no XSAVE/AVX
+        edx1: (1 << 24) | (1 << 25) | (1 << 26),
+        ebx7: 0,
+        xcr0_supported_lo: 0,
+        xsave_enabled_bytes: 0,
+    };
+    let policy = compute_simd_policy(raw).expect("SSE2 fallback should succeed");
+    assert_eq!(policy.cr4_bits, CR4_OSFXSR | CR4_OSXMMEXCPT);
+    assert!(!policy.use_xsave);
+    assert_eq!(policy.xcr0_mask, 0);
+    assert_eq!(
+        policy.user_features,
+        CPU_FEAT_SSE2 | CPU_FEAT_SSSE3 | CPU_FEAT_SSE4_1
+    );
+    assert_eq!(
+        apply_cr4_policy(CR4_OSXSAVE | 0x20, policy.cr4_bits),
+        0x20 | CR4_OSFXSR | CR4_OSXMMEXCPT
+    );
+}
+
+#[test]
+fn avx2_xsave_cpu_enables_ymm_and_all_features() {
+    let raw = CpuidSimdRaw {
+        max_leaf: 0xD,
+        ecx1: (1 << 9) | (1 << 19) | (1 << 26) | (1 << 28) | (1 << 29), // +XSAVE +AVX +F16C
+        edx1: (1 << 24) | (1 << 25) | (1 << 26),
+        ebx7: 1 << 5, // AVX2
+        xcr0_supported_lo: (XCR0_X87 | XCR0_SSE | XCR0_AVX) as u32,
+        xsave_enabled_bytes: 832,
+    };
+    let policy = compute_simd_policy(raw).expect("AVX2 policy should succeed");
+    assert!(policy.use_xsave);
+    assert_eq!(policy.xcr0_mask, XCR0_X87 | XCR0_SSE | XCR0_AVX);
+    assert_eq!(policy.cr4_bits, CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE);
+    assert_eq!(
+        policy.user_features,
+        CPU_FEAT_SSE2
+            | CPU_FEAT_SSSE3
+            | CPU_FEAT_SSE4_1
+            | CPU_FEAT_XSAVE
+            | CPU_FEAT_AVX
+            | CPU_FEAT_AVX_SAVED
+            | CPU_FEAT_F16C
+            | CPU_FEAT_AVX2
+    );
+}
+
+#[test]
+fn oversized_xsave_falls_back_to_fxsave_and_hides_avx() {
+    let raw = CpuidSimdRaw {
+        max_leaf: 0xD,
+        ecx1: (1 << 26) | (1 << 28) | (1 << 29),
+        edx1: (1 << 24) | (1 << 25) | (1 << 26),
+        ebx7: 1 << 5,
+        xcr0_supported_lo: (XCR0_X87 | XCR0_SSE | XCR0_AVX) as u32,
+        xsave_enabled_bytes: (SAVE_AREA_BYTES + 64) as u32,
+    };
+    let policy = compute_simd_policy(raw).expect("must fail safe to FXSAVE");
+    assert!(!policy.use_xsave);
+    assert_eq!(policy.xcr0_mask, 0);
+    assert_eq!(policy.cr4_bits, CR4_OSFXSR | CR4_OSXMMEXCPT);
+    assert_eq!(policy.user_features, CPU_FEAT_SSE2);
+}
+
+#[test]
+fn xsave_below_fxsave_min_falls_back_cleanly() {
+    let raw = CpuidSimdRaw {
+        max_leaf: 0xD,
+        ecx1: (1 << 26) | (1 << 28),
+        edx1: (1 << 24) | (1 << 25) | (1 << 26),
+        ebx7: 0,
+        xcr0_supported_lo: 0x7,
+        xsave_enabled_bytes: (FXSAVE_BYTES - 1) as u32,
+    };
+    let policy = compute_simd_policy(raw).unwrap();
+    assert!(!policy.use_xsave);
+}
+
+#[test]
+fn bsp_ap_parity_checks_cr0_cr4_and_xcr0() {
+    let policy = SimdPolicy {
+        cr4_bits: CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE,
+        use_xsave: true,
+        xcr0_mask: XCR0_X87 | XCR0_SSE | XCR0_AVX,
+        user_features: CPU_FEAT_SSE2 | CPU_FEAT_XSAVE | CPU_FEAT_AVX | CPU_FEAT_AVX_SAVED,
+    };
+    let cr0 = normalize_cr0(0x8001_0000 | CR0_EM | CR0_TS);
+    assert_eq!(cr0 & (CR0_EM | CR0_TS), 0);
+    assert_eq!(cr0 & (CR0_MP | CR0_NE), CR0_MP | CR0_NE);
+
+    let cr4 = 0x20 | policy.cr4_bits; // PAE + FPU bits
+    assert!(cpu_fpu_parity_ok(cr0, cr4, 0x7, policy));
+    assert!(!cpu_fpu_parity_ok(cr0 | CR0_TS, cr4, 0x7, policy));
+    assert!(!cpu_fpu_parity_ok(cr0, cr4 & !CR4_OSXSAVE, 0x7, policy));
+    assert!(!cpu_fpu_parity_ok(cr0, cr4, 0x3, policy));
+}
+
+#[test]
+fn save_area_sanitization_prevents_gpf_and_cross_thread_leaks() {
+    let mut area = FpuSaveArea::clean();
+    assert!(area.validate_for_restore(0x7, MXCSR_FALLBACK_MASK, true));
+    assert_eq!(
+        u16::from_le_bytes([area.bytes[0], area.bytes[1]]),
+        FCW_DEFAULT
+    );
+    assert_eq!(area.mxcsr(), MXCSR_DEFAULT);
+
+    // Simulate adversarial / stale bits after a save: reserved MXCSR bits,
+    // unknown XSTATE_BV bits (AVX-512), non-zero XCOMP_BV compacted bit.
+    area.bytes[24..28].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    area.bytes[XSTATE_BV_OFFSET..XSTATE_BV_OFFSET + 8].copy_from_slice(&0xFFu64.to_le_bytes());
+    area.bytes[XCOMP_BV_OFFSET..XCOMP_BV_OFFSET + 8].copy_from_slice(&(1u64 << 63).to_le_bytes());
+    assert!(!area.validate_for_restore(0x7, MXCSR_FALLBACK_MASK, true));
+
+    area.sanitize_after_save(0x7, 0, true);
+    assert_eq!(area.mxcsr(), MXCSR_FALLBACK_MASK);
+    assert_eq!(area.xstate_bv(), 0x7);
+    assert_eq!(area.xcomp_bv(), 0);
+    assert!(area.validate_for_restore(0x7, effective_mxcsr_mask(0), true));
+
+    // Reap wipe leaves zero residual bytes and re-init sets clean defaults.
+    area.sanitize_zero();
+    assert!(area.bytes.iter().all(|&b| b == 0));
+    area.init_clean();
+    assert_eq!(area.mxcsr(), MXCSR_DEFAULT);
+    assert!(area.validate_for_restore(0x7, MXCSR_FALLBACK_MASK, true));
+}

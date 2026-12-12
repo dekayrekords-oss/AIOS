@@ -1,0 +1,14 @@
+[package]
+name = "nak-ir-proc"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+proc-macro = true
+
+[dependencies]
+compiler-proc = { path = "../compiler-proc" }
+syn = { version = "2", features = ["full", "extra-traits", "parsing", "printing", "proc-macro"] }
+quote = "1"
+proc-macro2 = "1"

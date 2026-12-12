@@ -1,0 +1,18 @@
+[workspace]
+members = [
+  "crates/mesa-util-bindings",
+  "crates/mesa-util",
+  "crates/mesa-util-proc",
+  "crates/compiler",
+  "crates/compiler-proc",
+  "crates/nak-bindings",
+  "crates/nak-ir-proc",
+  "crates/nak",
+  "crates/nvidia-headers",
+  "crates/nak-latencies",
+  "crates/nakspike",
+]
+resolver = "2"
+
+[profile.release]
+debug = false

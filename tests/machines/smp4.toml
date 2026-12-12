@@ -1,0 +1,8 @@
+name = "smp4"
+memory_mb = 2048
+cpus = 4
+machine = "q35"
+
+[devices]
+virtio_block = true
+virtio_net = true

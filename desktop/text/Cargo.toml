@@ -1,0 +1,10 @@
+[package]
+name = "aios-text-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Offscreen text rendering: a validated pixel-buffer surface, an 8x8 font, and a cell-grid terminal (no_std, host-testable)"
+
+[dependencies]
+
+[dev-dependencies]

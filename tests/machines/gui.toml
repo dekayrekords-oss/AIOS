@@ -1,0 +1,19 @@
+# The guest-check variant of the desktop machine: the self-test battery first,
+# then the desktop session. `tests/machines/desktop.toml` is the same machine
+# with `boot = "desktop"`, which skips the battery for a person at the screen.
+#
+# `virtio_fatfs` is on because the GGUF fixture gate needs a third read-only
+# virtio-blk device; without it `m2.gguf_inference_under_rt_load`,
+# `m3.kv_three_zone`, `m3.live_context_changes_tokens` and
+# `m3.real_gguf_stream_and_checksum` fail on this profile for want of the
+# fixture rather than for anything they measure.
+name = "gui"
+memory_mb = 2048
+cpus = 1
+machine = "pc"
+display = "cocoa"
+
+[devices]
+virtio_block = true
+virtio_net = true
+virtio_fatfs = true

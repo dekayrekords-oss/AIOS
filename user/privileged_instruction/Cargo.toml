@@ -1,0 +1,12 @@
+[package]
+name = "privileged_instruction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "privileged_instruction"
+path = "src/main.rs"
+
+[dependencies]
+userlib = { path = "../userlib" }

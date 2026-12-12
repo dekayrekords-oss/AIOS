@@ -1,0 +1,10 @@
+[package]
+name = "aios-gguf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "no_std GGUF v3 parser, dequantizer and scalar quantized Transformer for M2"
+
+[lib]
+name = "aios_gguf"
+path = "src/lib.rs"

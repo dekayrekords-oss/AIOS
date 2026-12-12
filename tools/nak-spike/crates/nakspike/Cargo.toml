@@ -1,0 +1,14 @@
+[package]
+name = "nakspike"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "nakspike"
+path = "src/main.rs"
+
+[dependencies]
+nak = { path = "../nak" }
+
+[build-dependencies]
+cc = "1"

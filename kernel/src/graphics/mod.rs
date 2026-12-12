@@ -1,0 +1,176 @@
+//! Graphics subsystem: UEFI GOP acquisition, physical memory mapping,
+//! and validated surface contract for Workbuddy's text/glyph renderer.
+
+mod boot;
+pub mod demo;
+pub mod framebuffer;
+pub mod surface;
+pub mod viewport;
+
+pub use demo::render_terminal_demo;
+pub use framebuffer::{FramebufferDescriptor, FramebufferError, PixelFormat};
+pub use surface::{Color, FramebufferSurface};
+
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use log::info;
+
+struct FramebufferCell {
+    inner: UnsafeCell<Option<FramebufferDescriptor>>,
+}
+unsafe impl Sync for FramebufferCell {}
+
+static FRAMEBUFFER: FramebufferCell = FramebufferCell {
+    inner: UnsafeCell::new(None),
+};
+
+// 0 = uninit, 1 = BSP acquiring GOP, 2 = ready and immutable, 3 = absent/unsupported
+static STATE: AtomicU8 = AtomicU8::new(0);
+
+/// Acquire GOP framebuffer before exit from UEFI boot services.
+///
+/// Called from `boot_main` in `kernel/src/main.rs`.
+pub fn init_boot_graphics() {
+    if STATE
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    match boot::acquire_gop() {
+        Ok(desc) => {
+            info!(
+                "[GRAPHICS] GOP acquired: {}x{} stride={} fmt={} phys=0x{:x} size={} KiB",
+                desc.width,
+                desc.height,
+                desc.stride,
+                desc.format.name(),
+                desc.phys_addr,
+                desc.size_bytes / 1024
+            );
+            unsafe {
+                *FRAMEBUFFER.inner.get() = Some(desc);
+            }
+            STATE.store(2, Ordering::Release);
+        }
+        Err(e) => {
+            info!(
+                "[GRAPHICS] GOP unavailable or unsupported ({:?}); continuing headless",
+                e
+            );
+            STATE.store(3, Ordering::Release);
+        }
+    }
+}
+
+/// Returns the global framebuffer descriptor if available.
+pub fn descriptor() -> Option<FramebufferDescriptor> {
+    if STATE.load(Ordering::Acquire) == 2 {
+        unsafe { *FRAMEBUFFER.inner.get() }
+    } else {
+        None
+    }
+}
+
+/// Identity-map the framebuffer extent in a PML4 page table.
+pub fn map_framebuffer(pml4_phys: u64) -> Result<(), &'static str> {
+    let Some(desc) = descriptor() else {
+        return Ok(());
+    };
+
+    let start = desc.phys_addr;
+    let end = start.saturating_add(desc.size_bytes as u64);
+    let attrs = crate::mm::vmm::flags::PRESENT
+        | crate::mm::vmm::flags::WRITABLE
+        | crate::mm::vmm::flags::NXE
+        | crate::mm::vmm::flags::WRITE_THROUGH;
+
+    crate::mm::vmm::map_identity(pml4_phys, start, end, attrs)
+}
+
+/// Global spinlock for hardware framebuffer synchronization.
+///
+/// Ensures exclusive volatile access to MMIO video memory across CPUs and interrupt contexts.
+static FRAMEBUFFER_LOCK: AtomicBool = AtomicBool::new(false);
+
+/// Acquire exclusive access to the hardware framebuffer with interrupts disabled.
+///
+/// # Concurrency & Lock Invariants:
+/// - **Rule G1 (No logging under lock):** Callers MUST NOT call `kprintln!`, `log::info!`, or any
+///   console print while holding this lock. Console logging acquires `CONSOLE_LOCKED` (Rank 4);
+///   logging while holding the framebuffer lock would introduce unnecessary nesting.
+/// - **Rule G2 (No heap allocation under lock):** Render into offscreen DRAM buffers first,
+///   then enter `with_surface` solely for the blit/transfer phase.
+/// - **Rule G3 (IRQ safety):** Interrupts are disabled before acquiring the spinlock, preventing
+///   local interrupt handlers from attempting re-entrant acquisition.
+pub fn with_surface<F, R>(f: F) -> Option<R>
+where
+    F: FnOnce(&mut FramebufferSurface<'static>) -> R,
+{
+    if STATE.load(Ordering::Acquire) != 2 {
+        return None;
+    }
+
+    // 1. Read rflags and disable interrupts
+    let rflags: u64;
+    unsafe {
+        core::arch::asm!("pushfq; pop {}", out(reg) rflags, options(nomem));
+        core::arch::asm!("cli", options(nomem, nostack));
+    }
+
+    // 2. Spin-acquire the lock
+    while FRAMEBUFFER_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+
+    // 3. Construct surface and execute closure
+    let cell_ptr = FRAMEBUFFER.inner.get();
+    let res = if let Some(desc_ref) = unsafe { (*cell_ptr).as_ref() } {
+        let buffer_ptr = desc_ref.phys_addr as *mut u8;
+        let mut surf = unsafe { FramebufferSurface::new(desc_ref, buffer_ptr) };
+        Some(f(&mut surf))
+    } else {
+        None
+    };
+
+    // 4. Release lock
+    FRAMEBUFFER_LOCK.store(false, Ordering::Release);
+
+    // 5. Restore interrupt state if interrupts were previously enabled (IF bit 9)
+    if (rflags & 0x200) != 0 {
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack));
+        }
+    }
+
+    res
+}
+
+/// Clear the entire hardware screen to `color` under the device lock with interrupts disabled.
+pub fn clear_screen(color: Color) {
+    with_surface(|hw| {
+        hw.clear(color);
+    });
+}
+
+/// Render the minimal diagnostic pattern if graphics is available (opt-in).
+///
+/// Complies with Rule G1 by printing the banner outside `with_surface`.
+pub fn render_diagnostic_pattern() {
+    let Some(desc) = descriptor() else {
+        return;
+    };
+    crate::kprintln!(
+        "[GRAPHICS] Rendering diagnostic test pattern ({}x{}, fmt={})",
+        desc.width,
+        desc.height,
+        desc.format.name()
+    );
+    with_surface(|surf| {
+        surf.draw_diagnostic_pattern();
+    });
+}

@@ -1,0 +1,294 @@
+#![no_std]
+#![no_main]
+#![deny(asm_sub_register)]
+
+extern crate alloc;
+
+mod acpi;
+mod arch;
+// Which boot the machine asked for (DESKTOP-boot): the self-test battery, or
+// the desktop session straight after init. Pure rules plus the fw_cfg port, and
+// host-tested through `xtask/src/bootcfg_tests.rs` via `#[path]`.
+mod bootcfg;
+mod bus_test;
+mod cpu;
+// GPU-7 AMD Raphael iGPU identify + register-window layout (pure rules, also
+// host-tested through `xtask/src/gpu_tests.rs` via `#[path]`). Kept as a
+// sibling of `gpu/amd/` (creed-mx5029sp's steps 3+5) rather than inside it, so
+// the two trees never resolve to the same module name.
+#[path = "gpu/amd_identify.rs"]
+mod gpu_amd_identify;
+// GPU-9 NVIDIA GSP-RM bring-up: the pure rules under `gpu/nvidia/`. Declared as
+// ONE directory module, not per-file `#[path]`s: `regwin.rs` reaches
+// `identify.rs` through `super::`, which only resolves when the whole tree is a
+// module. `gpu_test.rs` uses `crate::gpu_nvidia::{identify,regwin}`.
+#[path = "gpu/nvidia/mod.rs"]
+mod gpu_nvidia;
+mod gpu_test;
+// The desktop terminal. Declared so the adapter is type-checked in the default
+// build rather than existing only as dormant code: it renders through
+// `aios-text-render`, whose glyph drawing, VT-100 parser and framebuffer
+// adapter are host-tested. Nothing calls `desktop::init()` yet, so the two
+// functions in `desktop/mod.rs` are reported unused -- that is the wiring step,
+// and it belongs with whoever owns the framebuffer bring-up.
+mod desktop;
+mod elf;
+mod elf_validate;
+mod embedded;
+// Console-facing file commands (ls/cat/save/rm). Pure data in, pure data out --
+// no console access and no global shell state -- so the guest battery in
+// `ipctest.rs` can drive the same code the interactive shell drives. See
+// `docs/WORKBUDDY_DESKTOP_FILE_WORKFLOW_20260924.md`.
+mod file_stream;
+mod filecmd;
+mod fileio;
+mod fpu_model;
+mod fpu_test;
+mod graphics;
+mod hardware;
+mod input;
+mod interrupt;
+mod iommu;
+mod ipc;
+mod ipc_lifetime;
+mod ipc_race_test;
+mod logger;
+mod m1_test;
+mod m2_test;
+mod m3_test;
+mod memory;
+mod msix;
+// Gate 5A multicore execution battery. Summoned last by shell::selftest:
+// it turns AP scheduling on, so everything after it runs on a parallel
+// machine and every earlier battery keeps its single-CPU meaning.
+mod mm;
+#[allow(dead_code)]
+mod multicore_test;
+mod panic;
+mod percpu;
+mod proc;
+mod ring3_test;
+mod scheduler;
+// The scheduler's pure rules. No `crate::` dependencies and no allocator, so
+// `xtask/src/sched_model_tests.rs` compiles the same file on the host and unit
+// tests it off-target. Wiring `proc` to it is Gate 4 work; until then the
+// module is rules-only and nothing in the kernel calls it.
+mod ipctest;
+#[allow(dead_code)]
+mod sched_model;
+mod shell;
+mod storage;
+mod svcmgr;
+#[allow(dead_code)]
+mod svcmgr_model;
+mod sync;
+mod syscall;
+mod waitq;
+#[allow(dead_code)]
+mod waitq_model;
+// Lock diagnostics (Gate 5C). No `crate::` dependencies and no allocator, so
+// `xtask/src/sync_diag_tests.rs` compiles the same file on the host and tests
+// the diagnostics the kernel will run. The kernel `LockSource` lives in
+// `lock_src`; first production consumer is `syscall::AUDIT` (`audit.ring`).
+mod lock_src;
+mod sync_diag;
+
+use log::info;
+use uefi::boot::MemoryType;
+use uefi::prelude::*;
+use uefi::Status;
+
+/// Kernel version string (crate version from Cargo.toml).
+pub const fn kernel_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// Permanently relocate the BSP onto an image-free, identity-mapped kernel
+/// stack. The firmware hands the BSP a stack that overlaps the loaded image's
+/// `.text`, so any deep stack growth (interrupt frames, the LAPIC timer test,
+/// the shell) clobbers live code. `tail_jump_to_stack` sets RSP to a freshly
+/// allocated low stack and tail-jumps into the continuation, so the BSP never
+/// returns to the overlapping firmware stack for the rest of the boot.
+#[inline(never)]
+fn relocate_bsp_stack(db: &memory::MemoryDb) -> ! {
+    // Reserve the BSP's dedicated kernel stack in image-free low memory, the
+    // same region the AP stacks live in (identity-mapped and far from `.text`).
+    const BSP_STACK_PAGES: u64 = 32;
+    let bottom = match crate::mm::alloc_frame_range(BSP_STACK_PAGES) {
+        Some(f) => f.start,
+        None => {
+            crate::kprintln!("[BOOT] ERROR: no memory for BSP kernel stack");
+            loop {}
+        }
+    };
+    let top = bottom + BSP_STACK_PAGES * crate::mm::PAGE_SIZE;
+    // SAFETY: `top` is the top of a dedicated 128KiB kernel stack in
+    // identity-mapped memory; `boot_tail` never returns, so no code runs on the
+    // superseded firmware stack afterward.
+    unsafe {
+        tail_jump_to_stack(
+            top,
+            boot_tail as extern "C" fn(&memory::MemoryDb) -> Status as usize,
+            db as *const memory::MemoryDb,
+        );
+    }
+    unreachable!()
+}
+
+/// Set `rsp` to the low BSP kernel stack, stage the continuation's argument,
+/// then tail-jump into it so the new stack is used from here on (never returns).
+core::arch::global_asm!(
+    ".global tail_jump_to_stack",
+    "tail_jump_to_stack:",
+    "    mov rsp, rcx",  // rcx = new stack top
+    "    and rsp, -16",  // keep 16-byte alignment
+    "    sub rsp, 0x28", // shadow space + give the callee prologue room
+    "    mov rcx, r8",   // r8 = continuation argument ("db" pointer)
+    "    jmp rdx",       // rdx = continuation (tail call, never returns)
+);
+
+extern "C" {
+    fn tail_jump_to_stack(top: u64, cont: usize, arg0: *const memory::MemoryDb) -> !;
+}
+
+#[entry]
+fn efi_main() -> Status {
+    // The firmware bootstraps the BSP on a stack that may overlap the kernel
+    // image. boot_main does the shallow (frame-light) setup on it, then
+    // relocate_bsp_stack moves the BSP onto an image-free low stack for the
+    // remainder of the boot (AP bring-up, timer test, shell).
+    boot_main()
+}
+
+#[inline(never)]
+fn boot_main() -> Status {
+    // Order matters: the serial console must be live before any logging starts.
+    arch::initialize();
+    logger::init();
+
+    // The memory map is an atomic firmware snapshot; capture it once and keep it
+    // for the lifetime of the kernel (Phase 1b "descriptor DB").
+    let db = match memory::MemoryDb::capture(MemoryType::LOADER_DATA) {
+        Ok(db) => db,
+        Err(e) => {
+            info!("Memory: ERROR capturing UEFI memory map: {e:?}");
+            // Packaged fallback: an empty DB still lets the shell run.
+            memory::MemoryDb::empty()
+        }
+    };
+
+    info!("AIOS Kernel {}", kernel_version());
+    info!("Architecture: {}", arch::name());
+
+    cpu::report();
+    memory::report(&db);
+
+    info!("PCI:");
+    hardware::pci::enumerate();
+
+    info!("VirtIO:");
+    hardware::pci::report_virtio();
+
+    // Query UEFI GOP before ExitBootServices / paging switch
+    graphics::init_boot_graphics();
+
+    info!("Hardware discovery complete.");
+    info!("Type 'help' at the aios> prompt. Boot shell ready.");
+
+    // Initialize the kernel heap before any alloc usage (mm::init uses Vec).
+    mm::heap::init();
+    mm::init(&db);
+    proc::init();
+
+    // Phase 3 handover: set up GDT (Ring 3 / TSS / sysret), paging, IDT,
+    // and syscall MSRs before entering userland.
+    let ksp = mm::vmm::init(db.top_address()).expect("paging init failed");
+    let stack_top =
+        crate::mm::with(|fa| fa.alloc(16)).expect("no IST stack") + 16 * mm::vmm::PAGE_SIZE;
+    arch::init_gdt(stack_top);
+    arch::init_idt();
+    arch::init_syscall(syscall::syscall_address());
+    unsafe { mm::vmm::load_cr3(ksp) };
+
+    // Everything from here on runs on the BSP's dedicated image-free kernel
+    // stack (relocated in-place, never returning to the firmware stack).
+    relocate_bsp_stack(&db)
+}
+
+/// Continuation that runs entirely on the BSP's dedicated low kernel stack.
+extern "C" fn boot_tail(db: &memory::MemoryDb) -> Status {
+    crate::kprintln!("[BOOTPHASE] kernel_init_start tsc={}", crate::arch::x86_64::apic::rdtsc());
+    // Initialize ACPI parsing and APIC (needs paging active for MMIO).
+    acpi::report();
+
+    match iommu::init() {
+        Ok(()) => iommu::report(),
+        Err(e) => crate::kprintln!("VT-d: unavailable: {e}"),
+    }
+
+    // Initialize IPC subsystem + capability handle tables.
+    ipc::init();
+
+    // Configure BSP FPU/SSE/XSAVE policy before publishing control bits to APs.
+    arch::x86_64::fpu::init_bsp();
+
+    crate::kprintln!("[BOOTPHASE] smp_start tsc={}", crate::arch::x86_64::apic::rdtsc());
+    // SMP + APIC bring-up: enable the local APIC, start the LAPIC timer,
+    // configure the I/O APIC, and launch each application processor through
+    // the low-memory trampoline so all logical CPUs come online.
+    arch::x86_64::smp::init(db);
+    crate::kprintln!("[BOOTPHASE] smp_done tsc={}", crate::arch::x86_64::apic::rdtsc());
+
+    // Clear the panel to black on the relocated stack. The write is a volatile
+    // MMIO transfer through the identity mapping, so it still verifies that
+    // mapping exactly as the diagnostic pattern did; if the framebuffer extent
+    // were unmapped here the boot would fault at the same instruction. The
+    // SMPTE pattern and the terminal demo are opt-in shell commands now
+    // (`diag`, `demo`), so the production console's margins stay black and the
+    // display qualification script can require zero pattern pixels off-band.
+    graphics::clear_screen(graphics::Color::BLACK);
+
+    // Block storage bring-up. Diagnostics only: the block probe prints
+    // `[BLK]` lines and the filesystem gate prints `[FS]` lines, and neither
+    // emits the [TEST:*] markers the runner tallies, so a machine without a
+    // virtio-blk device is still a clean run.
+    let fixture_devices = storage::probe::run();
+    storage::fsprobe::run(fixture_devices);
+
+    // Keyboard source. Failure leaves COM1 as the only console input.
+    // Markers are emitted before the suite so a probe fault is not buried
+    // under a later timeout. The shell still runs either way.
+    input::init();
+
+    // Which boot the machine asked for (DESKTOP-boot). `xtask` puts
+    // `-fw_cfg name=opt/aios.boot,string=desktop` on the command line of a
+    // profile whose `boot` is `desktop` and nothing on every other profile, so
+    // a machine that was not asked runs the battery exactly as it did before.
+    let boot_mode = bootcfg::boot_mode();
+    crate::kprintln!("[BOOTMODE] {}", boot_mode.name());
+
+    if boot_mode.runs_the_battery() {
+        input::guest_checks();
+
+        crate::kprintln!("[BOOTPHASE] first_test tsc={}", crate::arch::x86_64::apic::rdtsc());
+        // The battery first, then the console below it: `selftest` returns at its
+        // own `[TEST:SUITE_COMPLETE]` line, which is where the runner reaps QEMU.
+        shell::selftest();
+    } else {
+        // The keyboard is already up (`input::init` above); the guest checks
+        // are the battery's, so a desktop boot does not open their windows.
+        crate::kprintln!("[BOOTMODE] desktop boot: the self-test battery is skipped");
+    }
+
+    // The desktop session (DESKTOP-3): a framebuffer brings up the window
+    // manager, the top bar, the terminal window that hosts this shell and the
+    // system-info window, and prints `[DESKTOP:READY]` once the first frame
+    // is on screen. A headless boot, an unsupported format or a screen too
+    // small for the layout leaves the serial console exactly as it was; only
+    // the last two say so, because a machine with no framebuffer is normal.
+    if !desktop::session::boot() && graphics::descriptor().is_some() {
+        crate::kprintln!("[DESKTOP] session refused this screen; serial console only");
+    }
+
+    shell::run(db)
+}

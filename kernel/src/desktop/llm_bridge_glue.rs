@@ -1,0 +1,775 @@
+//! DESKTOP-7 — the kernel side of the assistant's transport.
+//!
+//! [`super::llm_bridge`] is the pure protocol and `user/llm_bridge` is the
+//! helper that owns the two bus topics. This module is the kernel that owns the
+//! shuttle region, spawns the helper, supervises the LLM worker that answers,
+//! and turns what comes back into panel events:
+//!
+//! ```text
+//!   assistant_window        kernel (here)                user space
+//!   ----------------        --------------                ----------
+//!   say()/Enter  ------->   submit()  --- bridge --->    llm_bridge helper
+//!   on_event()    <-------  drain()   <-- bridge ----    (agent/llm/request,
+//!                                                         agent/llm/response)
+//!                                                              ^
+//!                                              m2_llm_worker run  (answers)
+//! ```
+//!
+//! Nothing here ever waits. The session loop calls [`service`] once per tick;
+//! a submission the bridge refuses is retried on the next tick, a response that
+//! has not arrived is simply not there, and the worker is spawned only when
+//! there is a request it has not answered yet.
+//!
+//! This module does **not** step the scheduler: the two user processes it needs
+//! run because the caller gives them CPU (`session::step_scheduler` for the
+//! desktop, the guest check for itself). A caller that never steps gets no
+//! helper, no worker and no reply.
+//!
+//! ## The region is shared memory, and that is deliberate
+//!
+//! The kernel derives a `&mut BridgeRegion` from a raw pointer once per tick
+//! and calls the pure accessors, so the two sides cannot drift apart on the
+//! ring arithmetic. The helper writes only `req_tail`, `resp_head`,
+//! `helper_alive`, `requests_published`, `responses_forwarded`,
+//! `resp_full_refusals` and the `resps[]` slots; the kernel writes only
+//! `req_head`, `resp_tail`, `req_full_refusals`, `stop` and the `reqs[]`
+//! slots. No field is written by both, and every decision this module makes
+//! about the other side reads a **volatile** snapshot of the header taken once
+//! per tick, so no decision can use a value the compiler cached across ticks.
+//!
+//! Desktop thread only, like the rest of `wm`.
+
+use core::cell::UnsafeCell;
+
+use crate::ipc::{ObjectKind, Rights};
+use crate::mm::shared_channel::{self, RegionId};
+use crate::mm::shm_model;
+use crate::proc::{self, HandleGrant};
+
+use super::assistant::LlmEvent;
+use super::llm_bridge::{
+    self, BridgeHeader, BridgeRegion, STATUS_ABORTED, STATUS_DONE, STATUS_ERROR,
+    STATUS_PROMPT_TOO_LONG, STATUS_RUNNING, TEXT_CAP,
+};
+
+/// Pages a topic payload region needs: one header page plus sixteen 256-byte
+/// slots is exactly two pages, which is what `Config::required_bytes` asks for
+/// on `agent/llm/request` and `agent/llm/response`.
+const PAYLOAD_PAGES: u64 = 2;
+
+/// Pages an SPSC tail region needs.
+const TAIL_PAGES: u64 = 1;
+
+/// Region indexes, so the grants and the argv placeholders cannot disagree.
+const NOW: usize = 0;
+const DELTA_DATA: usize = 1;
+const DELTA_TAIL: usize = 2;
+const REQ_DATA: usize = 3;
+const REQ_TAIL: usize = 4;
+const RESP_DATA: usize = 5;
+const RESP_TAIL: usize = 6;
+const BRIDGE: usize = 7;
+const REGIONS: usize = 8;
+
+/// Generation budget asked of the worker for every request.
+const MAX_TOKENS: u32 = 32;
+
+/// Requests one worker is allowed to serve before it exits. The worker gives
+/// up two seconds after it starts if no request arrives, so it is a burst
+/// server, not a daemon; [`supervise`] starts another when there is work.
+const WORKER_REQUESTS: &str = "16";
+
+/// How long after a spawn another one may be attempted.
+const RESPAWN_GAP_NS: u64 = 250_000_000;
+
+/// Worker spawns allowed without a single response coming back. A request that
+/// can never be answered costs this many spawns and then stops, rather than
+/// spinning a worker forever.
+const MAX_IDLE_SPAWNS: u32 = 8;
+
+/// How many times the transport may fail to come up before it gives up for
+/// this window. A prompt typed after that stays pending in the panel, which is
+/// the honest state: the panel never invents a reply.
+const MAX_START_ATTEMPTS: u32 = 3;
+
+/// Requests the glue remembers as outstanding, so a worker that dies can fail
+/// them. One shuttle ring's worth plus the window's own backlog.
+const OUTSTANDING_CAP: usize = 16;
+
+/// Consecutive quiet ticks before an armed failure fires. The caller steps the
+/// scheduler once per tick (`session::step_scheduler`), so two quiet ticks in a
+/// row means the helper had its turn twice and still forwarded nothing.
+const FAIL_QUIET_TICKS: u32 = 2;
+
+/// Counters, for a status line or a guest check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BridgeStats {
+    /// Whether the regions exist and the helper was spawned.
+    pub started: bool,
+    /// Requests queued into the shuttle.
+    pub submitted: u64,
+    /// Requests whose reply finished (done, error or aborted).
+    pub completed: u64,
+    /// Chunks taken off the response ring.
+    pub received: u32,
+    /// Submissions the bridge refused because its request ring was full.
+    pub refusals: u32,
+    /// Chunks carrying a status this build does not know.
+    pub bad_status: u32,
+    /// Workers started so far.
+    pub worker_spawns: u32,
+    /// Workers that exited.
+    pub worker_exits: u32,
+    /// Exit code of the last worker that exited.
+    pub last_worker_code: i64,
+    /// The helper's liveness counter, as of the last tick.
+    pub helper_alive: u32,
+    /// Requests the helper forwarded to the bus.
+    pub requests_published: u32,
+    /// Chunks the helper forwarded from the bus.
+    pub responses_forwarded: u32,
+}
+
+struct Glue {
+    /// The shuttle region, or null before [`start`] succeeds.
+    region: *mut BridgeRegion,
+    regions: [RegionId; REGIONS],
+    projector_pid: u16,
+    /// The context topics are initialised, so a worker may be spawned.
+    projector_done: bool,
+    helper_pid: u16,
+    worker_pid: u16,
+    started: bool,
+    start_attempts: u32,
+    start_failed: bool,
+    submitted: u64,
+    completed: u64,
+    received: u32,
+    refusals: u32,
+    bad_status: u32,
+    worker_spawns: u32,
+    worker_exits: u32,
+    last_worker_code: i64,
+    spawns_since_progress: u32,
+    last_spawn_ns: u64,
+    last_helper_alive: u32,
+    last_published: u32,
+    last_forwarded: u32,
+    /// Requests accepted and not yet answered, oldest first.
+    outstanding: [u64; OUTSTANDING_CAP],
+    outstanding_len: usize,
+    /// Chunks received when the current worker was spawned, so a worker that
+    /// delivered nothing can be told apart from one that did.
+    received_at_spawn: u32,
+    /// A failure is armed but not fired: the helper may still hold a chunk.
+    fail_armed: bool,
+    /// Why, once it fires.
+    fail_reason: &'static str,
+    /// Consecutive ticks in which a drain took nothing and the helper's
+    /// forwarded counter did not move.
+    fail_quiet: u32,
+    /// The helper's `responses_forwarded` when the quiet count was last reset.
+    fail_forwarded: u32,
+}
+
+impl Glue {
+    const fn new() -> Self {
+        Self {
+            region: core::ptr::null_mut(),
+            regions: [0; REGIONS],
+            projector_pid: 0,
+            projector_done: false,
+            helper_pid: 0,
+            worker_pid: 0,
+            started: false,
+            start_attempts: 0,
+            start_failed: false,
+            submitted: 0,
+            completed: 0,
+            received: 0,
+            refusals: 0,
+            bad_status: 0,
+            worker_spawns: 0,
+            worker_exits: 0,
+            last_worker_code: 0,
+            spawns_since_progress: 0,
+            last_spawn_ns: 0,
+            last_helper_alive: 0,
+            last_published: 0,
+            last_forwarded: 0,
+            outstanding: [0; OUTSTANDING_CAP],
+            outstanding_len: 0,
+            received_at_spawn: 0,
+            fail_armed: false,
+            fail_reason: "",
+            fail_quiet: 0,
+            fail_forwarded: 0,
+        }
+    }
+}
+
+struct GlueCell(UnsafeCell<Glue>);
+
+// SAFETY: single-owner global on the desktop thread, like `wm`'s own cell.
+unsafe impl Sync for GlueCell {}
+
+static GLUE: GlueCell = GlueCell(UnsafeCell::new(Glue::new()));
+
+fn glue() -> &'static mut Glue {
+    // SAFETY: see GlueCell; the only writer is the desktop thread.
+    unsafe { &mut *GLUE.0.get() }
+}
+
+fn grant(id: RegionId, rights: Rights) -> HandleGrant {
+    HandleGrant {
+        kind: ObjectKind::Memory,
+        object_id: id,
+        rights,
+    }
+}
+
+const RW: Rights = Rights::READ.union(Rights::WRITE);
+
+/// Bring the transport up if it is not already: the regions, the projector and
+/// the helper.
+///
+/// **Idempotent**: a call while it is up changes nothing and returns `true`, so
+/// a window's open path can call it every time without leaking a region or a
+/// helper. `false` means it could not come up — the caller carries on without a
+/// transport and a prompt then stays pending, which the panel shows honestly.
+///
+/// This is what makes a launcher that closes and reopens the assistant work:
+/// [`stop`](stop) takes the transport down, and the next open brings it back.
+pub fn start_transport() -> bool {
+    let g = glue();
+    ensure_started(g)
+}
+
+/// The one start path: already up, given up, or worth one more attempt.
+fn ensure_started(g: &mut Glue) -> bool {
+    if g.started {
+        return true;
+    }
+    if g.start_failed {
+        return false;
+    }
+    if g.start_attempts >= MAX_START_ATTEMPTS {
+        g.start_failed = true;
+        crate::kprintln!(
+            "[DESKTOP] assistant transport: giving up after {MAX_START_ATTEMPTS} attempts"
+        );
+        return false;
+    }
+    g.start_attempts += 1;
+    start(g)
+}
+
+/// Queue `prompt` for the helper under `req_id`, the id the panel allocated.
+///
+/// Returns `false` when the request was not queued — the transport could not
+/// come up, or the shuttle's request ring is full — and the caller keeps the
+/// prompt and tries again on its next tick. Nothing waits.
+pub fn submit(prompt: &str, req_id: u64) -> bool {
+    let g = glue();
+    if !ensure_started(g) {
+        return false;
+    }
+    // SAFETY: `region` is the pointer `start` initialised and nothing releases
+    // it while `started` is true. The region is shared with the helper, so the
+    // access goes through the raw, volatile half of the protocol.
+    let queued = unsafe { llm_bridge::raw::submit(g.region, req_id, prompt, MAX_TOKENS, 0) };
+    match queued {
+        Ok(()) => {
+            g.submitted = g.submitted.saturating_add(1);
+            if g.outstanding_len == OUTSTANDING_CAP {
+                // The oldest leaves the bookkeeping only; the shuttle still
+                // holds it and a reply for it is still applied.
+                g.outstanding.copy_within(1..OUTSTANDING_CAP, 0);
+                g.outstanding_len -= 1;
+            }
+            g.outstanding[g.outstanding_len] = req_id;
+            g.outstanding_len += 1;
+            true
+        }
+        Err(_) => {
+            g.refusals = g.refusals.saturating_add(1);
+            false
+        }
+    }
+}
+
+/// One tick of the transport: collect exited children, hand every chunk that
+/// arrived to `apply`, start a worker when there is unanswered work, and settle
+/// a failure that was armed earlier.
+pub fn service<F: FnMut(LlmEvent<'_>)>(apply: &mut F) {
+    let g = glue();
+    if !g.started {
+        return;
+    }
+    // One volatile snapshot of the header per tick: every decision below reads
+    // the helper's fields from it, never from a value cached earlier.
+    // SAFETY: see `submit`.
+    let header = unsafe { llm_bridge::raw::header(g.region) };
+    g.last_helper_alive = header.helper_alive;
+    g.last_published = header.requests_published;
+    g.last_forwarded = header.responses_forwarded;
+
+    let worker_exit = reap_children(g);
+    drain(g, apply);
+    // A worker that exited badly without delivering anything has probably
+    // answered nothing — but the reply may still be in the helper's hold buffer
+    // or on the bus ring, and failing now would make the panel drop the real
+    // reply when it lands. So this only *arms* the failure; `settle_failure`
+    // fires it once the bridge has been quiet.
+    if let Some(code) = worker_exit {
+        if code != 0 && g.received == g.received_at_spawn {
+            arm_failure(g, "the model could not answer this request");
+        }
+    }
+    if supervise(g, &header) {
+        arm_failure(g, "no worker could answer this request");
+    }
+    settle_failure(g, apply);
+}
+
+/// Arm a failure without firing it: the helper may still be holding a chunk for
+/// a request whose worker has already gone.
+fn arm_failure(g: &mut Glue, reason: &'static str) {
+    if g.fail_armed {
+        return;
+    }
+    g.fail_armed = true;
+    g.fail_reason = reason;
+    g.fail_quiet = 0;
+    g.fail_forwarded = g.last_forwarded;
+}
+
+/// Fire an armed failure only once the helper has had its turn and the bridge
+/// has stayed empty with nothing new forwarded.
+///
+/// The caller steps the scheduler before this tick (`session::step_scheduler`
+/// does it for the desktop; the guest check does it for itself), so the helper
+/// has run since the worker died and a chunk it was holding has had its chance
+/// to reach the bridge. The failure fires after `FAIL_QUIET_TICKS` consecutive
+/// ticks in which a drain took nothing and `responses_forwarded` did not move.
+fn settle_failure<F: FnMut(LlmEvent<'_>)>(g: &mut Glue, apply: &mut F) {
+    if !g.fail_armed {
+        return;
+    }
+    // SAFETY: see `submit`.
+    let forwarded = unsafe { llm_bridge::raw::header(g.region) }.responses_forwarded;
+    let took = drain(g, apply);
+    if took == 0 && forwarded == g.fail_forwarded {
+        g.fail_quiet = g.fail_quiet.saturating_add(1);
+    } else {
+        g.fail_quiet = 0;
+        g.fail_forwarded = forwarded;
+    }
+    if g.fail_quiet >= FAIL_QUIET_TICKS {
+        let reason = g.fail_reason;
+        g.fail_armed = false;
+        fail_outstanding(g, apply, reason);
+    }
+}
+
+/// The counters.
+pub fn stats() -> BridgeStats {
+    let g = glue();
+    BridgeStats {
+        started: g.started,
+        submitted: g.submitted,
+        completed: g.completed,
+        received: g.received,
+        refusals: g.refusals,
+        bad_status: g.bad_status,
+        worker_spawns: g.worker_spawns,
+        worker_exits: g.worker_exits,
+        last_worker_code: g.last_worker_code,
+        helper_alive: g.last_helper_alive,
+        requests_published: g.last_published,
+        responses_forwarded: g.last_forwarded,
+    }
+}
+
+/// Ask the helper to exit, stop the worker, and release every region. Safe to
+/// call when the transport never started.
+pub fn stop() {
+    let g = glue();
+    if g.started {
+        // SAFETY: see `submit`; the helper reads `stop` every loop, and this
+        // store has to be volatile to be guaranteed to reach it.
+        unsafe { llm_bridge::raw::set_stop(g.region, true) };
+        for pid in [g.helper_pid, g.worker_pid, g.projector_pid] {
+            if pid != 0 {
+                let _ = proc::terminate(pid, 0);
+                let _ = proc::wait(pid);
+            }
+        }
+        for id in g.regions {
+            if id != 0 {
+                let _ = shared_channel::release_handle_ref(id);
+            }
+        }
+    }
+    *g = Glue::new();
+}
+
+/// Create the regions, initialise the shuttle, and spawn the projector and the
+/// helper. Every failure releases what it created and returns `false`.
+fn start(g: &mut Glue) -> bool {
+    for binary in ["world_projector", "llm_bridge", "m2_llm_worker"] {
+        if crate::embedded::find(binary).is_none() {
+            crate::kprintln!(
+                "[DESKTOP] assistant transport: {binary} is not embedded in this build"
+            );
+            return false;
+        }
+    }
+
+    let pages = [
+        PAYLOAD_PAGES,
+        PAYLOAD_PAGES,
+        TAIL_PAGES,
+        PAYLOAD_PAGES,
+        TAIL_PAGES,
+        PAYLOAD_PAGES,
+        TAIL_PAGES,
+        llm_bridge::REGION_PAGES,
+    ];
+    let mut ids = [0u64; REGIONS];
+    for (slot, pages) in ids.iter_mut().zip(pages) {
+        match shared_channel::create(pages) {
+            Ok(id) => *slot = id,
+            Err(e) => {
+                release(&ids);
+                crate::kprintln!("[DESKTOP] assistant transport: region refused: {e}");
+                return false;
+            }
+        }
+    }
+    let Some(base) = shared_channel::phys_base(ids[BRIDGE]) else {
+        release(&ids);
+        crate::kprintln!("[DESKTOP] assistant transport: the bridge region has no mapping");
+        return false;
+    };
+    let region = base as *mut BridgeRegion;
+    // SAFETY: a freshly created region is at least `REGION_PAGES` long and
+    // page aligned, and nothing else has a pointer to it yet — the helper does
+    // not exist, so this is the one place a plain store is enough.
+    unsafe { llm_bridge::init(&mut *region) };
+
+    // The context topics the worker reads: the projector initialises all three
+    // and exits, so a worker spawned later finds them ready.
+    let context = [
+        grant(ids[NOW], RW),
+        grant(ids[DELTA_DATA], RW),
+        grant(ids[DELTA_TAIL], RW),
+    ];
+    let projector =
+        match proc::spawn_with_grants("world_projector", &["init", "$0", "$1", "$2"], &context) {
+            Ok((pid, _)) => pid,
+            Err(e) => {
+                release(&ids);
+                crate::kprintln!("[DESKTOP] assistant transport: projector refused: {e}");
+                return false;
+            }
+        };
+
+    // The helper publishes `agent/llm/request` and subscribes to
+    // `agent/llm/response`: read-write on both halves of the request topic and
+    // on the response tail, read-only on the response payload.
+    //
+    // BestEffort, like the worker, and for a reason the first guest run found:
+    // the scheduler picks the strictly highest class that is runnable, so a
+    // `Normal` helper — an infinite loop that only ever yields — would starve a
+    // `BestEffort` worker for as long as the desktop is up. Same class, FIFO
+    // within it, and all of the assistant's traffic stays out of `Normal`/`Rt`.
+    let helper_grants = [
+        grant(ids[REQ_DATA], RW),
+        grant(ids[REQ_TAIL], RW),
+        grant(ids[RESP_DATA], Rights::READ),
+        grant(ids[RESP_TAIL], RW),
+        grant(ids[BRIDGE], RW),
+    ];
+    let helper = match proc::spawn_with_grants_quotas_and_class(
+        "llm_bridge",
+        &["run", "$0", "$1", "$2", "$3", "$4"],
+        &helper_grants,
+        None,
+        proc::SchedClass::BestEffort,
+        shm_model::ResourceQuotas::best_effort_default(),
+    ) {
+        Ok((pid, _)) => pid,
+        Err(e) => {
+            let _ = proc::terminate(projector, 0);
+            let _ = proc::wait(projector);
+            release(&ids);
+            crate::kprintln!("[DESKTOP] assistant transport: helper refused: {e}");
+            return false;
+        }
+    };
+
+    g.region = region;
+    g.regions = ids;
+    g.projector_pid = projector;
+    g.helper_pid = helper;
+    g.started = true;
+    crate::kprintln!(
+        "[DESKTOP] assistant transport up: helper={} projector={} bridge={}B",
+        helper,
+        projector,
+        llm_bridge::REGION_BYTES
+    );
+    true
+}
+
+fn release(ids: &[RegionId; REGIONS]) {
+    for id in ids {
+        if *id != 0 {
+            let _ = shared_channel::release_handle_ref(*id);
+        }
+    }
+}
+
+/// Collect a child that has exited. `proc::reap` is the non-blocking half of
+/// `proc::wait`: it returns `None` and touches nothing while the process is
+/// still running.
+fn reap_children(g: &mut Glue) -> Option<i64> {
+    if g.projector_pid != 0 && proc::reap(g.projector_pid).is_some() {
+        g.projector_pid = 0;
+        g.projector_done = true;
+    }
+    if g.worker_pid != 0 {
+        if let Some(code) = proc::reap(g.worker_pid) {
+            g.worker_pid = 0;
+            g.worker_exits = g.worker_exits.saturating_add(1);
+            g.last_worker_code = code;
+            return Some(code);
+        }
+    }
+    None
+}
+
+/// Drop a finished request from the outstanding list.
+fn forget(g: &mut Glue, req_id: u64) {
+    for index in 0..g.outstanding_len {
+        if g.outstanding[index] == req_id {
+            g.outstanding
+                .copy_within(index + 1..g.outstanding_len, index);
+            g.outstanding_len -= 1;
+            return;
+        }
+    }
+}
+
+/// Tell the panel every request that will never be answered, so a message the
+/// model cannot serve shows `err>` instead of streaming `...` for ever.
+fn fail_outstanding<F: FnMut(LlmEvent<'_>)>(g: &mut Glue, apply: &mut F, reason: &'static str) {
+    for index in 0..g.outstanding_len {
+        let req_id = g.outstanding[index];
+        let _ = apply(LlmEvent::Error { req_id, reason });
+        g.completed = g.completed.saturating_add(1);
+    }
+    g.outstanding_len = 0;
+    g.spawns_since_progress = 0;
+}
+
+/// Hand every chunk on the response ring to `apply`. Bounded by the ring's own
+/// slot count, so a helper that keeps publishing cannot hold the session loop.
+/// Returns how many chunks it took.
+fn drain<F: FnMut(LlmEvent<'_>)>(g: &mut Glue, apply: &mut F) -> u32 {
+    let mut text = [0u8; TEXT_CAP];
+    let mut budget = llm_bridge::RESP_SLOTS;
+    let mut took = 0u32;
+    while budget > 0 {
+        // SAFETY: see `submit`; the raw half of the protocol, because the
+        // helper writes this ring from another CPU.
+        let Some(response) = (unsafe { llm_bridge::raw::poll_response(g.region) }) else {
+            break;
+        };
+        budget -= 1;
+        took = took.saturating_add(1);
+        g.received = g.received.saturating_add(1);
+        g.spawns_since_progress = 0;
+        // A real chunk means the armed failure is no longer certain.
+        g.fail_quiet = 0;
+        let len = sanitize(llm_bridge::response_text(&response), &mut text);
+        let body = core::str::from_utf8(&text[..len]).unwrap_or("");
+        match response.status {
+            STATUS_RUNNING => {
+                let _ = apply(LlmEvent::Chunk {
+                    req_id: response.req_id,
+                    chunk_index: response.chunk_index,
+                    text: body,
+                });
+            }
+            STATUS_DONE => {
+                if !body.is_empty() {
+                    let _ = apply(LlmEvent::Chunk {
+                        req_id: response.req_id,
+                        chunk_index: response.chunk_index,
+                        text: body,
+                    });
+                }
+                let _ = apply(LlmEvent::Done {
+                    req_id: response.req_id,
+                    tokens: response.tokens,
+                });
+                g.completed = g.completed.saturating_add(1);
+                forget(g, response.req_id);
+            }
+            STATUS_ERROR => {
+                let reason = if body.is_empty() {
+                    "(the model reported an error)"
+                } else {
+                    body
+                };
+                let _ = apply(LlmEvent::Error {
+                    req_id: response.req_id,
+                    reason,
+                });
+                g.completed = g.completed.saturating_add(1);
+                forget(g, response.req_id);
+            }
+            STATUS_ABORTED => {
+                let _ = apply(LlmEvent::Aborted {
+                    req_id: response.req_id,
+                });
+                g.completed = g.completed.saturating_add(1);
+                forget(g, response.req_id);
+            }
+            STATUS_PROMPT_TOO_LONG => {
+                // A refusal with a reason, not a transport failure: show the
+                // worker's own text ("prompt too long: N tokens, M fit") in the
+                // transcript and complete the request so the panel stops
+                // waiting on it.
+                let reason = if body.is_empty() {
+                    "prompt too long for the model's context"
+                } else {
+                    body
+                };
+                let _ = apply(LlmEvent::Error {
+                    req_id: response.req_id,
+                    reason,
+                });
+                g.completed = g.completed.saturating_add(1);
+                forget(g, response.req_id);
+            }
+            _ => {
+                // A status this build does not know is counted, not guessed at.
+                g.bad_status = g.bad_status.saturating_add(1);
+            }
+        }
+    }
+    took
+}
+
+/// Start a worker when a request has been queued and nothing is answering.
+///
+/// The worker reads the context topics and the request ring, so it may only
+/// start once the projector has initialised the first and the helper has opened
+/// the second — which is what `helper_alive != 0` proves, since the helper
+/// bumps that counter only after its publisher is open.
+///
+/// Returns `true` when the transport has given up: nothing has come back for
+/// `MAX_IDLE_SPAWNS` spawns, so the caller arms the failure. It does not spawn
+/// while a failure is already armed — those requests are about to be failed.
+fn supervise(g: &mut Glue, header: &BridgeHeader) -> bool {
+    if g.fail_armed {
+        return false;
+    }
+    if g.worker_pid != 0 || !g.projector_done {
+        return false;
+    }
+    if g.submitted.saturating_sub(g.completed) == 0 {
+        return false;
+    }
+    if header.helper_alive == 0 {
+        return false;
+    }
+    if g.spawns_since_progress >= MAX_IDLE_SPAWNS {
+        return true;
+    }
+    let now = crate::syscall::clock_ns_now();
+    if now.saturating_sub(g.last_spawn_ns) < RESPAWN_GAP_NS {
+        return false;
+    }
+
+    let ids = g.regions;
+    let grants = [
+        grant(ids[NOW], Rights::READ),
+        grant(ids[DELTA_DATA], Rights::READ),
+        grant(ids[DELTA_TAIL], RW),
+        grant(ids[REQ_DATA], Rights::READ),
+        grant(ids[REQ_TAIL], RW),
+        grant(ids[RESP_DATA], RW),
+        grant(ids[RESP_TAIL], RW),
+    ];
+    let args = [
+        "run",
+        "$0",
+        "$1",
+        "$2",
+        "$3",
+        "$4",
+        "$5",
+        "$6",
+        WORKER_REQUESTS,
+    ];
+    g.spawns_since_progress = g.spawns_since_progress.saturating_add(1);
+    g.last_spawn_ns = now;
+    g.received_at_spawn = g.received;
+    let spawned = proc::spawn_with_grants_quotas_and_class(
+        "m2_llm_worker",
+        &args,
+        &grants,
+        None,
+        proc::SchedClass::BestEffort,
+        shm_model::ResourceQuotas::best_effort_default(),
+    );
+    match spawned {
+        Ok((pid, _)) => {
+            g.worker_pid = pid;
+            g.worker_spawns = g.worker_spawns.saturating_add(1);
+        }
+        Err(e) => {
+            crate::kprintln!("[DESKTOP] assistant worker refused: {e}");
+        }
+    }
+    false
+}
+
+/// Copy `bytes` into `out` as text the panel can show, replacing any byte that
+/// is not part of a valid UTF-8 sequence with `?`. Returns the byte length,
+/// always on a character boundary even when `out` filled up mid-character.
+fn sanitize(bytes: &[u8], out: &mut [u8; TEXT_CAP]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() && n < TEXT_CAP {
+        match core::str::from_utf8(&bytes[i..]) {
+            Ok(_) => {
+                let take = (bytes.len() - i).min(TEXT_CAP - n);
+                out[n..n + take].copy_from_slice(&bytes[i..i + take]);
+                n += take;
+                i = bytes.len();
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid == 0 {
+                    out[n] = b'?';
+                    n += 1;
+                    i += 1;
+                } else {
+                    let take = valid.min(TEXT_CAP - n);
+                    out[n..n + take].copy_from_slice(&bytes[i..i + take]);
+                    n += take;
+                    i += take;
+                }
+            }
+        }
+    }
+    match core::str::from_utf8(&out[..n]) {
+        Ok(_) => n,
+        Err(e) => e.valid_up_to(),
+    }
+}

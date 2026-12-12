@@ -1,0 +1,12 @@
+[package]
+name = "syscall_safe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "syscall_safe"
+path = "src/main.rs"
+
+[dependencies]
+userlib = { path = "../userlib" }

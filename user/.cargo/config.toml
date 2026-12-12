@@ -1,0 +1,12 @@
+# Freestanding x86_64 user-space programs loaded by the AIOS kernel.
+
+# The kernel's ELF loader maps segments at their virtual addresses and binds
+# undefined `aios_*` symbols to in-kernel exports, so user code is a plain
+# position-dependent ET_EXEC (no PIE, no std). `cargo` runs rustc with the
+# package directory as cwd, so the linker script is one level up.
+[build]
+rustflags = [
+    "-C", "panic=abort",
+    "-C", "relocation-model=static",
+    "-C", "opt-level=3",
+]

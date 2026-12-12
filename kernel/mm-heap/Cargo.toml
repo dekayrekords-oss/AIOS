@@ -1,0 +1,10 @@
+[package]
+name = "aios-mm-heap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Kernel heap allocator core (no_std, host-testable)"
+
+[dependencies]
+
+[dev-dependencies]

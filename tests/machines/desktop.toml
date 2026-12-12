@@ -1,0 +1,22 @@
+# A desktop boot: the session comes up right after init.
+#
+# This profile asks the guest for a desktop boot (`boot = "desktop"`), which
+# xtask turns into `-fw_cfg name=opt/aios.boot,string=desktop`. The kernel
+# reads that item before it decides whether the self-test battery runs, so a
+# person sitting in front of the screen gets the desktop in seconds instead of
+# a black panel for the length of the battery.
+#
+# It is NOT a test profile: no battery runs, so no `[TEST:*]` markers and no
+# `[TEST:SUITE_COMPLETE]` line ever appear, and a runner that waits for one
+# waits for its timeout. `tests/machines/gui.toml` is the guest-check variant:
+# the same machine, battery first, then the desktop.
+name = "desktop"
+memory_mb = 2048
+cpus = 1
+machine = "pc"
+display = "cocoa"
+boot = "desktop"
+
+[devices]
+virtio_block = true
+virtio_net = true

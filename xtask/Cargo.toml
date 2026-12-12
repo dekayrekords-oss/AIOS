@@ -1,0 +1,32 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Build orchestrator and test harness for AIOS"
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+which = "4.4"
+libc = "0.2"
+tempfile = "3"
+fatfs = "0.3"
+# The filesystem gate's fixture is built with the project's own block +
+# FAT32 crates, so the bytes a QEMU disk carries are exactly the bytes the
+# in-kernel reader produces.
+aios-storage-block = { path = "../storage/block" }
+aios-fatfs = { path = "../storage/fatfs" }
+# The exFAT filesystem gate's fixture is built with the project's own exFAT
+# implementation (host-side `format` feature) over the block crate.
+aios-exfat = { path = "../storage/exfat", features = ["format"] }
+aios-vfs = { path = "../storage/vfs" }
+# The M2-7 read-only disk fixture is generated at build time from the same
+# deterministic builder as the guest worker's loader; no weights are embedded.
+aios-gguf = { path = "../sdk/m2_gguf" }
+aios-ps2kbd = { path = "../drivers/ps2kbd" }
+aios-text-render = { path = "../desktop/text" }

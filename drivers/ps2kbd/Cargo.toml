@@ -1,0 +1,9 @@
+[package]
+name = "aios-ps2kbd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PS/2 set-1 decoder, i8042 byte classifier, and the shell key-event interface (no_std, host-testable)"
+
+[dependencies]
+aios-text-render = { path = "../../desktop/text" }

@@ -1,0 +1,12 @@
+[package]
+name = "compiler-proc"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+syn = { version = "2", features = ["full", "extra-traits", "parsing", "printing", "proc-macro"] }
+quote = "1"
+proc-macro2 = "1"

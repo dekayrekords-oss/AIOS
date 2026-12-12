@@ -1,0 +1,10 @@
+[package]
+name = "aios-virtio-block"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Gate 7 virtio-blk driver core: PCI capability discovery, feature negotiation, split virtqueue and a BlockTransport over a backend seam (pure, host-testable, no_std + alloc)"
+
+[dependencies]
+aios-storage-block = { path = "../../storage/block" }
+

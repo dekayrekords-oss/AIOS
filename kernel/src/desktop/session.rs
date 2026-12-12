@@ -1,0 +1,669 @@
+//! DESKTOP-3 — the desktop session: wallpaper, top bar, a terminal window
+//! that hosts the shell, and a system-info window.
+//!
+//! The session is built entirely on the window-manager API
+//! ([`super::wm`]) plus the data provider ([`super::info`]), so nothing here
+//! touches the framebuffer directly; the glue ([`super::compositor`]) does
+//! the blit. Where the windows go is [`super::layout`]'s decision, what they
+//! look like is [`super::look`]'s, and what they show is
+//! [`super::topbar`]/[`super::termwin`]/[`super::sysinfo`]'s — this module is
+//! the wiring.
+//!
+//! ## Boot
+//!
+//! Whoever owns the boot hook calls [`boot`] once the framebuffer is mapped.
+//! It brings the compositor up from the GOP descriptor, applies the look,
+//! creates the three windows, paints their first content, focuses the
+//! terminal, presents once and prints [`READY_MARKER`] on serial, so a smoke
+//! test can wait for it. Every step can refuse: with no framebuffer, an
+//! unsupported format, or a screen too small for the layout, [`boot`] returns
+//! `false` having changed nothing that matters, and the boot falls back to
+//! the serial console exactly as before.
+//!
+//! ## Hosting the shell
+//!
+//! The shell already has a line editor and a mirrored output stream; the
+//! session gives both a window instead of the whole screen. `input` dispatches
+//! its `fb_*` calls here when [`is_running`], so `prompt`, `insert`,
+//! `backspace`, `newline` and [`service`] are the window's counterparts of the
+//! framebuffer console's, and the shell code is unchanged.
+//!
+//! Keys come from the focused window's queue ([`poll_key`]). Until the unified
+//! input queue lands, `input::poll_shell_byte` asks here first and falls back
+//! to the i8042 poll, so the desktop is typable on a machine whose keyboard
+//! driver exists and a mouse whose driver does not.
+//!
+//! ## Threads
+//!
+//! One owner: the shell thread on the BSP, the same thread that owns
+//! `input::fb`'s console. Nothing here is IRQ-safe, nothing takes a lock, and
+//! nothing logs while the framebuffer lock is held ([`boot`] prints its marker
+//! after [`super::compositor::present`] has returned).
+
+use core::cell::UnsafeCell;
+
+use aios_ps2kbd::Damage;
+
+use super::compositor;
+use super::info;
+use super::launcher::{self, Action, Entry};
+use super::layout::{self, TermGrid};
+use super::look::Look;
+use super::sysinfo;
+use super::topbar::{self, BarData};
+use super::wm::{self, Rect, WinId, WindowKind};
+
+/// Serial line printed once the first desktop frame has been presented.
+pub const READY_MARKER: &str = "[DESKTOP:READY]";
+
+/// Columns in the terminal window's grid.
+pub use super::layout::TERM_COLS;
+/// Rows in the terminal window's grid.
+pub use super::layout::TERM_ROWS;
+/// Height of the top bar, in pixels.
+pub use super::look::BAR_H;
+/// Gap between the bar and the windows below it, and between two windows.
+pub use super::look::GAP;
+
+struct Session {
+    running: bool,
+    bar: WinId,
+    term: WinId,
+    info: WinId,
+    /// The launcher's menu window while the menu is up.
+    menu: WinId,
+    win: TermGrid,
+    look: Look,
+    /// The launcher's model: whether the menu is up, and what a key means.
+    launcher: launcher::Launcher,
+    last_refresh: u64,
+    last_data: BarData,
+    /// Where the terminal's cursor was before the last edit, so its old cell
+    /// is repainted along with the new one.
+    last_cursor: (usize, usize),
+}
+
+struct SessionCell(UnsafeCell<Session>);
+
+// Shell thread only, exactly like `input::fb`'s console: the mirror it drains
+// is synchronized separately, and nothing here is reachable from an IRQ.
+unsafe impl Sync for SessionCell {}
+
+static SESSION: SessionCell = SessionCell(UnsafeCell::new(Session {
+    running: false,
+    bar: WinId::INVALID,
+    term: WinId::INVALID,
+    info: WinId::INVALID,
+    menu: WinId::INVALID,
+    win: TermGrid::new(),
+    look: Look::DEFAULT,
+    launcher: launcher::Launcher::new(),
+    last_refresh: 0,
+    last_data: BarData::UNAVAILABLE,
+    last_cursor: (0, 0),
+}));
+
+fn session() -> &'static mut Session {
+    // SAFETY: see SessionCell; the only writer is the shell thread.
+    unsafe { &mut *SESSION.0.get() }
+}
+
+fn now_tsc() -> u64 {
+    crate::arch::x86_64::apic::rdtsc()
+}
+
+/// TSC ticks in one refresh interval. An uncalibrated TSC reports 0, and the
+/// session then never refreshes on a timer rather than refreshing on every
+/// pass of a loop that spins.
+fn refresh_ticks() -> u64 {
+    let hz = crate::arch::x86_64::apic::tsc_hz();
+    if hz == 0 {
+        u64::MAX
+    } else {
+        hz
+    }
+}
+
+/// The provider's snapshot as the bar and the info window take it.
+fn bar_data(snapshot: &info::SystemInfo) -> BarData {
+    BarData {
+        clock: snapshot.clock.map(|c| (c.hour, c.minute, c.second)),
+        uptime_secs: snapshot.uptime_secs,
+        cpu_online: snapshot.cpu_online,
+        cpu_total: snapshot.cpu_total,
+        mem_used_kb: snapshot.mem_used_kb,
+        mem_total_kb: snapshot.mem_total_kb,
+    }
+}
+
+fn rect(r: (i32, i32, u32, u32)) -> Rect {
+    Rect::new(r.0, r.1, r.2, r.3)
+}
+
+/// Heap bytes the desktop needs before it can open its windows.
+///
+/// Since step (b) the back buffer and every client surface come from the page
+/// allocator, so **nothing here scales with the screen** any more: this used to
+/// be the back buffer plus three client surfaces at four bytes a pixel, which
+/// is what forced the heap to 16 MiB. What is left is the compositor's own
+/// bookkeeping — the window table (at most `MAX_WINDOWS` entries), one
+/// truncated title each, the fixed key rings — and the launcher's model, so a
+/// fixed allowance is the honest shape rather than a formula over pixels.
+///
+/// The assistant's transcript budget is heap, so it is reserved here; its
+/// panel grids are not, because that window measures the heap itself when it
+/// opens and skips itself rather than take the last page.
+const HEAP_NEED_FIXED: usize = 64 * 1024 + super::assistant::MAX_TRANSCRIPT_BYTES;
+
+/// Heap bytes the desktop needs. See [`HEAP_NEED_FIXED`].
+fn heap_need() -> usize {
+    HEAP_NEED_FIXED
+}
+
+/// Heap bytes left for the shell once the desktop has its surfaces. The shell
+/// itself needs little — a line buffer and the odd `String` — but a desktop
+/// that took the last page would break the commands it hosts.
+const HEAP_SLACK: usize = 256 * 1024;
+
+fn paint_bar(s: &Session, data: &BarData) {
+    let look = s.look;
+    wm::with_window_surface(s.bar, |surface| topbar::paint(surface, data, &look));
+}
+
+fn paint_term(s: &mut Session) {
+    if !s.term.is_valid() {
+        return;
+    }
+    let look = s.look;
+    wm::with_window_surface(s.term, |surface| {
+        s.win.render(surface, &look);
+    });
+    s.last_cursor = s.win.cursor();
+}
+
+fn paint_info(s: &Session, data: &BarData) {
+    let look = s.look;
+    wm::with_window_surface(s.info, |surface| sysinfo::paint(surface, data, &look));
+}
+
+/// Repaint what an edit changed into the terminal window's client surface and
+/// mark exactly that rectangle damaged.
+///
+/// The rasterizing is not optional: the compositor repaints a window from its
+/// client buffer, so damage without new pixels in that buffer would show the
+/// frame from before the edit. A damage the grid cannot express as a rectangle
+/// (a client too small for a grid) damages the whole window rather than
+/// nothing.
+fn damage_term(s: &mut Session, dmg: Damage) {
+    if dmg.is_empty() || !s.term.is_valid() {
+        return;
+    }
+    let look = s.look;
+    let last_cursor = s.last_cursor;
+    let mut rect = None;
+    wm::with_window_surface(s.term, |surface| {
+        rect = s.win.repaint_damage(surface, &look, dmg, last_cursor);
+    });
+    s.last_cursor = s.win.cursor();
+    match rect {
+        Some((x, y, w, h)) => {
+            wm::damage_window_rect(s.term, Rect::new(x as i32, y as i32, w as u32, h as u32));
+        }
+        None => {
+            wm::damage_window(s.term);
+        }
+    }
+}
+
+/// Build the session and paint the first frame.
+///
+/// Creates the wallpaper, the top bar and both windows, focuses the terminal
+/// window, presents once and prints [`READY_MARKER`]. Returns `false` — and
+/// leaves the framebuffer console untouched — when there is no framebuffer,
+/// the compositor refuses the screen, or the screen is too small for the
+/// layout.
+pub fn boot() -> bool {
+    let s = session();
+    if s.running {
+        return true;
+    }
+    // Everything below is decided from the framebuffer descriptor *before* the
+    // compositor allocates anything: a refusal has to leave the heap as it
+    // found it, and the back buffer is the largest thing the desktop takes.
+    let Some(desc) = crate::graphics::descriptor() else {
+        return false;
+    };
+    let Some(layout) = layout::compute(desc.width, desc.height) else {
+        crate::kprintln!(
+            "[DESKTOP] no layout for a {}x{} screen; serial console only",
+            desc.width,
+            desc.height
+        );
+        return false;
+    };
+    // Refuse when the heap cannot hold the desktop and still leave the shell
+    // room to work. The compositor would refuse a failed allocation anyway;
+    // checking first means the framebuffer console is still the one console,
+    // rather than a desktop that took the last megabyte.
+    let free = crate::mm::heap::size_bytes().saturating_sub(crate::mm::heap::used_bytes());
+    let need = heap_need().saturating_add(HEAP_SLACK);
+    crate::kprintln!(
+        "[DESKTOP] boot screen={}x{} cell={} heap free={} need={} peak_used={}",
+        desc.width,
+        desc.height,
+        layout.cell,
+        free,
+        need,
+        crate::mm::heap::peak_used_bytes()
+    );
+    if free < need {
+        crate::kprintln!("[DESKTOP] heap cannot hold the desktop; serial console only");
+        return false;
+    }
+
+    if compositor::init_from_graphics().is_err() {
+        return false;
+    }
+    let Some(screen) = wm::screen() else {
+        return false;
+    };
+    wm::set_theme(s.look.wm_theme());
+    wm::set_wallpaper(s.look.wm_wallpaper());
+
+    let bar = match wm::create_window_with(layout::BAR_TITLE, rect(layout.bar), WindowKind::Panel) {
+        Ok(id) => id,
+        Err(_) => return false,
+    };
+    let term = match wm::create_window(layout::TERM_TITLE, rect(layout.terminal)) {
+        Ok(id) => id,
+        Err(_) => return false,
+    };
+    let info_win = match wm::create_window(layout::INFO_TITLE, rect(layout.info)) {
+        Ok(id) => id,
+        Err(_) => return false,
+    };
+    s.bar = bar;
+    s.term = term;
+    s.info = info_win;
+    s.win.reset();
+
+    // DESKTOP-7: the assistant is the session's fourth window, to the right of
+    // the terminal and below the bar. It refuses to open when the screen has no
+    // room for a usable panel, so a small screen keeps the three windows. The
+    // launcher toggles the same rectangle, so both go through one function.
+    if let Some(rect) = assistant_rect(&layout) {
+        let _ = super::assistant_window::open(rect);
+    }
+
+    let data = bar_data(&info::read());
+    s.last_data = data;
+    paint_bar(s, &data);
+    paint_term(s);
+    paint_info(s, &data);
+    wm::focus(term);
+    // The window manager starts with the pointer hidden, and nobody drives it
+    // until the unified input queue lands: show it, parked in the middle of the
+    // screen rather than on the bar's corner, where the sprite would be half
+    // hidden and look like a stray pixel.
+    wm::set_cursor_visible(true);
+    wm::set_pointer(screen.width as i32 / 2, screen.height as i32 / 2);
+    wm::damage_all();
+    compositor::present();
+
+    s.last_refresh = now_tsc();
+    s.running = true;
+    crate::kprintln!("{}", READY_MARKER);
+    true
+}
+
+/// Whether [`boot`] succeeded.
+pub fn is_running() -> bool {
+    session().running
+}
+
+/// The terminal window, once [`boot`] has run.
+pub fn terminal_window() -> Option<WinId> {
+    let s = session();
+    if s.running && s.term.is_valid() {
+        Some(s.term)
+    } else {
+        None
+    }
+}
+
+/// The system-info window, once [`boot`] has run.
+pub fn sysinfo_window() -> Option<WinId> {
+    let s = session();
+    if s.running {
+        Some(s.info)
+    } else {
+        None
+    }
+}
+
+/// The top bar panel, once [`boot`] has run.
+pub fn bar_window() -> Option<WinId> {
+    let s = session();
+    if s.running {
+        Some(s.bar)
+    } else {
+        None
+    }
+}
+
+/// Scheduler steps one desktop tick may take. Each step runs one thread to its
+/// next voluntary stop, so a burst of runnable processes cannot hold the
+/// session loop.
+pub const STEPS_PER_TICK: u32 = 4;
+
+/// Let the scheduler run, so user-space processes make progress while the
+/// desktop paints.
+///
+/// Before DESKTOP-12 the desktop's idle loop (`shell::read_line` ->
+/// `input::fb_service` -> [`service`]) spun for input and never stepped the
+/// scheduler, so a spawned child got no CPU at all until something stepped it —
+/// which is why the battery drives its own children with `proc::sched_step`.
+/// Every user-space app on the desktop needs this: the assistant's bridge
+/// helper and LLM worker, the launcher, a user-space assistant over window
+/// manager syscalls.
+///
+/// `sched_step` restores the caller's interrupt state, so the session's timer
+/// keeps ticking. An empty runqueue costs one bounded idle spin, which paces
+/// the idle desktop on the timer instead of burning a core.
+pub fn step_scheduler() {
+    let mut steps = 0;
+    while steps < STEPS_PER_TICK && crate::proc::sched_step() {
+        steps += 1;
+    }
+}
+
+/// One iteration of the session loop, called from the shell thread in place of
+/// the framebuffer console's service:
+///
+/// 0. give user-space processes their turn ([`step_scheduler`]);
+/// 1. drain mirrored shell output into the terminal window;
+/// 2. refresh the clock and system-info text about once a second;
+/// 3. compose and blit whatever is damaged.
+///
+/// Cheap when nothing changed: an empty damage list means no blit and no
+/// framebuffer lock.
+pub fn service() {
+    let s = session();
+    if !s.running {
+        return;
+    }
+
+    // DESKTOP-12: user-space processes run first, so anything the windows below
+    // wait on has already had its chance — the assistant's transport settles a
+    // failure only after the helper has had a turn.
+    step_scheduler();
+
+    // The assistant window's own loop: its keys, its render, its damage.
+    super::assistant_window::service();
+
+    let mut dmg = Damage::none();
+    let mut drained = false;
+    while let Some(byte) = crate::input::mirror::pop() {
+        drained = true;
+        dmg = dmg.union(s.win.write_output(byte));
+    }
+    if crate::input::mirror::take_truncated() {
+        drained = true;
+        dmg = dmg.union(s.win.write_output_run(&[], true));
+    }
+    if drained {
+        damage_term(s, dmg);
+    }
+
+    // The clock and the numbers are refreshed about once a second, and only a
+    // snapshot that differs from the last one repaints: a provider that cannot
+    // measure anything (the stub today) must not cost a blit every second.
+    let now = now_tsc();
+    if now.wrapping_sub(s.last_refresh) >= refresh_ticks() {
+        s.last_refresh = now;
+        let data = bar_data(&info::read());
+        if data != s.last_data {
+            s.last_data = data;
+            paint_bar(s, &data);
+            paint_info(s, &data);
+            wm::damage_window(s.bar);
+            wm::damage_window(s.info);
+        }
+    }
+
+    compositor::present();
+}
+
+/// Start a fresh input line with the prompt, as the framebuffer console does.
+pub fn prompt() {
+    let s = session();
+    if !s.running {
+        return;
+    }
+    let dmg = s.win.prompt();
+    damage_term(s, dmg);
+    compositor::present();
+}
+
+/// Feed one typed byte to the terminal window's line editor.
+pub fn insert(byte: u8) {
+    let s = session();
+    if !s.running {
+        return;
+    }
+    let dmg = s.win.insert(byte);
+    damage_term(s, dmg);
+    compositor::present();
+}
+
+/// Erase the last typed character in the terminal window.
+pub fn backspace() {
+    let s = session();
+    if !s.running {
+        return;
+    }
+    let dmg = s.win.backspace();
+    damage_term(s, dmg);
+    compositor::present();
+}
+
+/// End the input line in the terminal window.
+pub fn newline() {
+    let s = session();
+    if !s.running {
+        return;
+    }
+    let dmg = s.win.newline();
+    damage_term(s, dmg);
+    compositor::present();
+}
+
+/// The next byte the focused window has queued for the shell, or `None`.
+///
+/// This is the window manager's key queue, translated to the console byte the
+/// shell's line editor consumes. `None` when the session is not running or the
+/// queue is empty.
+pub fn poll_key() -> Option<u8> {
+    let s = session();
+    if !s.running || !s.term.is_valid() {
+        return None;
+    }
+    wm::poll_key_byte(s.term)
+}
+
+// ------------------------------------------------------------------ launcher
+
+/// The layout this session was built with, recomputed from the framebuffer.
+///
+/// The launcher needs it to put a window back where the session had it; the
+/// layout is a pure function of the screen, so recomputing costs nothing and
+/// cannot drift from the one [`boot`] used.
+fn current_layout() -> Option<layout::Layout> {
+    let desc = crate::graphics::descriptor()?;
+    layout::compute(desc.width, desc.height)
+}
+
+/// The assistant window's outer frame: to the right of the terminal, below the
+/// bar. `None` when the screen leaves no room for it at all.
+fn assistant_rect(layout: &layout::Layout) -> Option<Rect> {
+    let screen = wm::screen()?;
+    let x = layout.terminal.0 + layout.terminal.2 as i32 + GAP as i32;
+    let y = BAR_H as i32 + GAP as i32;
+    let w = screen.width as i32 - x - GAP as i32;
+    let h = screen.height as i32 - y - GAP as i32;
+    if w > 0 && h > 0 {
+        Some(Rect::new(x, y, w as u32, h as u32))
+    } else {
+        None
+    }
+}
+
+/// The menu's frame: under the bar at the left edge, at twice the text scale
+/// when the screen has room for it.
+fn menu_rect() -> Option<Rect> {
+    let screen = wm::screen()?;
+    let scale = if screen.width as usize >= launcher::MENU_W * 2 + GAP * 2 {
+        2
+    } else {
+        1
+    };
+    Some(Rect::new(
+        GAP as i32,
+        (BAR_H + GAP) as i32,
+        (launcher::MENU_W * scale) as u32,
+        (launcher::MENU_H * scale) as u32,
+    ))
+}
+
+/// Which of the menu's entries have a window up right now.
+fn menu_states(s: &Session) -> [bool; 4] {
+    [
+        s.term.is_valid(),
+        super::assistant_window::win().is_some(),
+        false,
+        false,
+    ]
+}
+
+fn paint_menu(s: &Session) {
+    let look = s.look;
+    let open = menu_states(s);
+    wm::with_window_surface(s.menu, |surface| launcher::paint(surface, &open, &look));
+}
+
+fn open_menu(s: &mut Session) {
+    if s.menu.is_valid() {
+        return;
+    }
+    let Some(rect) = menu_rect() else {
+        return;
+    };
+    match wm::create_window_with(launcher::TITLE, rect, WindowKind::Panel) {
+        Ok(id) => {
+            s.menu = id;
+            paint_menu(s);
+            wm::damage_window(id);
+        }
+        Err(_) => crate::kprintln!("[DESKTOP] launcher: the window manager refused the menu"),
+    }
+}
+
+fn close_menu(s: &mut Session) {
+    if s.menu.is_valid() {
+        wm::destroy_window(s.menu);
+        s.menu = WinId::INVALID;
+    }
+}
+
+/// Close the terminal window, or put it back where the layout had it.
+///
+/// The grid the shell writes into lives in the session, not in the window, so
+/// a closed terminal loses nothing: the shell keeps running and its scrollback
+/// is repainted when the window comes back.
+fn toggle_terminal(s: &mut Session) {
+    if s.term.is_valid() {
+        wm::destroy_window(s.term);
+        s.term = WinId::INVALID;
+        crate::kprintln!("[DESKTOP] launcher: terminal closed");
+        return;
+    }
+    let Some(layout) = current_layout() else {
+        return;
+    };
+    match wm::create_window(layout::TERM_TITLE, rect(layout.terminal)) {
+        Ok(id) => {
+            s.term = id;
+            paint_term(s);
+            wm::damage_window(id);
+            wm::focus(id);
+            crate::kprintln!("[DESKTOP] launcher: terminal opened");
+        }
+        Err(_) => crate::kprintln!("[DESKTOP] launcher: the window manager refused the terminal"),
+    }
+}
+
+/// Open or close the assistant window.
+///
+/// Closing it tears its transport down with it (`assistant_window::close`
+/// stops the bridge glue), and nothing here starts it again: the glue has no
+/// public start, and starting another agent's transport from the launcher is
+/// not this card's business. A reopened assistant is therefore a live panel
+/// whose replies stay pending until its own card gives the transport back.
+fn toggle_assistant() {
+    if super::assistant_window::win().is_some() {
+        super::assistant_window::close();
+        crate::kprintln!("[DESKTOP] launcher: assistant closed");
+        return;
+    }
+    let Some(rect) = current_layout().and_then(|layout| assistant_rect(&layout)) else {
+        crate::kprintln!("[DESKTOP] launcher: no room for the assistant");
+        return;
+    };
+    if super::assistant_window::open(rect).is_some() {
+        crate::kprintln!("[DESKTOP] launcher: assistant opened");
+    }
+}
+
+/// One byte from the keyboard, before the shell's line editor sees it.
+///
+/// The launcher gets first refusal: [`launcher::KEY`] opens the menu, and while
+/// the menu is up every byte belongs to it. A byte it does not want comes back
+/// unchanged, so the shell types exactly as it did before.
+pub fn route_key(byte: u8) -> Option<u8> {
+    let s = session();
+    if !s.running {
+        return Some(byte);
+    }
+    let action = s.launcher.key(byte);
+    if action == Action::Pass {
+        return Some(byte);
+    }
+
+    // The window follows the model, so the menu is gone before a toggle
+    // repaints the window behind it.
+    let want = s.launcher.is_open();
+    if want && !s.menu.is_valid() {
+        open_menu(s);
+    } else if !want && s.menu.is_valid() {
+        close_menu(s);
+    }
+
+    match action {
+        Action::Consumed => {}
+        Action::Toggle(Entry::Terminal) => toggle_terminal(s),
+        Action::Toggle(Entry::Assistant) => toggle_assistant(),
+        Action::Toggle(_) => {}
+        Action::Missing(entry) => {
+            crate::kprintln!("[DESKTOP] launcher: {} is not installed yet", entry.label())
+        }
+        Action::Pass => {}
+    }
+    compositor::present();
+    None
+}
+
+/// Whether the launcher's menu is up.
+pub fn launcher_open() -> bool {
+    let s = session();
+    s.running && s.launcher.is_open()
+}

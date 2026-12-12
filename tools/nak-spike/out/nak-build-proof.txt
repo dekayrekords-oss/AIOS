@@ -1,0 +1,30 @@
+== NAK host build proof ==
+device: GA102 (GA102) device_id=0x2204 chipset=0x0160 sm=86
+NIR built: compute, local=(16,16,1), K unrolled=16
+
+-- nak_shader_info --
+stage            = compute
+sm               = 86
+code_size        = 1456 bytes
+num_instrs       = 91
+num_gprs         = 32
+max_warps_per_sm = 64
+num_control_barriers = 0
+num_static_cycles   = 203
+spills: to_mem=0 from_mem=0 to_reg=0 from_reg=0
+slm_size         = 0 bytes
+crs_size         = 0 bytes
+
+wrote matmul_ga102.sass (1456 bytes)
+wrote matmul_ga102.asm (6873 bytes)
+
+-- first SASS words --
+    000079c3 00000000 00002500 000e0200 000179c3 00000000 00002600 000e4200 
+    00007919 00000000 00002100 000e8200 00017919 00000000 00002200 000ec200 
+    00027c02 00000000 08000f00 001fc800 02007211 00000000 000e20ff 004fc200 
+    00027c02 00000001 08000f00 002fc800 02017211 00000001 000e20ff 008fc800 
+
+-- QMD --
+size = 256 bytes (NAK_MAX_QMD_SIZE_B=384)
+first words:
+    00000000 00000000 00000000 00000000 00000040 00000000 00000000 00000000 

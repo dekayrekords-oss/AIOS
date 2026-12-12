@@ -1,0 +1,12 @@
+[package]
+name = "aios-audit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AIOS audit journey: receipts on mutating driver ops, fixed ring + ledger, snapshot compare"
+
+[dependencies]
+aios-service-proto = { path = "../../services/proto" }
+
+[dev-dependencies]
+aios-capability = { path = "../../security/capabilities" }

@@ -1,0 +1,8 @@
+[package]
+name = "aios-cache-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host-only power-loss / cache-loss model for block devices (R14 evidence)"
+
+[dependencies]

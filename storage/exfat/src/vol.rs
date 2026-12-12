@@ -1,0 +1,2177 @@
+//! The exFAT volume: mount (boot region + checksum, root structures, up-case
+//! table) and the read paths — FAT chains, contiguous (NoFatChain) runs, and
+//! directory entry sets.
+//!
+//! Read path batching (the model-load-path fold-in): where FAT links name
+//! consecutive cluster numbers, `cluster_lba` is linear, so the run is one
+//! contiguous LBA span and is read with a single multi-sector `dev.read`
+//! straight into the caller's buffer. NoFatChain allocations are one
+//! contiguous span by definition. Only partial head/tail clusters go through
+//! the per-cluster copy path. Every link is range-validated before any LBA
+//! is derived from it.
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use aios_storage_block::{BlockDevice, BoxBlockDevice};
+use aios_vfs::VfsError;
+
+use crate::ondisk::*;
+
+/// Hard cap on buffered directory data. Real directories (and certainly the
+/// root of a model volume) are far below this; the cap exists so a corrupt
+/// DataLength can never make the mount allocate the whole device.
+const MAX_DIR_BYTES: u64 = 4 * 1024 * 1024;
+/// Hard cap on the up-case table as stored (uncompressed worst case is 128
+/// KiB; compressed is smaller).
+const MAX_UPCASE_BYTES: u64 = 256 * 1024;
+/// Directories up to this size are parsed once and cached in memory (see
+/// [`ExFatVol::dir_cache`]); larger ones fall back to per-call parsing.
+/// 256 KiB is ~2700 three-entry file sets — far above the root of a model
+/// volume, small enough to bound kernel heap use.
+const MAX_CACHED_DIR_BYTES: usize = 256 * 1024;
+
+/// One file/directory entry set, interpreted.
+#[derive(Debug, Clone)]
+pub struct FileInfo {
+    pub name: String,
+    pub is_dir: bool,
+    pub first_cluster: u32,
+    pub data_len: u64,
+    pub valid_len: u64,
+    pub no_chain: bool,
+}
+
+pub struct ExFatVol {
+    dev: BoxBlockDevice,
+    /// False when the underlying device refuses writes (STORAGE-2: the RAM
+    /// tier asks this instead of probing by writing).
+    writable: bool,
+    ss: u64,            // bytes per sector
+    spc: u64,           // sectors per cluster
+    cluster_bytes: u64, // ss * spc
+    fat_lba: u64,       // first sector of the ACTIVE FAT
+    fat_offset: u64,    // first sector of FAT copy 0 (mirrors follow)
+    fat_length: u64,    // sectors per FAT copy
+    nfats: u64,
+    heap_lba: u64,      // first sector of the cluster heap
+    cluster_count: u32,
+    volume_sectors: u64,
+    root_cluster: u32,
+    volume_serial: u32,
+    /// Allocation bitmap (FAT-chained, from the root's 0x81 entry).
+    bitmap_first: u32,
+    bitmap_len: u64,
+    /// One-sector FAT cache: (lba, bytes). Chain walks hit the same sector
+    /// for up to ss/4 consecutive clusters.
+    fat_cache_lba: u64,
+    fat_cache: Vec<u8>,
+    /// One-cluster allocation-bitmap cache.
+    bm_cache_cl: u32,
+    bm_cache: Vec<u8>,
+    /// Decompressed up-case table: upcase[cp] = up-cased codepoint.
+    upcase: Vec<u16>,
+    /// Parsed chained directories, keyed by the directory's first cluster
+    /// (STORAGE-3): name resolution, listing and appends then stop
+    /// re-reading and re-parsing the whole directory on every call. See
+    /// [`DirCache`] for the coherence rule.
+    dir_cache: BTreeMap<u32, DirCache>,
+}
+
+/// One cached directory entry set: its byte offset and length in the
+/// directory stream, plus the interpreted info and the up-cased name
+/// (precomputed, so lookups compare without allocating).
+#[derive(Debug, Clone)]
+struct CachedEntry {
+    off: usize,
+    setlen: usize,
+    in_use: bool,
+    /// Stream entry's NameHash over the up-cased name (fast mismatch filter).
+    hash: u16,
+    /// Up-cased UTF-16 name (empty for non-file primaries).
+    up: Vec<u16>,
+    info: Option<FileInfo>,
+}
+
+/// Parsed contents of one chained directory, cached in memory.
+///
+/// Coherence (the device-first rule applies to this cache exactly as to the
+/// FAT/bitmap caches): every mutating write goes to the DEVICE first and the
+/// cache is touched only after the write succeeds; any write error drops
+/// the whole entry, so the cache never describes bytes that are not on the
+/// medium. Cluster allocation/free also evict the entries keyed by the
+/// cluster, so a reallocated cluster can never be served stale entries.
+#[derive(Debug, Clone)]
+/// The stream-extension fields to publish in an entry-set commit.
+pub struct StreamFields {
+    pub first: u32,
+    pub data_len: u64,
+    pub valid_len: u64,
+    pub no_chain: bool,
+    /// Whether the entry is a directory (rebuilt sets need the attribute).
+    pub is_dir: bool,
+}
+
+/// Mutable state threaded through the mount-time repair's directory walk.
+struct RepairWalk {
+    /// Clusters reachable from a live chain.
+    live: BTreeSet<u32>,
+    /// Number of repairs applied so far.
+    fixed: u64,
+    /// Directory clusters already visited on this walk — a directory pointing
+    /// at an ancestor (corrupt medium) must not recurse forever.
+    visited: BTreeSet<u32>,
+    /// Recursion depth of the current walk.
+    depth: u32,
+    /// Set when the cycle/depth cap fired: the caller then skips the leak
+    /// sweep rather than reclaim clusters whose reachability cannot be
+    /// established.
+    corrupt: bool,
+}
+
+impl Default for RepairWalk {
+    fn default() -> Self {
+        RepairWalk {
+            live: BTreeSet::new(),
+            fixed: 0,
+            visited: BTreeSet::new(),
+            depth: 0,
+            corrupt: false,
+        }
+    }
+}
+
+struct DirCache {
+    /// Chain length in bytes as last read or grown.
+    raw_len: usize,
+    /// Byte offset of the end-of-directory marker.
+    end_off: usize,
+    /// File entry sets in on-disk order. A fresh load skips deleted
+    /// (bit-7-clear) entries; only `dir_remove_set` flags an entry that was
+    /// cached while in use, and appends never reuse holes -- both append
+    /// paths write at the end marker.
+    entries: Vec<CachedEntry>,
+}
+
+impl ExFatVol {
+    /// Mount a volume: verify the boot checksum (main region, then backup),
+    /// validate every geometry field against the device size, then load the
+    /// root directory's allocation bitmap + up-case table entries and the
+    /// up-case table itself (checksum-verified, decompressed).
+    pub fn open(dev: BoxBlockDevice) -> Result<Self, VfsError> {
+        let writable = !dev.read_only();
+        let info = dev.info();
+        let dev_sectors = info.sector_count;
+        if !(512..=4096).contains(&info.sector_size) || !info.sector_size.is_power_of_two() {
+            return Err(VfsError::Io);
+        }
+        // Peek the first 512 bytes for the signatures before trusting the
+        // sector size field.
+        let mut peek = vec![0u8; 512];
+        let mut dev = dev;
+        dev.read(0, &mut peek).map_err(|_| VfsError::Io)?;
+        let boot0 = BootSector::parse(&peek).ok_or(VfsError::Io)?;
+        let ss = boot0.bytes_per_sector();
+        if ss != info.sector_size as u64 {
+            return Err(VfsError::Io);
+        }
+
+        // Boot region: main (sectors 0..12) or backup (12..24). The checksum
+        // sector holds the checksum of the other 11, repeated.
+        let mut boot = None;
+        for base in [0u64, 12] {
+            let mut region = vec![0u8; 12 * ss as usize];
+            dev.read(base, &mut region).map_err(|_| VfsError::Io)?;
+            let ck = boot_checksum(&region[..11 * ss as usize]);
+            let stored = le32(&region, 11 * ss as usize);
+            let repeated_ok = (0..ss as usize / 4).all(|i| le32(&region, 11 * ss as usize + 4 * i) == stored);
+            if !repeated_ok || stored != ck {
+                continue;
+            }
+            if let Some(b) = BootSector::parse(&region[..ss as usize]) {
+                boot = Some(b);
+                break;
+            }
+        }
+        let boot = boot.ok_or(VfsError::Io)?;
+        boot.validate(dev_sectors)?;
+
+        let spc = boot.sectors_per_cluster();
+        let active = boot.active_fat() as u64;
+        let fat_lba = boot.fat_offset as u64 + active * boot.fat_length as u64;
+
+        let mut vol = ExFatVol {
+            dev,
+            writable,
+            ss,
+            spc,
+            cluster_bytes: boot.cluster_bytes(),
+            fat_lba,
+            fat_offset: boot.fat_offset as u64,
+            fat_length: boot.fat_length as u64,
+            nfats: boot.number_of_fats as u64,
+            heap_lba: boot.cluster_heap_offset as u64,
+            cluster_count: boot.cluster_count,
+            volume_sectors: boot.volume_length,
+            root_cluster: boot.root_cluster,
+            volume_serial: boot.volume_serial,
+            bitmap_first: 0,
+            bitmap_len: 0,
+            fat_cache_lba: u64::MAX,
+            fat_cache: Vec::new(),
+            bm_cache_cl: 0,
+            bm_cache: Vec::new(),
+            upcase: Vec::new(),
+            dir_cache: BTreeMap::new(),
+        };
+
+        // Root directory (always FAT-chained per section 3.1.10): find the
+        // allocation bitmap and up-case table entries.
+        let root_raw = vol.read_raw_dir(boot.root_cluster, false, None)?;
+        let sets = parse_entry_sets(&root_raw);
+        let bitmap_set = sets
+            .iter()
+            .find(|s| s.etype == ET_BITMAP)
+            .ok_or(VfsError::Io)?;
+        let bm_first = le32(&bitmap_set.bytes, 20);
+        let bm_len = le64(&bitmap_set.bytes, 24);
+        // The bitmap is one bit per cluster (section 7.1): its length is
+        // fixed by the geometry, and its first cluster must be in the heap.
+        if bm_len != (boot.cluster_count as u64).div_ceil(8)
+            || bm_len == 0
+            || !vol.in_heap(bm_first)
+        {
+            return Err(VfsError::Io);
+        }
+        vol.bitmap_first = bm_first;
+        vol.bitmap_len = bm_len;
+        let upcase_set = sets
+            .iter()
+            .find(|s| s.etype == ET_UPCASE)
+            .ok_or(VfsError::Io)?;
+        // TableChecksum field (offset 4 of the up-case entry).
+        let table_ck = le32(&upcase_set.bytes, 4);
+        let table_first = le32(&upcase_set.bytes, 20);
+        let table_len = le64(&upcase_set.bytes, 24);
+        if table_len > MAX_UPCASE_BYTES {
+            return Err(VfsError::Io);
+        }
+        // The up-case entry's GeneralPrimaryFlags is redefined as the
+        // TableChecksum, so its allocation is always FAT-chained.
+        let table = vol.read_chain_bytes(table_first, table_len)?;
+        if table.len() as u64 != table_len || table_checksum(&table) != table_ck {
+            return Err(VfsError::Io);
+        }
+        vol.upcase = decompress_upcase(&table);
+        // Prime the root directory's parse cache (a no-op if it is oversized).
+        vol.dir_cache_load(boot.root_cluster, false, None)?;
+        Ok(vol)
+    }
+
+    // ------------------------------------------------------------- geometry
+
+    pub fn bytes_per_sector(&self) -> u64 {
+        self.ss
+    }
+    pub fn cluster_bytes(&self) -> u64 {
+        self.cluster_bytes
+    }
+    pub fn root_cluster(&self) -> u32 {
+        self.root_cluster
+    }
+
+    pub fn volume_serial(&self) -> u32 {
+        self.volume_serial
+    }
+    pub fn volume_sectors(&self) -> u64 {
+        self.volume_sectors
+    }
+
+    /// A cluster index names a cluster of this heap: 2 ..= ClusterCount+1.
+    fn in_heap(&self, c: u32) -> bool {
+        (2..=self.cluster_count + 1).contains(&c)
+    }
+
+    /// First LBA of cluster `c`. Caller must have validated `c` with
+    /// `in_heap` — no LBA is derived from an unvalidated cluster number.
+    fn cluster_lba(&self, c: u32) -> u64 {
+        self.heap_lba + (c as u64 - 2) * self.spc
+    }
+
+    // ------------------------------------------------------------------ FAT
+
+    /// FatEntry[c]. `c` must name a cluster of this heap.
+    pub fn fat_entry(&mut self, c: u32) -> Result<u32, VfsError> {
+        if !self.in_heap(c) {
+            return Err(VfsError::Io);
+        }
+        let ss = self.ss as usize;
+        let cell = c as usize * 4;
+        let sector = self.fat_lba + (cell / ss) as u64;
+        if self.fat_cache_lba != sector {
+            self.fat_cache = vec![0u8; ss];
+            self.dev
+                .read(sector, &mut self.fat_cache)
+                .map_err(|_| VfsError::Io)?;
+            self.fat_cache_lba = sector;
+        }
+        Ok(le32(&self.fat_cache, cell % ss))
+    }
+
+    /// Follow `n` links from `first`. Every link is validated before it is
+    /// followed; a bad/unknown/out-of-heap link or a cycle is `Io`.
+    fn nth_cluster(&mut self, first: u32, n: u64) -> Result<u32, VfsError> {
+        let mut cl = first;
+        if !self.in_heap(cl) {
+            return Err(VfsError::Io);
+        }
+        for _ in 0..n.min(self.cluster_count as u64 + 2) {
+            let next = self.fat_entry(cl)?;
+            if next == FAT_EOC {
+                return Err(VfsError::Io);
+            }
+            if !self.in_heap(next) || next == FAT_BAD {
+                return Err(VfsError::Io);
+            }
+            cl = next;
+        }
+        if n > self.cluster_count as u64 + 2 {
+            return Err(VfsError::Io);
+        }
+        Ok(cl)
+    }
+
+    // ------------------------------------------------------------ raw reads
+
+    /// Read one whole cluster (validated) into a fresh buffer.
+    fn read_cluster(&mut self, c: u32) -> Result<Vec<u8>, VfsError> {
+        if !self.in_heap(c) {
+            return Err(VfsError::Io);
+        }
+        let mut buf = vec![0u8; self.cluster_bytes as usize];
+        self.dev
+            .read(self.cluster_lba(c), &mut buf)
+            .map_err(|_| VfsError::Io)?;
+        Ok(buf)
+    }
+
+    /// Read `buf` starting at byte `off` within sector `lba`. When the range
+    /// is sector-aligned and whole, this is ONE multi-sector `dev.read`;
+    /// unaligned heads/tails go through one-sector staging copies.
+    fn read_dev_range(&mut self, lba: u64, off: u64, buf: &mut [u8]) -> Result<(), VfsError> {
+        let ss = self.ss as usize;
+        let mut pos = 0usize;
+        let mut cur_lba = lba + off / ss as u64;
+        let mut cur_off = (off % ss as u64) as usize;
+        while pos < buf.len() {
+            let remaining = buf.len() - pos;
+            if cur_off == 0 && remaining % ss == 0 {
+                // Fully aligned remainder: one batched request.
+                self.dev
+                    .read(cur_lba, &mut buf[pos..])
+                    .map_err(|_| VfsError::Io)?;
+                return Ok(());
+            }
+            let mut tmp = vec![0u8; ss];
+            self.dev
+                .read(cur_lba, &mut tmp)
+                .map_err(|_| VfsError::Io)?;
+            let take = (ss - cur_off).min(remaining);
+            buf[pos..pos + take].copy_from_slice(&tmp[cur_off..cur_off + take]);
+            pos += take;
+            cur_lba += 1;
+            cur_off = 0;
+        }
+        Ok(())
+    }
+
+    /// Read the first `len` bytes of the FAT chain starting at `first`.
+    fn read_chain_bytes(&mut self, first: u32, len: u64) -> Result<Vec<u8>, VfsError> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if !self.in_heap(first) {
+            return Err(VfsError::Io);
+        }
+        let cb = self.cluster_bytes;
+        // The chain can never be longer than the heap, so clamp the request:
+        // a whole-directory read passes a large cap, and the loop below
+        // stops at EOC anyway.
+        let n_clusters = len.div_ceil(cb).min(self.cluster_count as u64 + 2);
+        // Grow per cluster instead of pre-allocating the whole request: a
+        // whole-directory read passes a large cap, but the chain usually
+        // ends after one cluster and zeroing a capped-capacity buffer per
+        // call dominated small-file creates in the fs bench.
+        let mut out = Vec::with_capacity(cb as usize);
+        let mut cl = first;
+        for _ in 0..n_clusters {
+            if !self.in_heap(cl) {
+                return Err(VfsError::Io);
+            }
+            let full = self.read_cluster(cl)?;
+            let take = (len as usize).min(out.len() + full.len()) - out.len();
+            out.extend_from_slice(&full[..take]);
+            if out.len() as u64 >= len {
+                break;
+            }
+            let next = self.fat_entry(cl)?;
+            if next == FAT_EOC {
+                break;
+            }
+            if !self.in_heap(next) || next == FAT_BAD {
+                return Err(VfsError::Io);
+            }
+            cl = next;
+        }
+        Ok(out)
+    }
+
+    /// Raw bytes of a directory: the whole chain (root: `data_len = None`,
+    /// walk to EOC) or the contiguous NoFatChain span, capped at
+    /// `MAX_DIR_BYTES`.
+    fn read_raw_dir(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        data_len: Option<u64>,
+    ) -> Result<Vec<u8>, VfsError> {
+        if first == 0 {
+            return Ok(Vec::new());
+        }
+        let cap = data_len.map(|d| d.min(MAX_DIR_BYTES)).unwrap_or(MAX_DIR_BYTES);
+        if no_chain {
+            let dl = data_len.ok_or(VfsError::Io)?;
+            let n = dl.div_ceil(self.cluster_bytes);
+            if !self.in_heap(first) || first as u64 + n > self.cluster_count as u64 + 2 {
+                return Err(VfsError::Io);
+            }
+            let mut out = vec![0u8; cap as usize];
+            self.read_dev_range(self.cluster_lba(first), 0, &mut out)?;
+            out.truncate(cap as usize);
+            Ok(out)
+        } else {
+            let mut out = self.read_chain_bytes(first, cap)?;
+            out.truncate(cap as usize);
+            Ok(out)
+        }
+    }
+
+    // ---------------------------------------------------------- stream reads
+
+    /// Read a file/stream: `first` + `no_chain` + `data_len` describe the
+    /// allocation, `valid_len` how far user data was written (reads beyond
+    /// it return zeroes per section 7.6.5). `offset` is the absolute file
+    /// offset. Returns the number of bytes placed in `buf` (real data up to
+    /// `min(end, valid_len)`, zeroes beyond, never past `data_len`).
+    pub fn read_stream(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        data_len: u64,
+        valid_len: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, VfsError> {
+        if buf.is_empty() || offset >= data_len {
+            return Ok(0);
+        }
+        let end = offset.checked_add(buf.len() as u64).ok_or(VfsError::Io)?.min(data_len);
+        let take = (end - offset) as usize;
+        let real_end = end.min(valid_len.min(data_len));
+        let real_take = real_end.saturating_sub(offset) as usize;
+        let cb = self.cluster_bytes;
+
+        if no_chain {
+            // One contiguous allocation: validate the span fits the heap,
+            // then read the byte range directly (one batched request when
+            // sector-aligned).
+            if data_len == 0 || !self.in_heap(first) {
+                return Err(VfsError::Io);
+            }
+            let n = data_len.div_ceil(cb);
+            if first as u64 + n > self.cluster_count as u64 + 2 {
+                return Err(VfsError::Io);
+            }
+            self.read_dev_range(self.cluster_lba(first), offset, &mut buf[..real_take])?;
+        } else {
+            if first == 0 {
+                if data_len != 0 {
+                    return Err(VfsError::Io);
+                }
+                return Ok(0);
+            }
+            let start_ci = offset / cb;
+            let start_in = (offset % cb) as usize;
+            let mut cl = self.nth_cluster(first, start_ci)?;
+            let mut written = 0usize;
+            let mut in_cl = start_in;
+            let mut pos = offset;
+            while pos < real_end {
+                let remaining = real_end - pos;
+                if in_cl != 0 || remaining < cb {
+                    // Partial head/tail cluster: per-cluster copy path.
+                    let full = self.read_cluster(cl)?;
+                    let n = (remaining as usize).min(cb as usize - in_cl);
+                    buf[written..written + n].copy_from_slice(&full[in_cl..in_cl + n]);
+                    written += n;
+                    pos += n as u64;
+                    in_cl = 0;
+                    if pos >= real_end {
+                        break;
+                    }
+                    let next = self.fat_entry(cl)?;
+                    if next == FAT_EOC {
+                        break;
+                    }
+                    if !self.in_heap(next) || next == FAT_BAD {
+                        return Err(VfsError::Io);
+                    }
+                    cl = next;
+                    continue;
+                }
+                // Whole clusters in between: gather the longest prefix of
+                // the chain whose links name consecutive cluster numbers —
+                // one contiguous LBA run, one multi-sector request.
+                let max_run = remaining / cb;
+                let mut run = 1u64;
+                let mut next = self.fat_entry(cl)?;
+                while run < max_run
+                    && next != FAT_EOC
+                    && next != FAT_BAD
+                    && self.in_heap(next)
+                    && next as u64 == cl as u64 + run
+                {
+                    run += 1;
+                    next = self.fat_entry(next)?;
+                }
+                let bytes = (run * cb) as usize;
+                self.dev
+                    .read(self.cluster_lba(cl), &mut buf[written..written + bytes])
+                    .map_err(|_| VfsError::Io)?;
+                written += bytes;
+                pos += bytes as u64;
+                if pos >= real_end {
+                    break;
+                }
+                if next == FAT_EOC {
+                    break;
+                }
+                if !self.in_heap(next) || next == FAT_BAD {
+                    return Err(VfsError::Io);
+                }
+                cl = next;
+            }
+        }
+        // Beyond ValidDataLength the medium is undefined: report zeroes.
+        for b in &mut buf[real_take..take] {
+            *b = 0;
+        }
+        Ok(take)
+    }
+
+    // ------------------------------------------------------------ raw writes
+
+    /// Mirror of [`read_dev_range`]: write `buf` starting at byte `off`
+    /// within sector `lba`. An aligned whole-sector remainder is one
+    /// multi-sector `dev.write`; unaligned heads/tails are one
+    /// read-modify-write sector each.
+    fn write_dev_range(&mut self, lba: u64, off: u64, buf: &[u8]) -> Result<(), VfsError> {
+        let ss = self.ss as usize;
+        let mut pos = 0usize;
+        let mut cur_lba = lba + off / ss as u64;
+        let mut cur_off = (off % ss as u64) as usize;
+        while pos < buf.len() {
+            let remaining = buf.len() - pos;
+            if cur_off == 0 && remaining % ss == 0 {
+                self.dev
+                    .write(cur_lba, &buf[pos..])
+                    .map_err(|_| VfsError::Io)?;
+                return Ok(());
+            }
+            let mut tmp = vec![0u8; ss];
+            self.dev.read(cur_lba, &mut tmp).map_err(|_| VfsError::Io)?;
+            let take = (ss - cur_off).min(remaining);
+            tmp[cur_off..cur_off + take].copy_from_slice(&buf[pos..pos + take]);
+            self.dev
+                .write(cur_lba, &tmp)
+                .map_err(|_| VfsError::Io)?;
+            pos += take;
+            cur_lba += 1;
+            cur_off = 0;
+        }
+        Ok(())
+    }
+
+    /// Overwrite one whole cluster (validated).
+    pub fn write_cluster(&mut self, c: u32, data: &[u8]) -> Result<(), VfsError> {
+        if !self.in_heap(c) || data.len() != self.cluster_bytes as usize {
+            return Err(VfsError::Io);
+        }
+        self.dev
+            .write(self.cluster_lba(c), data)
+            .map_err(|_| VfsError::Io)
+    }
+
+    // ------------------------------------------------------ FAT + bitmap writes
+
+    /// Write FatEntry[c] = `v` to the active FAT and every mirror copy, and
+    /// keep the one-sector cache coherent. `c` must name a heap cluster.
+    ///
+    /// Order matters (stage-3 review MUST): the device is written FIRST and
+    /// the cache is updated only after every copy accepted the sector. A
+    /// refused write (e.g. a read-only device) must leave the cache saying
+    /// what is actually on disk — if the cache were mutated first, a failed
+    /// write would leave it claiming a free cluster that the disk still
+    /// owns, and the next `fat_entry` would trust the unwritten value. On
+    /// error the cache is invalidated outright, so the next read re-syncs
+    /// from the primary FAT no matter which mirror copy failed.
+    pub fn set_fat_entry(&mut self, c: u32, v: u32) -> Result<(), VfsError> {
+        if !self.in_heap(c) {
+            return Err(VfsError::Io);
+        }
+        let ss = self.ss as usize;
+        let cell = c as usize * 4;
+        let sector = self.fat_lba + (cell / ss) as u64;
+        if self.fat_cache_lba != sector {
+            self.fat_cache = vec![0u8; ss];
+            self.dev
+                .read(sector, &mut self.fat_cache)
+                .map_err(|_| VfsError::Io)?;
+            self.fat_cache_lba = sector;
+        }
+        let off = cell % ss;
+        // Candidate sector, built from the cache without touching it.
+        let mut cand = self.fat_cache.clone();
+        cand[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        for f in 0..self.nfats {
+            let base = self.fat_offset + f * self.fat_length;
+            if self
+                .dev
+                .write(base + (cell / ss) as u64, &cand)
+                .is_err()
+            {
+                // The cache must never describe bytes that are not on the
+                // primary; drop it so the next fat_entry re-reads.
+                self.fat_cache_lba = u64::MAX;
+                return Err(VfsError::Io);
+            }
+        }
+        self.fat_cache = cand;
+        Ok(())
+    }
+
+    /// Byte offset and mask of cluster `c`'s bit in the allocation bitmap
+    /// (one bit per cluster, LSB first, starting at cluster 2).
+    fn bitmap_bit(c: u32) -> (u64, u8) {
+        let i = (c - 2) as u64;
+        (i / 8, 1 << (i % 8))
+    }
+
+    /// Load the bitmap cluster holding byte `byte_off` into the one-cluster
+    /// cache. The bitmap is itself FAT-chained (section 7.1).
+    fn bm_load(&mut self, byte_off: u64) -> Result<(), VfsError> {
+        let ci = byte_off / self.cluster_bytes;
+        let cl = self.nth_cluster(self.bitmap_first, ci)?;
+        if self.bm_cache_cl != cl {
+            self.bm_cache = self.read_cluster(cl)?;
+            self.bm_cache_cl = cl;
+        }
+        Ok(())
+    }
+
+    fn bitmap_get(&mut self, c: u32) -> Result<bool, VfsError> {
+        if !self.in_heap(c) {
+            return Err(VfsError::Io);
+        }
+        let (off, mask) = Self::bitmap_bit(c);
+        if off >= self.bitmap_len {
+            return Err(VfsError::Io);
+        }
+        self.bm_load(off)?;
+        let bo = (off % self.cluster_bytes) as usize;
+        Ok(self.bm_cache[bo] & mask != 0)
+    }
+
+    /// Set or clear cluster `c`'s allocation bit, writing the bitmap
+    /// cluster back through to the device.
+    ///
+    /// Order matters (stage-3 review MUST): the device write happens FIRST
+    /// and the cache bit is flipped only after it succeeds — the same rule
+    /// as [`Self::set_fat_entry`]. A refused write leaves the cache
+    /// describing the on-disk bitmap, so a later `alloc_cluster` does not
+    /// skip (or hand out) a cluster whose bit was never actually changed.
+    fn bitmap_set(&mut self, c: u32, v: bool) -> Result<(), VfsError> {
+        if !self.in_heap(c) {
+            return Err(VfsError::Io);
+        }
+        let (off, mask) = Self::bitmap_bit(c);
+        if off >= self.bitmap_len {
+            return Err(VfsError::Io);
+        }
+        self.bm_load(off)?;
+        let bo = (off % self.cluster_bytes) as usize;
+        let old = self.bm_cache[bo];
+        let new = if v { old | mask } else { old & !mask };
+        if new == old {
+            return Ok(());
+        }
+        // Write back only the touched sector (one read-modify-write), not
+        // the whole bitmap cluster: allocation is per-cluster, and on a
+        // large-cluster volume a full-cluster writeback per bit would be
+        // quadratic in the number of allocations.
+        let ss = self.ss as usize;
+        let cl = self.bm_cache_cl;
+        let lba = self.cluster_lba(cl) + (bo / ss) as u64;
+        let in_sec = (bo % ss) as u64;
+        self.write_dev_range(lba, in_sec, &[new])?;
+        self.bm_cache[bo] = new;
+        Ok(())
+    }
+
+    /// Allocate one free cluster: claim its bitmap bit and set its FAT cell
+    /// to EOC. First-fit from cluster 2, like the FAT32 driver: freed gaps
+    /// below the high-water mark are reused, which is what makes a
+    /// deliberately sparse fixture chain possible. The one-cluster bitmap
+    /// cache keeps each probe cheap.
+    pub fn alloc_cluster(&mut self) -> Result<u32, VfsError> {
+        let top = self.cluster_count + 1;
+        let mut c = 2u32;
+        while c <= top {
+            if !self.bitmap_get(c)? {
+                self.bitmap_set(c, true)?;
+                self.set_fat_entry(c, FAT_EOC)?;
+                // The cluster may carry a stale directory-parse entry from a
+                // previous occupant; it must never be served for the new one.
+                self.dir_cache.remove(&c);
+                return Ok(c);
+            }
+            c += 1;
+        }
+        Err(VfsError::NoSpace)
+    }
+
+    /// Allocate a FAT-linked chain of `n` clusters (EOC at the end).
+    /// Returns the first cluster (0 for `n == 0`). This writer allocates
+    /// chained, never NoFatChain: contiguity is not promised.
+    pub fn alloc_chain(&mut self, n: u64) -> Result<u32, VfsError> {
+        if n == 0 {
+            return Ok(0);
+        }
+        if n > self.cluster_count as u64 {
+            return Err(VfsError::NoSpace);
+        }
+        let mut first = 0u32;
+        let mut prev = 0u32;
+        for _ in 0..n {
+            let c = self.alloc_cluster()?;
+            if prev != 0 {
+                self.set_fat_entry(prev, c)?;
+            } else {
+                first = c;
+            }
+            prev = c;
+        }
+        Ok(first)
+    }
+
+    /// Release a file's whole allocation: FAT cells to 0, bitmap bits
+    /// cleared. A NoFatChain allocation is a contiguous run of
+    /// `data_len.div_ceil(cluster_bytes)` clusters starting at `first` (its
+    /// FAT cells are don't-care, so they are zeroed too); a chained one is
+    /// walked link by link, and a corrupt link mid-chain is `Io` — a caller
+    /// that has already unpublished the name maps that to `CleanupFailed`.
+    pub fn free_chain(&mut self, first: u32, no_chain: bool, data_len: u64) -> Result<(), VfsError> {
+        if first == 0 {
+            return Ok(());
+        }
+        if no_chain {
+            let cb = self.cluster_bytes;
+            let n = data_len.div_ceil(cb);
+            if !self.in_heap(first) || first as u64 + n > self.cluster_count as u64 + 2 {
+                return Err(VfsError::Io);
+            }
+            for c in first..first + n as u32 {
+                self.set_fat_entry(c, 0)?;
+                if let Err(e) = self.bitmap_set(c, false) {
+                    // Partial free: the FAT cell is cleared but the bitmap
+                    // write was refused -- evict any cached directory for
+                    // this cluster before returning, never serve it stale.
+                    self.dir_cache.remove(&c);
+                    return Err(e);
+                }
+                self.dir_cache.remove(&c);
+            }
+            return Ok(());
+        }
+        let mut cl = first;
+        loop {
+            if !self.in_heap(cl) {
+                return Err(VfsError::Io);
+            }
+            let next = self.fat_entry(cl)?;
+            self.set_fat_entry(cl, 0)?;
+            if let Err(e) = self.bitmap_set(cl, false) {
+                // Partial free: FAT cleared, bitmap refused -- evict the
+                // cache entry (same rule as the NoFatChain arm above).
+                self.dir_cache.remove(&cl);
+                return Err(e);
+            }
+            self.dir_cache.remove(&cl);
+            if next == FAT_EOC {
+                break;
+            }
+            if next == FAT_BAD || !self.in_heap(next) {
+                return Err(VfsError::Io);
+            }
+            cl = next;
+        }
+        Ok(())
+    }
+
+    /// Free specific clusters (not a walked chain): FAT cell to 0, then the
+    /// bitmap bit cleared, per cluster — the `free_chain` order. Used by the
+    /// copy-on-write overwrite (STORAGE-7) to retire the old copies after the
+    /// chain switch has landed. Device-first; a refused bitmap write evicts
+    /// the dir cache for that cluster (the partial-free rule).
+    pub fn free_clusters(&mut self, list: &[u32]) -> Result<(), VfsError> {
+        for &c in list {
+            if !self.in_heap(c) {
+                return Err(VfsError::Io);
+            }
+            self.set_fat_entry(c, 0)?;
+            if let Err(e) = self.bitmap_set(c, false) {
+                self.dir_cache.remove(&c);
+                return Err(e);
+            }
+            self.dir_cache.remove(&c);
+        }
+        Ok(())
+    }
+
+    /// Copy-on-write preparation for an overwrite of `buf` at `pos` strictly
+    /// inside the existing allocation (`pos + buf.len() <= data_len`)
+    /// (STORAGE-7). The changed clusters are written to NEWLY allocated
+    /// clusters (old cluster copied, patch applied, written), the new run is
+    /// FAT-linked to the old successor, and then the chain is switched in ONE
+    /// sector write: the predecessor's FAT link when the first touched
+    /// cluster is not the file's first cluster, otherwise the entry's
+    /// FirstCluster (returned as `entry_switch` for the caller to publish via
+    /// `dir_update_stream` — also one sector write — BEFORE the old clusters
+    /// are freed). The old touched clusters are returned for the caller to
+    /// free only after the switch landed.
+    ///
+    /// Crash windows: a cut before the switch leaves the file fully OLD (the
+    /// new clusters are unreachable — leaked, reclaimed by `repair`); a cut
+    /// after the switch leaves it fully NEW (the old clusters leaked, also
+    /// reclaimed). No window tears the content. A NoFatChain (contiguous)
+    /// file is COW'd as a whole: the new allocation is chained, so the entry
+    /// switch also clears the NoFatChain bit.
+    ///
+    /// Returns `(new_first, entry_switch, old_touched_clusters)`.
+    pub fn cow_prepare(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        data_len: u64,
+        pos: u64,
+        buf: &[u8],
+    ) -> Result<(u32, bool, Vec<u32>), VfsError> {
+        if buf.is_empty() || pos.checked_add(buf.len() as u64).ok_or(VfsError::Io)? > data_len {
+            return Err(VfsError::OutOfRange);
+        }
+        let cb = self.cluster_bytes;
+        let end = pos + buf.len() as u64;
+        if no_chain {
+            // Contiguous run: COW the whole allocation so the single entry
+            // switch is the only commit point.
+            if data_len == 0 || !self.in_heap(first) {
+                return Err(VfsError::Io);
+            }
+            let n = data_len.div_ceil(cb);
+            if first as u64 + n > self.cluster_count as u64 + 2 {
+                return Err(VfsError::Io);
+            }
+            let new_first = self.alloc_chain(n)?;
+            let mut all = alloc::vec![0u8; (n * cb) as usize];
+            self.read_dev_range(self.cluster_lba(first), 0, &mut all)?;
+            all[pos as usize..end as usize].copy_from_slice(buf);
+            self.write_chain_range(new_first, 0, &all)?;
+            let olds: Vec<u32> = (first..first + n as u32).collect();
+            // Entry switch: new first cluster AND the NoFatChain bit cleared
+            // (the new allocation is chained).
+            return Ok((new_first, true, olds));
+        }
+        if first == 0 {
+            return Err(VfsError::Io);
+        }
+        let c0 = pos / cb;
+        let ck = (end - 1) / cb;
+        let mut touched = Vec::new();
+        for i in c0..=ck {
+            touched.push(self.nth_cluster(first, i)?);
+        }
+        let pred = if c0 > 0 {
+            Some(self.nth_cluster(first, c0 - 1)?)
+        } else {
+            None
+        };
+        let old_succ = self.fat_entry(touched[touched.len() - 1])?;
+        // Allocate the new run and copy each touched cluster with the patch.
+        let mut news = Vec::new();
+        for _ in 0..touched.len() {
+            news.push(self.alloc_cluster()?);
+        }
+        for (i, (&old_c, &new_c)) in touched.iter().zip(news.iter()).enumerate() {
+            let mut data = self.read_cluster(old_c)?;
+            let cl_start = (c0 + i as u64) * cb;
+            let a = pos.max(cl_start);
+            let b = end.min(cl_start + cb);
+            data[(a - cl_start) as usize..(b - cl_start) as usize]
+                .copy_from_slice(&buf[(a - pos) as usize..(b - pos) as usize]);
+            self.write_cluster(new_c, &data)?;
+        }
+        // Link the new run into a chain ending at the old successor.
+        for i in 0..news.len() - 1 {
+            self.set_fat_entry(news[i], news[i + 1])?;
+        }
+        self.set_fat_entry(*news.last().unwrap(), old_succ)?;
+        // The switch: one sector write.
+        let (new_first, entry_switch) = match pred {
+            Some(p) => {
+                self.set_fat_entry(p, news[0])?;
+                (first, false)
+            }
+            None => (news[0], true),
+        };
+        Ok((new_first, entry_switch, touched))
+    }
+
+    // ---------------------------------------------------------- stream writes
+
+    /// Extend a chained file's allocation from `old_len` to `new_len` bytes
+    /// by appending clusters at the chain end (or starting a new chain when
+    /// `first == 0`). Returns the (possibly new) first cluster.
+    pub fn grow_stream(&mut self, first: u32, old_len: u64, new_len: u64) -> Result<u32, VfsError> {
+        let cb = self.cluster_bytes;
+        let have = old_len.div_ceil(cb);
+        let want = new_len.div_ceil(cb);
+        if want <= have {
+            return Ok(first);
+        }
+        let need = want - have;
+        if first == 0 || have == 0 {
+            return self.alloc_chain(need);
+        }
+        let cl = self.nth_cluster(first, have - 1)?;
+        if self.fat_entry(cl)? != FAT_EOC {
+            return Err(VfsError::Io);
+        }
+        let mut prev = cl;
+        for _ in 0..need {
+            let c = self.alloc_cluster()?;
+            self.set_fat_entry(prev, c)?;
+            prev = c;
+        }
+        Ok(first)
+    }
+
+    /// Write `buf` at absolute file `offset` inside the allocation `first` +
+    /// `data_len`. The caller grows the allocation first, so every byte
+    /// lands inside it. Chained files walk the FAT; NoFatChain files write
+    /// the contiguous span directly. Whole-cluster runs whose links are
+    /// consecutive are one multi-sector `dev.write`, mirroring `read_stream`.
+    pub fn write_stream(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        data_len: u64,
+        offset: u64,
+        buf: &[u8],
+    ) -> Result<(), VfsError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if offset.checked_add(buf.len() as u64).ok_or(VfsError::Io)? > data_len {
+            return Err(VfsError::OutOfRange);
+        }
+        let cb = self.cluster_bytes;
+        if no_chain {
+            if data_len == 0 || !self.in_heap(first) {
+                return Err(VfsError::Io);
+            }
+            let n = data_len.div_ceil(cb);
+            if first as u64 + n > self.cluster_count as u64 + 2 {
+                return Err(VfsError::Io);
+            }
+            return self.write_dev_range(self.cluster_lba(first), offset, buf);
+        }
+        if first == 0 {
+            return Err(VfsError::Io);
+        }
+        let mut cl = self.nth_cluster(first, offset / cb)?;
+        let mut pos = offset;
+        let mut w = 0usize;
+        let end = offset + buf.len() as u64;
+        while pos < end {
+            let remaining = (end - pos) as usize;
+            let in_cl = (pos % cb) as usize;
+            if in_cl != 0 || remaining < cb as usize {
+                // Partial head/tail cluster: staged sector writes.
+                let n = remaining.min(cb as usize - in_cl);
+                self.write_dev_range(self.cluster_lba(cl), in_cl as u64, &buf[w..w + n])?;
+                w += n;
+                pos += n as u64;
+                if pos >= end {
+                    break;
+                }
+                let next = self.fat_entry(cl)?;
+                if next == FAT_EOC || next == FAT_BAD || !self.in_heap(next) {
+                    return Err(VfsError::Io);
+                }
+                cl = next;
+                continue;
+            }
+            let max_run = (end - pos) / cb;
+            let mut run = 1u64;
+            let mut next = self.fat_entry(cl)?;
+            while run < max_run
+                && next != FAT_EOC
+                && next != FAT_BAD
+                && self.in_heap(next)
+                && next as u64 == cl as u64 + run
+            {
+                run += 1;
+                next = self.fat_entry(next)?;
+            }
+            let bytes = ((run * cb) as usize).min(buf.len() - w);
+            self.dev
+                .write(self.cluster_lba(cl), &buf[w..w + bytes])
+                .map_err(|_| VfsError::Io)?;
+            w += bytes;
+            pos += bytes as u64;
+            if pos >= end {
+                break;
+            }
+            if next == FAT_EOC || next == FAT_BAD || !self.in_heap(next) {
+                return Err(VfsError::Io);
+            }
+            cl = next;
+        }
+        Ok(())
+    }
+
+    /// Read `buf` at byte `offset` of the FAT chain from `first`. Mirror of
+    /// [`Self::write_chain_range`].
+    fn read_chain_range(
+        &mut self,
+        first: u32,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<(), VfsError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if !self.in_heap(first) {
+            return Err(VfsError::Io);
+        }
+        let cb = self.cluster_bytes;
+        let mut cl = self.nth_cluster(first, offset / cb)?;
+        let mut pos = offset;
+        let mut r = 0usize;
+        let end = offset + buf.len() as u64;
+        while pos < end {
+            let in_cl = (pos % cb) as usize;
+            let n = (cb as usize - in_cl).min(buf.len() - r);
+            self.read_dev_range(self.cluster_lba(cl), in_cl as u64, &mut buf[r..r + n])?;
+            r += n;
+            pos += n as u64;
+            if pos >= end {
+                break;
+            }
+            let next = self.fat_entry(cl)?;
+            if next == FAT_EOC || next == FAT_BAD || !self.in_heap(next) {
+                return Err(VfsError::Io);
+            }
+            cl = next;
+        }
+        Ok(())
+    }
+
+    /// Write `buf` at byte `offset` of the FAT chain from `first` (directory
+    /// entry sets). The chain must already be long enough.
+    fn write_chain_range(&mut self, first: u32, offset: u64, buf: &[u8]) -> Result<(), VfsError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if !self.in_heap(first) {
+            return Err(VfsError::Io);
+        }
+        let cb = self.cluster_bytes;
+        let mut cl = self.nth_cluster(first, offset / cb)?;
+        let mut pos = offset;
+        let mut w = 0usize;
+        let end = offset + buf.len() as u64;
+        while pos < end {
+            let in_cl = (pos % cb) as usize;
+            let n = (cb as usize - in_cl).min(buf.len() - w);
+            self.write_dev_range(self.cluster_lba(cl), in_cl as u64, &buf[w..w + n])?;
+            w += n;
+            pos += n as u64;
+            if pos >= end {
+                break;
+            }
+            let next = self.fat_entry(cl)?;
+            if next == FAT_EOC || next == FAT_BAD || !self.in_heap(next) {
+                return Err(VfsError::Io);
+            }
+            cl = next;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------- directory entry cache
+
+    /// Parse and cache the directory at `first` (chained only) unless it is
+    /// already cached. Oversized or NoFatChain directories are left
+    /// uncached; callers fall back to the raw per-call path for them.
+    fn dir_cache_load(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        data_len: Option<u64>,
+    ) -> Result<(), VfsError> {
+        if first == 0 || no_chain || self.dir_cache.contains_key(&first) {
+            return Ok(());
+        }
+        let raw = self.read_raw_dir(first, false, data_len)?;
+        if raw.len() > MAX_CACHED_DIR_BYTES {
+            return Ok(());
+        }
+        let mut dc = DirCache {
+            raw_len: raw.len(),
+            end_off: raw.len(),
+            entries: Vec::new(),
+        };
+        let mut found_end = false;
+        let mut i = 0usize;
+        while i + 32 <= raw.len() {
+            let t = raw[i];
+            if t == ET_END {
+                dc.end_off = i;
+                found_end = true;
+                break;
+            }
+            if t & 0x80 == 0 {
+                i += 32;
+                continue;
+            }
+            if t == ET_VOLLABEL || t == ET_BITMAP || t == ET_UPCASE {
+                i += 32;
+                continue;
+            }
+            let n = raw[i + 1] as usize;
+            let setlen = (n + 1) * 32;
+            if i + setlen > raw.len() {
+                break;
+            }
+            let set = &raw[i..i + setlen];
+            if set_checksum(set) == le16(set, 2) {
+                let rs = RawSet {
+                    etype: t,
+                    bytes: set.to_vec(),
+                };
+                // Read the stream NameHash only for a set interpret_file_set
+                // accepts (>= 96 bytes): a checksum-valid 32-byte primary
+                // (SecondaryCount 0) has no offset 36, and le16 would index
+                // past the end — the same rule the append path already uses.
+                let info = interpret_file_set(&rs, &self.upcase);
+                let (up, hash) = match &info {
+                    Some(fi) => (self.upcase_name(&fi.name), le16(set, 32 + 4)),
+                    None => (Vec::new(), 0),
+                };
+                dc.entries.push(CachedEntry {
+                    off: i,
+                    setlen,
+                    in_use: true,
+                    hash,
+                    up,
+                    info,
+                });
+            }
+            i += setlen;
+        }
+        // A directory without an end-of-directory marker is malformed: leave
+        // it uncached, so reads fall back to the raw parse and an append
+        // returns Io there exactly as on the uncached path -- the cached
+        // append must never write past the buffer at raw.len().
+        if found_end {
+            self.dir_cache.insert(first, dc);
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------- directory writes
+
+    /// Grow a chained directory by one zeroed cluster linked at the end of
+    /// its FAT chain. This writer only ever creates chained directories, so
+    /// a NoFatChain directory passed here is foreign and full: refuse rather
+    /// than corrupt it.
+    fn dir_grow(&mut self, first: u32, no_chain: bool) -> Result<(), VfsError> {
+        if no_chain {
+            return Err(VfsError::Unsupported);
+        }
+        let c = self.alloc_cluster()?;
+        let zero = vec![0u8; self.cluster_bytes as usize];
+        self.write_cluster(c, &zero)?;
+        let mut cl = first;
+        loop {
+            let next = self.fat_entry(cl)?;
+            if next == FAT_EOC {
+                self.set_fat_entry(cl, c)?;
+                break;
+            }
+            if next == FAT_BAD || !self.in_heap(next) {
+                return Err(VfsError::Io);
+            }
+            cl = next;
+        }
+        Ok(())
+    }
+
+    /// Append one entry set to a directory: find the end-of-directory
+    /// marker, grow the directory one cluster if the set does not fit, write
+    /// the set and a fresh end marker behind it. `dir_len` is the
+    /// directory's DataLength for subdirectories (root passes `None`: its
+    /// length is chain-determined) and is advanced on growth. Returns the
+    /// byte offset the set was written at.
+    pub fn dir_append_set(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        dir_len: &mut Option<u64>,
+        set: &[u8],
+    ) -> Result<u64, VfsError> {
+        if first != 0 && !no_chain {
+            self.dir_cache_load(first, false, *dir_len)?;
+            if self.dir_cache.contains_key(&first) {
+                return self.dir_append_set_cached(first, dir_len, set);
+            }
+        }
+        self.dir_append_set_raw(first, no_chain, dir_len, set)
+    }
+
+    /// Cached fast path of [`Self::dir_append_set`]: the end marker and the
+    /// chain length come from the in-memory parse, so an append is one small
+    /// write instead of a full-directory read + scan. The tail is written to
+    /// the device FIRST; the cache is updated only on success and dropped on
+    /// any error (the device-first rule).
+    fn dir_append_set_cached(
+        &mut self,
+        first: u32,
+        dir_len: &mut Option<u64>,
+        set: &[u8],
+    ) -> Result<u64, VfsError> {
+        let (o, mut raw_len) = {
+            let dc = self.dir_cache.get(&first).ok_or(VfsError::Io)?;
+            (dc.end_off, dc.raw_len)
+        };
+        let need = o + set.len() + 32;
+        while raw_len < need {
+            if let Err(e) = self.dir_grow(first, false) {
+                self.dir_cache.remove(&first);
+                return Err(e);
+            }
+            if let Some(dl) = dir_len.as_mut() {
+                *dl += self.cluster_bytes;
+            }
+            raw_len += self.cluster_bytes as usize;
+        }
+        // Write only the set plus one fresh (zeroed) end-marker entry --
+        // not the whole tail of the directory, which would make appends
+        // quadratic in directory size.
+        let mut tail = vec![0u8; set.len() + 32];
+        tail[..set.len()].copy_from_slice(set);
+        tail[set.len()] = ET_END;
+        if let Err(e) = self.write_chain_range(first, o as u64, &tail) {
+            self.dir_cache.remove(&first);
+            return Err(e);
+        }
+        // The device accepted the tail: only now may the cache describe it.
+        if raw_len <= MAX_CACHED_DIR_BYTES {
+            let parsed = if set_checksum(set) == le16(set, 2) {
+                let rs = RawSet {
+                    etype: set[0],
+                    bytes: set.to_vec(),
+                };
+                interpret_file_set(&rs, &self.upcase)
+                    .map(|info| (info.clone(), self.upcase_name(&info.name)))
+            } else {
+                None
+            };
+            let dc = self.dir_cache.get_mut(&first).ok_or(VfsError::Io)?;
+            dc.raw_len = raw_len;
+            // The tail wrote the set at `o` and a fresh end marker right
+            // behind it: the next append goes at o + set.len().
+            dc.end_off = o + set.len();
+            if let Some((info, up)) = parsed {
+                dc.entries.push(CachedEntry {
+                    off: o,
+                    setlen: set.len(),
+                    in_use: true,
+                    hash: le16(set, 32 + 4),
+                    up,
+                    info: Some(info),
+                });
+            }
+        } else {
+            // Grew past the caching cap: fall back to raw parsing from now on.
+            self.dir_cache.remove(&first);
+        }
+        Ok(o as u64)
+    }
+
+    /// Raw (uncached) path of [`Self::dir_append_set`], kept for oversized
+    /// and NoFatChain directories.
+    fn dir_append_set_raw(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        dir_len: &mut Option<u64>,
+        set: &[u8],
+    ) -> Result<u64, VfsError> {
+        let mut raw = self.read_raw_dir(first, no_chain, *dir_len)?;
+        // The end-of-directory marker is a whole entry with EntryType 0x00
+        // at an entry boundary -- scan entry-aligned, or a zero byte inside
+        // another entry (a SecondaryCount, a checksum byte, ...) would be
+        // mistaken for it.
+        let mut o = None;
+        let mut i = 0usize;
+        while i + 32 <= raw.len() {
+            if raw[i] == ET_END {
+                o = Some(i);
+                break;
+            }
+            i += 32;
+        }
+        let o = o.ok_or(VfsError::Io)?;
+        if o % 32 != 0 {
+            return Err(VfsError::Io);
+        }
+        // The set plus a fresh end marker must fit: grow the directory (a
+        // cluster at a time, so a set spanning more than one cluster of
+        // headroom still lands) until they do. The cap in `read_raw_dir`
+        // bounds the loop: when the buffer stops growing the volume's
+        // directory area is exhausted and that is `Io`, not a spin.
+        let need = o + set.len() + 32;
+        while raw.len() < need {
+            let before = raw.len();
+            self.dir_grow(first, no_chain)?;
+            if let Some(dl) = dir_len.as_mut() {
+                *dl += self.cluster_bytes;
+            }
+            raw = self.read_raw_dir(first, no_chain, *dir_len)?;
+            if raw.len() <= before {
+                return Err(VfsError::Io);
+            }
+        }
+        // Write only the set plus one fresh (zeroed) end-marker entry --
+        // not the whole tail of the directory, which would make appends
+        // quadratic in directory size.
+        let mut tail = vec![0u8; set.len() + 32];
+        tail[..set.len()].copy_from_slice(set);
+        tail[set.len()] = ET_END;
+        self.write_chain_range(first, o as u64, &tail)?;
+        Ok(o as u64)
+    }
+
+    /// Locate the byte offset and raw bytes of the file entry set whose
+    /// up-cased name matches `name` (checksum-verified, hash-verified).
+    /// Cached directories resolve from the in-memory parse and read only the
+    /// one set from the device.
+    pub fn dir_find_set(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        dir_len: Option<u64>,
+        name: &str,
+    ) -> Result<(usize, Vec<u8>, FileInfo), VfsError> {
+        let want = self.upcase_name(name);
+        let want_hash = {
+            let hb: Vec<u8> = want.iter().flat_map(|c| c.to_le_bytes()).collect();
+            name_hash(&hb)
+        };
+        if first != 0 && !no_chain {
+            self.dir_cache_load(first, false, dir_len)?;
+            if let Some(dc) = self.dir_cache.get(&first) {
+                if let Some(e) = dc
+                    .entries
+                    .iter()
+                    .find(|e| e.in_use && e.info.is_some() && e.hash == want_hash && e.up == want)
+                {
+                    let (off, setlen) = (e.off, e.setlen);
+                    let info = e.info.clone().expect("checked in the find above");
+                    let mut bytes = vec![0u8; setlen];
+                    self.read_chain_range(first, off as u64, &mut bytes)?;
+                    return Ok((off, bytes, info));
+                }
+                return Err(VfsError::NotFound);
+            }
+        }
+        self.dir_find_set_raw(first, no_chain, dir_len, &want)
+    }
+
+    /// Raw (uncached) path of [`Self::dir_find_set`].
+    fn dir_find_set_raw(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        dir_len: Option<u64>,
+        want: &[u16],
+    ) -> Result<(usize, Vec<u8>, FileInfo), VfsError> {
+        let raw = self.read_raw_dir(first, no_chain, dir_len)?;
+        let mut i = 0usize;
+        while i + 32 <= raw.len() {
+            let t = raw[i];
+            if t == ET_END {
+                break;
+            }
+            if t & 0x80 == 0 {
+                i += 32;
+                continue;
+            }
+            if t == ET_VOLLABEL || t == ET_BITMAP || t == ET_UPCASE {
+                i += 32;
+                continue;
+            }
+            let n = raw[i + 1] as usize;
+            let setlen = (n + 1) * 32;
+            if i + setlen > raw.len() {
+                break;
+            }
+            let set = &raw[i..i + setlen];
+            if set_checksum(set) == le16(set, 2) {
+                let rs = RawSet {
+                    etype: t,
+                    bytes: set.to_vec(),
+                };
+                if let Some(info) = interpret_file_set(&rs, &self.upcase) {
+                    if self.upcase_name(&info.name) == want {
+                        return Ok((i, rs.bytes, info));
+                    }
+                }
+            }
+            i += setlen;
+        }
+        Err(VfsError::NotFound)
+    }
+
+    /// Mark the entry set named `name` unused (InUse bit cleared on every
+    /// entry of the set — the spec's delete) and write it back. Returns the
+    /// file's info so the caller can free its chain afterwards.
+    pub fn dir_remove_set(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        dir_len: Option<u64>,
+        name: &str,
+    ) -> Result<FileInfo, VfsError> {
+        let (off, mut bytes, info) = self.dir_find_set(first, no_chain, dir_len, name)?;
+        let n = bytes[1] as usize;
+        for e in 0..=n {
+            bytes[e * 32] &= !0x80;
+        }
+        // Device first: the cache is marked only after the write lands and
+        // dropped on error (the device-first rule).
+        if let Err(e) = self.write_chain_range(first, off as u64, &bytes) {
+            if !no_chain {
+                self.dir_cache.remove(&first);
+            }
+            return Err(e);
+        }
+        if !no_chain {
+            if let Some(dc) = self.dir_cache.get_mut(&first) {
+                if let Some(ce) = dc.entries.iter_mut().find(|e| e.off == off) {
+                    ce.in_use = false;
+                }
+            }
+        }
+        Ok(info)
+    }
+
+    /// Patch the stream extension of the entry set named `name` (first
+    /// cluster, ValidDataLength, NoFatChain bit, DataLength) and refresh the
+    /// set checksum, then write the set back.
+    pub fn dir_update_stream(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        dir_len: Option<u64>,
+        name: &str,
+        new_first: u32,
+        new_valid_len: u64,
+        new_no_chain: bool,
+        new_data_len: u64,
+    ) -> Result<(), VfsError> {
+        let (off, mut bytes, _info) = self.dir_find_set(first, no_chain, dir_len, name)?;
+        let st = 32;
+        bytes[st + 1] = (bytes[st + 1] & !0x02) | if new_no_chain { 0x02 } else { 0x00 };
+        put64(&mut bytes, st + 8, new_valid_len);
+        put32(&mut bytes, st + 20, new_first);
+        put64(&mut bytes, st + 24, new_data_len);
+        let ck = set_checksum(&bytes);
+        put16(&mut bytes, 2, ck);
+        // Device first: the cached entry is patched only after the write
+        // lands and dropped on error (the device-first rule).
+        if let Err(e) = self.write_chain_range(first, off as u64, &bytes) {
+            if !no_chain {
+                self.dir_cache.remove(&first);
+            }
+            return Err(e);
+        }
+        if !no_chain {
+            if let Some(dc) = self.dir_cache.get_mut(&first) {
+                if let Some(ce) = dc.entries.iter_mut().find(|e| e.off == off) {
+                    if let Some(fi) = ce.info.as_mut() {
+                        fi.first_cluster = new_first;
+                        fi.valid_len = new_valid_len;
+                        fi.no_chain = new_no_chain;
+                        fi.data_len = new_data_len;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sector size of the underlying device, in bytes.
+    pub fn sector_size(&self) -> u64 {
+        self.ss
+    }
+
+    /// Whether the underlying device accepts writes (false on a read-only
+    /// attachment). STORAGE-2's tier refuses mutating opens up front based
+    /// on this instead of discovering it by writing.
+    pub fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    /// Like [`Self::build_file_set`], but when `old_set` is an entry set for
+    /// the SAME name (same length), the primary entry's attributes and
+    /// timestamps (bytes 4..32) are carried over instead of zeroed, and the
+    /// set checksum is recomputed. Used by the straddle rebuild so a
+    /// link-then-unlink commit does not reset the file's timestamps (the
+    /// in-place arm keeps them naturally).
+    pub fn build_file_set_preserving(
+        &self,
+        name: &str,
+        fields: &StreamFields,
+        old_set: &[u8],
+    ) -> Result<Vec<u8>, VfsError> {
+        let mut set = self.build_file_set(
+            name,
+            fields.is_dir,
+            fields.first,
+            fields.data_len,
+            fields.valid_len,
+            fields.no_chain,
+        )?;
+        if old_set.len() == set.len() {
+            set[4..32].copy_from_slice(&old_set[4..32]);
+            let ck = set_checksum(&set);
+            put16(&mut set, 2, ck);
+        }
+        Ok(set)
+    }
+
+    /// Build one file/directory entry set (primary + stream + name entries)
+    /// with a correct set checksum and NameHash, up-cased with this
+    /// volume's own table. Kernel-side twin of `format::file_entry_set`
+    /// (which is host-only and uses the fixture's simple table).
+    pub fn build_file_set(
+        &self,
+        name: &str,
+        is_dir: bool,
+        first: u32,
+        data_len: u64,
+        valid_len: u64,
+        no_chain: bool,
+    ) -> Result<Vec<u8>, VfsError> {
+        let up = self.upcase_name(name);
+        // The name entries store the name as given (case preserved, like a
+        // real volume); only the NameHash is computed over the up-cased
+        // form (section 7.6.4).
+        let orig: Vec<u16> = name.encode_utf16().collect();
+        let name_len = orig.len();
+        if !(1..=255).contains(&name_len) {
+            return Err(VfsError::InvalidPath);
+        }
+        let name_entries = name_len.div_ceil(15);
+        let secondary = 1 + name_entries;
+        let mut set = vec![0u8; (secondary + 1) * 32];
+        set[0] = ET_FILE;
+        set[1] = secondary as u8;
+        put16(&mut set, 4, if is_dir { ATTR_DIRECTORY } else { 0x20 });
+        let st = 32;
+        set[st] = ET_STREAM;
+        set[st + 1] = 0x01 | if no_chain { 0x02 } else { 0x00 };
+        set[st + 3] = name_len as u8;
+        let hash_bytes: Vec<u8> = up.iter().flat_map(|c| c.to_le_bytes()).collect();
+        put16(&mut set, st + 4, name_hash(&hash_bytes));
+        put64(&mut set, st + 8, valid_len);
+        put32(&mut set, st + 20, first);
+        put64(&mut set, st + 24, data_len);
+        // Name entries carry their own EntryType 0xC1 at byte 0 of each
+        // 32-byte entry; the reader requires it before trusting the set.
+        for k in 0..name_entries {
+            set[64 + k * 32] = ET_NAME;
+        }
+        let mut chars = orig;
+        chars.resize(name_entries * 15, 0);
+        for (j, c) in chars.iter().enumerate() {
+            // FileName starts at byte 2 of each name entry (EntryType @0,
+            // GeneralSecondaryFlags @1), like the reader's 64 + 2 + j*2.
+            put16(&mut set, 64 + 2 + j * 2, *c);
+        }
+        let ck = set_checksum(&set);
+        put16(&mut set, 2, ck);
+        Ok(set)
+    }
+
+    /// Flush the device after metadata writes.
+    pub fn flush(&mut self) -> Result<(), VfsError> {
+        self.dev.flush().map_err(|_| VfsError::Io)
+    }
+
+    // ------------------------------------------- mount-time repair (STORAGE-6)
+
+    /// Mount-time repair, run by `ExFatFilesystem::open` before anything is
+    /// served. Clears the two residues a power cut can leave behind, with
+    /// the same device-first ordering as the write path (a refused write
+    /// aborts the repair with the medium still consistent — so on a
+    /// read-only device, whose writes are all refused, nothing is ever
+    /// changed; a clean volume causes zero writes at all):
+    ///
+    /// 1. Crash-window duplicate names: an interrupted rename-replace
+    ///    appended the destination's new entry set but never retired the
+    ///    older one. Lookup resolves the FIRST in-use entry, so finish the
+    ///    rename exactly the way it would have: within a directory, for
+    ///    each up-cased name with more than one in-use entry set, retire
+    ///    every earlier duplicate (in-use bit cleared, written to the
+    ///    device first) and free its chain, converging the name to the
+    ///    last entry — the post-rename state.
+    /// 2. Leaked clusters: bitmap-used but in no live chain (a crash
+    ///    between allocation and the entry append, or a partial free).
+    ///    Clear the FAT cell, then the bitmap bit (same order as
+    ///    `free_chain`).
+    ///
+    /// The repair is itself crash-safe and idempotent: a cut mid-repair
+    /// leaves the same two residue shapes for the next mount, and a clean
+    /// volume needs no writes, so a second mount is a no-op. Returns the
+    /// number of repairs applied.
+    pub fn repair(&mut self) -> Result<u64, VfsError> {
+        let r = self.repair_inner();
+        if r.is_err() {
+            // Never serve a stale dir cache after a failed repair.
+            self.dir_cache.clear();
+        }
+        let fixed = r?;
+        if fixed > 0 {
+            self.dir_cache.clear();
+            self.flush()?;
+        }
+        Ok(fixed)
+    }
+
+    fn repair_inner(&mut self) -> Result<u64, VfsError> {
+        let mut walk = RepairWalk::default();
+        // The system chains stay allocated: root, allocation bitmap, up-case.
+        self.mark_chain_live(self.root_cluster, false, 0, &mut walk.live)?;
+        self.mark_chain_live(self.bitmap_first, false, self.bitmap_len, &mut walk.live)?;
+        let root_raw = self.read_raw_dir(self.root_cluster, false, None)?;
+        for rs in parse_entry_sets(&root_raw) {
+            if rs.etype == ET_UPCASE {
+                let first = le32(&rs.bytes, 20);
+                let len = le64(&rs.bytes, 24);
+                self.mark_chain_live(first, false, len, &mut walk.live)?;
+            }
+        }
+        self.repair_dir(self.root_cluster, false, None, &mut walk)?;
+        if walk.corrupt {
+            // A directory cycle was found: skip the leak sweep rather than
+            // reclaim clusters whose reachability cannot be established.
+            // (Duplicate-name retirements already written stay — they were
+            // device-first and independently safe.)
+            return Ok(walk.fixed);
+        }
+        // Reclaim leaked clusters: bitmap-used, in no live chain.
+        let top = self.cluster_count + 1;
+        for c in 2..=top {
+            if self.bitmap_get(c)? && !walk.live.contains(&c) {
+                self.set_fat_entry(c, 0)?;
+                self.bitmap_set(c, false)?;
+                self.dir_cache.remove(&c);
+                walk.fixed += 1;
+            }
+        }
+        Ok(walk.fixed)
+    }
+
+    /// Insert every cluster of the allocation `first`/`no_chain`/`data_len`
+    /// into `walk.live`. A FAT loop or a broken link is corruption -> Io.
+    fn mark_chain_live(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        data_len: u64,
+        live: &mut BTreeSet<u32>,
+    ) -> Result<(), VfsError> {
+        if first == 0 {
+            return Ok(());
+        }
+        if no_chain {
+            let n = data_len.div_ceil(self.cluster_bytes);
+            if !self.in_heap(first) || first as u64 + n > self.cluster_count as u64 + 2 {
+                return Err(VfsError::Io);
+            }
+            for c in first..first + n as u32 {
+                live.insert(c);
+            }
+            return Ok(());
+        }
+        let mut cl = first;
+        // Step cap (not an insert check) guards against FAT loops: the same
+        // cluster may legitimately be marked live twice (e.g. the root is
+        // marked by the caller and again inside repair_dir).
+        let mut steps = 0u64;
+        loop {
+            live.insert(cl);
+            steps += 1;
+            if steps > self.cluster_count as u64 + 2 {
+                return Err(VfsError::Io);
+            }
+            let next = self.fat_entry(cl)?;
+            if next == FAT_EOC {
+                break;
+            }
+            if next == FAT_BAD || !self.in_heap(next) {
+                return Err(VfsError::Io);
+            }
+            cl = next;
+        }
+        Ok(())
+    }
+
+    /// Repair one directory: retire earlier duplicates of any up-cased name
+    /// (keeping the last entry — the one an interrupted rename appended),
+    /// mark the surviving entries' chains live, and recurse into
+    /// subdirectories.
+    fn repair_dir(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        len: Option<u64>,
+        walk: &mut RepairWalk,
+    ) -> Result<(), VfsError> {
+        if first == 0 {
+            return Ok(());
+        }
+        // Cycle / depth cap (review non-block): a directory that points at
+        // an ancestor would recurse forever. Skip that directory WITHOUT
+        // writing, and flag the volume so the caller skips the leak sweep.
+        walk.depth += 1;
+        if walk.depth > self.cluster_count + 2 || !walk.visited.insert(first) {
+            walk.corrupt = true;
+            return Ok(());
+        }
+        self.mark_chain_live(first, no_chain, len.unwrap_or(0), &mut walk.live)?;
+        let raw = self.read_raw_dir(first, no_chain, len)?;
+        // Scan entry sets with their byte offsets, checksum-verified — the
+        // same parse lookup uses.
+        let mut sets: Vec<(usize, usize, FileInfo)> = Vec::new(); // off, setlen, info
+        let mut i = 0usize;
+        while i + 32 <= raw.len() {
+            let t = raw[i];
+            if t == ET_END {
+                break;
+            }
+            if t & 0x80 == 0 || t == ET_VOLLABEL || t == ET_BITMAP || t == ET_UPCASE {
+                i += 32;
+                continue;
+            }
+            let n = raw[i + 1] as usize;
+            let setlen = (n + 1) * 32;
+            if i + setlen > raw.len() {
+                break;
+            }
+            let bytes = &raw[i..i + setlen];
+            if set_checksum(bytes) == le16(bytes, 2) {
+                let rs = RawSet {
+                    etype: t,
+                    bytes: bytes.to_vec(),
+                };
+                if let Some(info) = interpret_file_set(&rs, &self.upcase) {
+                    sets.push((i, setlen, info));
+                }
+            }
+            i += setlen;
+        }
+        // Group by up-cased name. In a crash window the rename's new entry
+        // is the LAST one, so keep the last and retire the earlier ones —
+        // the same first-match rule lookup and dir_remove_set apply.
+        let mut by_name: BTreeMap<Vec<u16>, Vec<usize>> = BTreeMap::new();
+        for (k, (_o, _sl, info)) in sets.iter().enumerate() {
+            by_name
+                .entry(self.upcase_name(&info.name))
+                .or_default()
+                .push(k);
+        }
+        let mut keep = alloc::vec![true; sets.len()];
+        for (_up, idxs) in &by_name {
+            if idxs.len() > 1 {
+                let keep_idx = *idxs.last().unwrap();
+                let keep_first = sets[keep_idx].2.first_cluster;
+                for &k in &idxs[..idxs.len() - 1] {
+                    keep[k] = false;
+                    let (o, sl, info) = &sets[k];
+                    let mut bytes = raw[*o..*o + *sl].to_vec();
+                    let n = bytes[1] as usize;
+                    for e in 0..=n {
+                        bytes[e * 32] &= !0x80;
+                    }
+                    // Device first, exactly like dir_remove_set.
+                    self.write_chain_range(first, *o as u64, &bytes)?;
+                    if info.first_cluster != 0 && info.first_cluster != keep_first {
+                        self.free_chain(info.first_cluster, info.no_chain, info.data_len)?;
+                    }
+                    walk.fixed += 1;
+                }
+            }
+        }
+        // Surviving entries: mark their chains live; recurse into dirs.
+        for (k, (_o, _sl, info)) in sets.iter().enumerate() {
+            if !keep[k] {
+                continue;
+            }
+            self.mark_chain_live(info.first_cluster, info.no_chain, info.data_len, &mut walk.live)?;
+            if info.is_dir {
+                let (fc, nc, dl) = (info.first_cluster, info.no_chain, info.data_len);
+                self.repair_dir(fc, nc, Some(dl), walk)?;
+            }
+        }
+        walk.depth -= 1;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ directory
+
+    /// Entries of one directory (file entry sets only; the root's bitmap /
+    /// up-case / label entries are not files and are skipped here).
+    pub fn list_dir(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        data_len: Option<u64>,
+    ) -> Result<Vec<FileInfo>, VfsError> {
+        if first != 0 && !no_chain {
+            self.dir_cache_load(first, false, data_len)?;
+            if let Some(dc) = self.dir_cache.get(&first) {
+                return Ok(dc
+                    .entries
+                    .iter()
+                    .filter(|e| e.in_use)
+                    .filter_map(|e| e.info.clone())
+                    .collect());
+            }
+        }
+        let raw = self.read_raw_dir(first, no_chain, data_len)?;
+        let mut out = Vec::new();
+        for set in parse_entry_sets(&raw) {
+            if let Some(info) = interpret_file_set(&set, &self.upcase) {
+                out.push(info);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Look up `name` (UTF-8) in the directory at `first`, comparing up-cased
+    /// UTF-16 names per the spec's uniqueness rule. Cached directories answer
+    /// from the in-memory parse (no device I/O at all).
+    pub fn lookup(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        data_len: Option<u64>,
+        name: &str,
+    ) -> Result<Option<FileInfo>, VfsError> {
+        let want = self.upcase_name(name);
+        let want_hash = {
+            let hb: Vec<u8> = want.iter().flat_map(|c| c.to_le_bytes()).collect();
+            name_hash(&hb)
+        };
+        if first != 0 && !no_chain {
+            self.dir_cache_load(first, false, data_len)?;
+            if let Some(dc) = self.dir_cache.get(&first) {
+                return Ok(dc
+                    .entries
+                    .iter()
+                    .find(|e| e.in_use && e.info.is_some() && e.hash == want_hash && e.up == want)
+                    .and_then(|e| e.info.clone()));
+            }
+        }
+        for info in self.list_dir(first, no_chain, data_len)? {
+            let got = self.upcase_name(&info.name);
+            if got == want {
+                return Ok(Some(info));
+            }
+        }
+        Ok(None)
+    }
+
+    // -------------------------------------------------------------- up-case
+
+    pub fn upcase_name(&self, s: &str) -> Vec<u16> {
+        s.encode_utf16()
+            .map(|c| self.upcase.get(c as usize).copied().unwrap_or(c))
+            .collect()
+    }
+}
+
+/// One raw directory entry set: the primary entry type plus the full bytes
+/// of the set (checksum already verified by the parser).
+#[derive(Debug, Clone)]
+pub struct RawSet {
+    pub etype: u8,
+    pub bytes: Vec<u8>,
+}
+
+/// Split a raw directory buffer into entry sets, verifying each set's
+/// checksum (section 6.3.3). Sets with a bad checksum, truncated sets, and
+/// end-of-directory are handled per the spec; unrecognized in-use primaries
+/// are returned as-is so the caller can decide (mount needs 0x81/0x82 even
+/// though they are not files).
+pub fn parse_entry_sets(raw: &[u8]) -> Vec<RawSet> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 32 <= raw.len() {
+        let t = raw[i];
+        if t == ET_END {
+            break;
+        }
+        if t & 0x80 == 0 {
+            // Unused-directory-entry marker: skip one entry.
+            i += 32;
+            continue;
+        }
+        if t == ET_VOLLABEL || t == ET_BITMAP || t == ET_UPCASE {
+            // Single-entry primaries: the volume label redefines byte 1 as
+            // the label length; the allocation bitmap and up-case table
+            // redefine bytes 1..20 (BitmapFlags / TableChecksum + reserved),
+            // so there is no SecondaryCount/SetChecksum to verify — the set
+            // is always exactly one entry.
+            out.push(RawSet {
+                etype: t,
+                bytes: raw[i..i + 32].to_vec(),
+            });
+            i += 32;
+            continue;
+        }
+        let n = raw[i + 1] as usize; // SecondaryCount
+        let setlen = (n + 1) * 32;
+        if i + setlen > raw.len() {
+            break; // truncated set at the end of the buffer
+        }
+        let set = &raw[i..i + setlen];
+        if set_checksum(set) == le16(set, 2) {
+            out.push(RawSet {
+                etype: t,
+                bytes: set.to_vec(),
+            });
+        }
+        // A checksum mismatch renders the set unrecognized: skip its entries.
+        i += setlen;
+    }
+    out
+}
+
+/// Interpret a file entry set (0x85 + 0xC0 + >=1 x 0xC1) into a FileInfo.
+/// Returns None for anything else (or a malformed set).
+fn interpret_file_set(set: &RawSet, upcase: &[u16]) -> Option<FileInfo> {
+    if set.etype != ET_FILE || set.bytes.len() < 96 {
+        return None;
+    }
+    let n = set.bytes[1] as usize;
+    if n < 2 || set.bytes[32] != ET_STREAM {
+        return None;
+    }
+    let stream = &set.bytes[32..64];
+    let no_chain = stream[1] & 0x02 != 0;
+    let name_len = stream[3] as usize;
+    let valid_len = le64(stream, 8);
+    let first = le32(stream, 20);
+    let data_len = le64(stream, 24);
+    if set.bytes[64] != ET_NAME || name_len == 0 || name_len > 255 {
+        return None;
+    }
+    let avail_chars = n.saturating_sub(1) * 15;
+    if name_len > avail_chars {
+        return None;
+    }
+    let mut chars = Vec::with_capacity(name_len);
+    for j in 0..name_len {
+        // Name entries: EntryType @0, GeneralSecondaryFlags @1, FileName @2.
+        let o = 64 + 2 + j * 2;
+        if o + 2 > set.bytes.len() {
+            return None;
+        }
+        chars.push(le16(&set.bytes, o));
+    }
+    // NameHash is a quick mismatch detector; the up-cased comparison is the
+    // authority. Verify the stored hash matches the name we decoded before
+    // trusting the set (section 7.6.4).
+    let up: Vec<u16> = chars
+        .iter()
+        .map(|&c| upcase.get(c as usize).copied().unwrap_or(c))
+        .collect();
+    let hash_bytes: Vec<u8> = up.iter().flat_map(|c| c.to_le_bytes()).collect();
+    if name_hash(&hash_bytes) != le16(stream, 4) {
+        return None;
+    }
+    let is_dir = le16(&set.bytes, 4) & ATTR_DIRECTORY != 0;
+    if first == 0 && data_len != 0 {
+        return None;
+    }
+    Some(FileInfo {
+        name: String::from_utf16_lossy(&chars),
+        is_dir,
+        first_cluster: first,
+        data_len,
+        valid_len,
+        no_chain,
+    })
+}
+
+/// Decompress an up-case table (section 7.2.5) into the 65536-entry map.
+/// 0xFFFF followed by a u16 count skips that many identity-mapped chars.
+fn decompress_upcase(table: &[u8]) -> Vec<u16> {
+    let mut t: Vec<u16> = (0..65536u32).map(|i| i as u16).collect();
+    let mut cp = 0usize;
+    let mut i = 0usize;
+    while i + 2 <= table.len() && cp < 65536 {
+        let e = le16(table, i);
+        if e == 0xFFFF {
+            if i + 4 > table.len() {
+                break;
+            }
+            cp += le16(table, i + 2) as usize;
+            i += 4;
+        } else {
+            t[cp] = e;
+            cp += 1;
+            i += 2;
+        }
+    }
+    t
+}
+
+
+
+#[cfg(test)]
+mod tests {
+    //! Host unit tests that need the private `dir_cache` — the STORAGE-3
+    //! residual review asked for a test of the partial-free path (Dwight,
+    //! conv-f67642: "the partial-free eviction has no host test").
+
+    use super::*;
+    use crate::format::{format, layout};
+    use aios_storage_block::{BlockError, BlockInfo, MemoryBlock, SyncError};
+    use aios_vfs::{FileSystem, Path};
+    use std::sync::{Arc, Mutex};
+
+    /// A device that refuses writes to the allocation-bitmap cluster's
+    /// sectors only, simulating the partial free: `set_fat_entry`'s FAT write
+    /// lands, the `bitmap_set` write is refused.
+    #[derive(Clone)]
+    struct BitmapGate {
+        inner: Arc<Mutex<MemoryBlock>>,
+        bitmap_first_lba: u64,
+        bitmap_sectors: u64,
+        fail: Arc<Mutex<bool>>,
+    }
+
+    impl BitmapGate {
+        fn new(dev: MemoryBlock, l: &crate::format::Layout) -> Self {
+            BitmapGate {
+                inner: Arc::new(Mutex::new(dev)),
+                bitmap_first_lba: l.cluster_lba(l.bitmap_cluster),
+                bitmap_sectors: l.spc,
+                fail: Arc::new(Mutex::new(false)),
+            }
+        }
+        fn fail_bitmap(&self, v: bool) {
+            *self.fail.lock().unwrap() = v;
+        }
+    }
+
+    impl BlockDevice for BitmapGate {
+        fn info(&self) -> BlockInfo {
+            self.inner.lock().unwrap().info()
+        }
+        fn read_sector(&mut self, lba: u64, out: &mut [u8]) -> Result<(), BlockError> {
+            self.inner.lock().unwrap().read_sector(lba, out)
+        }
+        fn write_sector(&mut self, lba: u64, data: &[u8]) -> Result<(), BlockError> {
+            if *self.fail.lock().unwrap()
+                && lba >= self.bitmap_first_lba
+                && lba < self.bitmap_first_lba + self.bitmap_sectors
+            {
+                return Err(BlockError::WriteError);
+            }
+            self.inner.lock().unwrap().write_sector(lba, data)
+        }
+        fn flush(&mut self) -> Result<(), SyncError> {
+            self.inner.lock().unwrap().flush()
+        }
+    }
+
+    #[test]
+    fn partial_free_evicts_the_dir_cache_entry() {
+        let l = layout(9, 3, 256);
+        let g = BitmapGate::new(format(9, 3, 256, 0x1234_5678), &l);
+        // A subdirectory, created through the fs layer on the same medium.
+        {
+            let mut fs = crate::ExFatFilesystem::open(Box::new(g.clone())).unwrap();
+            fs.create_dir(&Path::parse("/D").unwrap()).unwrap();
+        }
+        let mut vol = ExFatVol::open(Box::new(g.clone())).unwrap();
+        let root = vol.root_cluster();
+        let info = vol
+            .lookup(root, false, None, "D")
+            .unwrap()
+            .expect("subdir exists");
+        let (first, dlen) = (info.first_cluster, info.data_len);
+        // Prime the cache for that directory.
+        vol.list_dir(first, false, Some(dlen)).unwrap();
+        assert!(
+            vol.dir_cache.contains_key(&first),
+            "list_dir primes the subdir cache"
+        );
+
+        // Partial free: the FAT write lands, the bitmap write is refused.
+        g.fail_bitmap(true);
+        let err = vol
+            .free_chain(first, false, dlen)
+            .expect_err("a refused bitmap write must fail the free");
+        assert!(matches!(err, VfsError::Io), "got {err:?}");
+        assert_eq!(
+            vol.fat_entry(first).unwrap(),
+            0,
+            "the FAT cell was cleared (the partial state)"
+        );
+        assert!(
+            !vol.dir_cache.contains_key(&first),
+            "a partial free must evict the dir cache entry, never serve it stale"
+        );
+    }
+}

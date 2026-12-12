@@ -1,0 +1,9 @@
+[package]
+name = "aios-capability"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AIOS capability axis: grants over (account x endpoint x opset x lifetime) with monotonic nonces"
+
+[dependencies]
+aios-service-proto = { path = "../../services/proto" }

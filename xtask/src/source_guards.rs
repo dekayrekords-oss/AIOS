@@ -1,0 +1,3308 @@
+//! Source-level regression guards for the harness.
+//!
+//! These are not unit tests of a function; they are invariants over the
+//! harness's own source, of the kind that a code review would otherwise have
+//! to catch by eye every time.
+//!
+//! The first one comes from `feature/qemu-harness-isolation`, which scanned
+//! six modules for `/Users/`. It is extended here to every module in the
+//! crate and to `/home/` as well, because the point is machine independence:
+//! a path that only exists on one laptop is equally wrong as one that only
+//! exists on one CI image.
+
+/// Every module of the crate, with its source, for the scan below.
+///
+/// `include_str!` is resolved relative to this file, so all of these sit next
+/// to it. A new module has to be added here to be guarded, which is the only
+/// thing keeping this list honest.
+const MODULES: [(&str, &str); 20] = [
+    ("audit_tests.rs", include_str!("audit_tests.rs")),
+    ("build.rs", include_str!("build.rs")),
+    ("host_test.rs", include_str!("host_test.rs")),
+    ("machine.rs", include_str!("machine.rs")),
+    ("main.rs", include_str!("main.rs")),
+    ("metadata.rs", include_str!("metadata.rs")),
+    ("persist.rs", include_str!("persist.rs")),
+    ("process.rs", include_str!("process.rs")),
+    ("progress.rs", include_str!("progress.rs")),
+    ("protocol.rs", include_str!("protocol.rs")),
+    ("provenance.rs", include_str!("provenance.rs")),
+    ("qemu.rs", include_str!("qemu.rs")),
+    ("refcheck.rs", include_str!("refcheck.rs")),
+    ("run.rs", include_str!("run.rs")),
+    ("runner.rs", include_str!("runner.rs")),
+    ("smp_matrix.rs", include_str!("smp_matrix.rs")),
+    ("soak.rs", include_str!("soak.rs")),
+    ("stress.rs", include_str!("stress.rs")),
+    ("timeout.rs", include_str!("timeout.rs")),
+    ("twoboot.rs", include_str!("twoboot.rs")),
+];
+
+#[test]
+fn acceptance_locks_before_building() {
+    let source = include_str!("main.rs");
+    let acceptance = source.split("fn cmd_acceptance(").nth(1).unwrap();
+    let lock = acceptance
+        .find("let _slot = guest_slot_for_command(")
+        .unwrap();
+    let build = acceptance.find("build::build_all()").unwrap();
+    assert!(lock < build);
+}
+
+fn without_comments(source: &str) -> String {
+    source
+        .lines()
+        .map(|line| {
+            let rust = line.split("//").next().unwrap_or(line);
+            rust.split('#').next().unwrap_or(rust)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn assert_ordered(source: &str, needles: &[&str]) {
+    let mut from = 0usize;
+    for needle in needles {
+        let Some(relative) = source[from..].find(needle).map(|offset| from + offset) else {
+            panic!("missing or out-of-order entry instruction: {needle}\n{source}");
+        };
+        from = relative + needle.len();
+    }
+}
+
+#[test]
+fn kernel_entry_stubs_clear_user_df_and_ac() {
+    let idt = include_str!("../../kernel/src/arch/x86_64/idt.rs");
+    let exception_block = idt
+        .split("exception_common:")
+        .nth(1)
+        .expect("exception_common must exist");
+    let exception_block = exception_block
+        .split("extern \"C\"")
+        .next()
+        .unwrap_or(exception_block);
+    let exception_raw = exception_block
+        .split(".Lexception_halt")
+        .next()
+        .unwrap_or(exception_block);
+    let exception = without_comments(exception_raw);
+    assert_ordered(
+        &exception,
+        &[
+            "cld",
+            "pushfq",
+            "and qword ptr [rsp], {sanitize_mask}",
+            "popfq",
+        ],
+    );
+    assert!(without_comments(exception_block)
+        .contains("sanitize_mask = const crate::sched_model::RFLAGS_KERNEL_ENTRY_MASK"));
+
+    let apic = include_str!("../../kernel/src/arch/x86_64/apic.rs");
+    let irq_block = apic
+        .split("apic_irq_common:")
+        .nth(1)
+        .expect("apic_irq_common must exist");
+    let irq_block = irq_block.split("extern \"C\"").next().unwrap_or(irq_block);
+    let irq_raw = irq_block.split("\"#,").next().unwrap_or(irq_block);
+    let irq = without_comments(irq_raw);
+    assert_ordered(
+        &irq,
+        &[
+            "cld",
+            "pushfq",
+            "and qword ptr [rsp], {sanitize_mask}",
+            "popfq",
+        ],
+    );
+    assert!(without_comments(irq_block)
+        .contains("sanitize_mask = const crate::sched_model::RFLAGS_KERNEL_ENTRY_MASK"));
+
+    let arch = include_str!("../../kernel/src/arch/x86_64/mod.rs");
+    let syscall_raw = arch
+        .split("syscall_entry:")
+        .nth(1)
+        .expect("syscall_entry must exist");
+    let syscall_raw = syscall_raw
+        .split("# Save all 15 GPRs")
+        .next()
+        .unwrap_or(syscall_raw);
+    let syscall = without_comments(syscall_raw);
+    assert_ordered(&syscall, &["cld", "sti"]);
+    let fmask_raw = arch
+        .split("let fmask = (RFLAGS_IF")
+        .nth(1)
+        .expect("SYSCALL FMASK must be programmed");
+    let fmask_raw = fmask_raw
+        .split("asm!(\"wrmsr\"")
+        .next()
+        .unwrap_or(fmask_raw);
+    let fmask = without_comments(fmask_raw);
+    assert!(fmask.contains("RFLAGS_DF"), "FMASK must clear live DF");
+    assert!(fmask.contains("RFLAGS_AC"), "FMASK must clear live AC");
+
+    let resume_block = arch
+        .split("aios_resume_kernel:")
+        .nth(1)
+        .expect("aios_resume_kernel must exist");
+    let resume_block = resume_block
+        .split("// ── User thread resume")
+        .next()
+        .unwrap_or(resume_block);
+    let resume_raw = resume_block
+        .split("# IF stays clear")
+        .next()
+        .unwrap_or(resume_block);
+    let resume = without_comments(resume_raw);
+    assert_ordered(
+        &resume,
+        &[
+            "cli",
+            "cld",
+            "pushfq",
+            "and qword ptr [rsp], {entry_mask}",
+            "popfq",
+            "mov cr3, r8",
+        ],
+    );
+    assert!(without_comments(resume_block)
+        .contains("entry_mask = const crate::sched_model::RFLAGS_KERNEL_ENTRY_MASK"));
+}
+
+#[test]
+fn df_guest_probe_observes_handler_and_scheduler() {
+    let idt = include_str!("../../kernel/src/arch/x86_64/idt.rs");
+    let handler = idt
+        .split("pub extern \"C\" fn generic_exception_handler")
+        .nth(1)
+        .expect("exception handler must exist");
+    let handler = without_comments(handler);
+    let from_user = handler
+        .find("let from_user = (cs & 0x3) == 0x3;")
+        .expect("handler must classify CPL");
+    let observe = handler
+        .find("observe_user_df_fault(vector, from_user, rflags);")
+        .expect("handler must observe the one-shot DF probe");
+    let repair = handler
+        .find("take_handshake_fixup(rip)")
+        .expect("repair path must remain");
+    assert!(
+        from_user < observe && observe < repair,
+        "DF evidence must be captured before repair/termination decisions"
+    );
+
+    let proc = include_str!("../../kernel/src/proc.rs");
+    let run = proc
+        .split("fn run_thread(tid: u16)")
+        .nth(1)
+        .expect("scheduler thread runner must exist");
+    let run = without_comments(run);
+    let entered = run
+        .find("arch::jump_user(")
+        .expect("thread entry must exist");
+    let observe_sched = run
+        .find("idt::observe_scheduler_df();")
+        .expect("scheduler must observe DF after non-returning resume");
+    let finish = observe_sched
+        + run[observe_sched..]
+            .find("finish_thread(tid);")
+            .expect("thread finalization must exist");
+    assert!(
+        entered < observe_sched && observe_sched < finish,
+        "scheduler DF evidence must be captured before finalization"
+    );
+
+    let probe = without_comments(include_str!("../../user/bad_pointer/src/main.rs"));
+    assert!(probe.contains("asm!(\"std\""));
+    assert!(probe.contains("read_volatile(null_ptr)"));
+
+    let multicore = without_comments(include_str!("../../kernel/src/multicore_test.rs"));
+    let test = multicore
+        .split("fn test_df_fault_cleared_in_handler_and_scheduler()")
+        .nth(1)
+        .expect("DF guest regression must exist");
+    let test = test
+        .split("fn test_work_on_every_cpu()")
+        .next()
+        .unwrap_or(test);
+    let arm = test
+        .find("arm_df_fault_probe();")
+        .expect("probe must be armed");
+    let spawn = test
+        .find("proc::spawn_pinned(\"bad_pointer\"")
+        .expect("faulting child must be pinned before publication");
+    assert!(
+        arm < spawn,
+        "probe must be armed before the child can fault"
+    );
+    assert!(test.contains("proc::spawn_pinned(\"hello\""));
+    assert!(test.contains("probe.cpu == fault_cpu as u32"));
+    assert!(test.contains("probe.scheduler_seen == 1"));
+    assert!(without_comments(idt).contains("DF_PROBE_SCHED_SEEN"));
+}
+
+#[test]
+fn pinned_spawn_sets_affinity_before_runqueue_publication() {
+    let proc = without_comments(include_str!("../../kernel/src/proc.rs"));
+    let wrapper = proc
+        .split("pub(crate) fn spawn_pinned(")
+        .nth(1)
+        .expect("pinned spawn wrapper must exist");
+    let wrapper = wrapper
+        .split("fn spawn_with_grants_affinity(")
+        .next()
+        .unwrap_or(wrapper);
+    assert!(wrapper.contains("!cpu_schedules(cpu)"));
+    assert!(wrapper.contains("Some(1u32 << cpu)"));
+
+    let body = proc
+        .split("fn spawn_with_grants_affinity(")
+        .nth(1)
+        .expect("internal spawn path must exist");
+    let body = body.split("fn map_interrupt_mmio(").next().unwrap_or(body);
+    let affinity = body
+        .find("if let Some(mask) = affinity")
+        .expect("spawn must accept a pre-publication affinity");
+    let runnable = affinity
+        + body[affinity..]
+            .find("t.state = ThreadState::Runnable")
+            .expect("spawn must publish Runnable state");
+    let push = affinity
+        + body[affinity..]
+            .find("runq_push(&mut sg, tid)")
+            .expect("spawn must publish to a runqueue");
+    assert!(
+        affinity < runnable && runnable < push,
+        "affinity must be installed before the thread can be dispatched"
+    );
+}
+
+#[test]
+fn scheduler_pick_masks_irqs_before_queue_bookkeeping() {
+    let proc = without_comments(include_str!("../../kernel/src/proc.rs"));
+    let pick = proc
+        .split("fn sched_step_pick(")
+        .nth(1)
+        .expect("scheduler pick must exist");
+    let pick = pick.split("fn idle_spin(").next().unwrap_or(pick);
+    let cli = pick
+        .find("asm!(\"cli\"")
+        .expect("scheduler pick must mask IRQs before bookkeeping");
+    let cpu = pick
+        .find("let cpu = this_cpu()")
+        .expect("scheduler pick must resolve its CPU");
+    let lock = pick
+        .find("lock_sched()")
+        .expect("scheduler pick must take the queue lock");
+    let claim = pick
+        .find("claim_thread_for_cpu")
+        .expect("scheduler pick must claim residency under the lock");
+    let run = pick
+        .find("run_thread(tid)")
+        .expect("scheduler pick must enter the claimed thread");
+    assert!(
+        cli < cpu && cpu < lock && lock < claim && claim < run,
+        "IRQs must be masked before CPU resolution, queue mutation, or thread entry"
+    );
+
+    // The guard is defense in depth: current Ring-0 preemption refusal is why
+    // the old prologue window was unreachable, and this pins that documented
+    // premise so a policy change cannot silently invalidate the rationale.
+    let model = without_comments(include_str!("../../kernel/src/sched_model.rs"));
+    let decision = model
+        .split("pub fn preemption_decision(")
+        .nth(1)
+        .expect("preemption policy must exist");
+    assert!(decision.contains("PreemptBlock::FromKernel"));
+}
+
+#[test]
+fn irq_preempt_honours_disallowed_affinity_for_lone_thread() {
+    let proc = without_comments(include_str!("../../kernel/src/proc.rs"));
+    let body = proc
+        .split("pub fn irq_preempt(")
+        .nth(1)
+        .expect("irq_preempt must exist");
+    let body = body
+        .split("pub fn deferred_preemption_owed(")
+        .next()
+        .unwrap_or(body);
+
+    let kill_check = body
+        .find("t.kill_requested")
+        .expect("irq_preempt must check t.kill_requested");
+    let affinity_check = body
+        .find("!cpu_allowed(t.affinity, this_cpu())")
+        .expect("irq_preempt must check !cpu_allowed(t.affinity, this_cpu())");
+    let gate = body
+        .find("sched_model::switch_worthwhile(")
+        .expect("irq_preempt must gate skip with sched_model::switch_worthwhile");
+    let consume = body
+        .find("percpu::current().take_reschedule()")
+        .expect("irq_preempt must consume reschedule only on taken switch");
+    assert!(
+        kill_check < gate && affinity_check < gate && gate < consume,
+        "kill_requested and disallowed affinity checks must feed switch_worthwhile before consuming reschedule"
+    );
+
+    let multicore = without_comments(include_str!("../../kernel/src/multicore_test.rs"));
+    assert!(multicore.contains("run!(test_migrate_lone_remote_hog());"));
+    assert!(multicore.contains("fn test_migrate_lone_remote_hog()"));
+}
+
+#[test]
+fn m1_sched_class_and_rt_isolation_guards() {
+    let model = without_comments(include_str!("../../kernel/src/sched_model.rs"));
+    assert!(model.contains("pub enum SchedClass"));
+    assert!(model.contains("pub const fn cpu_admits_class("));
+    assert!(model.contains("pub fn preemption_decision_with_class("));
+
+    let proc = without_comments(include_str!("../../kernel/src/proc.rs"));
+    let body = proc
+        .split("pub fn irq_preempt(")
+        .nth(1)
+        .expect("irq_preempt must exist");
+    let body = body
+        .split("pub fn deferred_preemption_owed(")
+        .next()
+        .unwrap_or(body);
+    let expire = body
+        .find("expire_higher_class_sleepers(")
+        .expect("irq_preempt must wake higher-class sleepers");
+    let decide = body
+        .find("sched_model::preemption_decision_with_class(")
+        .expect("irq_preempt must use class-aware preemption decision");
+    assert!(
+        expire < decide && body.contains("cpu_admits_class("),
+        "higher-class sleeper wake must precede preemption_decision_with_class"
+    );
+
+    let multicore = without_comments(include_str!("../../kernel/src/multicore_test.rs"));
+    assert!(multicore.contains("run!(test_rt_isolated_core());"));
+    assert!(multicore.contains("fn test_rt_isolated_core()"));
+    assert!(multicore.contains("run!(test_rt_preempts_best_effort());"));
+    assert!(multicore.contains("fn test_rt_preempts_best_effort()"));
+
+    let bus_test = without_comments(include_str!("../../kernel/src/bus_test.rs"));
+    let worker_spawn = bus_test
+        .split("fn spawn_m1_ai_worker(")
+        .nth(1)
+        .expect("spawn_m1_ai_worker must exist in bus_test.rs");
+    let worker_spawn = worker_spawn
+        .split("fn test_m1_ai_worker_coexist()")
+        .next()
+        .unwrap_or(worker_spawn);
+    assert!(
+        worker_spawn.contains("SchedClass::BestEffort"),
+        "m1_ai_worker must be spawned in SchedClass::BestEffort"
+    );
+}
+
+#[test]
+fn m1_gate_and_parser_guards() {
+    let m1_test = without_comments(include_str!("../../kernel/src/m1_test.rs"));
+    assert!(m1_test.contains("m1.rt_control_under_ai_load"));
+    assert!(m1_test.contains("m1.rogue_ai_write_contained"));
+    assert!(m1_test.contains("m1.shared_core_rt_preemption"));
+    assert!(m1_test.contains("SchedClass::Rt"));
+    assert!(m1_test.contains("SchedClass::BestEffort"));
+
+    let shell = without_comments(include_str!("../../kernel/src/shell.rs"));
+    assert!(
+        shell.contains("crate::m1_test::run_all()"),
+        "kernel shell selftest must invoke crate::m1_test::run_all()"
+    );
+
+    let runner = without_comments(include_str!("runner.rs"));
+    assert!(
+        runner.contains("report.m1_gate_violations = parsed.m1_gate_violations;"),
+        "runner must fold parsed m1_gate_violations onto TestReport"
+    );
+    assert!(
+        runner.contains("!self.m1_gate_violations.is_empty()"),
+        "TestReport::validate must reject M1 gate violations"
+    );
+}
+
+#[test]
+fn spawn_grant_failures_release_image_and_lifecycle_state() {
+    let proc = without_comments(include_str!("../../kernel/src/proc.rs"));
+    let body = proc
+        .split("fn spawn_with_grants_affinity(")
+        .nth(1)
+        .expect("internal spawn path must exist");
+    let body = body.split("fn map_interrupt_mmio(").next().unwrap_or(body);
+    let early = body
+        .find("image.release();")
+        .expect("early grant rollback must release the image");
+    let destroy = early
+        + body[early..]
+            .find("shootdown_rt::destroy_space(pid);")
+            .expect("early rollback must destroy the shootdown registration");
+    let release_slot = destroy
+        + body[destroy..]
+            .find("release_pid(&mut sg, pid);")
+            .expect("early rollback must eventually release reserved slots");
+    assert!(early < destroy && destroy < release_slot);
+
+    let failure = body
+        .split("if grant_failed {")
+        .nth(1)
+        .expect("post-publication grant rollback must exist");
+    let failure = failure
+        .split("let granted = match granted_res")
+        .next()
+        .unwrap_or(failure);
+    assert!(
+        !failure.contains("publish_pml4(pid, 0)"),
+        "rollback must keep the PML4 published until reap clears it"
+    );
+    assert!(failure.contains("p.handles = crate::ipc::HandleTable::new();"));
+    assert!(failure.contains("p.state = S_ZOMBIE;"));
+    assert!(failure.contains("t.state = ThreadState::Terminated;"));
+
+    let clear_handles = body
+        .find("p.handles = crate::ipc::HandleTable::new();")
+        .expect("rollback must clear handles before closing files/reaping");
+    let close_file = clear_handles
+        + body[clear_handles..]
+            .find("crate::fileio::close(object_id)")
+            .expect("rollback must close File handles");
+    let reap = close_file
+        + body[close_file..]
+            .find("reap(pid)")
+            .expect("post-publication rollback must use production teardown");
+    assert!(clear_handles < close_file && close_file < reap);
+    assert!(body.contains("if reap(pid).is_none()"));
+    assert!(body.contains("startup grant rollback could not reap pid={pid}"));
+}
+
+#[test]
+fn boot_artifact_consumers_use_the_resolved_target_directory() {
+    for (file, source) in [
+        ("qemu.rs", include_str!("qemu.rs")),
+        ("runner.rs", include_str!("runner.rs")),
+        ("twoboot.rs", include_str!("twoboot.rs")),
+        ("main.rs", include_str!("main.rs")),
+    ] {
+        let code = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        assert!(
+            !code.contains(".join(\"target\").join(\"disk.img\")"),
+            "{file} selects the default-target boot image directly"
+        );
+        assert!(
+            !code.contains(".join(\"target/disk.img\")"),
+            "{file} selects the default-target boot image directly"
+        );
+        assert!(
+            source.contains("ArtifactPaths::resolve"),
+            "{file} does not resolve the Cargo target directory"
+        );
+    }
+}
+
+#[test]
+fn nonreturning_exit_recovers_heap_before_scheduler_cleanup() {
+    let proc = include_str!("../../kernel/src/proc.rs");
+    let prepare = proc
+        .split("fn prepare_current_for_nonreturning_exit()")
+        .nth(1)
+        .expect("non-returning exit preparation must exist");
+    let prepare = prepare
+        .split("/// Mark the current thread")
+        .next()
+        .unwrap_or(prepare);
+    assert!(prepare.contains("registry.overflowed()"));
+    assert!(prepare.contains("for_each_held_by"));
+    assert!(prepare.contains("nonreturning_exit_policy"));
+    assert!(prepare.contains("release_abandoned_allocator"));
+    assert!(!prepare.contains("Vec"));
+    assert!(!prepare.contains("format!"));
+
+    let exit = proc
+        .split("pub fn exit_current(code: i64) -> !")
+        .nth(1)
+        .expect("exit_current must exist");
+    let exit = exit.split("/// Terminate a process").next().unwrap_or(exit);
+    let prepare_at = exit
+        .find("prepare_current_for_nonreturning_exit();")
+        .expect("exit_current must invoke recovery");
+    let sched_at = exit
+        .find("lock_sched()")
+        .expect("exit_current must still take the scheduler lock");
+    assert!(
+        prepare_at < sched_at,
+        "allocator recovery must precede scheduler cleanup, which may allocate"
+    );
+}
+
+#[test]
+fn repairable_pf_returns_before_nonreturning_exit_cleanup() {
+    let idt = include_str!("../../kernel/src/arch/x86_64/idt.rs");
+    let handler = idt
+        .split("pub extern \"C\" fn generic_exception_handler")
+        .nth(1)
+        .expect("exception handler must exist");
+    let handler = handler
+        .split("/// Common exception entry assembly")
+        .next()
+        .unwrap_or(handler);
+    let repair = handler
+        .find("take_handshake_fixup(rip)")
+        .expect("guarded-read repair must remain first");
+    let returned = handler[repair..]
+        .find("return true;")
+        .expect("repair must return through iretq");
+    let exit = handler[repair..]
+        .find("exit_current(-1i64)")
+        .expect("terminating fault paths must remain");
+    assert!(
+        returned < exit,
+        "a repairable #PF must not run non-returning lock cleanup"
+    );
+}
+
+#[test]
+fn allocator_held_pf_control_never_enables_interrupts() {
+    let source = include_str!("../../kernel/src/multicore_test.rs");
+    let held = source
+        .split("crate::mm::heap::with_test_allocator(|| unsafe {")
+        .nth(1)
+        .expect("repair control must hold the real allocator");
+    let held = held.split("let owner_after").next().unwrap_or(held);
+    assert!(held.contains("&mut if_off, 0"));
+    assert!(
+        !held.contains("&mut if_on, 1"),
+        "the STI probe must run outside the IRQ-masking allocator guard"
+    );
+}
+
+#[test]
+fn heap_recovery_requires_a_quiescent_free_list() {
+    let heap = include_str!("../../kernel/src/mm/heap.rs");
+    assert!(heap.contains("static HEAP_MUTATING: AtomicBool"));
+    assert!(
+        heap.matches("HeapMutation::begin()").count() >= 4,
+        "init/alloc/dealloc/realloc must all mark free-list mutation"
+    );
+    assert!(heap.contains("pub(crate) unsafe fn release_abandoned_allocator"));
+    let release = heap
+        .split("pub(crate) unsafe fn release_abandoned_allocator")
+        .nth(1)
+        .expect("allocator abandonment release must exist");
+    let release = release
+        .split("/// Run a non-allocating probe")
+        .next()
+        .unwrap_or(release);
+    let busy = release
+        .find("HEAP_MUTATING.load(Ordering::Acquire)")
+        .expect("recovery must inspect the mutation flag");
+    let unlock = release
+        .find("ALLOCATOR.release_abandoned(cpu)")
+        .expect("recovery must use owner-checked release");
+    assert!(
+        busy < unlock,
+        "a busy heap must be refused before unlocking"
+    );
+
+    let drop = heap
+        .split("impl Drop for HeapMutation")
+        .nth(1)
+        .expect("mutation marker must clear on normal scope exit");
+    let drop = drop.split("pub fn init()").next().unwrap_or(drop);
+    assert!(drop.contains("HEAP_MUTATING.store(false, Ordering::Release)"));
+}
+
+#[test]
+fn heap_pf_syscall_is_one_shot_and_process_bound() {
+    let syscall = include_str!("../../kernel/src/syscall.rs");
+    assert!(syscall.contains("pub const SYS_TEST_HEAP_PF: u64 = 37;"));
+    let arm = syscall
+        .split("SYS_TEST_HEAP_PF =>")
+        .nth(1)
+        .expect("test syscall must be dispatched");
+    assert!(arm.contains("proc::pid_pack(pid)"));
+    assert!(arm.contains("heap::HEAP_PF_TEST_VA"));
+    let take = arm
+        .find("take_heap_pf_test(identity, a0)")
+        .expect("syscall must consume the one-shot arm");
+    let fault = arm
+        .find("test_fault_under_allocator(a0)")
+        .expect("armed syscall must take the real fault");
+    assert!(take < fault, "the fault must never run while disarmed");
+
+    let heap = include_str!("../../kernel/src/mm/heap.rs");
+    assert!(heap.contains("static HEAP_PF_IDENTITY: AtomicU64"));
+    assert!(heap.contains("fn disarm_heap_pf_test(identity: u64)"));
+    assert!(
+        heap.matches("identity == HEAP_PF_DISARMED").count() >= 3,
+        "arm, take, and disarm must all reject the disarmed sentinel"
+    );
+    let take = heap
+        .split("pub(crate) fn take_heap_pf_test")
+        .nth(1)
+        .expect("one-shot consumer must exist");
+    let take = take
+        .split("pub(crate) fn disarm_heap_pf_test")
+        .next()
+        .unwrap_or(take);
+    assert!(take.contains("va == HEAP_PF_TEST_VA"));
+    assert!(take.contains("identity == HEAP_PF_DISARMED"));
+    let cas = take
+        .split("compare_exchange(")
+        .nth(1)
+        .expect("consumer must CAS the arm");
+    let cas = cas.split(')').next().unwrap_or(cas);
+    let compact: String = cas.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        compact.starts_with("identity,HEAP_PF_DISARMED,"),
+        "consumer must atomically replace its exact identity with disarmed: {compact}"
+    );
+}
+
+#[test]
+fn heap_pf_guest_is_gated_until_the_probe_is_armed() {
+    let multicore = without_comments(include_str!("../../kernel/src/multicore_test.rs"));
+    let test = multicore
+        .split("fn test_heap_pf_release()")
+        .nth(1)
+        .expect("heap-PF guest regression must exist");
+    let test = test
+        .split("fn test_work_on_every_cpu()")
+        .next()
+        .unwrap_or(test);
+    let spawn = test
+        .find("proc::spawn_with_grants(")
+        .expect("faulting child must receive its gate before publication");
+    let parked = test
+        .find("port_waiter_count(gate_port)")
+        .expect("faulting child must be observed parked on its gate");
+    let pin = test
+        .find("proc::set_affinity(pid, 1u32 << fault_cpu)")
+        .expect("faulting child must be pinned while parked, before release");
+    let arm = test
+        .find("arm_heap_pf_test(identity)")
+        .expect("process-bound probe must be armed");
+    let go = test
+        .find("port_send(gate_port")
+        .expect("gated child must be released only after arming");
+    assert!(
+        spawn < parked && parked < pin && pin < arm && arm < go,
+        "the child must be spawned, parked, pinned, armed, and only then released"
+    );
+    assert!(test.contains("proc::thread_blocked_on"));
+    assert!(test.contains("proc::sched_step_once()"));
+    assert!(test.contains("proc::spawn_pinned(\"schedtask\""));
+
+    let user = without_comments(include_str!("../../user/schedtask/src/main.rs"));
+    let mode = user
+        .split("\"heap_pf\" =>")
+        .nth(1)
+        .expect("heap-PF guest mode must exist");
+    let recv = mode
+        .find("ipc_recv(gate")
+        .expect("guest must park on its gate before faulting");
+    let fault = mode
+        .find("heap_pf_probe(va)")
+        .expect("guest must take the armed fault after the gate");
+    assert!(
+        recv < fault,
+        "the faulting syscall must follow the gate receive"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn userspace_install_preserves_unchanged_files_and_refreshes_changed_files() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::time::{Duration, SystemTime};
+
+    let root = crate::run::temp_base().join(format!(
+        "aios-install-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    // One root workspace builds the freestanding programs, so the release
+    // output lands in the root `target/`, matching scripts/build-user.sh's OUT.
+    let output = root.join("target/x86_64-unknown-none/release");
+    let embedded = root.join("kernel/embedded");
+    for dir in [&output, &embedded, &root.join("scripts"), &root.join("bin")] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let script = include_str!("../../scripts/build-user.sh");
+    fs::write(root.join("scripts/build-user.sh"), script).unwrap();
+    fs::write(root.join("bin/cargo"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(root.join("bin/cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    let names = script
+        .split("for p in ")
+        .nth(1)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    for name in names.split_whitespace() {
+        fs::write(output.join(name), b"fresh ELF").unwrap();
+        fs::write(embedded.join(name), b"fresh ELF").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(embedded.join(name))
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+    }
+    // The default path keeps the checked-in SSE2 blob and must not ask the
+    // stubbed cargo for a nightly rebuild. The copy loop above is what this
+    // test is about.
+    let sse2_blob = embedded.join("imgfilter_sse2");
+    fs::write(&sse2_blob, b"checked-in sse2").unwrap();
+    let invoke = || {
+        Command::new("bash")
+            .arg(root.join("scripts/build-user.sh"))
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    root.join("bin").display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("AIOS_USER_SSE2")
+            .output()
+            .unwrap()
+    };
+    let kept = invoke();
+    assert!(
+        kept.status.success(),
+        "{}",
+        String::from_utf8_lossy(&kept.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&kept.stdout).contains("keeping checked-in imgfilter_sse2"),
+        "default build should keep the checked-in SSE2 blob"
+    );
+    assert_eq!(fs::read(&sse2_blob).unwrap(), b"checked-in sse2");
+    for name in names.split_whitespace() {
+        assert_eq!(
+            fs::metadata(embedded.join(name))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            old
+        );
+    }
+    fs::write(output.join("hello"), b"changed ELF").unwrap();
+    fs::remove_file(embedded.join("primes")).unwrap();
+    assert!(invoke().status.success());
+    assert_eq!(fs::read(embedded.join("hello")).unwrap(), b"changed ELF");
+    assert_eq!(fs::read(embedded.join("primes")).unwrap(), b"fresh ELF");
+    assert_eq!(fs::read(&sse2_blob).unwrap(), b"checked-in sse2");
+    // The opt-in path still replaces the blob, and it fails closed when the
+    // nightly link did not produce an ELF. The stubbed cargo exits 0.
+    let sse2_out = root.join("target/user-sse2/x86_64-aios-sse2/release");
+    fs::create_dir_all(&sse2_out).unwrap();
+    fs::write(sse2_out.join("imgfilter"), b"sse2 ELF").unwrap();
+    let rebuilt = Command::new("bash")
+        .arg(root.join("scripts/build-user.sh"))
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                root.join("bin").display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env_remove("CARGO_TARGET_DIR")
+        .env("AIOS_USER_SSE2", "1")
+        .output()
+        .unwrap();
+    assert!(
+        rebuilt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rebuilt.stderr)
+    );
+    assert_eq!(fs::read(&sse2_blob).unwrap(), b"sse2 ELF");
+    fs::remove_file(sse2_out.join("imgfilter")).unwrap();
+    let missing = Command::new("bash")
+        .arg(root.join("scripts/build-user.sh"))
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                root.join("bin").display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env_remove("CARGO_TARGET_DIR")
+        .env("AIOS_USER_SSE2", "1")
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    fs::remove_file(output.join("hello")).unwrap();
+    assert!(!invoke().status.success());
+    assert_eq!(fs::read(embedded.join("hello")).unwrap(), b"changed ELF");
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Path prefixes that exist on one machine and not another.
+const MACHINE_SPECIFIC: [&str; 2] = ["/Users/", "/home/"];
+
+/// No harness source may embed a machine-specific path.
+///
+/// QEMU, OVMF and the bios directory are discovered from `PATH`, `HOME` and
+/// the `QEMU`/`OVMF_DIR`/`AIOS_TOOLS`/`QEMU_BIOS_DIR` variables precisely so
+/// the suite runs anywhere. A hard-coded prefix silently takes that away, and
+/// it fails on someone else's machine rather than on the author's — which is
+/// exactly the failure a host test exists to catch early.
+#[test]
+fn no_machine_specific_path_is_hardcoded() {
+    for (file, source) in MODULES {
+        // Only the non-test part: the guard itself has to name the patterns
+        // it is looking for, and tests legitimately fabricate absolute paths.
+        let code = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        for needle in MACHINE_SPECIFIC {
+            assert!(
+                !code.contains(needle),
+                "{file} hardcodes the machine-specific path prefix {needle:?}"
+            );
+        }
+    }
+}
+
+/// The guard must not quietly stop covering a module, so it has to name every
+/// module the compiler actually builds.
+#[test]
+fn the_scan_covers_every_module() {
+    for module in [
+        "audit_tests",
+        "build",
+        "host_test",
+        "machine",
+        "metadata",
+        "process",
+        "progress",
+        "protocol",
+        "provenance",
+        "qemu",
+        "refcheck",
+        "run",
+        "runner",
+        "smp_matrix",
+        "soak",
+        "persist",
+        "stress",
+        "timeout",
+        "twoboot",
+    ] {
+        let file = format!("{module}.rs");
+        assert!(
+            MODULES.iter().any(|(name, _)| *name == file),
+            "{file} is not covered by no_machine_specific_path_is_hardcoded"
+        );
+    }
+}
+
+/// The guest's IPC summary line and the soak parser are one contract with two
+/// owners, and `9c421b0` / `c618279` is the proof that nothing tested the seam.
+///
+/// That commit widened `IPC: N port(s), M pending message(s)` into a phrasing
+/// that no longer contained the `" port(s), "` token `soak.rs` keys on. The
+/// parser found nothing, `ipc_ports`/`ipc_messages` came back empty, and the
+/// soak still reported `growth=ok` -- "no counter grew" is trivially true when
+/// no counter was read. Every layer tested itself: the kernel test calls
+/// `port_table_stats()` directly, `ipc.status_output` only asserts that the
+/// print does not panic, and the parser's unit tests assert against their own
+/// fixture. None of them could see the other side move.
+///
+/// So this reads the format string out of the kernel as it stands today, fills
+/// its placeholders in order with distinct numbers, and checks what the parser
+/// makes of the result. A rewording that loses the token, a reordered argument,
+/// or a changed placeholder count fails the host suite -- no guest, no QEMU,
+/// and nothing machine-specific about it.
+#[test]
+fn the_ipc_summary_line_still_feeds_the_soak_parser() {
+    let kernel = include_str!("../../kernel/src/ipc.rs");
+    let status = kernel
+        .split("pub fn status()")
+        .nth(1)
+        .expect("no `pub fn status()` in kernel/src/ipc.rs");
+    let start = status
+        .find("\"IPC: ")
+        .expect("status() no longer prints the soak prefix")
+        + 1;
+    let after_quote = &status[start..];
+    let format = &after_quote[..after_quote.find('"').expect("unterminated format literal")];
+
+    // soak.rs locates the line by `rfind("IPC: ")` before the port token, then
+    // reads up to `" pending message(s)"`. Both halves are this contract.
+    assert!(
+        format.starts_with("IPC: "),
+        "the guest line no longer starts with the prefix soak.rs looks for: {format}"
+    );
+    assert!(
+        format.contains(" port(s), "),
+        "the guest line lost the token soak.rs keys on: {format}"
+    );
+    assert!(
+        format.contains(" pending message(s)"),
+        "the guest line lost the terminator soak.rs reads up to: {format}"
+    );
+
+    // Distinct values, so a reordering shows up as a wrong number rather than
+    // a still-plausible one. The parser stops after the second field, which is
+    // what lets the retained-slot and issued-id counts trail the terminator.
+    const FIELDS: [u64; 4] = [11, 22, 33, 44];
+    let placeholders = format.matches("{}").count();
+    assert_eq!(
+        placeholders,
+        FIELDS.len(),
+        "guest line has {placeholders} placeholders, this guard models {}",
+        FIELDS.len()
+    );
+    let mut line = String::new();
+    for (i, chunk) in format.split("{}").enumerate() {
+        line.push_str(chunk);
+        if i < FIELDS.len() {
+            line.push_str(&FIELDS[i].to_string());
+        }
+    }
+
+    let metrics = crate::soak::parse_resource_summary(&line);
+    assert_eq!(
+        metrics.ipc_ports,
+        Some(FIELDS[0]),
+        "soak read {line:?} as ports {:?}, not the first field",
+        metrics.ipc_ports
+    );
+    assert_eq!(
+        metrics.ipc_messages,
+        Some(FIELDS[1]),
+        "soak read {line:?} as messages {:?}, not the second field",
+        metrics.ipc_messages
+    );
+}
+
+/// The usage text and the dispatcher are two lists of the same thing, and one
+/// of them went stale for exactly that reason: nothing compared them. Every
+/// subcommand the dispatcher accepts must appear in the Commands block, and the
+/// help aliases that make `cargo xtask --help` exit 0 (register 1.18) must stay
+/// in the dispatcher.
+#[test]
+fn usage_lists_every_subcommand_the_dispatcher_accepts() {
+    let source = include_str!("main.rs");
+    let start = source
+        .find("let result = match args.first()")
+        .expect("dispatcher not found in main.rs");
+    let dispatch = &source[start
+        ..start
+            + source[start..]
+                .find("fn print_usage()")
+                .expect("print_usage does not follow the dispatcher")];
+    let usage_start = source
+        .find("eprintln!(\"Commands:\")")
+        .expect("Commands block not found in main.rs");
+    // Bounded at the next block, so "listed somewhere in 1,900 lines of main"
+    // cannot satisfy a check that means "listed in the Commands block".
+    let commands_len = source[usage_start..]
+        .find("QEMU options:")
+        .expect("the Commands block runs past the QEMU options block");
+    let usage = &source[usage_start..usage_start + commands_len];
+
+    let mut names: Vec<String> = Vec::new();
+    let mut rest = dispatch;
+    while let Some(at) = rest.find("Some(\"") {
+        let after = &rest[at + 6..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        let name = &after[..end];
+        if !name.starts_with('-') && !names.iter().any(|seen| seen == name) {
+            names.push(name.to_string());
+        }
+        rest = &rest[at + 6..];
+    }
+
+    assert!(
+        names.len() >= 12,
+        "the dispatcher parsed only {names:?}; the scan is broken, not the usage text"
+    );
+    for name in &names {
+        // Matched on the quoted entry rather than `eprintln!("  {name} `:
+        // rustfmt rewrites a long call as `eprintln!(\n    "  two-boot ..."\n);`,
+        // so the macro name and the text are not contiguous in the source.
+        assert!(
+            usage.contains(&format!("\"  {name} ")),
+            "subcommand {name} is dispatched but never listed in the usage text"
+        );
+    }
+    for alias in ["\"help\"", "\"--help\"", "\"-h\""] {
+        assert!(
+            dispatch.contains(alias),
+            "the dispatcher no longer matches {alias}, so `cargo xtask --help` is a red exit again"
+        );
+    }
+}
+
+/// The real `mm/shared_channel.rs`, so the guard below is about production code
+/// rather than a restatement of it in a test.
+const SHARED_CHANNEL: &str = include_str!("../../kernel/src/mm/shared_channel.rs");
+const ADDRESS_SPACE: &str = include_str!("../../kernel/src/mm/address_space.rs");
+const IPC: &str = include_str!("../../kernel/src/ipc.rs");
+const SYSCALL: &str = include_str!("../../kernel/src/syscall.rs");
+const SMP: &str = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+
+/// Body of `fn <name>`, by brace matching from its declaration.
+///
+/// Accepts any visibility — `pub fn`, `pub(crate) fn` or a bare `fn` — because
+/// the lifetime repairs put the load-bearing logic in `pub(crate)` helpers
+/// (`wake_object_locked`, `settle`) and a guard that could only see `pub fn`
+/// would silently stop checking them.
+///
+/// This skips string literals, char literals and comments while counting.
+///
+/// That is not decoration. A naive counter terminates on the first `}` that is
+/// *not* code, and these bodies are full of `kprintln!` format strings with
+/// `{region_id}` and `{phys:x}` in them. A `"}"` or a lone `"}"` inside any
+/// literal would end the match early and hand the caller a truncated body — at
+/// which point an assertion like "the free is after the gate" would compare
+/// offsets inside the first few bytes and pass without ever seeing the code it
+/// claims to check. A guard that cannot fail is worse than no guard, so the
+/// matcher has to be right rather than convenient.
+fn fn_body<'a>(source: &'a str, name: &str) -> &'a str {
+    // Prefer the most explicit spelling present, so a `pub fn f` and a
+    // `pub(crate) fn f` cannot be confused for one another.
+    let start = ["pub fn ", "pub(crate) fn ", "fn "]
+        .iter()
+        .filter_map(|prefix| {
+            source
+                .find(&format!("{prefix}{name}("))
+                .map(|at| (at, prefix.len()))
+        })
+        .min_by_key(|(at, len)| (*at, std::cmp::Reverse(*len)))
+        .map(|(at, _)| at)
+        .unwrap_or_else(|| panic!("{name} not found"));
+    let rest = &source[start..];
+    let open = rest.find('{').expect("fn body");
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            // Line comment.
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            // String or char literal. `\` escapes the next byte, so a `\"` or
+            // a `'\''` does not end it early.
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &rest[open..i + 1];
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    panic!("unbalanced braces in {name}")
+}
+
+/// `fn_body` is what a text guard calls to isolate one function, so it gets its
+/// own proof: a body full of literal braces and comments has to come back
+/// whole. The guards World B wrote against it keyed on `unmap_cr3` shapes this
+/// tree does not have (§6), so this test is currently its only caller.
+#[test]
+fn the_body_matcher_survives_braces_inside_literals() {
+    let src = concat!(
+        "pub fn victim() -> u8 {\n",
+        "    let s = \"}\";\n",
+        "    let t = \"a {b} c\";\n",
+        "    let u = '\\'';\n",
+        "    // a } in a comment\n",
+        "    if true { 1 } else { 2 }\n",
+        "}\n",
+        "pub fn after() -> u8 { 9 }\n",
+    );
+    let body = fn_body(src, "victim");
+    assert!(body.contains("if true"), "body was truncated: {body:?}");
+    assert!(body.contains("a {b} c"), "body was truncated: {body:?}");
+    assert!(
+        !body.contains("pub fn after"),
+        "body ran past its own close"
+    );
+    assert_eq!(fn_body(src, "after"), "{ 9 }");
+}
+
+/// `unmap_cr3_impl` must not return a region's physical frames to the allocator
+/// until a *cross-CPU* shootdown has completed. The public `unmap_cr3` wrapper
+/// must enter that helper through the address-space read lease.
+///
+/// The defect this pins down: the unmap path used to punch out the PTE, issue a
+/// local-only `invlpg`, and then free the frames on the last reference. On SMP
+/// another CPU may still hold a translation for those frames, so the reclaim
+/// handed a live `USER_RW` alias to whatever the PMM allocated next.
+///
+/// A source guard rather than a unit test because the thing being asserted is
+/// an *ordering* property of production code across a function boundary — the
+/// shootdown call and the free must both be present, and the free must be
+/// reachable only after the shootdown's result has been tested.
+#[test]
+fn shared_unmap_does_not_reclaim_before_a_cross_cpu_shootdown() {
+    let wrapper = fn_body(SHARED_CHANNEL, "unmap_cr3");
+    assert!(
+        wrapper.contains("acquire_aspace_read(cr3)") && wrapper.contains("unmap_cr3_impl"),
+        "unmap_cr3 must hold the address-space read lease around the production helper"
+    );
+    let body = fn_body(SHARED_CHANNEL, "unmap_cr3_impl");
+    assert!(
+        body.contains("shootdown_global"),
+        "unmap_cr3_impl must invalidate remote CPUs' TLBs before it can free frames"
+    );
+    // The gate has to be a real branch, not an ignored call.
+    assert!(
+        body.contains("!outcome.is_complete()"),
+        "unmap_cr3_impl must test the shootdown result and take a retain path when a CPU is missing"
+    );
+    // ...and the free must be behind that gate, i.e. after it in source order.
+    // The return is `retire_frames`, which now also gives the charged process
+    // its SHM pages back (`MUST 2`) *after* the frame return, so the quota is
+    // never credited while the frames are still pinned.
+    let gate = body.find("!outcome.is_complete()").expect("gate");
+    let free = body
+        .find("retire_frames(phys, pages, charge)")
+        .expect("unmap_cr3_impl must free the frames once the shootdown completed");
+    assert!(
+        free > gate,
+        "unmap_cr3_impl frees frames before the shootdown gate — that is the defect"
+    );
+}
+
+/// Numeric CR3 values are reusable. Raw mutation/destroy entry points must stay
+/// unsafe so a caller cannot deschedule before a lease lookup and resume against
+/// a recycled root without explicitly accepting the same-root lifetime contract.
+#[test]
+fn raw_cr3_mutators_require_an_explicit_lifetime_contract() {
+    for signature in [
+        "pub unsafe fn map_into_cr3(",
+        "pub unsafe fn map_into_cr3_with_prot(",
+        "pub unsafe fn unmap_cr3(",
+        "pub unsafe fn unmap_region_for_cr3(",
+        "pub unsafe fn destroy(region_id",
+    ] {
+        assert!(
+            SHARED_CHANNEL.contains(signature),
+            "raw CR3 mutator lost its unsafe lifetime contract: {signature}"
+        );
+    }
+}
+
+/// The retain path must keep the mapping record, so the frames stay pinned and
+/// a later unmap/destroy can retry the shootdown rather than leaking the
+/// region forever or freeing it unsafely.
+#[test]
+fn an_incomplete_shootdown_retains_rather_than_frees() {
+    let body = fn_body(SHARED_CHANNEL, "unmap_cr3_impl");
+    assert!(
+        body.contains("frames retained"),
+        "unmap_cr3_impl must name the retain path so the refusal is diagnosable"
+    );
+    assert!(
+        body.contains("UNMAP_RETAINED.fetch_add"),
+        "an incomplete shootdown must be counted, so a reader can tell 0 from 'never happened'"
+    );
+}
+
+/// The registry is shared mutable state reached from several CPUs. Handing out
+/// `&mut` from a bare `UnsafeCell` was the second half of this defect (a data
+/// race on the region `Vec` and the refcount), and `docs/lock-ordering.md`
+/// already listed it as outstanding.
+#[test]
+fn the_shared_registry_is_behind_a_lock() {
+    assert!(
+        !SHARED_CHANNEL.contains("unsafe impl Sync for SharedWrapper"),
+        "shared_channel must not hand out `&mut` from an UnsafeCell with no lock"
+    );
+    assert!(
+        SHARED_CHANNEL.contains("DiagSpinLock<SharedState"),
+        "the shared registry must be guarded by a SpinLock"
+    );
+}
+
+/// A dead address space must retire its shared-mapping records, and it must do
+/// so *before* the PML4 frame goes back to the allocator.
+///
+/// The second half is the load-bearing part. `cr3` is a physical frame, not an
+/// identity: the allocator is first-fit, so the frame freed at the end of
+/// `destroy` is the natural candidate for the next `new_user()`. A record that
+/// outlives that call is indistinguishable from a live one, and `unmap_cr3`
+/// would authorise tearing down a region in whichever process inherited the
+/// frame. Moving the call below the free reopens exactly that hole.
+#[test]
+fn address_space_destroy_retires_shared_records_before_freeing_the_pml4() {
+    let body = fn_body(ADDRESS_SPACE, "destroy");
+    // Match the *statement*, not the bare identifier. Searching for
+    // `forget_cr3` or `free_table_hierarchy` alone also matches that text
+    // inside a comment explaining why the ordering matters — which is exactly
+    // the kind of comment a future reader is most likely to add here.
+    // Requiring the call-with-arguments form means only real code can satisfy
+    // it.
+    let lease = body
+        .find("acquire_aspace_write(pml4_phys)")
+        .expect("AddressSpace::destroy must exclude raw SHM map/unmap operations");
+    let preflight = body
+        .find("prepare_cr3_for_destroy_locked(pml4_phys)")
+        .expect("AddressSpace::destroy must resolve retained SHM unmaps under the lease");
+    let release = body
+        .find("forget_cr3(pml4_phys);")
+        .expect("AddressSpace::destroy must retire the space's shared mapping records");
+    let free_root = body
+        .find("free_table_hierarchy(pml4_phys);")
+        .expect("AddressSpace::destroy must still free the page-table hierarchy");
+    assert!(
+        lease < preflight && preflight < release && release < free_root,
+        "the teardown lease, SHM preflight, and record retirement must precede the \
+         cr3 frame return, or a raw map/unmap can race a recycled page-table root"
+    );
+}
+
+/// The registry must stay the single place that knows about mapping records.
+///
+/// `forget_cr3` is what makes teardown safe, so it has to exist; a guard
+/// here is cheaper than rediscovering the ABA from the interleaving.
+#[test]
+fn shared_channel_exposes_a_way_to_retire_records_for_a_dying_space() {
+    assert!(
+        SHARED_CHANNEL.contains("pub(crate) fn forget_cr3"),
+        "shared_channel must expose forget_cr3 so address-space teardown can \
+         retire mapping records before the cr3 frame is recycled"
+    );
+    assert!(
+        SHARED_CHANNEL.contains("pub fn mapping_count"),
+        "shared_channel must expose mapping_count so a test can observe that a \
+         record did not outlive its address space"
+    );
+}
+
+/// A handle must not stay valid across a close and the slot's reallocation.
+///
+/// `allocate` returns the slot index, so before this check a handle kept across
+/// a `close` silently addressed whatever later occupied that slot — and with
+/// the *new* occupant's rights. Deleting the comparison in `get` reopens that
+/// exactly, and no other test in the tree would notice: the stale-handle case
+/// needs a specific allocate/close/allocate sequence.
+#[test]
+fn handle_lookup_checks_the_generation_not_just_the_slot() {
+    let body = fn_body(IPC, "get");
+    assert!(
+        body.contains("entry.generation != generation"),
+        "HandleTable::get must compare the slot's generation, or a stale handle \
+         silently targets whatever now occupies the slot"
+    );
+    // The generation must be advanced on every allocation, or a reallocated
+    // slot would mint a handle indistinguishable from the previous one.
+    //
+    // `allocate` now delegates to `allocate_with_object`, so the advance lives
+    // there; the guard follows the code rather than pinning a shape it no
+    // longer has. `a_granted_handle_also_advances_its_slot_generation` pins the
+    // delegated body directly.
+    let alloc = fn_body(IPC, "allocate_with_object");
+    assert!(
+        alloc.contains("entry.generation = entry.generation.wrapping_add(1)"),
+        "the shared allocation path must advance the slot generation on every \
+         handout, or a reallocated slot would mint a handle indistinguishable \
+         from the previous one"
+    );
+    // And a stale close must not be allowed to retire the new occupant.
+    let close = fn_body(IPC, "close");
+    assert!(
+        close.contains("stale handle"),
+        "HandleTable::close must refuse a handle whose generation no longer matches, \
+         or a stale close destroys a live object"
+    );
+}
+
+/// The syscall gate must not reach a port except through the authorization check.
+///
+/// This is the load-bearing guard for B2. The defect was one line — `let port = a0;`
+/// — and it is invisible to every other test in the tree, because a suite that
+/// only exercises legitimate IPC passes just as happily when any process may
+/// touch any port. So the shape of the gate is pinned here as text.
+///
+/// The guest `ipc_authz.stranger_cannot_receive` case does drive the real path,
+/// but it needs a full boot; this runs in CI.
+#[test]
+fn the_ipc_syscall_gate_resolves_a_handle_before_touching_a_port() {
+    let syscalls = fn_body(SYSCALL, "dispatch_syscall");
+    // `a0` must be resolved, not adopted.
+    assert!(
+        !syscalls.contains("let port = a0;"),
+        "SYS_IPC_SEND/SYS_IPC_RECV must not adopt a0 as a port id: a raw global \
+         id is enumerable and carries no rights, which is exactly defect B2"
+    );
+    // Both directions must go through the same resolver. `resolve_port_op` is
+    // the guarded form: it takes the operation reference and hands back a
+    // `PortOp` that releases it on drop, so an early return cannot leak one.
+    // Either spelling is accepted, but only these two — a call to some other
+    // resolver would mean a second place that decides authority.
+    for (arm, right) in [("SEND", "RIGHT_SEND"), ("RECV", "RIGHT_RECV")] {
+        let via_op = syscalls.contains(&format!("resolve_port_op(pid, a0, proc::{right})"));
+        let via_plain = syscalls.contains(&format!("resolve_port(pid, a0, proc::{right})"));
+        assert!(
+            via_op || via_plain,
+            "SYS_IPC_{arm} must resolve a0 to a port with the {right} right"
+        );
+    }
+
+    // And the guarded form, once used, must actually be guarded: the arm has to
+    // hold the value it got back, or the destructor fires immediately and the
+    // reference protects nothing.
+    assert!(
+        syscalls.contains("let op = match proc::resolve_port_op"),
+        "the guarded resolver's result must be bound; a discarded PortOp drops \
+         at once and leaves the operation unprotected"
+    );
+    assert!(
+        syscalls.contains("guard.into_waiter()"),
+        "the blocking receive must transfer the PortOp to a waiter reference \
+         explicitly; letting the guard drop as well would release a reference \
+         the parked thread now owns"
+    );
+
+    // The hand-maintained `end_port_op` must not still be paired by hand: that
+    // is the failure mode the guard exists to remove, and leaving the old calls
+    // in place would double-release.
+    assert!(
+        !syscalls.contains("proc::end_port_op("),
+        "the syscall gate must not release operation references by hand; the \
+         PortOp destructor owns that. A stray end_port_op double-releases."
+    );
+    // The wait key must stay the port id, or sender and receiver — which hold
+    // different handles for the same object — would never rendezvous.
+    assert!(
+        syscalls.contains("sched_block_on(port,"),
+        "the blocking receive must park on the resolved port id, not on the \
+         handle: the two peers never share a handle value"
+    );
+}
+
+/// A grant must be reduced against what the granter actually holds.
+///
+/// Without the intersection a process could hand out authority it does not have,
+/// which would make the grant mechanism a privilege-escalation primitive rather
+/// than delegation.
+#[test]
+fn a_grant_is_reduced_to_what_the_granter_holds() {
+    let proc_src = include_str!("../../kernel/src/proc.rs");
+    let body = fn_body(proc_src, "grant_port_handle");
+    assert!(
+        body.contains("entry.rights & mask"),
+        "grant_port_handle must reduce the requested rights against the \
+         granter's own rights"
+    );
+    assert!(
+        body.contains("Rights::GRANT"),
+        "delegating must require the GRANT right, or any holder of a port could \
+         share it whether or not it was theirs to share"
+    );
+    assert!(
+        body.contains("cannot grant to self"),
+        "granting to self must be refused: it is always a bug and would let a \
+         process manufacture a second name for its own authority"
+    );
+}
+
+/// The generation must advance on `allocate_with_object` too, not only on
+/// `allocate`.
+///
+/// The two are separate functions now, so a guard that only checked `allocate`
+/// would pass while a *granted* handle reused a slot without advancing — which
+/// is precisely how a stale grant comes back to life.
+#[test]
+fn a_granted_handle_also_advances_its_slot_generation() {
+    let body = fn_body(IPC, "allocate_with_object");
+    assert!(
+        body.contains("entry.generation = entry.generation.wrapping_add(1)"),
+        "allocate_with_object must advance the generation exactly as allocate \
+         does, or a granted handle can collide with the slot's next occupant"
+    );
+}
+
+/// The registry must be reached only under the scheduler lock.
+///
+/// The IPC registry used to be a bare `UnsafeCell` with no synchronization at
+/// all. Adding a refcount underneath that would have turned a latent SMP race
+/// into a use-after-free, so the lock is part of the lifetime design rather than
+/// incidental tidying — and a regression here would be silent.
+#[test]
+fn the_ipc_registry_is_guarded_by_the_scheduler_lock() {
+    for (name, body) in [
+        ("port_create", fn_body(IPC, "port_create")),
+        ("port_close", fn_body(IPC, "port_close")),
+        ("port_send", fn_body(IPC, "port_send")),
+        ("port_recv", fn_body(IPC, "port_recv")),
+        ("port_exists", fn_body(IPC, "port_exists")),
+        ("port_pending_count", fn_body(IPC, "port_pending_count")),
+        ("port_has_messages", fn_body(IPC, "port_has_messages")),
+    ] {
+        assert!(
+            body.contains("lock_sched_pub()"),
+            "ipc::{name} reads or writes the registry without the scheduler lock; \\
+             the registry is shared mutable state and every entry point must hold it"
+        );
+    }
+    // `ipc_state()` hands out a `&'static mut`; its contract is "caller holds the
+    // lock", so that must be written down where a caller will read it.
+    assert!(
+        IPC.contains("/// The registry state. **Callers must already hold the scheduler lock.**"),
+        "ipc_state() returns a &mut to shared state; its lock precondition must be \\
+         documented on the function, not only in a module comment"
+    );
+}
+
+/// A wake must happen inside a single critical section that also covers the
+/// queue access it decides.
+///
+/// This guard used to forbid waking under the registry lock, because
+/// `wake_object` took that lock itself and nesting on a non-reentrant spinlock
+/// self-deadlocks. That is still true — and it is why the locked variants
+/// `wake_object_locked` / `wake_object_port_closed_locked` exist. What changed
+/// is that `port_send` and `port_close` now call *those*, under one
+/// acquisition, instead of dropping the lock to call the locking form and
+/// re-acquiring afterwards. That gap was the defect: a receiver could park
+/// between the wake and the queue access and be reclaimed underneath.
+///
+/// So the invariant pinned here is the one that is load-bearing now:
+/// * the locking wake entry points must not be called with the lock held, and
+/// * the wake and the queue access must share one critical section, so no second
+///   `lock_sched_pub` appears after the wake.
+#[test]
+fn a_wake_and_its_queue_access_share_one_critical_section() {
+    let proc_src = include_str!("../../kernel/src/proc.rs");
+    for (name, body) in [
+        ("port_send", fn_body(IPC, "port_send")),
+        ("port_close", fn_body(IPC, "port_close")),
+    ] {
+        // The locking forms re-acquire the scheduler lock; calling them with it
+        // held deadlocks. Only the `_locked` forms may appear under the lock.
+        assert!(
+            !body.contains("crate::proc::wake_object("),
+            "ipc::{name} calls the locking wake_object while it may hold the \
+             scheduler lock; use wake_object_locked instead — nesting a \
+             non-reentrant spinlock self-deadlocks"
+        );
+        assert!(
+            !body.contains("proc::wake_object_port_closed("),
+            "ipc::{name} calls the locking wake_object_port_closed while it may \
+             hold the scheduler lock; use wake_object_port_closed_locked \
+             instead — nesting a non-reentrant spinlock self-deadlocks"
+        );
+        // And the locked form is required, so the wake cannot simply be lost.
+        assert!(
+            body.contains("wake_object_locked(")
+                || body.contains("wake_object_port_closed_locked("),
+            "ipc::{name} must wake under the lock it already holds, so the wake \
+             and the queue access are one atomic decision"
+        );
+        // One acquisition, not a probe/release/re-acquire sandwich: a second
+        // `lock_sched_pub` after the wake reopens the window this repair closed.
+        let locks = body.matches("proc::lock_sched_pub()").count();
+        assert!(
+            locks <= 1,
+            "ipc::{name} acquires the scheduler lock {locks} times; the wake and \
+             the queue access must be one critical section, or another CPU can \
+             reclaim the port in between"
+        );
+    }
+    // The locking wrappers must still exist and still take the lock themselves:
+    // they are the public entry points other modules use, and dropping their
+    // acquisition is how this guard would be satisfied vacuously.
+    for fname in ["wake_object", "wake_object_port_closed"] {
+        let body = fn_body(proc_src, fname);
+        assert!(
+            body.contains("lock_sched()"),
+            "proc::{fname} is the locking entry point and must take the scheduler \
+             lock itself; a caller may not hold it"
+        );
+    }
+    // And `create_port_handle` must not route through `port_close` while it
+    // holds that lock — the self-deadlock this batch found on the
+    // `handle table full` path.
+    let cph = fn_body(proc_src, "create_port_handle");
+    assert!(
+        !cph.contains("crate::ipc::port_close("),
+        "proc::create_port_handle holds the scheduler lock and port_close takes \
+         it again through wake_object_port_closed; that is an unconditional \
+         deadlock on the 'handle table full' path. Call force_reclaim directly."
+    );
+}
+
+/// A granted handle must be counted, and a closed one must be released.
+///
+/// These are the two ends of the same invariant, and both are invisible from
+/// the outside: a missing `add_ref` leaks a port for ever, a missing
+/// `release_ref` leaks it too (in the other direction), and neither shows up as
+/// a failure — only as growth.
+#[test]
+fn handle_install_and_release_move_the_port_reference_count() {
+    // Creation, grant and the kernel-endpoint helper each install a handle.
+    let proc_src = include_str!("../../kernel/src/proc.rs");
+    for fname in ["create_port_handle", "grant_port_handle", "kernel_port_for"] {
+        let body = fn_body(proc_src, fname);
+        assert!(
+            body.contains("add_ref("),
+            "proc::{fname} installs a port handle without taking a reference, so \\
+             the port could be reclaimed while a live handle names it"
+        );
+    }
+    // Close releases exactly one.
+    let close = fn_body(proc_src, "close_handle_for");
+    assert!(
+        close.contains("release_ref("),
+        "close_handle_for must release the port reference it retires, or every \\
+         close leaks the port"
+    );
+    // Process exit releases all of them, rather than dropping the table.
+    let reap = fn_body(proc_src, "reap");
+    assert!(
+        reap.contains("release_ref("),
+        "reap must release the departing process's port references; dropping the \\
+         handle table alone loses the counts and strands every port it held"
+    );
+}
+
+/// Reclamation must require *all three* counters to be zero, and the decision
+/// must live in exactly one place.
+///
+/// A queue with no handles but a parked receiver is still in use: the wait key
+/// and the wake path are the queue's. Reclaiming on `refs == 0` alone frees a
+/// queue a thread is blocked against, and nothing will ever wake it.
+///
+/// The third counter is the one this batch added. `ops` is held by an operation
+/// that has resolved a handle and not yet finished acting on the queue; without
+/// it the port can be reclaimed, and its id reused onto a different object,
+/// between the authorization and the access it authorized.
+///
+/// The decision moved into `ipc_lifetime::LifetimeTable` so the same file can be
+/// unit tested off-target, so this guard follows it there rather than checking a
+/// copy left behind in `ipc.rs`.
+#[test]
+fn reclamation_requires_no_handles_no_waiters_and_no_in_flight_operations() {
+    let lifetime = include_str!("../../kernel/src/ipc_lifetime.rs");
+
+    // The one definition of unreachable, in the extracted core.
+    let unreachable = fn_body(lifetime, "is_unreachable");
+    assert!(
+        unreachable.contains("s.refs == 0 && s.waiters == 0 && s.ops == 0"),
+        "is_unreachable must require refs, waiters AND ops to be zero; reclaiming \
+         while any of the three is non-zero frees a queue that is still in use"
+    );
+
+    // Every release must funnel through that one decision, so no path can hold a
+    // subtly different opinion about when a port dies.
+    let settle = fn_body(lifetime, "settle");
+    assert!(
+        settle.contains("is_unreachable"),
+        "settle must be driven by is_unreachable, or the reclamation rule and the \
+         lifetime counters can disagree"
+    );
+    for fname in ["release_ref", "release_waiter", "end_op"] {
+        let body = fn_body(lifetime, fname);
+        assert!(
+            body.contains("self.settle(port_id)"),
+            "LifetimeTable::{fname} must reach reclamation through settle(); a \
+             release that decides for itself can miss a counter"
+        );
+    }
+
+    // And `ipc.rs` may not keep a second opinion of its own.
+    let maybe = fn_body(IPC, "maybe_reclaim");
+    assert!(
+        maybe.contains("is_unreachable"),
+        "ipc::maybe_reclaim must ask the lifetime table rather than re-deriving the \
+         rule; a second copy of the condition is a second thing to get wrong"
+    );
+
+    // An explicit close must refuse while an operation is in flight, rather than
+    // freeing a queue a CPU is midway through using.
+    let force = fn_body(lifetime, "force_reclaim");
+    assert!(
+        force.contains("port busy") && force.contains("s.ops != 0"),
+        "LifetimeTable::force_reclaim must refuse while an operation is in flight \
+         ('port busy'); otherwise port_close frees a queue another CPU is using"
+    );
+}
+
+/// Every waiter reference taken must be given back.
+///
+/// This is the defect the batch found: `add_waiter` had exactly one call site and
+/// `release_waiter` had **none**, so every parked receiver pinned its port for
+/// the rest of the boot and no port that had ever been waited on could be
+/// reclaimed. Nothing failed — the leak was silent, which is why the existing
+/// "returns to baseline" test missed it: its cycles never park a receiver.
+#[test]
+fn every_waiter_reference_is_released() {
+    let proc_src = include_str!("../../kernel/src/proc.rs");
+
+    // The acquisition.
+    assert!(
+        proc_src.contains("port_op_becomes_waiter("),
+        "sched_block_on must register its waiter through port_op_becomes_waiter; a \
+         park that does not take a waiter reference is invisible to reclamation"
+    );
+
+    // The releases: one per way a thread stops being blocked on a port.
+    let releases = proc_src.matches("port_release_waiter(").count();
+    assert!(
+        releases >= 6,
+        "expected the waiter reference to be released on every un-park path — \
+         wake_object_locked (both exits), wake_object_port_closed_locked, \
+         exit_current, terminate, expire_recv_deadlines and cancel_recv — found \
+         only {releases} call sites"
+    );
+    for fname in [
+        "wake_object_locked",
+        "wake_object_port_closed_locked",
+        "exit_current",
+        "terminate",
+        "expire_recv_deadlines",
+        "cancel_recv",
+    ] {
+        let body = fn_body(proc_src, fname);
+        assert!(
+            body.contains("port_release_waiter("),
+            "proc::{fname} clears a thread's wait key without releasing the port's \
+             waiter reference; the port stays pinned for the rest of the boot"
+        );
+    }
+}
+
+/// A selftest case that resolves a handle must give the operation reference back.
+///
+/// `proc::resolve_port` takes an `ops` reference and records no `held_port`
+/// owner, so pairing is the caller's job. The battery's eight authorization and
+/// lifetime cases resolved and used without ever calling `end_port_op` — which is
+/// why the primitive had no caller at all — so every port one of them touched
+/// kept an in-flight operation forever: `settle` never reclaims a slot whose
+/// `ops` is nonzero, and `force_reclaim` refuses it as busy, so the port could
+/// not even be closed explicitly. The repair makes the pairing structural rather
+/// than reviewed: the only legal way for a case to resolve is through
+/// `shell::with_resolved_port`, which owns the release. This guard is what keeps
+/// a ninth case from going back to the raw call.
+#[test]
+fn shell_port_resolves_are_paired_with_a_release() {
+    let shell_src = include_str!("../../kernel/src/shell.rs");
+
+    // One direct call is allowed, and it is the helper's own.
+    let raw = shell_src.matches("proc::resolve_port(").count();
+    assert!(
+        raw == 1,
+        "shell.rs must resolve a port only through its pairing helper: found {raw} \
+         direct `proc::resolve_port` call sites, and every one past the helper leaks \
+         the operation reference that pins the port for the rest of the boot"
+    );
+
+    let helper = fn_body(shell_src, "with_resolved_port<T>");
+    assert!(
+        helper.contains("proc::resolve_port(") && helper.contains("proc::end_port_op("),
+        "shell::with_resolved_port must take the reference and give it back; the \
+         leak returns as soon as either half of the pairing leaves the helper"
+    );
+
+    // The definition's generic list keeps `with_resolved_port<` away from the
+    // `with_resolved_port(` this counts, so this is call sites only.
+    let paired = shell_src.matches("with_resolved_port(").count();
+    assert!(
+        paired >= 8,
+        "expected the eight authorization and lifetime cases to resolve through the \
+         pairing helper, found {paired} call sites"
+    );
+}
+
+/// `reap` must release port references under the scheduler lock.
+///
+/// `ipc_state()` hands out a `&'static mut` whose documented precondition is that
+/// the caller holds the scheduler lock. `reap` was the one caller that did not:
+/// its `release_ref` loop mutated the shared registry, including the free-id
+/// list, with no lock at all. On SMP that is a concurrent mutation of shared heap
+/// state, so two CPUs could hand the same port id to two live ports.
+#[test]
+fn reap_releases_port_references_under_the_scheduler_lock() {
+    let proc_src = include_str!("../../kernel/src/proc.rs");
+    let reap = fn_body(proc_src, "reap");
+    assert!(
+        reap.contains("lock_sched()"),
+        "proc::reap touches ipc_state() and therefore must hold the scheduler lock; \
+         the registry is shared mutable state"
+    );
+    // The lock must actually enclose the releases, not merely appear somewhere in
+    // the function, so require the acquisition to precede them in the source.
+    let lock_at = reap.find("lock_sched()").expect("reap must take the lock");
+    let release_at = reap
+        .find("release_ref(")
+        .expect("reap must release the departing process's references");
+    assert!(
+        lock_at < release_at,
+        "proc::reap acquires the lock after the release loop, or not around it at \
+         all; the references must be released inside the critical section"
+    );
+}
+
+/// The handle encoding must keep room for a generation, and must not alias
+/// `INVALID_HANDLE`.
+///
+/// If the slot field were widened past `MAX_HANDLES` the high bits would start
+/// carrying slot information and `decode` would compute the wrong index.
+#[test]
+fn the_handle_encoding_reserves_enough_bits_for_the_slot_and_a_generation() {
+    assert!(
+        IPC.contains("const HANDLE_SLOT_BITS: u32 = 7;"),
+        "the slot field must be 7 bits: 64 handles encoded as slot+1, plus the \
+         never-issued 0"
+    );
+    assert!(
+        IPC.contains("HANDLE_SLOT_BITS: u32 = 7"),
+        "HANDLE_SLOT_BITS must stay 7 unless MAX_HANDLES changes with it"
+    );
+}
+
+/// A shootdown that reclaims memory has to flush *before* it acknowledges.
+///
+/// If the target acked first, the initiator would treat the await as a promise
+/// that no stale translation survives while this CPU could still write through
+/// one — which is the whole defect again, one layer down.
+#[test]
+fn the_shootdown_handler_flushes_before_it_acks() {
+    let body = fn_body(SMP, "on_reschedule_ipi");
+    let flush = body.find("flush_local_tlb(").expect("handler must flush");
+    let ack = body.find("ack_ipi(").expect("handler must ack");
+    assert!(
+        flush < ack,
+        "the TLB shootdown handler acks before it flushes; the await would be a lie"
+    );
+}
+
+/// The two calls in this tree that never come back; both are declared `-> !`.
+const NEVER_RETURNS: [&str; 2] = ["arch::shutdown(", "arch::halt("];
+
+fn battery_diverges(battery: &str) -> bool {
+    NEVER_RETURNS.iter().any(|call| battery.contains(call))
+}
+
+/// A top-level function, from its signature to the first line that is only `}`.
+///
+/// `fn_body`'s brace walk cannot be used on the boot battery: its body is well
+/// over a thousand lines and holds more braces inside strings than outside
+/// them, so the walk ended wherever the strings left it. Measured, not assumed —
+/// asked for `shell::selftest` at the revision that grew this comment it
+/// returned a slice running past the function's closing brace and into the
+/// `loop` that opens `read_line`'s blocking read further down the same file,
+/// which is how the first draft of the guard below failed against repaired
+/// source. The two anchors above are deliberately symbol-shaped rather than
+/// `path:line`: adding a line anywhere in `shell.rs` moves both counts, and the
+/// exact body length this comment first quoted (1,277, measured at that
+/// revision) had already grown by the time the guard shipped.
+fn fn_slice<'a>(source: &'a str, sig: &str) -> &'a str {
+    let start = source
+        .find(sig)
+        .unwrap_or_else(|| panic!("{sig} not found"));
+    let rest = &source[start..];
+    let end = rest
+        .find("\n}\n")
+        .unwrap_or_else(|| panic!("{sig} has no brace at column 0 closing it"));
+    &rest[..end + 2]
+}
+
+/// The region of a battery that decides whether the boot hands anything back:
+/// everything from its own suite-complete marker to the end of the function.
+fn after_marker(battery: &str) -> &str {
+    let at = battery
+        .find("[TEST:SUITE_COMPLETE]")
+        .expect("a battery that prints no suite-complete marker has no hand-back region");
+    &battery[at..]
+}
+
+fn region_swallows_the_boot(region: &str) -> bool {
+    battery_diverges(region) || region.contains("loop {")
+}
+
+/// The boot battery must hand the machine back instead of ending the boot.
+///
+/// `shell::selftest` used to close with `arch::shutdown()` on a clean suite and
+/// `arch::halt(); loop {}` on a failing one, so it never returned — and
+/// `boot_tail` enters the console on the line after the battery call. A real
+/// boot therefore had no prompt to type into, which is what
+/// `docs/MASTER_PLAN.md`'s R18 row 3 measured as `boot_prompt_total=0` against
+/// a stub that does run a REPL. Neither arm was load-bearing for a leg: every
+/// marker leg stops on the `[TEST:SUITE_COMPLETE]` line the battery prints
+/// itself, and `runner::run_until` terminates QEMU when it sees it, so the
+/// guest's own exit never ended anything.
+#[test]
+fn boot_battery_returns_to_the_console() {
+    let main_src = include_str!("../../kernel/src/main.rs");
+    let shell_src = include_str!("../../kernel/src/shell.rs");
+
+    let boot = fn_slice(main_src, "fn boot_tail(");
+    let battery = boot
+        .find("shell::selftest();")
+        .expect("boot_tail must run the battery");
+    let console = boot
+        .find("shell::run(db)")
+        .expect("boot_tail must enter the console");
+    assert!(
+        battery < console,
+        "boot_tail must run the battery and then reach shell::run; a console \
+         ahead of the battery would print its prompt before the markers"
+    );
+
+    let body = fn_slice(shell_src, "pub fn selftest(");
+    assert!(
+        !battery_diverges(body),
+        "shell::selftest must return to its caller: {NEVER_RETURNS:?} both keep \
+         it away from `shell::run(db)`, and a boot that reaches no console has \
+         no journey to drive"
+    );
+    assert!(
+        !region_swallows_the_boot(after_marker(body)),
+        "nothing a battery prints after its own suite-complete marker may spin \
+         or power off, because that region is the whole distance between the \
+         battery and the console"
+    );
+}
+
+/// The guards above have to be able to fail, so here is the evidence that they
+/// can.
+///
+/// The bytes below are the tail the repair deleted, copied verbatim from
+/// `kernel/src/shell.rs` at `bad2010` (2198..2204 of that revision). The
+/// predicates reject them and accept the body that replaced them, so a green
+/// `boot_battery_returns_to_the_console` means the tail is gone rather than
+/// that the check reads nothing.
+#[test]
+fn boot_battery_guard_rejects_the_deleted_tail() {
+    const DELETED_TAIL: &str = r#"    // Shut down the machine so the test harness can collect results.
+    if failed == 0 {
+        crate::arch::shutdown();
+    } else {
+        crate::arch::halt();
+        loop {}
+    }
+"#;
+    assert!(
+        battery_diverges(DELETED_TAIL),
+        "the predicate must reject the pre-repair tail; if it does not, the \
+         guard prices nothing and its verdict is decoration"
+    );
+    assert!(
+        region_swallows_the_boot(DELETED_TAIL),
+        "the hand-back region must reject it too: this is the region the repair \
+         changed, and a predicate blind to it cannot tell the repair landed"
+    );
+
+    let shell_src = include_str!("../../kernel/src/shell.rs");
+    let current = fn_slice(shell_src, "pub fn selftest(");
+    assert!(
+        !battery_diverges(current),
+        "the current battery body must be the one that returns"
+    );
+    assert!(
+        !region_swallows_the_boot(after_marker(current)),
+        "and the region after its marker must be the comment the repair left"
+    );
+    assert!(
+        current.contains("[TEST:SUITE_COMPLETE]"),
+        "the discrimination is only meaningful if the same body still prints \
+         the marker every leg waits for"
+    );
+}
+
+/// The `save` arm of the console dispatch, from its label to the arm after it.
+///
+/// The region is bounded by the next arm label at save's own indentation rather
+/// than by braces, because the arm holds two `=> ` arms of its own inside the
+/// `match`, and a quote-then-arrow search stops on those.
+///
+/// The label is matched at the arrow and not at a following brace: the arm is now
+/// `match save_request(...)`'s expression, so it never opens a block of its own,
+/// and pinning the slice to `"save" => {` would make this helper read a dispatch
+/// that no longer has that shape.
+fn save_arm(source: &str) -> &str {
+    let run = fn_slice(source, "pub fn run(");
+    let label = "\"save\" =>";
+    let start = run
+        .find(label)
+        .expect("the console dispatch must carry a save arm");
+    let after_label = start + label.len();
+    let rest = &run[after_label..];
+    let offset = rest
+        .find("\n            \"")
+        .expect("the arm that follows save, which closes save's region");
+    &run[start..after_label + offset]
+}
+
+/// The signature both halves of the `save` guard read. They have to name the same
+/// region: a falsifier that slices a different one certifies nothing about the
+/// guard's needle. The generic parameter sits between the name and the paren, so
+/// the signature stops at the name.
+const SAVE_CARVE_SIG: &str = "pub(crate) fn save_request";
+
+/// Whether a `save` arm builds the text it writes out of the tokens the capped
+/// iterator was allowed to yield.
+///
+/// `run`'s dispatcher stops tokenising at `WORDS_MAX`, so this is the shape that
+/// loses the end of a long text while still printing the byte count of what
+/// survived as a completed, flushed write.
+fn payload_from_capped_tokens(arm: &str) -> bool {
+    arm.contains("collect::<Vec") || arm.contains("String::new()")
+}
+
+/// `save PATH TEXT...` must write the text that was typed.
+///
+/// Measured on a real boot at `f048064` (journey leg j2): a 48-byte payload came
+/// back as `save /wdata/QODJRN.TXT: wrote 28 byte(s), flushed`, and `cat` read
+/// exactly those 28 bytes. The console had echoed the whole command, so the
+/// operator saw their own text, a success line, and a file that was missing its
+/// tail — which is the failure mode a user journey must not be allowed to have.
+#[test]
+fn console_save_writes_the_text_that_was_typed() {
+    let shell_src = include_str!("../../kernel/src/shell.rs");
+    let arm = save_arm(shell_src);
+    let request = fn_slice(shell_src, SAVE_CARVE_SIG);
+    // The carve moved out of the arm so the guest battery can drive it; the arm's
+    // job is now to call it and to render the refusal, so the region each half of
+    // this guard reads is the one that holds that half.
+    assert!(
+        arm.contains("save_request(&mut words)"),
+        "the save arm must dispatch through the one carve the battery also drives; \
+         the arm as it now stands is {arm}"
+    );
+    assert!(
+        request.contains("words.tail()"),
+        "save must take its payload from the untouched remainder of the line; the \
+         carve as it now stands is {request}"
+    );
+    assert!(
+        request.contains("path.is_empty() || text.is_empty()"),
+        "and the refusal has to be the pair being incomplete, which is the contract \
+         the console states as `usage: save PATH TEXT...`"
+    );
+    assert!(
+        arm.contains("usage: save PATH TEXT..."),
+        "a refused save must print the usage line rather than write what arrived; \
+         the arm as it now stands is {arm}"
+    );
+    assert!(
+        !payload_from_capped_tokens(arm),
+        "save must not rebuild its text from the token stream the dispatcher caps, \
+         because that is what shortened the 48-byte payload to 28 bytes"
+    );
+    assert!(
+        !payload_from_capped_tokens(request),
+        "and the same rule holds of the carve the arm now delegates to"
+    );
+
+    // The cap the tail works around is still in force, so the guard above is
+    // pricing a payload that really does bypass it rather than a line that no
+    // longer has anything to lose.
+    assert!(
+        shell_src.contains("const WORDS_MAX: usize ="),
+        "WORDS_MAX is the reason the tail is needed; if the cap is gone the guard \
+         needs re-deriving rather than leaving it to assert a shape nothing hits"
+    );
+    let tail = &shell_src[shell_src
+        .find("fn tail(&self)")
+        .expect("the remainder helper save reads its payload from")..];
+    assert!(
+        tail.contains("is_ascii_whitespace"),
+        "the remainder must trim the spaces between the path and the text, or every \
+         save would begin its file with one"
+    );
+}
+
+/// The guard above has to be able to fail, so here is the shape it rejects.
+///
+/// The bytes are the `save` arm as it stood at `f048064`, copied verbatim. The
+/// predicate turns on them and off the arm that replaced them, so a green
+/// `console_save_writes_the_text_that_was_typed` means the cap was routed around
+/// rather than that the check reads nothing.
+#[test]
+fn console_save_guard_rejects_the_capped_rebuild() {
+    const CAPPED_ARM: &str = r#"            "save" => {
+                let path = words.next().unwrap_or("");
+                let rest = words.collect::<Vec<_>>();
+                let mut text = String::new();
+                for w in &rest {
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str(w);
+                }
+                if path.is_empty() || rest.is_empty() {
+                    crate::kprintln!("usage: save PATH TEXT...");
+                } else {
+                    match crate::filecmd::save(path, &text) {
+                        Ok(n) => crate::kprintln!("save {path}: wrote {n} byte(s), flushed"),
+                        Err(e) => crate::kprintln!("save {path}: {}", e.describe()),
+                    }
+                }
+            }
+"#;
+    assert!(
+        payload_from_capped_tokens(CAPPED_ARM),
+        "the predicate must reject the pre-repair arm; if it does not, the guard \
+         prices nothing and its verdict is decoration"
+    );
+    assert!(
+        !CAPPED_ARM.contains("words.tail()"),
+        "and the truncated arm must be the one that has no remainder to read"
+    );
+
+    let current = save_arm(include_str!("../../kernel/src/shell.rs"));
+    assert!(
+        !payload_from_capped_tokens(current),
+        "the arm the guard reads now must be the one that keeps the whole line"
+    );
+    assert!(
+        current.contains("filecmd::save(path, text)"),
+        "and it must still write through the same file command, so the guard is \
+         about the payload's length and not about a verb that moved elsewhere"
+    );
+
+    // The two asserts that moved with the carve have to be able to fail too. The
+    // pre-repair arm never delegated anything, so the delegation assert rejects it;
+    // and a carve that rebuilds from tokens is the same defect wearing a different
+    // region, so the predicate has to fire on it as it does on the arm.
+    assert!(
+        !CAPPED_ARM.contains("save_request(&mut words)"),
+        "the old arm must fail the delegation assert; if it passed, that assert would \
+         accept a save that never routes through the carve the battery drives"
+    );
+    const CAPPED_CARVE: &str = r#"pub(crate) fn save_request<'a>(words: &mut Words<'a>) -> Option<(&'a str, &'a str)> {
+    let path = words.next().unwrap_or("");
+    let rest = words.collect::<Vec<_>>();
+    let text = rest.join(" ");
+    if path.is_empty() || text.is_empty() {
+        return None;
+    }
+    Some((path, &text))
+}
+"#;
+    assert!(
+        payload_from_capped_tokens(CAPPED_CARVE),
+        "a carve that rebuilds the payload from the capped token stream is the j2 \
+         defect itself, so the predicate has to reject it wherever it is written"
+    );
+    assert!(
+        !CAPPED_CARVE.contains("words.tail()"),
+        "and it must be the shape with no remainder to read"
+    );
+    let shipped = fn_slice(include_str!("../../kernel/src/shell.rs"), SAVE_CARVE_SIG);
+    assert!(
+        !payload_from_capped_tokens(shipped) && shipped.contains("words.tail()"),
+        "while the shipped carve is the one the guard accepts: {shipped}"
+    );
+}
+
+/// Classify one kernel source: the literal case names it prints a *verdict*
+/// for without ever printing a `[TEST:BEGIN]` window for that same name.
+///
+/// A verdict marker is a claim that a case ran. The runner reads
+/// `[TEST:BEGIN] name` as the point the case started and rejects a
+/// `PASS`/`FAIL`/`SKIP` whose name never opened a window as a fatal
+/// `orphan outcome` -- the kernel reported work it cannot show it began.
+/// `kbd.self_check` and `kbd.probe` were exactly that: two boot-path
+/// diagnostics that printed `[TEST:PASS]` with no window, so a `fatfs_rw`
+/// battery with **zero failing cases** still went red, and `two-boot` refused
+/// to hand its writer image to a verifier at all.
+///
+/// Scope, stated rather than implied: a file that opens any window with a
+/// runtime-computed name (`"{}", name`, `"{name}"`, the `case!` macro's
+/// `$name`) is exempt, because a static scan cannot pair such a window with a
+/// name written elsewhere -- for those files the runner's orphan check stays
+/// the backstop. What this catches is the narrower and far more common
+/// mistake, which is a hard-coded name printed as a verdict while the same
+/// file never prints that name as a window. Every emitter in the tree except
+/// the keyboard's was already in the literal-name class, so the rule has no
+/// exemptions to maintain.
+/// The literal `[TEST:BEGIN] <name>` sites in one source, plus whether the
+/// file also opens windows with a computed name.
+///
+/// A computed window is reported rather than guessed at: a scanner that cannot
+/// pair `"{name}"` with a name written elsewhere has to say so, because both of
+/// this module's guards depend on knowing which class a file belongs to.
+fn begin_sites(source: &str) -> (Vec<String>, bool) {
+    const MARK: &str = "\"[TEST:";
+    let mut begins: Vec<String> = Vec::new();
+    let mut dynamic_window = false;
+    for line in source.lines() {
+        // A comment that quotes a marker is not an emission site. Every real
+        // emission starts its format literal with the marker, so this scan
+        // looks only for `"[TEST:` and skips commented-out code wholesale.
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find(MARK) {
+            let after = &rest[at + MARK.len()..];
+            let kind = after
+                .split(|c: char| !c.is_alphabetic())
+                .next()
+                .unwrap_or("")
+                .to_string();
+            // Past the closing bracket, the name is the leading run of
+            // name characters; anything else (`{}`, `$name`, nothing at all)
+            // means the name is not literal.
+            let name: String = after
+                .trim_start_matches(|c: char| c.is_alphabetic())
+                .trim_start_matches(']')
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '.' || *c == '_')
+                .collect();
+            if kind == "BEGIN" {
+                if name.is_empty() {
+                    dynamic_window = true;
+                } else if !begins.contains(&name) {
+                    begins.push(name);
+                }
+            }
+            rest = after;
+        }
+    }
+    (begins, dynamic_window)
+}
+
+fn orphan_verdict_names(source: &str) -> Vec<String> {
+    const MARK: &str = "\"[TEST:";
+    let (begins, dynamic_window) = begin_sites(source);
+    if dynamic_window {
+        return Vec::new();
+    }
+    let mut verdicts: Vec<String> = Vec::new();
+    for line in source.lines() {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find(MARK) {
+            let after = &rest[at + MARK.len()..];
+            let kind = after
+                .split(|c: char| !c.is_alphabetic())
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let name: String = after
+                .trim_start_matches(|c: char| c.is_alphabetic())
+                .trim_start_matches(']')
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '.' || *c == '_')
+                .collect();
+            if matches!(kind.as_str(), "PASS" | "FAIL" | "SKIP") && !name.is_empty() {
+                verdicts.push(name);
+            }
+            rest = after;
+        }
+    }
+    let mut orphans: Vec<String> = Vec::new();
+    for name in verdicts {
+        if !begins.contains(&name) && !orphans.contains(&name) {
+            orphans.push(name);
+        }
+    }
+    orphans
+}
+
+/// Every `.rs` file under `dir`, sorted, following subdirectories.
+#[cfg(unix)]
+fn rust_sources(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return out,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(rust_sources(&path));
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The tree may not print a verdict it cannot bound with a window.
+///
+/// Falsifiable three ways, all of them checked below rather than argued: a
+/// literal verdict with no window, a `SKIP` with no window, and the shipped
+/// keyboard source as it stood before its windows existed.
+#[cfg(unix)]
+#[test]
+fn no_kernel_source_prints_a_verdict_without_a_window() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../kernel/src");
+    let files = rust_sources(&root);
+    assert!(
+        files.len() >= 40,
+        "the marker scan walked {} files under {}; the battery's own source tree is \
+         larger, so an empty or truncated walk must not read as a pass",
+        files.len(),
+        root.display()
+    );
+    let mut scanned = 0usize;
+    let mut offenders = Vec::new();
+    for file in &files {
+        let source = std::fs::read_to_string(file).expect("kernel source is readable");
+        if !source.contains("\"[TEST:") {
+            continue;
+        }
+        scanned += 1;
+        let orphans = orphan_verdict_names(&source);
+        if !orphans.is_empty() {
+            offenders.push(format!("{}: {}", file.display(), orphans.join(", ")));
+        }
+    }
+    assert!(
+        scanned >= 8,
+        "only {scanned} kernel sources emit markers; the known emitters are shell, \
+         ipctest, multicore_test, ipc_race_test, ring3_test, schedtest, irqtest, smp \
+         and input, so the walk missed the tree"
+    );
+    assert!(
+        offenders.is_empty(),
+        "orphan verdict markers (a PASS/FAIL/SKIP with no [TEST:BEGIN] window for \
+         the same name) -- the runner fails the whole run on these:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// The predicate has to be able to move, or the guard above is a tautology
+/// over whatever the tree happens to contain today.
+#[test]
+fn the_orphan_verdict_predicate_catches_an_unwindowed_verdict() {
+    // The shipped shape before `kbd` opened its windows: two verdicts, no
+    // window for either name, and one line that interleaves a comment quoting
+    // the marker to prove comments are not counted as emission sites.
+    const PRE_FIX_KBD: &str = r#"
+        // The runner wants a "[TEST:BEGIN] kbd.self_check" here; there is none.
+        pub fn guest_checks() {
+            match aios_ps2kbd::self_check() {
+                Ok(()) => crate::kprintln!("[TEST:PASS] kbd.self_check"),
+                Err(reason) => crate::kprintln!("[TEST:FAIL] kbd.self_check reason=\"{reason}\""),
+            }
+            crate::kprintln!("[TEST:PASS] kbd.probe mode_in={:#04x}", probe.mode_in);
+        }
+"#;
+    assert_eq!(
+        orphan_verdict_names(PRE_FIX_KBD),
+        vec!["kbd.self_check".to_string(), "kbd.probe".to_string()],
+        "the pre-fix keyboard source is the regression this guard exists for"
+    );
+
+    const WINDOWED: &str = r#"
+        crate::kprintln!("[TEST:BEGIN] kbd.self_check");
+        crate::kprintln!("[TEST:PASS] kbd.self_check");
+        crate::kprintln!("[TEST:BEGIN] kbd.probe");
+        crate::kprintln!("[TEST:PASS] kbd.probe mode_in={:#04x} mode_out={:#04x}", a, b);
+"#;
+    assert!(
+        orphan_verdict_names(WINDOWED).is_empty(),
+        "a paired window is not an orphan"
+    );
+
+    // A `SKIP` is a verdict too: it claims a case ran and chose not to.
+    const UNWINDOWED_SKIP: &str =
+        "crate::kprintln!(\"[TEST:BEGIN] a\");\ncrate::kprintln!(\"[TEST:SKIP] b reason=\\\"x\\\"\");\n";
+    assert_eq!(
+        orphan_verdict_names(UNWINDOWED_SKIP),
+        vec!["b".to_string()],
+        "a skip for a name that never opened a window is the same defect"
+    );
+
+    // Runtime-named windows are the stated exemption, not an accident.
+    const DYNAMIC: &str = r#"
+        crate::kprintln!("[TEST:BEGIN] {}", name);
+        crate::kprintln!("[TEST:PASS] {}", name);
+"#;
+    assert!(
+        orphan_verdict_names(DYNAMIC).is_empty(),
+        "the scanner cannot pair a computed name statically, so it must not accuse it"
+    );
+
+    // And the file that shipped the defect is clean at the bytes on disk.
+    assert!(
+        orphan_verdict_names(include_str!("../../kernel/src/input/mod.rs")).is_empty(),
+        "input/mod.rs must now open a window for every kbd verdict it prints"
+    );
+}
+
+/// The module roots that `kernel/src/main.rs` runs before it calls
+/// `shell::selftest`.
+///
+/// `boot_tail` is read as the authority on ordering: what appears above the
+/// `shell::selftest();` statement runs outside the battery's own tally, so its
+/// verdicts are the ones the battery has to seed for. Each call site in that
+/// slice contributes the first segment of its path -- `arch::x86_64::smp::init`
+/// yields `arch`, the directory that actually holds the `smp` and `apic`
+/// windows -- and a segment with no matching file or directory under
+/// `kernel/src` (`crate`, `core`) is not a module of this tree and is dropped.
+/// Comments are dropped wholesale, so a path quoted in prose cannot add a root.
+#[cfg(unix)]
+fn pre_selftest_module_roots(kernel_src: &std::path::Path) -> Result<Vec<String>, String> {
+    let main = kernel_src.join("main.rs");
+    let source = std::fs::read_to_string(&main).map_err(|e| format!("{}: {e}", main.display()))?;
+    pre_selftest_roots_in(&source, kernel_src)
+}
+
+#[cfg(unix)]
+fn pre_selftest_roots_in(
+    source: &str,
+    kernel_src: &std::path::Path,
+) -> Result<Vec<String>, String> {
+    let body_at = source
+        .find("fn boot_tail")
+        .ok_or_else(|| "no `fn boot_tail` in main.rs".to_string())?;
+    let stop_at = source[body_at..]
+        .find("shell::selftest();")
+        .ok_or_else(|| "`shell::selftest();` does not appear after `fn boot_tail`".to_string())?;
+    let mut lines: Vec<String> = Vec::new();
+    for raw in source[body_at..body_at + stop_at].lines() {
+        let line = raw.trim_start();
+        if line.starts_with("//") {
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    let mut roots: Vec<String> = Vec::new();
+    for line in &lines {
+        for run in call_paths(line) {
+            let Some(colon) = run.find("::") else {
+                continue;
+            };
+            let root: String = run[..colon]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if root.is_empty() || root.chars().next().unwrap_or(' ').is_ascii_digit() {
+                continue;
+            }
+            if root == "shell" || roots.contains(&root) {
+                continue;
+            }
+            if kernel_src.join(format!("{root}.rs")).exists()
+                || kernel_src.join(root.as_str()).is_dir()
+            {
+                roots.push(root);
+            }
+        }
+    }
+    roots.sort();
+    if roots.is_empty() {
+        return Err("no pre-suite call sites resolved to a module of this tree".to_string());
+    }
+    Ok(roots)
+}
+
+/// Every `path::to::fun` run directly followed by `(` in one line.
+fn call_paths(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != '(' {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end > 0 && chars[end - 1].is_whitespace() {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0
+            && (chars[start - 1].is_alphanumeric() || matches!(chars[start - 1], '_' | ':'))
+        {
+            start -= 1;
+        }
+        let run: String = chars[start..end].iter().collect();
+        if run.contains("::") {
+            out.push(run);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The number the battery seeds `passed` with. Parsed, never retyped, so the
+/// guard below compares two readings of the tree rather than two assertions.
+fn battery_pass_seed(shell_source: &str) -> Result<usize, String> {
+    const MARK: &str = "let mut passed: u32 = ";
+    let mut seeds = Vec::new();
+    for line in shell_source.lines() {
+        if let Some(at) = line.find(MARK) {
+            let digits: String = line[at + MARK.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            let value: usize = digits
+                .parse()
+                .map_err(|_| format!("seed is not a number: {digits:?}"))?;
+            seeds.push(value);
+        }
+    }
+    match seeds.len() {
+        1 => Ok(seeds[0]),
+        0 => Err("`let mut passed: u32 = N` not found in shell.rs".to_string()),
+        n => Err(format!(
+            "{n} candidate tally seeds in shell.rs; the battery has one"
+        )),
+    }
+}
+
+/// The literal `[TEST:BEGIN]` names printed by the modules that run before the
+/// battery, as reported by those modules' own sources.
+#[cfg(unix)]
+fn pre_suite_window_names(
+    kernel_src: &std::path::Path,
+    roots: &[String],
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut blind: Vec<String> = Vec::new();
+    for root in roots {
+        let mut files = Vec::new();
+        let as_file = kernel_src.join(format!("{root}.rs"));
+        let as_dir = kernel_src.join(root.as_str());
+        if as_file.exists() {
+            files.push(as_file);
+        }
+        if as_dir.is_dir() {
+            files.extend(rust_sources(&as_dir));
+        }
+        for file in files {
+            let source =
+                std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let (begins, dynamic) = begin_sites(&source);
+            if dynamic {
+                blind.push(file.display().to_string());
+            }
+            for name in begins {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names.sort();
+    Ok((names, blind))
+}
+
+/// The battery's tally seed has to equal the number of windows the boot path
+/// opens before the battery starts.
+///
+/// This is the static half of a defect that cost a guest boot: `smp` and `apic`
+/// were accounted for by hand and the two `kbd` markers were not, so a `fatfs_rw`
+/// run with no failing case folded red on `reported/observed totals mismatch`,
+/// and `two-boot` refused to hand its writer image to a verifier at all. The
+/// seed is now derived from the tree: the guard reads `boot_tail`'s pre-battery
+/// call list, counts the literal windows in those modules, and compares against
+/// the parsed seed.
+///
+/// Stated scope: this prices the *literal*-name class, and it refuses outright
+/// if a pre-suite module opens a window with a computed name, because then the
+/// static count could not be trusted. A module that runs before the battery but
+/// is reached through a call path `boot_tail` does not name is out of reach of
+/// this scan; the runner's runtime fold stays the backstop for that.
+#[cfg(unix)]
+#[test]
+fn the_battery_seed_matches_the_windows_opened_before_it() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../kernel/src");
+    let roots = pre_selftest_module_roots(&root).expect("boot_tail's pre-battery calls resolve");
+    let (names, blind) =
+        pre_suite_window_names(&root, &roots).expect("pre-suite sources are readable");
+    assert!(
+        blind.is_empty(),
+        "a module the boot path runs before the battery opens a window with a computed \
+         name, so the static count cannot price it: {}",
+        blind.join(", ")
+    );
+    assert!(
+        !names.is_empty(),
+        "no literal [TEST:BEGIN] window was found in {:?} -- the boot path is expected to \
+         name at least `smp` there, so an empty scan must not read as a matched seed",
+        roots
+    );
+    let shell =
+        std::fs::read_to_string(root.join("shell.rs")).expect("kernel/src/shell.rs is readable");
+    let seed = battery_pass_seed(&shell).expect("the battery has one parseable tally seed");
+    assert_eq!(
+        names.len(),
+        seed,
+        "`shell::selftest` seeds its passed-tally at {seed}, but the boot path opens {} \
+         window(s) before it runs: {:?}. Every one of those verdicts is observed by the \
+         runner, so the reported suite total only folds even if the seed counts them.",
+        names.len(),
+        names
+    );
+}
+
+/// The seed comparison has to be able to disagree, or the guard above only
+/// ever reports that the tree matches itself.
+#[test]
+fn the_seed_guard_reads_a_pre_battery_marker_that_the_seed_missed() {
+    // Shape taken from the defect: `kbd` joined the boot path with two windows
+    // while the seed still priced only `smp` and `apic`.
+    let main_src: &str = r#"
+fn boot_tail(db: &crate::memory::MemoryDb) -> Status {
+    arch::x86_64::smp::init(db);
+    // graphics::render_diagnostic_pattern() is prose, not a root.
+    input::guest_checks();
+    shell::selftest();
+    shell::run(db)
+}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "aios-seed-guard-{}-{}",
+        std::process::id(),
+        "pre-suite"
+    ));
+    let src = tmp.join("kernel/src");
+    std::fs::create_dir_all(src.join("arch/x86_64")).expect("fixture tree");
+    std::fs::create_dir_all(src.join("input")).expect("fixture tree");
+    std::fs::write(src.join("main.rs"), main_src).expect("fixture main");
+    std::fs::write(
+        src.join("arch/x86_64/smp.rs"),
+        "crate::kprintln!(\"[TEST:BEGIN] smp\");\ncrate::kprintln!(\"[TEST:PASS] smp cpus=2\");\n",
+    )
+    .expect("fixture smp");
+    std::fs::write(
+        src.join("input/mod.rs"),
+        "crate::kprintln!(\"[TEST:BEGIN] kbd.self_check\");\ncrate::kprintln!(\"[TEST:BEGIN] kbd.probe\");\n",
+    )
+    .expect("fixture input");
+
+    let roots = pre_selftest_roots_in(main_src, &src).expect("fixture roots resolve");
+    assert_eq!(roots, vec!["arch".to_string(), "input".to_string()]);
+    let (names, blind) = pre_suite_window_names(&src, &roots).expect("fixture sources read");
+    assert_eq!(
+        names,
+        vec![
+            "kbd.probe".to_string(),
+            "kbd.self_check".to_string(),
+            "smp".to_string()
+        ],
+        "the fixture opens exactly these three windows before the battery, in sorted order"
+    );
+    assert!(blind.is_empty());
+    // The pre-fix seed priced two, which is precisely the mismatch that folded
+    // the run red.
+    let seed_two: &str = "pub fn selftest() {\n    let mut passed: u32 = 2;\n}\n";
+    assert_eq!(battery_pass_seed(seed_two), Ok(2));
+    assert_ne!(
+        names.len(),
+        battery_pass_seed(seed_two).unwrap(),
+        "a seed that misses a pre-battery window has to be reported as a mismatch"
+    );
+    let seed_three = "pub fn selftest() {\n    let mut passed: u32 = 3;\n}\n";
+    assert_eq!(
+        names.len(),
+        battery_pass_seed(seed_three).unwrap(),
+        "and the same comparison has to clear once the seed counts the window"
+    );
+    // Two candidate seeds is a broken parse, not a verdict.
+    assert!(battery_pass_seed("let mut passed: u32 = 2;\nlet mut passed: u32 = 4;\n").is_err());
+    assert!(battery_pass_seed("nothing here").is_err());
+    // A computed window in the pre-battery class is a refusal, not a silence.
+    std::fs::write(
+        src.join("input/mod.rs"),
+        "crate::kprintln!(\"[TEST:BEGIN] {}\", name);\n",
+    )
+    .expect("fixture input rewritten");
+    let (_, blind) = pre_suite_window_names(&src, &roots).expect("fixture sources still read");
+    assert_eq!(
+        blind.len(),
+        1,
+        "a dynamic window in a pre-suite module must surface as a blind spot"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn bus_sys_clock_ns_uses_userlib_clock_ns_and_kernel_u128_monotonic_floor() {
+    let bus_sys = without_comments(include_str!("../../sdk/bus/src/sys.rs"));
+    let bus_clock = fn_body(&bus_sys, "clock_ns");
+    assert!(
+        bus_clock.contains("userlib::clock_ns()"),
+        "sdk/bus/src/sys.rs::clock_ns() must delegate to userlib::clock_ns(): {bus_clock}"
+    );
+    assert!(
+        !bus_clock.contains("clock_ms") && !bus_clock.contains("1_000_000"),
+        "sdk/bus/src/sys.rs::clock_ns() must not multiply clock_ms(): {bus_clock}"
+    );
+
+    let userlib = without_comments(include_str!("../../user/userlib/src/lib.rs"));
+    assert!(
+        userlib.contains("pub const SYS_CLOCK_NS: u64 = 38;"),
+        "userlib must define SYS_CLOCK_NS = 38"
+    );
+    let user_clock = fn_body(&userlib, "clock_ns");
+    assert!(
+        user_clock.contains("syscall(SYS_CLOCK_NS, 0, 0, 0)"),
+        "userlib::clock_ns() must invoke SYS_CLOCK_NS: {user_clock}"
+    );
+
+    let syscall = without_comments(include_str!("../../kernel/src/syscall.rs"));
+    assert!(
+        syscall.contains("pub const SYS_CLOCK_NS: u64 = 38;"),
+        "kernel/src/syscall.rs must define SYS_CLOCK_NS = 38"
+    );
+    assert!(
+        syscall.contains("pub const SYS_CLOCK_MS: u64 = 17;"),
+        "SYS_CLOCK_MS = 17 must remain intact for backwards compatibility"
+    );
+    assert!(
+        syscall.contains("SYS_CLOCK_NS => clock_ns_now(),"),
+        "syscall dispatch must route SYS_CLOCK_NS to clock_ns_now()"
+    );
+    let kernel_clock = fn_body(&syscall, "clock_ns_now");
+    assert!(
+        kernel_clock.contains("as u128 * 1_000_000_000u128")
+            && kernel_clock.contains("fetch_max("),
+        "clock_ns_now() must use u128 nanosecond scaling and an AtomicU64::fetch_max monotonic floor: {kernel_clock}"
+    );
+}
+
+#[test]
+fn tsc_to_ns_u128_scaling_and_monotonic_floor_resist_overflow_and_skew() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn tsc_to_ns(tsc: u64, tsc_hz: u64) -> u64 {
+        if tsc_hz == 0 {
+            0
+        } else {
+            ((tsc as u128 * 1_000_000_000u128) / (tsc_hz.max(1) as u128)) as u64
+        }
+    }
+
+    // Verify our helper's body matches kernel/src/syscall.rs::tsc_to_ns.
+    let syscall = without_comments(include_str!("../../kernel/src/syscall.rs"));
+    let kernel_tsc_to_ns = fn_body(&syscall, "tsc_to_ns");
+    assert!(
+        kernel_tsc_to_ns.contains("(tsc as u128 * 1_000_000_000u128) / (tsc_hz.max(1) as u128)"),
+        "kernel tsc_to_ns body drifted from expected u128 formula: {kernel_tsc_to_ns}"
+    );
+
+    // Uncalibrated TSC must return 0 rather than dividing by zero or poisoning the floor.
+    assert_eq!(tsc_to_ns(0, 0), 0);
+    assert_eq!(tsc_to_ns(123_456_789, 0), 0);
+
+    // 64-bit `tsc * 1_000_000_000` overflows at tsc > 18_446_744_073 (~5.1 s at 3.6 GHz).
+    // Prove the u128 path converts multi-GHz multi-day and multi-year TSC counts with zero overflow.
+    for &ghz_hz in &[2_400_000_000u64, 3_600_000_000u64, 5_000_000_000u64] {
+        for &days in &[1u64, 7, 30, 100, 365] {
+            let secs = days * 86_400;
+            let tsc = ghz_hz * secs;
+            assert!(
+                tsc.checked_mul(1_000_000_000).is_none(),
+                "test case must exceed u64 multiplication range"
+            );
+            let expected_ns = secs * 1_000_000_000;
+            assert_eq!(tsc_to_ns(tsc, ghz_hz), expected_ns);
+        }
+    }
+
+    // Sub-millisecond and sub-microsecond resolution at 2.5 GHz (1 cycle = 0.4 ns, 2500 cycles = 1 us).
+    let hz = 2_500_000_000u64;
+    let base_tsc = hz * 86_400 * 14; // 14 days uptime
+    let t0 = tsc_to_ns(base_tsc, hz);
+    let t1 = tsc_to_ns(base_tsc + 2_500, hz); // +1 us
+    let delta_ns = t1 - t0;
+    assert_eq!(delta_ns, 1_000);
+    assert!(delta_ns > 0 && delta_ns < 1_000_000);
+
+    // Monotonic fetch_max floor clamps cross-CPU negative TSC skew.
+    let floor = AtomicU64::new(0);
+    let sample = |raw: u64| floor.fetch_max(raw, Ordering::Relaxed).max(raw);
+    let raw_skewed = [
+        100_000u64, 100_500, 100_480, 100_499, 100_500, 101_200, 101_150,
+    ];
+    let mut prev = 0u64;
+    for &raw in &raw_skewed {
+        let clamped = sample(raw);
+        assert!(
+            clamped >= prev,
+            "monotonic floor stepped backwards: {clamped} < {prev}"
+        );
+        assert!(
+            clamped >= raw,
+            "monotonic floor returned less than raw reading"
+        );
+        prev = clamped;
+    }
+    assert_eq!(prev, 101_200);
+}
+
+#[test]
+fn m1_rt_ctrl_is_no_std_zero_alloc_zero_ipc_with_cbf_and_telemetry() {
+    let rt_ctrl_raw = include_str!("../../user/m1_rt_ctrl/src/main.rs");
+    assert!(
+        rt_ctrl_raw.contains("#![no_std]") && rt_ctrl_raw.contains("#![no_main]"),
+        "user/m1_rt_ctrl must be a freestanding #![no_std] #![no_main] binary"
+    );
+    let rt_ctrl = without_comments(rt_ctrl_raw);
+    assert!(
+        !rt_ctrl.contains("extern crate alloc"),
+        "user/m1_rt_ctrl must not link alloc or allocate on the heap"
+    );
+    let rt_loop = fn_body(&rt_ctrl, "run_rt_loop<F>");
+    for forbidden in [
+        "ipc_send",
+        "ipc_recv",
+        "ipc_call",
+        "ipc_reply",
+        "shm_create",
+        "shm_map",
+        "shm_unmap",
+        "Vec::",
+        "Box::",
+        "String::",
+    ] {
+        assert!(
+            !rt_loop.contains(forbidden),
+            "run_rt_loop must execute with zero heap and zero IPC/mapping calls, found {forbidden}"
+        );
+    }
+    assert!(
+        rt_loop.contains("apply_cbf_supervisor(")
+            && rt_loop.contains("Sample::Stale")
+            && rt_loop.contains("clock_ns()")
+            && rt_loop.contains("publish_telemetry("),
+        "run_rt_loop must enforce the 1D CBF supervisor, Sample::Stale safe-hold, clock_ns() jitter measurement, and Kind 2 telemetry ring publishing"
+    );
+
+    let bus_test = without_comments(include_str!("../../kernel/src/bus_test.rs"));
+    assert!(
+        bus_test.contains("fn spawn_m1_rt_ctrl(")
+            && bus_test.contains("run(test_m1_rt_ctrl_standalone());")
+            && bus_test.contains("run(test_m1_rt_ctrl_coexist_with_ai_worker());"),
+        "kernel/src/bus_test.rs must define spawn_m1_rt_ctrl and run the m1_rt_ctrl standalone + coexist guest checks"
+    );
+}
+
+#[test]
+fn m2_2_fpu_context_isolation_and_parity_guards() {
+    let proc = without_comments(include_str!("../../kernel/src/proc.rs"));
+    // `M2-1` SHOULD 4: `fpu::save` requires IF=0, but `save_syscall_frame` runs
+    // after the syscall entry `sti`. Both save sites must go through the helper
+    // that masks interrupts and restores the caller's flag, not call `save`
+    // bare.
+    for fn_name in ["irq_preempt", "save_syscall_frame"] {
+        let body = fn_body(&proc, fn_name);
+        assert!(
+            body.contains("save_fpu_masked(&mut t.fpu)"),
+            "{fn_name} must save Ring-3 FPU/SIMD state into t.fpu through the IRQ-masked helper"
+        );
+    }
+    let masked = fn_body(&proc, "save_fpu_masked");
+    assert!(
+        masked.contains("flags_and_cli()")
+            && masked.contains("fpu::save(area)")
+            && masked.contains("restore_flags(flags)"),
+        "save_fpu_masked must mask interrupts around fpu::save and restore the caller's IF"
+    );
+
+    let fpu_raw = include_str!("../../kernel/src/arch/x86_64/fpu.rs");
+    let fpu = without_comments(fpu_raw);
+    let cfg_start = fpu_raw.find("#[cfg(any(").expect("scalar cfg guard");
+    let cfg_len = fpu_raw[cfg_start..].find("))]").expect("scalar cfg close") + 3;
+    let scalar_cfg = &fpu_raw[cfg_start..cfg_start + cfg_len];
+    for feature in [
+        "target_feature = \"sse\"",
+        "target_feature = \"sse2\"",
+        "target_feature = \"avx\"",
+        "target_feature = \"avx2\"",
+    ] {
+        assert!(
+            scalar_cfg.contains(feature),
+            "active scalar cfg guard lost {feature}"
+        );
+    }
+    assert!(
+        fpu_raw[cfg_start + cfg_len..].contains("compile_error!(")
+            && fpu_raw.contains("aios-kernel must remain scalar"),
+        "scalar cfg guard must produce a compile error"
+    );
+    let bsp = fn_body(&fpu, "init_bsp");
+    let fallback_xcr0 = bsp.find("write_xcr0(XCR0_X87)");
+    let final_cr4 = bsp.find("write_cr4(final_cr4)");
+    assert!(
+        fallback_xcr0.is_some() && final_cr4.is_some() && fallback_xcr0 < final_cr4,
+        "FXSAVE fallback must normalize XCR0 before clearing OSXSAVE"
+    );
+    let probe = fn_body(&fpu, "probe_mismatch");
+    for comparison in [
+        "bsp.max_leaf != ap.max_leaf",
+        "bsp.cpuid1_ecx != ap.cpuid1_ecx",
+        "bsp.cpuid7_ebx != ap.cpuid7_ebx",
+        "bsp.xsave_supported != ap.xsave_supported",
+        "!bsp.layout_ok || !ap.layout_ok",
+        "bsp.avx_offset != ap.avx_offset",
+        "bsp.xsave_footprint != ap.xsave_footprint",
+        "bsp.mxcsr_mask != ap.mxcsr_mask",
+    ] {
+        assert!(
+            probe.contains(comparison),
+            "production AP probe lost comparison: {comparison}"
+        );
+    }
+    let footprint_body = fn_body(&fpu, "xsave_footprint");
+    let layout_body = fn_body(&fpu, "xsave_layout_ok");
+    assert!(
+        footprint_body.contains("let mut end = 576u32")
+            && footprint_body.contains("avx.ebx.saturating_add(avx.eax)")
+            && layout_body.contains("avx.ebx < 576")
+            && layout_body.contains("SAVE_AREA_BYTES as u32")
+            && !fpu.contains("cpuid(0x0000_000D, 1)"),
+        "production XSAVE footprint/layout validation must remain fail-closed"
+    );
+    let init_ap = fn_body(&fpu, "init_ap");
+    assert!(
+        init_ap.contains("probe_mismatch(&bsp, &ap)")
+            && init_ap.contains("keeping AP offline")
+            && init_ap.find("probe_mismatch(&bsp, &ap)")
+                < init_ap.find("write_cr4(apply_cr4_policy(read_cr4(), policy.cr4_bits))"),
+        "AP CPUID/XSAVE/MXCSR compatibility must be checked before OSXSAVE is enabled"
+    );
+    let active_size = init_ap
+        .find("active XSAVE size")
+        .expect("active size check");
+    let record_slot = init_ap.find("record_cpu_slot(cpu)").expect("record slot");
+    assert!(
+        active_size < record_slot,
+        "AP active XSAVE size must be confirmed before the CPU is recorded online"
+    );
+    assert!(
+        init_ap.contains("finish_ap_probe(cpu, false)")
+            && init_ap.contains("finish_ap_probe(cpu, true)")
+            && fpu.contains("pub fn ap_probe_state(cpu: usize) -> ApProbeState")
+            && fpu.contains("pub fn cancel_ap_probe(cpu: usize) -> ApProbeState")
+            && fpu.contains("compare_exchange("),
+        "every AP probe path must publish through the terminal CAS state machine"
+    );
+    let run_thread = fn_body(&proc, "run_thread");
+    assert!(
+        run_thread.contains("arch::x86_64::resume_user(&mut sched().ctx, cr3, &saved, fpu_state)"),
+        "run_thread must pass thread FpuSaveArea into resume_user"
+    );
+    let reap_body = fn_body(&proc, "reap");
+    assert!(
+        reap_body.contains("t.fpu.sanitize_zero()"),
+        "proc::reap must wipe FpuSaveArea on thread slot reclaim"
+    );
+
+    let arch_x86 = without_comments(include_str!("../../kernel/src/arch/x86_64/mod.rs"));
+    assert!(
+        arch_x86.contains("fpu::restore_clean()"),
+        "jump_user must restore clean FPU/SIMD state before first Ring-3 entry"
+    );
+    assert!(
+        arch_x86.contains("fpu::restore(fpu_state)"),
+        "resume_user must restore FpuSaveArea before resuming Ring-3"
+    );
+
+    let smp = without_comments(include_str!("../../kernel/src/arch/x86_64/smp.rs"));
+    assert!(
+        smp.contains("if !super::fpu::init_ap(cpu)")
+            && smp.contains("asm!(\"cli; hlt\"")
+            && smp.contains("fpu::record_cpu_slot(0)")
+            && smp.contains("fpu::bsp_ap_parity_ok(total)"),
+        "smp.rs must park incompatible APs and enforce BSP/AP FPU parity"
+    );
+    assert!(
+        smp.contains("let ap_cr4 = (cr4 | CR4_PAE) & !crate::fpu_model::CR4_OSXSAVE")
+            && smp.contains("ap_trampoline::set_control_state(cr0, ap_cr4,"),
+        "AP trampoline must not publish OSXSAVE before fpu::init_ap validates the CPU"
+    );
+    let probe_wait = smp
+        .find("super::fpu::ap_probe_state(cpu) != super::fpu::ApProbeState::Pending")
+        .expect("AP probe wait");
+    let probe_tail = &smp[probe_wait..];
+    let probe_stop = probe_tail
+        .find("stop_ap_bringup(cpu, total)")
+        .expect("probe failure stop");
+    let probe_break = probe_tail[probe_stop..]
+        .find("break;")
+        .expect("probe failure break");
+    let probe_increment = probe_tail[probe_stop + probe_break..]
+        .find("online_target += 1")
+        .expect("viable prefix increment");
+    assert!(
+        probe_wait < probe_wait + probe_stop
+            && probe_stop < probe_stop + probe_break
+            && probe_break < probe_break + probe_increment,
+        "BSP must wait, stop, break, and only then increment the viable prefix"
+    );
+    let stop_body = fn_body(&smp, "stop_ap_bringup");
+    assert!(
+        stop_body.contains("for cpu in first..total"),
+        "first failure must mark every higher AP offline"
+    );
+    assert!(
+        smp.contains("super::fpu::cancel_ap_probe(cpu)")
+            && smp.contains("online_barrier(online_target)")
+            && smp.contains("report_per_cpu(online_target)")
+            && smp.matches("park_snapshot(online_target)").count() == 2,
+        "timeout cancellation and all prefix consumers must use the viable online set"
+    );
+
+    let k_sys = without_comments(include_str!("../../kernel/src/syscall.rs"));
+    let u_lib = without_comments(include_str!("../../user/userlib/src/lib.rs"));
+    assert!(
+        k_sys.contains("pub const SYS_CPU_FEATURES: u64 = 39;")
+            && u_lib.contains("pub const SYS_CPU_FEATURES: u64 = 39;")
+            && u_lib.contains("pub fn cpu_features() -> u64"),
+        "SYS_CPU_FEATURES = 39 must match between kernel/syscall.rs and user/userlib"
+    );
+
+    let shell = without_comments(include_str!("../../kernel/src/shell.rs"));
+    assert!(
+        shell.contains("crate::fpu_test::run_all()"),
+        "shell::selftest must invoke crate::fpu_test::run_all()"
+    );
+}
+
+#[test]
+fn m2_2_fpu_ap_probe_mismatch_model() {
+    #[derive(Clone, Copy)]
+    struct Probe {
+        max_leaf: u32,
+        cpuid1_ecx: u32,
+        cpuid1_edx: u32,
+        cpuid7_ebx: u32,
+        xsave_supported: u32,
+        avx_size: u32,
+        avx_offset: u32,
+        xsave_footprint: u32,
+        layout_ok: bool,
+        mxcsr_mask: u32,
+    }
+
+    // Mirrors the production geometry helpers; the source guard above pins
+    // their comparisons and ordering.
+    fn footprint(avx_size: u32, avx_offset: u32) -> u32 {
+        576u32.max(avx_offset.saturating_add(avx_size))
+    }
+    fn layout_ok(avx_size: u32, avx_offset: u32) -> bool {
+        avx_size == 0 || (avx_offset >= 576 && avx_offset.saturating_add(avx_size) <= 1024)
+    }
+
+    // Mirrors fpu::probe_mismatch; the source guard above pins the production
+    // function to these same exact comparisons.
+    fn mismatch(bsp: &Probe, ap: &Probe) -> Option<&'static str> {
+        if bsp.max_leaf != ap.max_leaf {
+            return Some("CPUID max leaf");
+        }
+        if bsp.cpuid1_ecx != ap.cpuid1_ecx || bsp.cpuid1_edx != ap.cpuid1_edx {
+            return Some("CPUID feature bits");
+        }
+        if bsp.cpuid7_ebx != ap.cpuid7_ebx {
+            return Some("CPUID AVX2 feature");
+        }
+        if bsp.xsave_supported != ap.xsave_supported {
+            return Some("XSAVE XCR0 support");
+        }
+        if !bsp.layout_ok || !ap.layout_ok {
+            return Some("XSAVE component layout");
+        }
+        if bsp.avx_size != ap.avx_size || bsp.avx_offset != ap.avx_offset {
+            return Some("XSAVE component layout");
+        }
+        if bsp.xsave_footprint != ap.xsave_footprint || bsp.xsave_footprint > 1024 {
+            return Some("XSAVE footprint");
+        }
+        if bsp.mxcsr_mask != ap.mxcsr_mask {
+            return Some("MXCSR mask");
+        }
+        None
+    }
+
+    let bsp = Probe {
+        max_leaf: 0x16,
+        cpuid1_ecx: (1 << 9) | (1 << 19) | (1 << 26) | (1 << 28) | (1 << 29),
+        cpuid1_edx: (1 << 24) | (1 << 25) | (1 << 26),
+        cpuid7_ebx: 1 << 5,
+        xsave_supported: 0x7,
+        avx_size: 256,
+        avx_offset: 576,
+        xsave_footprint: footprint(256, 576),
+        layout_ok: layout_ok(256, 576),
+        mxcsr_mask: 0xffff,
+    };
+    assert_eq!(footprint(256, 576), 832);
+    assert!(layout_ok(256, 576));
+    assert!(!layout_ok(256, 512));
+    assert_eq!(mismatch(&bsp, &bsp), None);
+
+    let mut ap = bsp;
+    ap.cpuid1_ecx &= !(1 << 19);
+    assert_eq!(mismatch(&bsp, &ap), Some("CPUID feature bits"));
+    ap = bsp;
+    ap.xsave_supported = 0x3;
+    assert_eq!(mismatch(&bsp, &ap), Some("XSAVE XCR0 support"));
+    ap = bsp;
+    ap.avx_offset += 64;
+    assert_eq!(mismatch(&bsp, &ap), Some("XSAVE component layout"));
+    ap = bsp;
+    ap.avx_offset = 512;
+    ap.xsave_footprint = footprint(ap.avx_size, ap.avx_offset);
+    ap.layout_ok = layout_ok(ap.avx_size, ap.avx_offset);
+    assert_eq!(mismatch(&bsp, &ap), Some("XSAVE component layout"));
+    ap = bsp;
+    ap.xsave_footprint += 64;
+    assert_eq!(mismatch(&bsp, &ap), Some("XSAVE footprint"));
+    ap = bsp;
+    ap.mxcsr_mask = 0xffbf;
+    assert_eq!(mismatch(&bsp, &ap), Some("MXCSR mask"));
+}
+
+#[test]
+fn m2_2_ap_dense_prefix_model() {
+    // Mirrors the BSP bring-up rule: CPU0 is always viable; each later AP is
+    // counted only while every probe before it succeeded.
+    fn online_prefix(results: &[bool]) -> usize {
+        1 + results.iter().take_while(|&&ok| ok).count()
+    }
+
+    // Highest AP mismatches: CPUs 0 and 1 remain a dense online prefix.
+    assert_eq!(online_prefix(&[true, false]), 2);
+    // CPU1 mismatches: BSP-only, and CPU2 must never be launched.
+    assert_eq!(online_prefix(&[false, true]), 1);
+    // No mismatch: every configured CPU remains online.
+    assert_eq!(online_prefix(&[true, true, true]), 4);
+}
+
+#[test]
+fn m2_2_ap_probe_cancellation_model() {
+    const PENDING: u8 = 0;
+    const COMPATIBLE: u8 = 1;
+    const INCOMPATIBLE: u8 = 2;
+    const CANCELLED: u8 = 3;
+
+    fn finish(state: u8, compatible: bool) -> u8 {
+        if state != PENDING {
+            state
+        } else if compatible {
+            COMPATIBLE
+        } else {
+            INCOMPATIBLE
+        }
+    }
+    fn cancel(state: u8) -> u8 {
+        if state == PENDING {
+            CANCELLED
+        } else {
+            state
+        }
+    }
+
+    // A delayed AP cannot publish success after the BSP cancels its timeout.
+    let cancelled = cancel(PENDING);
+    assert_eq!(finish(cancelled, true), CANCELLED);
+    assert_eq!(finish(cancelled, false), CANCELLED);
+    // If publication won the race before cancellation, the BSP accepts the
+    // terminal winner rather than overwriting it.
+    assert_eq!(cancel(COMPATIBLE), COMPATIBLE);
+    assert_eq!(cancel(INCOMPATIBLE), INCOMPATIBLE);
+}
+#[test]
+fn m2_3_file_streaming_abi_bounds_and_quota_hook_guards() {
+    let k_sys = without_comments(include_str!("../../kernel/src/syscall.rs"));
+    let u_lib = without_comments(include_str!("../../user/userlib/src/lib.rs"));
+    for (name, number) in [("SYS_FILE_STAT", 40), ("SYS_FILE_SEEK", 41)] {
+        let decl = format!("pub const {name}: u64 = {number};");
+        assert!(
+            k_sys.contains(&decl) && u_lib.contains(&decl),
+            "{name} = {number} must match between kernel and userlib"
+        );
+    }
+    assert!(
+        k_sys.contains("crate::file_stream::capped_read_len(len)")
+            && k_sys.contains("crate::file_stream::bounce_len(capped - total)")
+            && k_sys.contains("[0u8; crate::file_stream::FILE_READ_BOUNCE]")
+            && k_sys.contains("crate::mm::usercopy::validate_user_range("),
+        "SYS_FILE_READ must cap at 64 KiB, use the bounded 4 KiB bounce loop, and authorize the destination before reading"
+    );
+    assert!(
+        k_sys.contains("proc::try_reserve_open_file(pid)")
+            && k_sys.matches("proc::try_reserve_open_file(pid)").count() >= 2
+            && k_sys.contains("proc::release_open_file(pid)"),
+        "file open and create must reserve the M2-1 per-process quota before fileio and roll it back on failure"
+    );
+
+    let fileio = without_comments(include_str!("../../kernel/src/fileio.rs"));
+    assert!(
+        fileio.contains("pub fn stat(slot: u64) -> Result<Stat, VfsError>")
+            && fileio.contains("pub fn seek(slot: u64, pos: SeekFrom) -> Result<u64, VfsError>"),
+        "fileio must expose stat and checked seek for the streaming syscalls"
+    );
+
+    let proc = include_str!("../../kernel/src/proc.rs");
+    let proc_code = without_comments(proc);
+    assert!(
+        proc_code.contains("pub fn try_reserve_open_file(pid: u16) -> Result<(), &'static str>")
+            && proc_code.contains("pub fn release_open_file(pid: u16)")
+            && !proc_code.contains("pub fn file_quota_allows"),
+        "M2-1 must own a real per-process open-file reservation, not the M2-3 stub"
+    );
+
+    let schedtask = without_comments(include_str!("../../user/schedtask/src/main.rs"));
+    assert!(
+        schedtask.contains("\"file_stream\" => run_file_stream(argv)")
+            && schedtask.contains("file_stat(handle)")
+            && schedtask.contains("file_seek(handle")
+            && schedtask.contains("SYS_FILE_READ"),
+        "schedtask must exercise stat, seek, >4 KiB chunk reads, checksum, and bad-buffer refusal"
+    );
+    let ipctest = without_comments(include_str!("../../kernel/src/ipctest.rs"));
+    assert!(
+        ipctest.contains("file.stream_large") && ipctest.contains("fn test_file_stream_large()"),
+        "the guest battery must run the large streaming checksum case"
+    );
+}
+
+#[test]
+fn m2_7_end_to_end_gate_guards() {
+    let m2 = without_comments(include_str!("../../kernel/src/m2_test.rs"));
+    for name in [
+        "m2.shm_quota_and_handle_caps_enforced",
+        "m2.file_quota_reservation_enforced",
+        "m2.shm_grant_charge_follows_frames",
+        "m2.sse_fpu_context_isolated",
+        "m2.gguf_inference_under_rt_load",
+        "m2.rogue_llm_write_contained",
+    ] {
+        assert!(
+            m2.contains(name),
+            "kernel/src/m2_test.rs must define the {name} gate case"
+        );
+    }
+    assert!(
+        m2.contains("/data/M2_MICRO.GGUF")
+            && m2.contains("\"disk_run\"")
+            && m2.contains("SchedClass::Rt")
+            && m2.contains("SchedClass::BestEffort")
+            && m2.contains("SchedClass::Normal"),
+        "the M2 gate must load the disk GGUF as BestEffort beside an Rt controller and Normal services"
+    );
+    assert!(
+        m2.contains("m2: tokens={tokens} tok_s_x100=")
+            && m2.contains("quota_ok={quota_ok} fpu_ok={fpu_ok}"),
+        "m2_test must emit the structured gate marker inside its own test window"
+    );
+
+    let kmain = without_comments(include_str!("../../kernel/src/main.rs"));
+    assert!(
+        kmain.contains("mod m2_test;"),
+        "kernel must compile m2_test"
+    );
+    let shell = without_comments(include_str!("../../kernel/src/shell.rs"));
+    assert!(
+        shell.contains("crate::m2_test::run_all()"),
+        "kernel selftest must run the M2 gate battery"
+    );
+
+    let protocol = without_comments(include_str!("protocol.rs"));
+    assert!(
+        protocol.contains("pub fn parse_m2_summary(")
+            && protocol.contains("pub struct M2GateMetrics")
+            && protocol.contains("M2_MIN_TOKENS")
+            && protocol.contains("fn check_hw_thresholds("),
+        "protocol must parse and gate the M2 marker"
+    );
+    let runner = without_comments(include_str!("runner.rs"));
+    assert!(
+        runner.contains("report.m2_gate_violations = parsed.m2_gate_violations;")
+            && runner.contains("!self.m2_gate_violations.is_empty()")
+            && runner.contains("is_m2_gate_test("),
+        "the runner must fold, validate and window the M2 gate metrics"
+    );
+    let main = without_comments(include_str!("main.rs"));
+    assert!(
+        main.contains("\"m2-check\") => cmd_m2_check(")
+            && main.contains("fn cmd_m2_check(")
+            && main.contains("config.virtio_fatfs = true;"),
+        "xtask must dispatch m2-check and attach the read-only GGUF fixture"
+    );
+
+    let fixture = without_comments(include_str!("fatfs_fixture.rs"));
+    assert!(
+        fixture.contains("/M2_MICRO.GGUF")
+            && fixture.contains("aios_gguf::tiny_padded_gguf")
+            && fixture.contains("pub const MICRO_GGUF_LEN"),
+        "the read-only disk fixture must generate the micro-GGUF, not embed weights"
+    );
+    let worker = without_comments(include_str!("../../user/m2_llm_worker/src/main.rs"));
+    assert!(
+        worker.contains("const MODEL_FILE: &[u8] = b\"/data/M2_MICRO.GGUF\"")
+            && worker.contains("fn load_disk_model(")
+            && worker.contains("\"disk_run\" if argc >= 8"),
+        "the worker must stream the generated GGUF from the read-only disk"
+    );
+}
+
+#[test]
+fn m3_7_gate_is_wired_end_to_end() {
+    let protocol = without_comments(include_str!("protocol.rs"));
+    assert!(
+        protocol.contains("pub fn parse_m3_summary(")
+            && protocol.contains("pub struct M3GateMetrics")
+            && protocol.contains("pub const M3_REQUIRED_TESTS")
+            && protocol.contains("fn check_hw_thresholds("),
+        "protocol must parse and gate the M3 marker"
+    );
+    let runner = without_comments(include_str!("runner.rs"));
+    assert!(
+        runner.contains("report.m3_gate_violations = parsed.m3_gate_violations;")
+            && runner.contains("!self.m3_gate_violations.is_empty()")
+            && runner.contains("is_m3_gate_test(")
+            && runner.contains("pub fn evaluate_m3_gate("),
+        "the runner must fold, validate, window and evaluate the M3 gate metrics"
+    );
+    let main = without_comments(include_str!("main.rs"));
+    assert!(
+        main.contains("\"m3-check\") => cmd_m3_check(")
+            && main.contains("fn cmd_m3_check(")
+            && main.contains("config.virtio_fatfs = true;"),
+        "xtask must dispatch m3-check and attach the read-only fixture disk"
+    );
+    let makefile = include_str!("../../Makefile");
+    assert!(
+        makefile.contains("m3-check:") && makefile.contains("m3-hw-check:"),
+        "make must expose the CI and hardware M3 gates"
+    );
+}

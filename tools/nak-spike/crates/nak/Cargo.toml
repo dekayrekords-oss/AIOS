@@ -1,0 +1,20 @@
+[package]
+name = "nak"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+compiler = { path = "../compiler" }
+compiler-proc = { path = "../compiler-proc" }
+mesa-util = { path = "../mesa-util" }
+mesa-util-proc = { path = "../mesa-util-proc" }
+nak-bindings = { path = "../nak-bindings" }
+nak-latencies = { path = "../nak-latencies" }
+nvidia-headers = { path = "../nvidia-headers" }
+nak-ir-proc = { path = "../nak-ir-proc" }
+paste = "1"
+rustc-hash = "2"

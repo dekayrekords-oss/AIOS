@@ -1,0 +1,11 @@
+[package]
+name = "aios-fatfs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Phase 4 FAT32 read/write over aioos-storage-block (no_std + alloc); implements aios-vfs::FileSystem"
+
+[dependencies]
+aios-storage-block = { path = "../block" }
+aios-vfs = { path = "../vfs" }
+

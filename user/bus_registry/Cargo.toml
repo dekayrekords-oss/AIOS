@@ -1,0 +1,13 @@
+[package]
+name = "bus_registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bus_registry"
+path = "src/main.rs"
+
+[dependencies]
+userlib = { path = "../userlib" }
+aios-bus = { path = "../../sdk/bus" }

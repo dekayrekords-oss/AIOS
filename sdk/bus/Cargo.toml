@@ -1,0 +1,17 @@
+[package]
+name = "aios-bus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "User-space library for the AIOS robotics shared-memory bus"
+
+[lib]
+name = "aios_bus"
+path = "src/lib.rs"
+
+# The syscall-backed constructors are only meaningful on the AIOS user
+# target.  Keeping the dependency target-scoped is what lets the same crate
+# (and its pure layout/algorithm modules) build and test on the host, where
+# `userlib`'s x86_64 inline assembly cannot compile.
+[target.'cfg(all(target_arch = "x86_64", target_os = "none"))'.dependencies]
+userlib = { path = "../../user/userlib" }

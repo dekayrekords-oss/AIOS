@@ -1,0 +1,16 @@
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+
+# User programs are freestanding, position-dependent ET_EXEC images loaded by
+# the kernel's ELF loader. Same flags for every member.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

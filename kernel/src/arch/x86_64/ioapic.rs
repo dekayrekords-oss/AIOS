@@ -1,0 +1,227 @@
+//! I/O APIC driver.
+//!
+//! Exposes the I/O APIC register window (IOREGSEL at base+0x00, IOWIN at
+//! base+0x10) and programs redirection entries. The BSP uses this to route a
+//! test IRQ to a chosen global vector and register its IDT gate.
+//!
+//! Redirection entries honour the ACPI interrupt-source overrides parsed from
+//! the MADT (see [`apply_overrides`]): a line's polarity and trigger mode come
+//! from the firmware, not from an ISA assumption.
+
+/// The I/O APIC test vector we program onto a redirection entry.
+pub const IOAPIC_TEST_VECTOR: u8 = 0x41;
+/// PS/2 auxiliary-device IRQ12, routed to the BSP for the input byte ring.
+pub const PS2_MOUSE_VECTOR: u8 = 0x43;
+
+/// I/O APIC global interrupt base, plus the test IRQ we route through.
+static IOAPIC_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static IOAPIC_GLOBAL_BASE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static TEST_IRQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// ACPI interrupt-source overrides, keyed by global system interrupt.
+///
+/// The 8259 → I/O APIC mapping is not the identity in general: ACPI's MADT
+/// records, per source IRQ, the GSI it actually arrives on plus the polarity
+/// and trigger mode of the line. Programming a redirection entry without them
+/// is how a level-triggered, active-low line ends up being handled as
+/// edge-triggered active-high, which shows up as either a missed or a storming
+/// interrupt.
+///
+/// A fixed table keeps the driver allocation-free: it is filled during
+/// bring-up and read from interrupt context.
+const MAX_OVERRIDES: usize = 16;
+static OVERRIDE_GSI: [core::sync::atomic::AtomicU32; MAX_OVERRIDES] = {
+    const A: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+    [A; MAX_OVERRIDES]
+};
+static OVERRIDE_FLAGS: [core::sync::atomic::AtomicU16; MAX_OVERRIDES] = {
+    const A: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+    [A; MAX_OVERRIDES]
+};
+static OVERRIDE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// MADT interrupt-override flag bits (ACPI 6.5, table 5-62).
+const POLARITY_MASK: u16 = 0b11;
+const POLARITY_ACTIVE_LOW: u16 = 0b11;
+const TRIGGER_MASK: u16 = 0b1100;
+const TRIGGER_LEVEL: u16 = 0b1100;
+
+/// I/O APIC redirection-entry bits (82093AA IOREDTBL).
+const REDIR_POLARITY_LOW: u32 = 1 << 13;
+const REDIR_TRIGGER_LEVEL: u32 = 1 << 15;
+const REDIR_MASKED: u32 = 1 << 16;
+
+/// Number of times the I/O APIC test IRQ fired (read by BSP to assert routing).
+static TEST_IRQ_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Configure the I/O APIC base + global base (from MADT), then mask every
+/// redirection entry.
+pub fn init(address: u64, global_base: u32) {
+    IOAPIC_ADDR.store(address, core::sync::atomic::Ordering::SeqCst);
+    IOAPIC_GLOBAL_BASE.store(global_base, core::sync::atomic::Ordering::SeqCst);
+    mask_all();
+}
+
+/// Mask every redirection entry.
+///
+/// Firmware hands over entries it programmed for devices this kernel has not
+/// claimed — on QEMU the PIT arrives this way, on a vector the kernel never
+/// gated. Once interrupts are enabled such a line faults through the IDT
+/// (`#GP` with the IDT bit set) instead of being handled, so take ownership by
+/// masking everything first; only lines the kernel explicitly routes are
+/// unmasked afterwards.
+pub fn mask_all() {
+    let count = redirection_entry_count();
+    for index in 0..count {
+        let reg_lo = 0x10 + 2 * index;
+        let lo = ioapic_read(reg_lo);
+        ioapic_write(reg_lo, lo | REDIR_MASKED);
+    }
+    crate::kprintln!("[APIC] IOAPIC masked {count} redirection entries");
+}
+
+/// Set the IRQ line to route the test vector through (a global IRQ).
+pub fn set_test_irq(global_irq: u32) {
+    TEST_IRQ.store(global_irq, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// The I/O APIC MMIO base recorded by [`init`] (0 before init).
+pub fn ioapic_base() -> u64 {
+    IOAPIC_ADDR.load(core::sync::atomic::Ordering::SeqCst)
+}
+
+/// Record the MADT interrupt-source overrides.
+///
+/// `overrides` are `(bus, source, global_vector, flags)` tuples as parsed by
+/// `crate::acpi`. Only the GSI and the polarity/trigger flags matter here; the
+/// bus is always ISA (0) in practice and the source IRQ is useful only for
+/// diagnostics.
+pub fn apply_overrides(overrides: &[crate::acpi::InterruptOverride]) {
+    let mut n = 0usize;
+    for o in overrides.iter().take(MAX_OVERRIDES) {
+        OVERRIDE_GSI[n].store(o.global_vector, core::sync::atomic::Ordering::SeqCst);
+        OVERRIDE_FLAGS[n].store(o.flags, core::sync::atomic::Ordering::SeqCst);
+        let polarity = match o.flags & POLARITY_MASK {
+            POLARITY_ACTIVE_LOW => "active-low",
+            0b01 => "active-high",
+            _ => "conforms-to-bus",
+        };
+        let trigger = match o.flags & TRIGGER_MASK {
+            TRIGGER_LEVEL => "level",
+            0b0100 => "edge",
+            _ => "conforms-to-bus",
+        };
+        crate::kprintln!(
+            "[APIC] override: bus={} irq={} -> gsi={} {polarity} {trigger}",
+            o.bus,
+            o.source,
+            o.global_vector
+        );
+        n += 1;
+    }
+    OVERRIDE_COUNT.store(n, core::sync::atomic::Ordering::SeqCst);
+    crate::kprintln!("[APIC] {n} interrupt-source override(s) applied");
+}
+
+/// The recorded override flags for `global_irq`, if any.
+fn override_flags(global_irq: u32) -> Option<u16> {
+    let count = OVERRIDE_COUNT.load(core::sync::atomic::Ordering::SeqCst);
+    for i in 0..count {
+        if OVERRIDE_GSI[i].load(core::sync::atomic::Ordering::SeqCst) == global_irq {
+            return Some(OVERRIDE_FLAGS[i].load(core::sync::atomic::Ordering::SeqCst));
+        }
+    }
+    None
+}
+
+fn ioapic_addr() -> u64 {
+    IOAPIC_ADDR.load(core::sync::atomic::Ordering::SeqCst)
+}
+
+fn ioapic_read(reg: u32) -> u32 {
+    // SAFETY: I/O APIC window is identity mapped; write the register index
+    // then read the window.
+    unsafe {
+        core::ptr::write_volatile(ioapic_addr() as *mut u32, reg);
+        core::ptr::read_volatile((ioapic_addr() + 0x10) as *const u32)
+    }
+}
+
+fn ioapic_write(reg: u32, val: u32) {
+    // SAFETY: see above.
+    unsafe {
+        core::ptr::write_volatile(ioapic_addr() as *mut u32, reg);
+        core::ptr::write_volatile((ioapic_addr() + 0x10) as *mut u32, val);
+    }
+}
+
+/// Read the I/O APIC's IOREDTBL count (from the version register).
+pub fn redirection_entry_count() -> u32 {
+    (ioapic_read(0x01) >> 16) & 0xFF
+}
+
+/// Program redirection entry `index` (relative to the I/O APIC) to route the
+/// given global IRQ to `vector` with fixed delivery, physical destination mode
+/// and the destination set to the BSP (apic id 0), masked.
+///
+/// Polarity and trigger mode come from the MADT override for this GSI when one
+/// exists, and default to active-high/edge otherwise.
+pub fn route_redirection(global_irq: u32, vector: u8) {
+    let base = IOAPIC_GLOBAL_BASE.load(core::sync::atomic::Ordering::SeqCst);
+    if global_irq < base {
+        return;
+    }
+    let index = global_irq - base;
+    let reg_lo = 0x10 + 2 * index;
+    let reg_hi = 0x10 + 2 * index + 1;
+
+    let mut lo = vector as u32 | REDIR_MASKED;
+    if let Some(flags) = override_flags(global_irq) {
+        if flags & POLARITY_MASK == POLARITY_ACTIVE_LOW {
+            lo |= REDIR_POLARITY_LOW;
+        }
+        if flags & TRIGGER_MASK == TRIGGER_LEVEL {
+            lo |= REDIR_TRIGGER_LEVEL;
+        }
+    }
+    // Destination field: physical mode, apic id 0 (the BSP).
+    ioapic_write(reg_lo, lo);
+    ioapic_write(reg_hi, 0);
+}
+
+/// Read back a redirection entry as `(lo, hi)`.
+pub fn read_redirection(global_irq: u32) -> (u32, u32) {
+    let base = IOAPIC_GLOBAL_BASE.load(core::sync::atomic::Ordering::SeqCst);
+    if global_irq < base {
+        return (0, 0);
+    }
+    let index = global_irq - base;
+    (
+        ioapic_read(0x10 + 2 * index),
+        ioapic_read(0x10 + 2 * index + 1),
+    )
+}
+
+/// Unmask a previously routed line so it can deliver.
+pub fn unmask(global_irq: u32) {
+    let (lo, hi) = read_redirection(global_irq);
+    let reg_lo = redir_lo_reg(global_irq);
+    ioapic_write(reg_lo, lo & !REDIR_MASKED);
+    let _ = hi;
+}
+
+fn redir_lo_reg(global_irq: u32) -> u32 {
+    let base = IOAPIC_GLOBAL_BASE.load(core::sync::atomic::Ordering::SeqCst);
+    let index = global_irq.saturating_sub(base);
+    0x10 + 2 * index
+}
+
+/// The IRQ handler for our I/O APIC test vector: bump the counter.
+pub fn on_test_irq() {
+    TEST_IRQ_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Number of I/O APIC test IRQs received so far.
+pub fn test_irq_count() -> u64 {
+    TEST_IRQ_COUNT.load(core::sync::atomic::Ordering::Relaxed)
+}

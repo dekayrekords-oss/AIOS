@@ -1,0 +1,9 @@
+[package]
+name = "aios-vfs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Phase 4 VFS core: paths, filesystem trait, mount table, in-memory FS (no_std + alloc)"
+
+[dependencies]
+

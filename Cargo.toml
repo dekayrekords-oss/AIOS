@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "system/decision-engine/contracts",
+    "user/bad_kernel_read",
+    "user/bad_kernel_write",
+    "user/bad_pointer",
+    "user/bad_pointer_write",
+    "user/bad_syscall",
+    "user/badcap",
+    "user/bus_pub",
+    "user/bus_registry",
+    "user/bus_sub",
+    "user/m1_ai_worker",
+    "user/m1_rt_ctrl",
+    "user/m2_llm_worker",
+    "user/llm_bridge",
+    "user/world_projector",
+    "sdk/bus",
+    "sdk/m1_infer",
+    "sdk/m2_gguf",
+    "user/divide_by_zero",
+    "user/echo",
+    "user/entry_gprs",
+    "user/hello",
+    "user/imgfilter",
+    "user/invalid_opcode",
+    "user/irq_probe",
+    "user/noncanonical_pointer",
+    "user/nx_execution",
+    "user/primes",
+    "user/privileged_instruction",
+    "user/ro_text_write",
+    "user/schedtask",
+    "user/syscall_bad_rsp",
+    "user/syscall_null",
+    "user/syscall_ro_write",
+    "user/syscall_safe",
+    "user/syscall_second_page",
+    "user/syscall_unmapped",
+    "user/userlib",
+    "kernel",
+    "kernel/mm-heap",
+    "desktop/text",
+    "tools/mkdisk",
+    "tools/cache-model",
+    "xtask",
+    "storage/block",
+    "storage/vfs",
+    "storage/fatfs",
+    "storage/exfat",
+    "drivers/virtio-block",
+    "drivers/ps2kbd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

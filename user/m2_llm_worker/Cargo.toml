@@ -1,0 +1,14 @@
+[package]
+name = "m2_llm_worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "m2_llm_worker"
+path = "src/main.rs"
+
+[dependencies]
+userlib = { path = "../userlib" }
+aios-bus = { path = "../../sdk/bus" }
+aios-gguf = { path = "../../sdk/m2_gguf" }

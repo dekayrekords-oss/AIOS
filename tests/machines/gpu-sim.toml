@@ -1,0 +1,14 @@
+name = "gpu-sim"
+memory_mb = 1024
+cpus = 2
+machine = "pc"
+
+# The fatfs profile plus deterministic QEMU PCI devices for GPU-1/GPU-2.
+# Keep the filesystem gate's standard writable scratch + read-only scratch
+# pair and its third read-only virtio-blk fixture unchanged.
+[devices]
+virtio_block = true
+virtio_net = false
+virtio_fatfs = true
+edu = true
+pci_testdev = true

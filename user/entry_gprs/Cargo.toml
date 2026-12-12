@@ -1,0 +1,9 @@
+[package]
+name = "entry_gprs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "entry_gprs"
+path = "src/main.rs"

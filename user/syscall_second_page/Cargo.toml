@@ -1,0 +1,12 @@
+[package]
+name = "syscall_second_page"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "syscall_second_page"
+path = "src/main.rs"
+
+[dependencies]
+userlib = { path = "../userlib" }

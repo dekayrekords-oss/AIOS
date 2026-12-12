@@ -1,0 +1,8 @@
+name = "smp2"
+memory_mb = 1024
+cpus = 2
+machine = "q35"
+
+[devices]
+virtio_block = true
+virtio_net = true

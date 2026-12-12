@@ -1,0 +1,9 @@
+[package]
+name = "m1_infer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host-testable int8 GEMV for the M1 inference worker"
+
+[dev-dependencies]
+aios-bus = { path = "../bus" }

@@ -1,0 +1,13 @@
+name = "gpu-sim-amdvi"
+memory_mb = 1024
+cpus = 2
+machine = "q35"
+
+# The gpu-sim profile plus QEMU's AMD-Vi IOMMU.
+[devices]
+virtio_block = true
+virtio_net = false
+virtio_fatfs = true
+edu = true
+pci_testdev = true
+amd_iommu = true

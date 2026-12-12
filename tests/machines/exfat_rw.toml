@@ -1,0 +1,19 @@
+name = "exfat_rw"
+memory_mb = 1024
+cpus = 2
+machine = "pc"
+
+# The writable-exFAT arm of the filesystem gate (STORAGE-4): the read-only
+# exFAT fixture at index 2, so the unchanged RO gate still runs, plus a
+# disposable, empty, *writable* exFAT volume at index 3 that the guest mounts
+# read-write at /xdata and exercises through VFS — create, write, read back,
+# rename (atomic replace), remove, and a re-read after a full remount of the
+# device. (/xdata, not /wdata: /wdata belongs to the FAT32 persistent-write
+# checkpoint suite, which guards on that mount point.) No `expected_tests`:
+# like exfat.toml, the gate emits only [BLK]/[FS] diagnostics, so the
+# calibrated suite count is unchanged.
+[devices]
+virtio_block = true
+virtio_net = false
+virtio_exfat = true
+virtio_exfat_rw = true

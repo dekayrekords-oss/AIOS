@@ -1,0 +1,16 @@
+name = "exfat"
+memory_mb = 1024
+cpus = 2
+machine = "pc"
+
+# The exFAT filesystem gate machine: the standard writable scratch + read-only
+# scratch pair for the block probe, plus the disposable exFAT fixture on a
+# third read-only virtio-blk function. The fixture is the exFAT twin of
+# fatfs.toml's FAT32 one (same expected files), so the guest's [FS] gate runs
+# the same checks against the exFAT driver. No `expected_tests`: the suite is
+# the same as every other profile, since the probe and the filesystem gate
+# emit only [BLK]/[FS] diagnostics.
+[devices]
+virtio_block = true
+virtio_net = false
+virtio_exfat = true
