@@ -3890,7 +3890,7 @@ fn unmap_reuse_prove_gone_and_new(pid: u16, phys: u64) -> bool {
 
 fn unmap_reuse_no_target(name: &str) -> bool {
     let me = smp::this_cpu_id();
-    let Some(mut pid) = unmap_reuse_spawn_pinned(name, me) else {
+    let Some(pid) = unmap_reuse_spawn_pinned(name, me) else {
         return false;
     };
     let Some(phys) = unmap_reuse_map_token(pid) else {

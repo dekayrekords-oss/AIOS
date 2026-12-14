@@ -1720,7 +1720,7 @@ pub fn selftest() {
                                 }
                             }
                         }
-                    } else if let Ok(h) = holder {
+                    } else if let Ok(_h) = holder {
                         let _ = crate::ipc::port_send(port, owner, b"x");
                     }
                     // Release the owner's own handle. If that was the last

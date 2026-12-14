@@ -1,12 +1,11 @@
 //! Bounded copy of shell command output for the framebuffer console.
 //!
-//! `kprintln` holds the console lock and then calls [`write_fmt`]. That is the
-//! only producer. The shell thread is the only consumer. The ring is therefore
-//! single-producer single-consumer: indices are atomics, and a full ring drops
-//! the newest byte, sets a truncated flag, and returns. It does not allocate,
-//! take the framebuffer lock, or print.
+//! `kprintln` holds the console lock and then calls [`write_bytes`]. That is
+//! the only producer. The shell thread is the only consumer. The ring is
+//! therefore single-producer single-consumer: indices are atomics, and a full
+//! ring drops the newest byte, sets a truncated flag, and returns. It does not
+//! allocate, take the framebuffer lock, or print.
 
-use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 const CAP: usize = 4096;
@@ -26,14 +25,6 @@ pub fn arm() {
 
 pub fn pending() -> bool {
     READ.load(Ordering::Relaxed) != WRITE.load(Ordering::Acquire) || TRUNC.load(Ordering::Acquire)
-}
-
-pub fn write_fmt(args: fmt::Arguments<'_>) {
-    if !ARMED.load(Ordering::Acquire) {
-        return;
-    }
-    let _ = fmt::write(&mut Writer, args);
-    push(b'\n');
 }
 
 /// Push an already-formatted line, including its newline.
@@ -81,15 +72,4 @@ fn push(byte: u8) {
     }
     BUF[write].store(byte, Ordering::Relaxed);
     WRITE.store(next, Ordering::Release);
-}
-
-struct Writer;
-
-impl fmt::Write for Writer {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        for byte in s.bytes() {
-            push(byte);
-        }
-        Ok(())
-    }
 }

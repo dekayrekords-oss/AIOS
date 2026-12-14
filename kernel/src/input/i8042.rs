@@ -128,12 +128,9 @@ pub struct Probe {
 
 pub struct MouseStats {
     pub irqs: u32,
-    pub spurious: u32,
     pub byte_dropped: u32,
-    pub packets: u32,
     pub resync_dropped: u32,
     pub overflow_dropped: u32,
-    pub event_dropped: u32,
 }
 
 fn driver() -> &'static mut Driver {
@@ -159,12 +156,9 @@ pub fn mouse_stats() -> MouseStats {
     let d = driver();
     MouseStats {
         irqs: MOUSE_IRQS.load(Ordering::Relaxed),
-        spurious: MOUSE_SPURIOUS.load(Ordering::Relaxed),
         byte_dropped: AUX_DROPPED.load(Ordering::Relaxed),
-        packets: d.mouse.packets(),
         resync_dropped: d.mouse.resync_dropped(),
         overflow_dropped: d.mouse.overflow_dropped(),
-        event_dropped: d.queue.dropped(),
     }
 }
 
