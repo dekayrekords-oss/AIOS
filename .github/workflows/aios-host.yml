@@ -10,7 +10,7 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/boot-frame-6782fa4c'
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/boot-frame-6782fa4c-guards'
     name: desktop-boot / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -23,13 +23,13 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: 'b9ec3ed28d16805d90f2938cf3dc5d70f900c26b'
+      SOURCE_SHA: '9dfd07db64d4d41dc4e5b32dd372ceee870bc1a9'
       REVISION: desktop-boot
     steps:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 'b9ec3ed28d16805d90f2938cf3dc5d70f900c26b'
+          ref: '9dfd07db64d4d41dc4e5b32dd372ceee870bc1a9'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -48,8 +48,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release -p aios-gguf --lib -- --test-threads=2 | tee "$RUNNER_TEMP/gguf.log"
-          cargo test --locked --release -p xtask --bin xtask -- assistant_tests:: llm_bridge_tests:: llm_start_gate_tests:: desktop_tests:: sync_diag_tests:: bootcfg_tests:: graphics_tests:: fpu_model_tests:: shm_tests:: gpu_tests::pinned_quota_model gpu_tests::dmem_quota_model source_guards::boot_battery_ source_guards::m2_2_fpu_ source_guards::boot_retries_a_failed_first_present_without_sleeping source_guards::boot_r1_acpi_reclaim_never_enters_the_frame_pool source_guards::memory_db_lives_in_a_kernel_static_not_on_the_boot_stack source_guards::ebs_c1_pre_exit_capacity_and_reservations source_guards::ebs_c2_bitmap_allocated_before_exit_only source_guards::ebs_c4_cutover_copies_the_final_map_and_installs_once --test-threads=1 | tee "$RUNNER_TEMP/desktop.log"
           cargo test --locked --release -p xtask --test boot_frame -- --test-threads=1 | tee "$RUNNER_TEMP/frame.log"
+          cargo test --locked --release -p xtask --bin xtask -- assistant_tests:: llm_bridge_tests:: llm_start_gate_tests:: desktop_tests:: sync_diag_tests:: bootcfg_tests:: graphics_tests:: fpu_model_tests:: shm_tests:: gpu_tests::pinned_quota_model gpu_tests::dmem_quota_model source_guards::boot_battery_ source_guards::m2_2_fpu_ source_guards::boot_retries_a_failed_first_present_without_sleeping source_guards::boot_r1_acpi_reclaim_never_enters_the_frame_pool source_guards::memory_db_lives_in_a_kernel_static_not_on_the_boot_stack source_guards::ebs_c1_pre_exit_capacity_and_reservations source_guards::the_body_matcher_survives_braces_inside_literals source_guards::ebs_c2_bitmap_allocated_before_exit_only source_guards::ebs_c4_cutover_copies_the_final_map_and_installs_once --test-threads=1 | tee "$RUNNER_TEMP/desktop.log"
           cd "$RUNNER_TEMP"
           for required in valid_current_mode_avoids_set largest_fitting_mode_uses_first_tie_and_new_buffer failed_set_rechecks_what_firmware_left_current invalid_stride_and_tiny_layout_are_rejected invalid_post_set_buffer_is_never_published owned_compositor_releases_back_and_client_buffers_once; do
             grep -Fx "test $required ... ok" frame.log
@@ -67,7 +67,7 @@ jobs:
           grep -F 'a_transport_that_never_starts_fails_every_pending_prompt ... ok' desktop.log
           grep -F 'the_third_consecutive_failure_gives_up_on_that_attempt ... ok' desktop.log
           grep -F 'bootcfg_tests::' desktop.log
-          for required in source_guards::boot_retries_a_failed_first_present_without_sleeping source_guards::boot_r1_acpi_reclaim_never_enters_the_frame_pool source_guards::memory_db_lives_in_a_kernel_static_not_on_the_boot_stack source_guards::ebs_c1_pre_exit_capacity_and_reservations source_guards::ebs_c2_bitmap_allocated_before_exit_only source_guards::ebs_c4_cutover_copies_the_final_map_and_installs_once graphics_tests::test_partial_presentation_vs_full_redraw_oracle graphics_tests::test_complete_damage_transitions_matrix fpu_model_tests::save_area_sanitization_prevents_gpf_and_cross_thread_leaks shm_tests::hint_validation_enforces_alignment_bounds_and_overflow gpu_tests::pinned_quota_model gpu_tests::dmem_quota_model source_guards::boot_battery_returns_to_the_console source_guards::m2_2_fpu_context_isolation_and_parity_guards; do
+          for required in source_guards::boot_retries_a_failed_first_present_without_sleeping source_guards::boot_r1_acpi_reclaim_never_enters_the_frame_pool source_guards::memory_db_lives_in_a_kernel_static_not_on_the_boot_stack source_guards::ebs_c1_pre_exit_capacity_and_reservations source_guards::the_body_matcher_survives_braces_inside_literals source_guards::ebs_c2_bitmap_allocated_before_exit_only source_guards::ebs_c4_cutover_copies_the_final_map_and_installs_once graphics_tests::test_partial_presentation_vs_full_redraw_oracle graphics_tests::test_complete_damage_transitions_matrix fpu_model_tests::save_area_sanitization_prevents_gpf_and_cross_thread_leaks shm_tests::hint_validation_enforces_alignment_bounds_and_overflow gpu_tests::pinned_quota_model gpu_tests::dmem_quota_model source_guards::boot_battery_returns_to_the_console source_guards::m2_2_fpu_context_isolation_and_parity_guards; do
             grep -F "$required ... ok" desktop.log
           done
           if [[ "$REVISION" == desktop-boot ]]; then
