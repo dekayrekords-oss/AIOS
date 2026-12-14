@@ -3582,8 +3582,21 @@ fn headed_block<'a>(source: &'a str, header: &str) -> (&'a str, usize) {
 fn boot_retries_a_failed_first_present_without_sleeping() {
     let raw = include_str!("../../kernel/src/desktop/session.rs");
     let session = without_comments(raw);
+    // Rustdoc can wrap a sentence across several /// lines. Only consider
+    // documentation attached to this constant, never an unrelated comment.
+    let (before, _) = raw
+        .split_once("pub const FIRST_PRESENT_ATTEMPTS:")
+        .expect("first-present bound must be declared");
+    let mut docs: Vec<_> = before
+        .lines()
+        .rev()
+        .map_while(|line| line.trim_start().strip_prefix("///"))
+        .collect();
+    docs.reverse();
+    let policy = docs.join(" ");
+    let policy = policy.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        raw.contains("There is no sleep between tries"),
+        policy.contains("There is no sleep between tries"),
         "FIRST_PRESENT_ATTEMPTS must say why it does not sleep"
     );
     assert!(
