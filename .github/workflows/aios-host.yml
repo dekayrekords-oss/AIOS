@@ -1,5 +1,5 @@
 name: AIOS public host checks
-run-name: First-frame rollback fixes, device transfer and UEFI link
+run-name: Architecture, memory and NVIDIA warning integration with boot and framebuffer checks
 'on':
   workflow_dispatch:
 permissions:
@@ -10,7 +10,7 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/rollback-1c3aed67'
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/desktop-warnings-1c3aed67'
     name: desktop-boot / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -23,13 +23,13 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: '8e409679c0426f700e08ec5b0015dc01472fa6dd'
+      SOURCE_SHA: '04d01468fb9f824b7ab85ad52d2ff89ab4172e24'
       REVISION: desktop-boot
     steps:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '8e409679c0426f700e08ec5b0015dc01472fa6dd'
+          ref: '04d01468fb9f824b7ab85ad52d2ff89ab4172e24'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -130,6 +130,18 @@ jobs:
           cmp "$bridge" kernel/embedded/llm_bridge
           git diff --exit-code HEAD -- . ':(exclude)kernel/embedded/llm_bridge' ':(exclude)kernel/embedded/m2_llm_worker'
           sha256sum "$bridge" "$worker" "$image" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Exercise unaligned firmware tables and truncated lengths in owned memory
+        if: matrix.check == 'physical-ranges'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -C
+          export AIOS_XSDT_PATH="$RUNNER_TEMP/xsdt_parser.rs"
+          awk '/^#\[repr\(C, packed\)\]/ && !header { header=1; emit=1 } /^fn parse_xsdt\(/ {emit=1} emit {print} /^}/ {emit=0}' kernel/src/acpi/mod.rs > "$AIOS_XSDT_PATH"
+          grep -F 'pub struct AcpiHeader {' "$AIOS_XSDT_PATH"
+          rustc --edition=2021 --test .github/host/xsdt.rs -o "$RUNNER_TEMP/xsdt"
+          "$RUNNER_TEMP/xsdt" | tee "$RUNNER_TEMP/xsdt.log"
+          grep -Fx 'test xsdt_rejects_short_headers_and_reads_only_complete_entries ... ok' "$RUNNER_TEMP/xsdt.log" >> "$GITHUB_STEP_SUMMARY"
       - name: Exercise the kernel extent calculation at and past the extent limit
         if: matrix.check == 'physical-ranges'
         shell: bash
