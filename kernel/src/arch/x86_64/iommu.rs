@@ -3,6 +3,9 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::lock_src::KernelLock;
+use crate::sync_diag::IrqDiagSpinLock;
+
 use crate::acpi;
 use crate::mm::{self, PAGE_SIZE};
 
@@ -287,15 +290,44 @@ fn table_child_existing(parent: u64, index: usize) -> Option<u64> {
     let old = unsafe { core::ptr::read_volatile((parent as *const u64).add(index)) }; (old & PTE_PRESENT != 0).then_some(old & ADDRESS_MASK)
 }
 
-static mut UNITS: Option<Vec<VtdUnit>> = None;
-static mut AMD_UNITS: Option<Vec<AmdviUnit>> = None;
+/// Both unit tables live behind one interrupt-safe spin lock, class
+/// `iommu` at rank 0 (`docs/lock-ordering.md`), so every read and every
+/// mutation is mutually exclusive with `init` and with each other (A25-215).
+///
+/// The invariant this relies on: `IOMMU_STATE` is the single reader and
+/// writer of the unit vectors. `INIT_DONE` and `IOMMU_KIND` remain as
+/// *published hints* — an acquire on `INIT_DONE` observes a completed
+/// initialization and one on `IOMMU_KIND` selects the backend — but
+/// neither is ever touched to reach a vector: selection reads the atomic,
+/// access takes the lock, and `init_*` stores both release-published while
+/// holding it, so a caller that observes `INIT_DONE == true` sees fully
+/// built units. The lock is IRQ-masking because these entry points are
+/// public and their callers' interrupt context is not provably excluded;
+/// the unit `init` handshakes poll hardware with the guard held, which is
+/// bounded, and the console path is the innermost, owner-reentrant lock
+/// (lock-context-matrix §6), so a boot-time print under the guard cannot
+/// deadlock. Report paths copy the fields they print while locked and log
+/// after the guard drops.
+struct IommuUnits {
+    intel: Option<Vec<VtdUnit>>,
+    amd: Option<Vec<AmdviUnit>>,
+}
+
+impl IommuUnits {
+    const EMPTY: Self = Self { intel: None, amd: None };
+}
+
+static IOMMU_STATE: IrqDiagSpinLock<IommuUnits, KernelLock> =
+    IrqDiagSpinLock::new_named("iommu.units", IommuUnits::EMPTY);
+
 static INIT_DONE: AtomicBool = AtomicBool::new(false);
 static IOMMU_KIND: AtomicBool = AtomicBool::new(false);
 
 pub fn is_vtd_initialized() -> bool { INIT_DONE.load(Ordering::Acquire) }
 
-pub fn init_vtd() -> Result<(), &'static str> {
-    if is_vtd_initialized() { return Ok(()) }
+/// Parse the DMAR table and initialize every DRHD unit. The caller holds
+/// `IOMMU_STATE`; a failure leaves the locked state untouched.
+fn init_intel_units() -> Result<Vec<VtdUnit>, &'static str> {
     let drhds = acpi::parse_dmar().ok_or("no DMAR table")?;
     let mut units = Vec::new();
     for drhd in drhds {
@@ -303,11 +335,22 @@ pub fn init_vtd() -> Result<(), &'static str> {
         let mut unit = VtdUnit::new(drhd.register_base, drhd.segment_number, drhd.include_all, scopes);
         unit.init()?; units.push(unit);
     }
-    unsafe { UNITS = Some(units) }; INIT_DONE.store(true, Ordering::Release); crate::kprintln!("VT-d: initialized"); Ok(())
+    Ok(units)
+}
+
+pub fn init_vtd() -> Result<(), &'static str> {
+    let mut guard = IOMMU_STATE.lock();
+    if INIT_DONE.load(Ordering::Acquire) { return Ok(()) }
+    let units = init_intel_units()?;
+    guard.intel = Some(units);
+    INIT_DONE.store(true, Ordering::Release);
+    crate::kprintln!("VT-d: initialized");
+    Ok(())
 }
 
 pub fn init_iommu() -> Result<(), &'static str> {
-    if is_vtd_initialized() { return Ok(()) }
+    let mut guard = IOMMU_STATE.lock();
+    if INIT_DONE.load(Ordering::Acquire) { return Ok(()) }
     if let Some(ivhds) = acpi::parse_ivrs() {
         let mut units = Vec::new();
         for ivhd in ivhds {
@@ -315,31 +358,37 @@ pub fn init_iommu() -> Result<(), &'static str> {
             unit.init()?;
             units.push(unit);
         }
-        unsafe { AMD_UNITS = Some(units) };
+        guard.amd = Some(units);
         IOMMU_KIND.store(true, Ordering::Release);
         INIT_DONE.store(true, Ordering::Release);
         crate::kprintln!("AMD-Vi: initialized");
         Ok(())
     } else {
-        init_vtd()
+        let units = init_intel_units()?;
+        guard.intel = Some(units);
+        INIT_DONE.store(true, Ordering::Release);
+        crate::kprintln!("VT-d: initialized");
+        Ok(())
     }
 }
 
 fn with_unit<R>(segment: u16, bus: u8, dev: u8, func: u8, f: impl FnOnce(&mut VtdUnit) -> Result<R, &'static str>) -> Result<R, &'static str> {
-    unsafe { let units = UNITS.as_mut().ok_or("VT-d is not initialized")?; let unit = units.iter_mut().find(|u| u.manages(segment, bus, dev, func)).ok_or("no VT-d unit for device")?; f(unit) }
+    let mut guard = IOMMU_STATE.lock();
+    let units = guard.intel.as_mut().ok_or("VT-d is not initialized")?;
+    let unit = units.iter_mut().find(|u| u.manages(segment, bus, dev, func)).ok_or("no VT-d unit for device")?;
+    f(unit)
 }
 
 pub fn map_dma(segment: u16, bus: u8, dev: u8, func: u8, iova: u64, pa: u64, len: u64, read: bool, write: bool) -> Result<(), &'static str> {
     if IOMMU_KIND.load(Ordering::Acquire) {
         if len == 0 || iova % PAGE_SIZE != pa % PAGE_SIZE { return Err("AMD-Vi DMA mapping is not page aligned") }
-        unsafe {
-            let units = AMD_UNITS.as_mut().ok_or("AMD-Vi is not initialized")?;
-            let unit = units.iter_mut().find(|u| u.segment_number == segment).ok_or("no AMD-Vi unit for device")?;
-            let first_iova = iova & !(PAGE_SIZE - 1); let first_pa = pa & !(PAGE_SIZE - 1);
-            let pages = (len + (iova - first_iova) + PAGE_SIZE - 1) / PAGE_SIZE;
-            for n in 0..pages { unit.map_page(first_iova + n * PAGE_SIZE, first_pa + n * PAGE_SIZE, read, write)?; }
-            unit.configure_device(bus, dev, func)
-        }
+        let mut guard = IOMMU_STATE.lock();
+        let units = guard.amd.as_mut().ok_or("AMD-Vi is not initialized")?;
+        let unit = units.iter_mut().find(|u| u.segment_number == segment).ok_or("no AMD-Vi unit for device")?;
+        let first_iova = iova & !(PAGE_SIZE - 1); let first_pa = pa & !(PAGE_SIZE - 1);
+        let pages = (len + (iova - first_iova) + PAGE_SIZE - 1) / PAGE_SIZE;
+        for n in 0..pages { unit.map_page(first_iova + n * PAGE_SIZE, first_pa + n * PAGE_SIZE, read, write)?; }
+        unit.configure_device(bus, dev, func)
     } else {
     if len == 0 || iova % PAGE_SIZE != pa % PAGE_SIZE { return Err("VT-d DMA mapping is not page aligned") }
     with_unit(segment, bus, dev, func, |unit| {
@@ -352,13 +401,12 @@ pub fn map_dma(segment: u16, bus: u8, dev: u8, func: u8, iova: u64, pa: u64, len
 }
 pub fn unmap_dma(segment: u16, bus: u8, dev: u8, func: u8, iova: u64, len: u64) -> Result<(), &'static str> {
     if IOMMU_KIND.load(Ordering::Acquire) {
-        unsafe {
-            let units = AMD_UNITS.as_mut().ok_or("AMD-Vi is not initialized")?;
-            let unit = units.iter_mut().find(|u| u.segment_number == segment).ok_or("no AMD-Vi unit for device")?;
-            let first = iova & !(PAGE_SIZE - 1); let pages = (len + (iova - first) + PAGE_SIZE - 1) / PAGE_SIZE;
-            for n in 0..pages { unit.unmap_page(first + n * PAGE_SIZE) }
-            unit.invalidate(((bus as u16) << 8) | ((dev as u16) << 3) | func as u16)
-        }
+        let mut guard = IOMMU_STATE.lock();
+        let units = guard.amd.as_mut().ok_or("AMD-Vi is not initialized")?;
+        let unit = units.iter_mut().find(|u| u.segment_number == segment).ok_or("no AMD-Vi unit for device")?;
+        let first = iova & !(PAGE_SIZE - 1); let pages = (len + (iova - first) + PAGE_SIZE - 1) / PAGE_SIZE;
+        for n in 0..pages { unit.unmap_page(first + n * PAGE_SIZE) }
+        unit.invalidate(((bus as u16) << 8) | ((dev as u16) << 3) | func as u16)
     } else {
     with_unit(segment, bus, dev, func, |unit| {
         let first = iova & !(PAGE_SIZE - 1); let pages = (len + (iova - first) + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -367,23 +415,48 @@ pub fn unmap_dma(segment: u16, bus: u8, dev: u8, func: u8, iova: u64, len: u64) 
     }
 }
 pub fn fault_status() -> u32 {
+    let guard = IOMMU_STATE.lock();
     if IOMMU_KIND.load(Ordering::Acquire) {
-        unsafe { return AMD_UNITS.as_ref().map(|units| units.iter().fold(0, |status, unit| status | unit.read64(AMD_REG_STATUS) as u32)).unwrap_or(0) }
+        return guard.amd.as_ref().map(|units| units.iter().fold(0, |status, unit| status | unit.read64(AMD_REG_STATUS) as u32)).unwrap_or(0)
     }
-    unsafe { let Some(units) = UNITS.as_ref() else { return 0 }; units.iter().fold(0, |status, unit| status | unit.read32(REG_FSTS)) }
+    let Some(units) = guard.intel.as_ref() else { return 0 };
+    units.iter().fold(0, |status, unit| status | unit.read32(REG_FSTS))
+}
+/// Copy the AMD-Vi unit fields a report prints, under the guard; logging
+/// happens after it drops (A25-215).
+fn amd_report_snapshot() -> Option<Vec<(u64, u16, bool)>> {
+    let guard = IOMMU_STATE.lock();
+    guard.amd.as_ref().map(|units| units.iter().map(|unit| (unit.register_base, unit.segment_number, unit.initialized)).collect())
+}
+/// The Intel counterpart of [`amd_report_snapshot`]: register base,
+/// segment, initialized, include_all and the device-scope count.
+fn intel_report_snapshot() -> Option<Vec<(u64, u16, bool, bool, usize)>> {
+    let guard = IOMMU_STATE.lock();
+    guard.intel.as_ref().map(|units| units.iter().map(|unit| (unit.register_base, unit.segment_number, unit.initialized, unit.include_all, unit.device_scopes.len())).collect())
 }
 pub fn report_faults() -> bool {
     if IOMMU_KIND.load(Ordering::Acquire) {
-        unsafe { let logged = AMD_UNITS.as_ref().map(|units| units.iter().any(AmdviUnit::fault_logged)).unwrap_or(false); if logged { crate::kprintln!("[IOMMU] AMD-Vi DMA fault event logged"); } return logged; }
+        let logged = {
+            let guard = IOMMU_STATE.lock();
+            guard.amd.as_ref().map(|units| units.iter().any(AmdviUnit::fault_logged)).unwrap_or(false)
+        };
+        if logged { crate::kprintln!("[IOMMU] AMD-Vi DMA fault event logged"); }
+        return logged;
     }
     let status = fault_status(); if status != 0 { crate::kprintln!("[IOMMU] DMA fault status=0x{:08x}", status); true } else { false }
 }
 pub fn report_vtd() {
     if IOMMU_KIND.load(Ordering::Acquire) {
-        unsafe { if let Some(units) = AMD_UNITS.as_ref() { for unit in units { crate::kprintln!("AMD-Vi: IVHD base=0x{:016x} segment={} init={}", unit.register_base, unit.segment_number, unit.initialized); } } }
+        match amd_report_snapshot() {
+            Some(rows) => for (base, segment, initialized) in rows { crate::kprintln!("AMD-Vi: IVHD base=0x{:016x} segment={} init={}", base, segment, initialized); },
+            None => crate::kprintln!("AMD-Vi: not initialized"),
+        }
         return;
     }
-    unsafe { if let Some(units) = UNITS.as_ref() { for unit in units { crate::kprintln!("VT-d: DRHD base=0x{:016x} segment={} init={} include_all={} scopes={}", unit.register_base, unit.segment_number, unit.initialized, unit.include_all, unit.device_scopes.len()); } } else { crate::kprintln!("VT-d: not initialized") } }
+    match intel_report_snapshot() {
+        Some(rows) => for (base, segment, initialized, include_all, scopes) in rows { crate::kprintln!("VT-d: DRHD base=0x{:016x} segment={} init={} include_all={} scopes={}", base, segment, initialized, include_all, scopes); },
+        None => crate::kprintln!("VT-d: not initialized"),
+    }
 }
 
 pub struct Backend;

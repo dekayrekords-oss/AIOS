@@ -112,13 +112,14 @@ static REG_OVERFLOW: [DiagState; MAX_TRACKED_LOCKS + 1] =
 #[test]
 fn lock_order_table_matches_published_hierarchy() {
     // docs/lock-ordering.md, "The hierarchy": the task-context object tables
-    // (ipc, shm, audit, fs) outermost at rank 0; vmm 1; pmm 2; sched 3;
-    // heap 4; console 5 innermost registered.
+    // (ipc, shm, audit, fs, iommu) outermost at rank 0; vmm 1; pmm 2;
+    // sched 3; heap 4; console 5 innermost registered.
     let expect: &[(&str, u8)] = &[
         ("ipc", 0),
         ("shm", 0),
         ("audit", 0),
         ("fs", 0),
+        ("iommu", 0),
         ("vmm", 1),
         ("waitq", 1),
         ("pmm", 2),

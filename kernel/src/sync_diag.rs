@@ -1238,11 +1238,12 @@ impl<T: Copy> AtomicCell<T> {
 // where the part before the first `.` is the class used for ordering.
 
 /// The kernel's lock classes, outermost first. Mirrors `docs/lock-ordering.md`.
-pub const LOCK_CLASSES: [(&str, u8); 10] = [
+pub const LOCK_CLASSES: [(&str, u8); 11] = [
     ("ipc", 0),     // IPC port tables
     ("shm", 0),     // shared-memory registry
     ("audit", 0),   // syscall audit ring
     ("fs", 0),      // open-file table, recorded storage MMIO windows
+    ("iommu", 0),   // IOMMU unit tables (intel/amd) behind one IRQ-safe lock
     ("vmm", 1),     // page-table / address-space mutation
     ("waitq", 1),   // wait/wake buckets (task context only, outer to sched)
     ("pmm", 2),     // frame allocator
