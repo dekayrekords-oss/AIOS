@@ -9,6 +9,10 @@
 //! and `memdb` shell commands, and the Phase 1b frame allocator all read from
 //! this one snapshot rather than re-querying the firmware each time.
 
+use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use log::info;
 use uefi::boot;
 use uefi::boot::MemoryType;
@@ -17,13 +21,32 @@ use uefi::mem::memory_map::{MemoryDescriptor, MemoryMap};
 const PAGE_SIZE: u64 = 4096;
 const MIB: u64 = 1024 * 1024;
 
-/// Max descriptors the kernel snapshot can hold (the UEFI map fits easily).
-/// The snapshot lives in a fixed static array so it survives ExitBootServices
-/// and is not reclaimed by the kernel's own allocators.
-const MAX_DESCRIPTORS: usize = 512;
+/// Capacity of [`MemoryDb`]. The live snapshot is [`MEMORY_DB`], not this
+/// constant and not a `boot_main` stack local.
+pub const MAX_DESCRIPTORS: usize = 512;
+
+/// Descriptors `uefi` 0.33 adds past the `GetMemoryMap` size query
+/// (`MemoryMapBackingMemory::safe_allocation_size_hint`, `EXTRA_ENTRIES`).
+/// `boot::memory_map` applies this margin to its own buffer. The stored
+/// snapshot still fails closed above [`MAX_DESCRIPTORS`].
+pub const MAP_BUFFER_EXTRA_ENTRIES: usize = 8;
+
+/// Why [`MemoryDb::capture`] produced no snapshot.
+pub enum CaptureError {
+    /// `GetMemoryMap` failed. Boot services are still active.
+    Firmware(uefi::Status),
+    /// The map has more descriptors than [`MAX_DESCRIPTORS`]. The returned
+    /// buffer already includes [`MAP_BUFFER_EXTRA_ENTRIES`] of growth room;
+    /// a map that still does not fit is not stored.
+    ExceedsCapacity,
+}
 
 /// Regions that the OS may treat as usable RAM after exit from boot services.
-/// Per UEFI spec these are the reassignable types.
+/// Per UEFI spec these are the reassignable types. The frame pool is narrower
+/// still: ACPI reclaim is reassignable *only after* the OS has taken the memory
+/// back, and this kernel never calls ExitBootServices, so
+/// [`FrameAlloc::new`](crate::mm::pmm) excludes it through
+/// [`is_acpi_reclaim`] while the parsers keep reading the tables in place.
 pub fn is_usable(ty: MemoryType) -> bool {
     matches!(
         ty,
@@ -61,6 +84,16 @@ pub fn is_firmware_data(ty: MemoryType) -> bool {
     )
 }
 
+/// ACPI tables the kernel keeps reading. Mapped (see [`is_firmware_data`]'s
+/// sibling list in `capture_phys_ranges`), never handed to the frame
+/// allocator: no table is copied, and `acpi::check_tables`, `parse_madt`,
+/// `parse_dmar`, `parse_ivrs` and `parse_mcfg_region` all re-read the
+/// firmware pages after boot. The kernel also never calls
+/// ExitBootServices, so reclaim memory is not the OS's to reuse.
+pub fn is_acpi_reclaim(ty: MemoryType) -> bool {
+    matches!(ty, MemoryType::ACPI_RECLAIM)
+}
+
 fn type_name(ty: MemoryType) -> &'static str {
     match ty {
         MemoryType::RESERVED => "Reserved",
@@ -83,8 +116,12 @@ fn type_name(ty: MemoryType) -> &'static str {
     }
 }
 
-/// Snapshot of the UEFI memory map captured once at boot. Stored in a fixed
-/// static array (not the heap) so it remains valid after ExitBootServices.
+/// Snapshot of the UEFI memory map, captured once at boot.
+///
+/// The value lives in the kernel static `MEMORY_DB`. `boot_main` installs
+/// it once, and every later reader shares it read-only. It is not a
+/// `boot_main` local: that frame is the firmware stack, and
+/// `tail_jump_to_stack` never returns to it.
 pub struct MemoryDb {
     entries: [MemoryDescriptor; MAX_DESCRIPTORS],
     len: usize,
@@ -92,11 +129,17 @@ pub struct MemoryDb {
 
 impl MemoryDb {
     /// Capture the boot-time memory map as an atomic descriptor snapshot.
-    pub fn capture(owner: MemoryType) -> Result<Self, uefi::Status> {
-        let map = boot::memory_map(owner).map_err(|e| e.status())?;
+    ///
+    /// A map longer than [`MAX_DESCRIPTORS`] is [`CaptureError::ExceedsCapacity`].
+    /// The caller halts. This function does not keep a prefix.
+    pub fn capture(owner: MemoryType) -> Result<Self, CaptureError> {
+        let map = boot::memory_map(owner).map_err(|e| CaptureError::Firmware(e.status()))?;
         let mut entries = [MemoryDescriptor::default(); MAX_DESCRIPTORS];
         let mut len = 0usize;
-        for desc in map.entries().take(MAX_DESCRIPTORS) {
+        for desc in map.entries() {
+            if len >= MAX_DESCRIPTORS {
+                return Err(CaptureError::ExceedsCapacity);
+            }
             entries[len] = *desc;
             len += 1;
         }
@@ -138,6 +181,52 @@ impl MemoryDb {
             .max()
             .unwrap_or(0)
     }
+}
+
+/// One-shot slot for the boot snapshot.
+///
+/// `UnsafeCell` keeps the bytes writable. An immutable static with a constant
+/// initializer would land in `.rdata` (the same reason `HEAP_MEM` is not one),
+/// and the write in `install` would fault. This is not `static mut`: after the
+/// release store every reader shares `&MemoryDb`.
+struct MemoryDbSlot(UnsafeCell<MaybeUninit<MemoryDb>>);
+
+// Written once on the BSP in `install`, before any reader and before the APs
+// start. The release store publishes that write. The bytes are immutable
+// after it, so sharing the slot is sound.
+unsafe impl Sync for MemoryDbSlot {}
+
+static MEMORY_DB: MemoryDbSlot = MemoryDbSlot(UnsafeCell::new(MaybeUninit::uninit()));
+
+static MEMORY_DB_READY: AtomicBool = AtomicBool::new(false);
+
+/// Move `db` into `MEMORY_DB` and publish it.
+///
+/// `boot_main` calls this once, before `tail_jump_to_stack` abandons the
+/// firmware stack. The write happens first. The release store is what
+/// [`installed`] waits on.
+pub fn install(db: MemoryDb) {
+    assert!(
+        !MEMORY_DB_READY.load(Ordering::Relaxed),
+        "MemoryDb installed twice"
+    );
+    // SAFETY: the one-shot check passed, so the slot is still uninitialized
+    // and no reader has passed `installed`.
+    unsafe {
+        (*MEMORY_DB.0.get()).write(db);
+    }
+    MEMORY_DB_READY.store(true, Ordering::Release);
+}
+
+/// The installed snapshot, shared and read-only for the rest of the run.
+pub fn installed() -> &'static MemoryDb {
+    assert!(
+        MEMORY_DB_READY.load(Ordering::Acquire),
+        "MemoryDb read before install"
+    );
+    // SAFETY: the acquire load pairs with `install`'s release store, which
+    // runs only after the slot has been written.
+    unsafe { (*MEMORY_DB.0.get()).assume_init_ref() }
 }
 
 /// Print the Memory section of the manifest from the snapshot.

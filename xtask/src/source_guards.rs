@@ -3196,6 +3196,42 @@ fn m2_3_file_streaming_abi_bounds_and_quota_hook_guards() {
 }
 
 #[test]
+fn boot_r1_acpi_reclaim_never_enters_the_frame_pool() {
+    // BOOT-R1: the kernel never calls ExitBootServices, and every ACPI parser
+    // re-reads the table pages in place, so ACPI reclaim memory must be mapped
+    // but never pool-eligible. `is_usable` still names reclaim (so
+    // `usable_pages`, `top_address()` and the identity-extent filter keep
+    // their values); the exclusion lives in `FrameAlloc::new`'s filter, pinned
+    // here at text level.
+    let k_mem = without_comments(include_str!("../../kernel/src/memory.rs"));
+    let k_pmm = without_comments(include_str!("../../kernel/src/mm/pmm.rs"));
+    assert!(
+        k_mem.contains("pub fn is_acpi_reclaim(ty: MemoryType) -> bool"),
+        "kernel/src/memory.rs must define is_acpi_reclaim"
+    );
+    assert!(
+        k_mem.contains("matches!(ty, MemoryType::ACPI_RECLAIM)"),
+        "is_acpi_reclaim must name MemoryType::ACPI_RECLAIM"
+    );
+    assert!(
+        k_pmm.matches("!memory::is_acpi_reclaim(d.ty)").count() == 1,
+        "the FrameAlloc::new filter is the one and only place reclaim is excluded from the pool"
+    );
+    assert_ordered(
+        &k_pmm,
+        &[
+            "memory::is_usable(d.ty)",
+            "!is_pool_owned(d.ty)",
+            "!memory::is_acpi_reclaim(d.ty)",
+        ],
+    );
+    assert!(
+        k_pmm.contains("memory::is_usable(d.ty) || memory::is_firmware_data(d.ty)"),
+        "capture_phys_ranges must keep mapping ACPI reclaim (usable || firmware_data, register 1.25)"
+    );
+}
+
+#[test]
 fn m2_7_end_to_end_gate_guards() {
     let m2 = without_comments(include_str!("../../kernel/src/m2_test.rs"));
     for name in [
@@ -3304,5 +3340,312 @@ fn m3_7_gate_is_wired_end_to_end() {
     assert!(
         makefile.contains("m3-check:") && makefile.contains("m3-hw-check:"),
         "make must expose the CI and hardware M3 gates"
+    );
+}
+
+/// The UEFI memory-map snapshot is about 20 KiB. It used to be a `boot_main`
+/// local whose address crossed `tail_jump_to_stack` into the shell. That frame
+/// is the firmware stack, abandoned for the rest of the run. A host test cannot
+/// execute the capture or the trampoline, so this checks the source contract:
+/// one kernel static, written before it is published, then shared read-only.
+#[test]
+fn memory_db_lives_in_a_kernel_static_not_on_the_boot_stack() {
+    let memory_raw = include_str!("../../kernel/src/memory.rs");
+    let memory = without_comments(memory_raw);
+    let main = without_comments(include_str!("../../kernel/src/main.rs"));
+
+    assert!(
+        memory.contains("static MEMORY_DB: MemoryDbSlot"),
+        "the snapshot must be a kernel static"
+    );
+    assert!(
+        !memory.contains("static mut MEMORY_DB"),
+        "do not publish the snapshot through static mut"
+    );
+    // `without_comments` truncates at `//`, so a doc comment is invisible
+    // there. This sentence has to be checked on the raw file.
+    assert!(
+        !memory_raw.contains("The snapshot lives in a fixed static array"),
+        "the capacity constant must not be described as the storage"
+    );
+
+    let install = fn_body(&memory, "install");
+    assert_ordered(
+        install,
+        &[
+            "(*MEMORY_DB.0.get()).write(db)",
+            "MEMORY_DB_READY.store(true, Ordering::Release)",
+        ],
+    );
+    let installed_body = fn_body(&memory, "installed");
+    assert_ordered(
+        installed_body,
+        &["load(Ordering::Acquire)", "assume_init_ref"],
+    );
+
+    let boot = fn_body(&main, "boot_main");
+    assert_ordered(
+        boot,
+        &[
+            "memory::install(captured)",
+            "let db = memory::installed()",
+            "relocate_bsp_stack(db)",
+        ],
+    );
+    assert!(
+        !boot.contains("relocate_bsp_stack(&captured)"),
+        "the jump must not borrow the capture local"
+    );
+    assert!(
+        !boot.contains("relocate_bsp_stack(&db)"),
+        "the jump must receive the installed static, not a stack borrow"
+    );
+
+    let tail = fn_body(&main, "boot_tail");
+    assert!(
+        tail.contains("let db = memory::installed()"),
+        "boot_tail must read the installed static"
+    );
+    assert!(
+        tail.contains("shell::run(db)"),
+        "the shell still borrows that snapshot"
+    );
+    assert!(
+        !tail.contains("unsafe"),
+        "boot_tail must not dereference the trampoline argument"
+    );
+    let get_at = tail
+        .find("let db = memory::installed()")
+        .expect("installed read");
+    let cast_at = tail
+        .find("passed.cast::<memory::MemoryDb>()")
+        .expect("address compare");
+    assert!(
+        get_at < cast_at,
+        "resolve the static before comparing the trampoline argument"
+    );
+}
+
+/// EBS commit 1, still before any handoff. The snapshot must not keep a
+/// silent prefix, reservations outside the pool must not index the bitmap,
+/// and the LoadedImage extent has to be captured before it is reserved.
+#[test]
+fn ebs_c1_pre_exit_capacity_and_reservations() {
+    let memory_raw = include_str!("../../kernel/src/memory.rs");
+    let memory = without_comments(memory_raw);
+    let main_raw = include_str!("../../kernel/src/main.rs");
+    let main = without_comments(&main_raw);
+    let pmm = without_comments(include_str!("../../kernel/src/mm/pmm.rs"));
+    let vmm = without_comments(include_str!("../../kernel/src/mm/vmm.rs"));
+
+    assert!(
+        memory.contains("pub const MAX_DESCRIPTORS: usize = 512"),
+        "the snapshot cap stays 512"
+    );
+    assert!(
+        memory.contains("pub const MAP_BUFFER_EXTRA_ENTRIES: usize = 8"),
+        "GetMemoryMap keeps the crate's 8-entry margin"
+    );
+    assert!(
+        !memory.contains(".take(MAX_DESCRIPTORS)") && !memory_raw.contains(".take(MAX_DESCRIPTORS)"),
+        "a long map must not be silently truncated"
+    );
+    assert!(
+        !memory_raw.contains("8 GB") && !memory_raw.contains("8GB"),
+        "do not claim an 8 GB map exceeds 512"
+    );
+    let capture = fn_body(&memory, "capture");
+    assert_ordered(
+        capture,
+        &["if len >= MAX_DESCRIPTORS", "CaptureError::ExceedsCapacity"],
+    );
+    assert!(
+        !capture.contains(".take("),
+        "capture walks every descriptor"
+    );
+
+    let boot = fn_body(&main, "boot_main");
+    assert_ordered(
+        boot,
+        &[
+            "CaptureError::ExceedsCapacity",
+            "memory::install(captured)",
+            "mm::vmm::capture_kernel_image()",
+            "mm::init(db)",
+            "firmware_stack_extent()",
+            "graphics::descriptor()",
+            "reserve_range(image_base, image_pages)",
+        ],
+    );
+    assert!(
+        !boot.contains("exit_boot_services("),
+        "this commit does not hand off"
+    );
+    let stack = fn_body(&main, "firmware_stack_extent");
+    assert!(
+        stack.contains("mov {}, rsp") && stack.contains("FIRMWARE_STACK_MARGIN"),
+        "the firmware stack extent is the page containing RSP plus the margin"
+    );
+    assert!(
+        stack.contains("32 * mm::PAGE_SIZE"),
+        "the margin is 32 pages, the same depth as the later BSP stack"
+    );
+
+    let reserve = fn_body(&pmm, "reserve_range");
+    assert_ordered(
+        reserve,
+        &[
+            "self.reserved.push((s, rounded))",
+            "if start_page >= bits",
+            "self.mark_free(s, in_bitmap, false)",
+        ],
+    );
+    let mark = fn_body(&pmm, "mark_free");
+    assert_ordered(mark, &["if bit >= limit", "self.free[word]"]);
+    let probe = fn_body(&pmm, "is_free_range");
+    assert_ordered(probe, &["if bit >= limit", "self.free[word]"]);
+    assert!(
+        !pmm.contains("self.free[bit") && !pmm.contains("free[bit"),
+        "bitmap indexing goes through a bounds-checked word"
+    );
+
+    let init = fn_body(&vmm, "init");
+    assert!(
+        !init.contains("capture_kernel_image"),
+        "vmm::init must not open LoadedImage; boot_main already did"
+    );
+    assert!(
+        !memory.contains("exit_boot_services(")
+            && !pmm.contains("exit_boot_services(")
+            && !vmm.contains("exit_boot_services(")
+            && !main.contains("exit_boot_services("),
+        "commit 1 does not call the handoff"
+    );
+}
+
+/// Body inside the `{...}` that follows `header`, and the index just past
+/// that closing brace. Strings and `//` comments do not count as braces, same
+/// rule as [`fn_body`].
+fn headed_block<'a>(source: &'a str, header: &str) -> (&'a str, usize) {
+    let at = source
+        .find(header)
+        .unwrap_or_else(|| panic!("missing block: {header}"));
+    let rest = &source[at..];
+    let open = rest.find('{').expect("block open");
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (&rest[open + 1..i], at + i + 1);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    panic!("unbalanced braces after {header}")
+}
+
+/// `session::boot` used to return on one 0-pixel present, before `running`
+/// was set, so nothing later consumed the full damage a failed blit keeps.
+/// `xtask/src/desktop_tests.rs` compiles `wm.rs` only and cannot call `boot`,
+/// so this checks the boot policy in source.
+#[test]
+fn boot_retries_a_failed_first_present_without_sleeping() {
+    let raw = include_str!("../../kernel/src/desktop/session.rs");
+    let session = without_comments(raw);
+    assert!(
+        raw.contains("There is no sleep between tries"),
+        "FIRST_PRESENT_ATTEMPTS must say why it does not sleep"
+    );
+    assert!(
+        session.contains("pub const FIRST_PRESENT_ATTEMPTS: u32 = 3"),
+        "the first-present bound must stay a named constant of 3"
+    );
+    let boot = fn_body(&session, "boot");
+    let (loop_body, after_loop) = headed_block(boot, "while attempt < FIRST_PRESENT_ATTEMPTS");
+    assert_ordered(
+        loop_body,
+        &[
+            "presented = compositor::present()",
+            "if presented != 0",
+            "break;",
+            "attempt += 1",
+        ],
+    );
+    // `break;` has to be the success arm. A break between the condition text
+    // and the increment, but outside this body, still exits every attempt.
+    let (success, after_success) = headed_block(loop_body, "if presented != 0");
+    assert!(
+        success.contains("break;"),
+        "a complete transfer breaks out of the retry"
+    );
+    assert!(
+        !success.contains("attempt += 1"),
+        "the success arm must not advance the attempt"
+    );
+    assert!(
+        loop_body[after_success..].contains("attempt += 1"),
+        "a zero present advances the attempt after the success arm"
+    );
+    let running = boot
+        .find("s.running = true")
+        .expect("boot must set running");
+    assert!(
+        after_loop <= running,
+        "the retry loop ends before running is set"
+    );
+    // The return has to be inside this arm. A return between the arm and
+    // `s.running` would refuse a boot that already presented.
+    let (fail_body, _) = headed_block(&boot[after_loop..running], "if presented == 0");
+    assert_ordered(
+        fail_body,
+        &["[DESKTOP] first frame was not presented", "return false"],
+    );
+    let ready = boot
+        .find("READY_MARKER")
+        .expect("boot must print the ready marker");
+    assert!(running < ready, "READY only after running is set");
+    let start = boot
+        .find("while attempt < FIRST_PRESENT_ATTEMPTS")
+        .expect("boot must bound the first present");
+    let slice = &boot[start..running];
+    for banned in ["sleep", "spin_ms", "hlt", "pause"] {
+        assert!(
+            !slice.contains(banned),
+            "the first-present retry must not wait: {banned}"
+        );
+    }
+    assert!(
+        !slice.contains("s.running"),
+        "running stays unset until a complete transfer"
     );
 }

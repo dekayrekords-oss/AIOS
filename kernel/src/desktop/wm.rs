@@ -2053,11 +2053,6 @@ pub fn damage_window_rect(win: WinId, rect: Rect) -> bool {
     with(|c| c.damage_window_rect(win, rect)).unwrap_or(false)
 }
 
-/// See [`Compositor::damage_rect`].
-pub fn damage_rect(rect: Rect) {
-    with(|c| c.damage_rect(rect));
-}
-
 /// See [`Compositor::damage_all`].
 pub fn damage_all() {
     with(|c| c.damage_all());

@@ -699,21 +699,28 @@ pub fn kernel_image() -> Option<(u64, u64)> {
 }
 
 /// Ask the firmware where it loaded this image (read-only, boot services only).
-fn capture_kernel_image() {
+///
+/// `boot_main` calls this before `mm::init`, then drops the handle on return.
+/// `false` means the extent is unknown and the caller must halt.
+pub(crate) fn capture_kernel_image() -> bool {
     use uefi::boot;
     use uefi::proto::loaded_image::LoadedImage;
 
     let handle = boot::image_handle();
-    if let Ok(image) = boot::open_protocol_exclusive::<LoadedImage>(handle) {
-        let (base, size) = image.info();
-        IMAGE_BASE.store(base as u64, core::sync::atomic::Ordering::SeqCst);
-        IMAGE_SIZE.store(size, core::sync::atomic::Ordering::SeqCst);
+    let Ok(image) = boot::open_protocol_exclusive::<LoadedImage>(handle) else {
+        return false;
+    };
+    let (base, size) = image.info();
+    let base = base as u64;
+    if base == 0 || size == 0 {
+        return false;
     }
-    // Deliberately silent: `vmm::init` runs on the firmware stack the BSP was
-    // handed, which overlaps the kernel image's `.text`, and `kprintln!`
-    // formats into a stack buffer. Extra logging here has already been
-    // observed to corrupt the first process exit. The audit prints the image
-    // extent later, from the relocated BSP stack.
+    IMAGE_BASE.store(base, core::sync::atomic::Ordering::SeqCst);
+    IMAGE_SIZE.store(size, core::sync::atomic::Ordering::SeqCst);
+    // The `LoadedImage` handle drops on return. No log: this still runs on
+    // the firmware stack, which overlaps the image `.text`, and a formatted
+    // print into a stack buffer has already corrupted the first process exit.
+    true
 }
 
 /// CR0 write-protect bit: supervisor writes must obey read-only PTEs.
@@ -773,9 +780,8 @@ pub fn init(mem_top: u64) -> Result<u64, &'static str> {
         core::ptr::write_bytes(frame.start as *mut PageTable, 0, 1);
     }
 
-    // Record the image extent before the audit ever needs it (boot services
-    // are still alive here; they may not be later).
-    capture_kernel_image();
+    // The image extent was recorded in `boot_main` and the LoadedImage handle
+    // was dropped there, before the frame pool reserved that extent.
 
     // Map what the firmware described, not `0..mem_top`. Firmware hands memory
     // over as a list, and past about 2 GiB that list has a hole: q35 puts MMIO

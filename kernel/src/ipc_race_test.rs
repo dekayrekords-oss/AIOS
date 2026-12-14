@@ -1133,6 +1133,7 @@ fn test_handle_table_exhaustion_does_not_deadlock() -> Outcome {
     // Sampled before the scenario does any work, so the delta reported at the
     // end is attributable to this scenario alone.
     let resources_before = proc::resource_counts();
+    let live_before = ipc::port_stats().0;
     let pid = match proc::spawn("schedtask", &["yield", "200", "1", "HTAB"]) {
         Ok(p) => p,
         Err(e) => return Outcome::fail(name, e),
@@ -1172,6 +1173,7 @@ fn test_handle_table_exhaustion_does_not_deadlock() -> Outcome {
     let _ = proc::terminate(pid, -1);
     let _ = proc::wait(pid);
     let live_after = ipc::port_stats().0;
+    crate::kprintln!("ipc_race: {name}: live ports {live_before} -> {live_after}");
 
     let refused_with_table_full = matches!(
         refusal,
@@ -1179,6 +1181,7 @@ fn test_handle_table_exhaustion_does_not_deadlock() -> Outcome {
     );
     if refused_with_table_full
         && progressed
+        && live_after == live_before
         && registry_consistent(name)
         && no_resource_growth(&resources_before, name)
     {

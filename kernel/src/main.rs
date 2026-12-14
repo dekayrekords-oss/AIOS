@@ -124,7 +124,8 @@ fn relocate_bsp_stack(db: &memory::MemoryDb) -> ! {
     let top = bottom + BSP_STACK_PAGES * crate::mm::PAGE_SIZE;
     // SAFETY: `top` is the top of a dedicated 128KiB kernel stack in
     // identity-mapped memory; `boot_tail` never returns, so no code runs on the
-    // superseded firmware stack afterward.
+    // superseded firmware stack afterward. `db` is `memory::installed()`, the
+    // kernel static, not the `boot_main` frame this jump abandons.
     unsafe {
         tail_jump_to_stack(
             top,
@@ -159,6 +160,29 @@ fn efi_main() -> Status {
     boot_main()
 }
 
+/// Firmware-stack extent while the BSP is still on it.
+///
+/// The stack grows down. `efi_main` says it may overlap the image, so the
+/// LoadedImage extent does not cover the part that extends below the image
+/// base. The range is the page that contains RSP, plus 128 KiB below that
+/// page: the same depth as `BSP_STACK_PAGES` (32), which is the stack the
+/// BSP moves onto later.
+fn firmware_stack_extent() -> (u64, u64) {
+    let rsp: u64;
+    unsafe {
+        core::arch::asm!(
+            "mov {}, rsp",
+            out(reg) rsp,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    const FIRMWARE_STACK_MARGIN: u64 = 32 * mm::PAGE_SIZE;
+    let page = rsp & !(mm::PAGE_SIZE - 1);
+    let start = page.saturating_sub(FIRMWARE_STACK_MARGIN);
+    let bytes = page.saturating_add(mm::PAGE_SIZE).saturating_sub(start);
+    (start, bytes)
+}
+
 #[inline(never)]
 fn boot_main() -> Status {
     // Order matters: the serial console must be live before any logging starts.
@@ -166,21 +190,35 @@ fn boot_main() -> Status {
     logger::init();
 
     // The memory map is an atomic firmware snapshot; capture it once and keep it
-    // for the lifetime of the kernel (Phase 1b "descriptor DB").
-    let db = match memory::MemoryDb::capture(MemoryType::LOADER_DATA) {
+    // for the lifetime of the kernel (Phase 1b "descriptor DB"). The local
+    // exists only until `install` moves it into the kernel static. The
+    // firmware stack is abandoned at `relocate_bsp_stack`.
+    // `install` stays on this pre-exit snapshot. A later commit installs the
+    // map from the handoff; this commit does not move `install`.
+    let captured = match memory::MemoryDb::capture(MemoryType::LOADER_DATA) {
         Ok(db) => db,
-        Err(e) => {
+        Err(memory::CaptureError::ExceedsCapacity) => {
+            info!(
+                "Memory: ERROR map exceeds {} descriptors (GetMemoryMap margin {}); halting",
+                memory::MAX_DESCRIPTORS,
+                memory::MAP_BUFFER_EXTRA_ENTRIES
+            );
+            loop {}
+        }
+        Err(memory::CaptureError::Firmware(e)) => {
             info!("Memory: ERROR capturing UEFI memory map: {e:?}");
             // Packaged fallback: an empty DB still lets the shell run.
             memory::MemoryDb::empty()
         }
     };
+    memory::install(captured);
+    let db = memory::installed();
 
     info!("AIOS Kernel {}", kernel_version());
     info!("Architecture: {}", arch::name());
 
     cpu::report();
-    memory::report(&db);
+    memory::report(db);
 
     info!("PCI:");
     hardware::pci::enumerate();
@@ -196,7 +234,44 @@ fn boot_main() -> Status {
 
     // Initialize the kernel heap before any alloc usage (mm::init uses Vec).
     mm::heap::init();
-    mm::init(&db);
+    // LoadedImage extent before the pool records it. The handle drops inside
+    // the capture. HEAP_MEM and MEMORY_DB are statics inside that extent.
+    // The GetMemoryMap scratch buffer is freed when `capture` returns; its
+    // type is loader data, which the pool filter does not admit.
+    if !mm::vmm::capture_kernel_image() {
+        info!("Memory: ERROR LoadedImage extent unavailable; halting");
+        loop {}
+    }
+    if !mm::init(db) {
+        info!("mm: frame allocator failed; halting");
+        loop {}
+    }
+    let Some((image_base, image_size)) = mm::vmm::kernel_image() else {
+        info!("Memory: ERROR LoadedImage extent missing after capture; halting");
+        loop {}
+    };
+    let image_pages = image_size.div_ceil(mm::PAGE_SIZE);
+    let (stack_base, stack_bytes) = firmware_stack_extent();
+    let stack_pages = stack_bytes.div_ceil(mm::PAGE_SIZE);
+    let fb = graphics::descriptor().and_then(|desc| {
+        if desc.phys_addr == 0 || desc.size_bytes == 0 {
+            None
+        } else {
+            Some((
+                desc.phys_addr,
+                (desc.size_bytes as u64).div_ceil(mm::PAGE_SIZE),
+            ))
+        }
+    });
+    // A range outside the pool (the GOP aperture can sit above the last
+    // usable page) is recorded in `reserved` and is not written into `free`.
+    mm::with(|fa| {
+        fa.reserve_range(image_base, image_pages);
+        fa.reserve_range(stack_base, stack_pages);
+        if let Some((addr, pages)) = fb {
+            fa.reserve_range(addr, pages);
+        }
+    });
     proc::init();
 
     // Phase 3 handover: set up GDT (Ring 3 / TSS / sysret), paging, IDT,
@@ -211,15 +286,22 @@ fn boot_main() -> Status {
 
     // Everything from here on runs on the BSP's dedicated image-free kernel
     // stack (relocated in-place, never returning to the firmware stack).
-    relocate_bsp_stack(&db)
+    relocate_bsp_stack(db)
 }
 
 /// Continuation that runs entirely on the BSP's dedicated low kernel stack.
-/// `db` is `*const c_void` so `MemoryDb` stays out of this `extern "C"` type.
-extern "C" fn boot_tail(db: *const core::ffi::c_void) -> Status {
-    // SAFETY: relocate_bsp_stack passes its live MemoryDb reference unchanged
-    // through the assembly trampoline, which only moves the pointer register.
-    let db = unsafe { &*db.cast::<memory::MemoryDb>() };
+/// `passed` is `*const c_void` so `MemoryDb` stays out of this `extern "C"` type.
+extern "C" fn boot_tail(passed: *const core::ffi::c_void) -> Status {
+    // Address compare only. The shell borrows the installed static, whose
+    // storage is not the firmware stack this trampoline just left.
+    let db = memory::installed();
+    assert!(
+        core::ptr::eq(
+            passed.cast::<memory::MemoryDb>(),
+            db as *const memory::MemoryDb,
+        ),
+        "boot_tail argument is not the installed MemoryDb"
+    );
     crate::kprintln!("[BOOTPHASE] kernel_init_start tsc={}", crate::arch::x86_64::apic::rdtsc());
     // Initialize ACPI parsing and APIC (needs paging active for MMIO).
     acpi::report();

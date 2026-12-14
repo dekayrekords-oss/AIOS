@@ -72,6 +72,19 @@ pub struct FrameAlloc {
     reserved: Vec<(u64, u64)>,
 }
 
+/// Page-round `[start, start + pages * PAGE_SIZE)` up to whole pages.
+/// `None` when the end does not fit in `u64` or rounds to an empty range.
+fn rounded_reserve(start: u64, pages: u64) -> Option<(u64, u64)> {
+    let s = start & !(PAGE_SIZE - 1);
+    let len = pages.checked_mul(PAGE_SIZE)?;
+    let end_unaligned = start.checked_add(len)?;
+    let e = end_unaligned.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
+    if e <= s {
+        return None;
+    }
+    Some((s, (e - s) / PAGE_SIZE))
+}
+
 fn is_pool_owned(ty: uefi::boot::MemoryType) -> bool {
     matches!(
         ty,
@@ -87,7 +100,9 @@ impl FrameAlloc {
         let mut raw: Vec<(u64, u64)> = db
             .entries()
             .iter()
-            .filter(|d| memory::is_usable(d.ty) && !is_pool_owned(d.ty))
+            .filter(|d| {
+                memory::is_usable(d.ty) && !is_pool_owned(d.ty) && !memory::is_acpi_reclaim(d.ty)
+            })
             .map(|d| (d.phys_start, d.page_count))
             .collect();
 
@@ -149,26 +164,45 @@ impl FrameAlloc {
             bitmap_pages: (byte_len as u64).div_ceil(PAGE_SIZE),
             reserved: Vec::new(),
         };
+        // LOADER_DATA backing for this bitmap. `reserve_range` records it
+        // even when the address is outside the filtered pool, and it does
+        // not index `free` for an out-of-pool page.
+        let bitmap_addr = bitmap_ptr.as_ptr() as u64;
+        alloc.reserve_range(bitmap_addr, (byte_len as u64).div_ceil(PAGE_SIZE));
         alloc.reserve_kernel_own();
         Some(alloc)
     }
 
     /// Record a physical range as permanently reserved.
+    ///
+    /// The whole range is pushed onto `reserved`, which [`Self::overlaps_reserved`]
+    /// consults. Only pages whose index is inside this bitmap are cleared in
+    /// `free`. A GOP aperture above the last usable page (for example
+    /// `0x8000_0000` on a machine whose pool ends at 2 GiB) is record-only.
     pub fn reserve_range(&mut self, start: u64, pages: u64) {
         if pages == 0 {
             return;
         }
-        let s = (start / PAGE_SIZE) * PAGE_SIZE;
-        let e = ((start + pages * PAGE_SIZE + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
-        self.reserved.push((s, (e - s) / PAGE_SIZE));
-        self.mark_free(s, (e - s) / PAGE_SIZE, false);
+        let Some((s, rounded)) = rounded_reserve(start, pages) else {
+            info!("FrameAlloc: reservation overflow at {start:x} pages {pages}; halting");
+            loop {}
+        };
+        self.reserved.push((s, rounded));
+        let bits = self.free.len().saturating_mul(64);
+        let start_page = (s / PAGE_SIZE) as usize;
+        if start_page >= bits {
+            return;
+        }
+        let in_bitmap = rounded.min((bits - start_page) as u64);
+        self.mark_free(s, in_bitmap, false);
     }
 
     /// Reserve kernel-owned physical ranges. Called once during init.
     fn reserve_kernel_own(&mut self) {
-        // The bitmap lives in the UEFI pool — already excluded by the filter,
-        // but we record it for diagnostics.
-        // When we know the kernel's load address range, reserve it here.
+        // Bitmap backing was recorded by `FrameAlloc::new` before this call.
+        // `boot_main` records the LoadedImage extent, the firmware stack, and
+        // the framebuffer aperture once those extents exist. `HEAP_MEM` and
+        // `MEMORY_DB` are statics inside the image extent.
 
         // The user image's virtual window. Frames here are *also* the virtual
         // addresses a user image is mapped at, because the kernel is
@@ -177,9 +211,8 @@ impl FrameAlloc {
         // stack, a page table, a heap block — lands on top of the image's own
         // pages. See `crate::mm::overlaps_user_window`.
         //
-        // Clamped to the bitmap: on a machine with less RAM than the window
-        // the tail of it simply does not exist, and `mark_free` would walk off
-        // the end.
+        // Only the prefix this bitmap covers is passed in. The tail is not
+        // memory on a smaller machine, so it is not recorded either.
         let bits = self.free.len() * 64;
         let first = Self::page_of(USER_IMAGE_BASE);
         if first < bits {
@@ -210,22 +243,32 @@ impl FrameAlloc {
 
     fn mark_free(&mut self, addr: u64, pages: u64, free: bool) {
         let start_bit = Self::page_of(addr);
+        let limit = self.free.len().saturating_mul(64);
         for i in 0..pages as usize {
-            let bit = start_bit + i;
+            let bit = start_bit.saturating_add(i);
+            if bit >= limit {
+                return;
+            }
+            let word = bit / 64;
             let mask = 1u64 << (bit % 64);
             if free {
-                self.free[bit / 64] |= mask;
+                self.free[word] |= mask;
             } else {
-                self.free[bit / 64] &= !mask;
+                self.free[word] &= !mask;
             }
         }
     }
 
     fn is_free_range(&self, addr: u64, pages: u64) -> bool {
         let start_bit = Self::page_of(addr);
+        let limit = self.free.len().saturating_mul(64);
         for i in 0..pages as usize {
-            let bit = start_bit + i;
-            if self.free[bit / 64] & (1u64 << (bit % 64)) == 0 {
+            let bit = start_bit.saturating_add(i);
+            if bit >= limit {
+                return false;
+            }
+            let word = bit / 64;
+            if self.free[word] & (1u64 << (bit % 64)) == 0 {
                 return false;
             }
         }
@@ -486,10 +529,15 @@ fn capture_phys_ranges(db: &MemoryDb) {
     let mut n = 1usize;
     // Above the low window the map follows the firmware's types, with one
     // addition: `is_firmware_data` names memory the allocator must never own
-    // but that `acpi::report()` reads through after `load_cr3`. The clamp at
-    // `mem_top` is what keeps this from sweeping the reserved blob above the
-    // top of RAM; it excludes no usable descriptor, because `top_address()` is
-    // the highest end among exactly those (register 1.25).
+    // but that `acpi::report()` reads through after `load_cr3`. ACPI reclaim
+    // joins that set here — mapped, because the RSDP and the tables behind it
+    // are `AcpiReclaim` and register 1.25 depends on the read not faulting —
+    // while `FrameAlloc::new` excludes it from the pool via
+    // `memory::is_acpi_reclaim` (no ExitBootServices, so the pages are not
+    // ours to reuse). The clamp at `mem_top` is what keeps this from sweeping
+    // the reserved blob above the top of RAM; it excludes no usable
+    // descriptor, because `top_address()` is the highest end among exactly
+    // those (register 1.25).
     for d in entries.iter().filter(|d| {
         d.phys_start >= Q35_LOW_RAM_END
             && d.phys_start < mem_top

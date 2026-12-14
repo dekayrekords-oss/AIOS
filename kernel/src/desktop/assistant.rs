@@ -247,13 +247,6 @@ impl Assistant {
         self.messages.iter().map(|m| m.text.len()).sum()
     }
 
-    fn reply_mut(&mut self, req_id: u64) -> Option<&mut Message> {
-        self.messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.req_id == req_id && m.role != Role::User)
-    }
-
     fn reply_index(&self, req_id: u64) -> Option<usize> {
         self.messages
             .iter()
@@ -734,40 +727,59 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut word_len = 0usize;
     // Flush the pending word onto the line, splitting it only when it cannot
     // fit a line on its own.
-    macro_rules! flush_word {
-        () => {
-            if word_len > 0 {
-                if count > 0 && count + word_len > width {
-                    out.push(core::mem::take(&mut line));
-                    count = 0;
-                }
-                let mut rest = word.as_str();
-                while rest.chars().count() > width {
-                    let split = rest
-                        .char_indices()
-                        .nth(width)
-                        .map(|(i, _)| i)
-                        .unwrap_or(rest.len());
-                    out.push(String::from(&rest[..split]));
-                    rest = &rest[split..];
-                }
-                let left = rest.chars().count();
-                line.push_str(rest);
-                count += left;
-                word.clear();
-                word_len = 0;
+    fn flush_word(
+        out: &mut Vec<String>,
+        line: &mut String,
+        count: &mut usize,
+        word: &mut String,
+        word_len: &mut usize,
+        width: usize,
+    ) {
+        if *word_len > 0 {
+            if *count > 0 && *count + *word_len > width {
+                out.push(core::mem::take(line));
+                *count = 0;
             }
-        };
+            let mut rest = word.as_str();
+            while rest.chars().count() > width {
+                let split = rest
+                    .char_indices()
+                    .nth(width)
+                    .map(|(i, _)| i)
+                    .unwrap_or(rest.len());
+                out.push(String::from(&rest[..split]));
+                rest = &rest[split..];
+            }
+            let left = rest.chars().count();
+            line.push_str(rest);
+            *count += left;
+            word.clear();
+            *word_len = 0;
+        }
     }
     for ch in text.chars() {
         match ch {
             '\n' => {
-                flush_word!();
+                flush_word(
+                    &mut out,
+                    &mut line,
+                    &mut count,
+                    &mut word,
+                    &mut word_len,
+                    width,
+                );
                 out.push(core::mem::take(&mut line));
                 count = 0;
             }
             ' ' => {
-                flush_word!();
+                flush_word(
+                    &mut out,
+                    &mut line,
+                    &mut count,
+                    &mut word,
+                    &mut word_len,
+                    width,
+                );
                 if count < width {
                     line.push(' ');
                     count += 1;
@@ -782,7 +794,14 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
             }
         }
     }
-    flush_word!();
+    flush_word(
+        &mut out,
+        &mut line,
+        &mut count,
+        &mut word,
+        &mut word_len,
+        width,
+    );
     if !line.is_empty() || out.is_empty() {
         out.push(line);
     }

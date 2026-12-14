@@ -26,7 +26,7 @@
 //! [`DEFAULT_COLS`] x [`DEFAULT_ROWS`] is the fallback.
 
 use aios_ps2kbd::{Damage, LineEdit};
-use aios_text_render::{draw_cell, Cell, Surface, TextTerminal};
+use aios_text_render::{draw_cell, Surface, TextTerminal};
 
 use super::look::Look;
 
@@ -145,7 +145,7 @@ impl<const COLS: usize, const ROWS: usize> TermWin<COLS, ROWS> {
 
     /// The grid's cells, row-major.
     #[cfg(test)]
-    pub fn cells(&self) -> &[[Cell; COLS]; ROWS] {
+    pub fn cells(&self) -> &[[aios_text_render::Cell; COLS]; ROWS] {
         self.term.cells()
     }
 

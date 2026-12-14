@@ -618,7 +618,7 @@ pub const HANDLE_COMPUTE: u32 = 0xC1_0003;
 /// forces that for `NV01_ROOT` and `NV01_ROOT_CLIENT` — and 0 for the steps that
 /// take no params.
 pub const fn alloc_step(
-    step: u32,
+    _step: u32,
     h_client: u32,
     h_parent: u32,
     h_object: u32,
@@ -633,7 +633,7 @@ pub const fn alloc_step(
         status: NV_OK,
         params_size,
         flags: RMAPI_RPC_FLAGS_NONE,
-        // `step` is carried by the caller for its own bookkeeping; the wire
+        // `_step` is carried by the caller for its own bookkeeping; the wire
         // format has no step field, which is why the GSP enforces order from
         // its own table rather than from the message.
     }

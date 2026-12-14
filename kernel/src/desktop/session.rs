@@ -14,8 +14,9 @@
 //! Whoever owns the boot hook calls [`boot`] once the framebuffer is mapped.
 //! It brings the compositor up from the GOP descriptor, applies the look,
 //! creates the three windows, paints their first content, focuses the
-//! terminal, presents once and prints [`READY_MARKER`] on serial, so a smoke
-//! test can wait for it. Every step can refuse: with no framebuffer, an
+//! terminal, retries a failed first present a few times, and prints
+//! [`READY_MARKER`] only after a complete transfer, so a smoke test can wait
+//! for it. Every step can refuse: with no framebuffer, an
 //! unsupported format, or a screen too small for the layout, [`boot`] returns
 //! `false` having changed nothing that matters, and the boot falls back to
 //! the serial console exactly as before.
@@ -55,6 +56,16 @@ use super::wm::{self, Rect, WinId, WindowKind};
 
 /// Serial line printed once the first desktop frame has been presented.
 pub const READY_MARKER: &str = "[DESKTOP:READY]";
+
+/// How many times [`boot`] calls [`super::compositor::present`] for the first
+/// frame.
+///
+/// `present` returns 0 for a zero, partial, or refused blit, and that path
+/// keeps the full damage, so the next call can finish the same frame. There
+/// is no sleep between tries: this runs on the BSP before the shell, and a
+/// wait would stall boot. Three tries is the whole recovery. What remains
+/// after that is the serial console.
+pub const FIRST_PRESENT_ATTEMPTS: u32 = 3;
 
 /// Columns in the terminal window's grid.
 pub use super::layout::TERM_COLS;
@@ -218,10 +229,11 @@ fn damage_term(s: &mut Session, dmg: Damage) {
 /// Build the session and paint the first frame.
 ///
 /// Creates the wallpaper, the top bar and both windows, focuses the terminal
-/// window, presents once and prints [`READY_MARKER`]. Returns `false` — and
-/// leaves the framebuffer console untouched — when there is no framebuffer,
-/// the compositor refuses the screen, or the screen is too small for the
-/// layout.
+/// window, and prints [`READY_MARKER`] only after a complete first transfer.
+/// A zero transfer is retried [`FIRST_PRESENT_ATTEMPTS`] times, with no sleep.
+/// Returns `false` — and leaves the framebuffer console untouched — when
+/// there is no framebuffer, the compositor refuses the screen, the screen is
+/// too small for the layout, or no first-present attempt completes a full transfer.
 pub fn boot() -> bool {
     let s = session();
     if s.running {
@@ -308,7 +320,16 @@ pub fn boot() -> bool {
     wm::set_cursor_visible(true);
     wm::set_pointer(screen.width as i32 / 2, screen.height as i32 / 2);
     wm::damage_all();
-    if compositor::present() == 0 {
+    let mut presented = 0usize;
+    let mut attempt = 0u32;
+    while attempt < FIRST_PRESENT_ATTEMPTS {
+        presented = compositor::present();
+        if presented != 0 {
+            break;
+        }
+        attempt += 1;
+    }
+    if presented == 0 {
         crate::kprintln!("[DESKTOP] first frame was not presented");
         return false;
     }
@@ -322,36 +343,6 @@ pub fn boot() -> bool {
 /// Whether [`boot`] succeeded.
 pub fn is_running() -> bool {
     session().running
-}
-
-/// The terminal window, once [`boot`] has run.
-pub fn terminal_window() -> Option<WinId> {
-    let s = session();
-    if s.running && s.term.is_valid() {
-        Some(s.term)
-    } else {
-        None
-    }
-}
-
-/// The system-info window, once [`boot`] has run.
-pub fn sysinfo_window() -> Option<WinId> {
-    let s = session();
-    if s.running {
-        Some(s.info)
-    } else {
-        None
-    }
-}
-
-/// The top bar panel, once [`boot`] has run.
-pub fn bar_window() -> Option<WinId> {
-    let s = session();
-    if s.running {
-        Some(s.bar)
-    } else {
-        None
-    }
 }
 
 /// Scheduler steps one desktop tick may take. Each step runs one thread to its

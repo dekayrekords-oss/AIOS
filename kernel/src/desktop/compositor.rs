@@ -83,11 +83,6 @@ pub fn init_from_graphics() -> Result<(), &'static str> {
     .map_err(|_| "compositor refused this screen (size or format)")
 }
 
-/// Whether the compositor is up.
-pub fn is_ready() -> bool {
-    wm::is_ready()
-}
-
 /// Recomposite the damaged regions and blit them to the framebuffer.
 ///
 /// Returns the number of pixels transferred to the device; `0` when nothing
