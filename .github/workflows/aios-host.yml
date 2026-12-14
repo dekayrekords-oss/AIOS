@@ -1,5 +1,5 @@
 name: AIOS public host checks
-run-name: Desktop present retry, memory reservations and kernel link
+run-name: First-present policy and desktop host regression tests
 'on':
   workflow_dispatch:
 permissions:
@@ -10,7 +10,7 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/desktop-boot-ebfb7f8'
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/desktop-boot-docguard'
     name: desktop-boot / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -18,18 +18,18 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        check: [host-tests, bridge-worker-kernel]
+        check: [host-tests]
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: '1e7bf8c18e8791fc1ed0e87e6bf077a5cc3d8f40'
+      SOURCE_SHA: '473fdf7768492b69e34258a5413034ff072817a4'
       REVISION: desktop-boot
     steps:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '1e7bf8c18e8791fc1ed0e87e6bf077a5cc3d8f40'
+          ref: '473fdf7768492b69e34258a5413034ff072817a4'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -72,28 +72,3 @@ jobs:
             grep -F 'a_token_that_decodes_to_nothing_leaves_no_chunk_gap ... ok' desktop.log
           fi
           git -C "$GITHUB_WORKSPACE" diff --exit-code --stat HEAD
-      - name: Build and embed the bridge and worker, then link the UEFI kernel
-        if: matrix.check == 'bridge-worker-kernel'
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git ls-files 'kernel/embedded/*' | wc -l)" -eq 34
-          CARGO_BUILD_RUSTFLAGS="-C panic=abort -C relocation-model=static -C opt-level=3 --remap-path-prefix=$PWD=/aios" \
-            cargo build --locked --release --target x86_64-unknown-none -p m2_llm_worker -p llm_bridge
-          worker=target/x86_64-unknown-none/release/m2_llm_worker
-          embed=kernel/embedded/m2_llm_worker
-          bridge=target/x86_64-unknown-none/release/llm_bridge
-          test -s "$bridge"
-          cp "$bridge" kernel/embedded/llm_bridge
-          test -s "$worker"
-          cp "$worker" "$embed"
-          cmp "$worker" "$embed"
-          cmp "$bridge" kernel/embedded/llm_bridge
-          git diff --exit-code HEAD -- . ':(exclude)kernel/embedded/llm_bridge' ':(exclude)kernel/embedded/m2_llm_worker'
-          cargo build --locked --release --target x86_64-unknown-uefi -p aios-kernel
-          image=target/x86_64-unknown-uefi/release/aios-kernel.efi
-          test -s "$image"
-          cmp "$worker" "$embed"
-          cmp "$bridge" kernel/embedded/llm_bridge
-          git diff --exit-code HEAD -- . ':(exclude)kernel/embedded/llm_bridge' ':(exclude)kernel/embedded/m2_llm_worker'
-          sha256sum "$bridge" "$worker" "$image" | tee -a "$GITHUB_STEP_SUMMARY"
