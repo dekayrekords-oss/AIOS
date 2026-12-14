@@ -7,6 +7,7 @@ const LOW: u64 = 1 << 31;
 enum Kind { Ram, Firmware, Reserved }
 mod memory {
     use super::Kind;
+    include!("descriptor_limit.rs");
     pub fn is_usable(t: Kind) -> bool { matches!(t, Kind::Ram) }
     pub fn is_firmware_data(t: Kind) -> bool { matches!(t, Kind::Firmware) }
 }

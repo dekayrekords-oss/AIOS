@@ -576,9 +576,20 @@ fn capture_phys_ranges(db: &MemoryDb) -> bool {
     const Q35_LOW_RAM_END: u64 = 0x8000_0000;
     let entries = db.entries();
 
-    // UEFI normally hands the map over in ascending physical order, but that
-    // order is not a contract. Merge each tail into the sorted list as it
-    // arrives, so adjacent fragments share a slot before the cap is applied.
+    // Firmware order is not guaranteed. A later descriptor may bridge
+    // earlier islands, so checking capacity in input order can reject a map
+    // that fits. Visit descriptors by start address without moving the boot
+    // snapshot or allocating on the heap. With sorted starts a gap is final.
+    const _: () = assert!(memory::MAX_DESCRIPTORS <= u16::MAX as usize);
+    let mut order = [0u16; memory::MAX_DESCRIPTORS];
+    let Some(order) = order.get_mut(..entries.len()) else {
+        return false;
+    };
+    for (index, slot) in order.iter_mut().enumerate() {
+        *slot = index as u16;
+    }
+    order.sort_unstable_by_key(|&i| entries[usize::from(i)].phys_start);
+
     let mut out = [PhysRange { start: 0, end: 0 }; MAX_PHYS_RANGES];
     // The <=2 GiB configurations that already pass map the entire low window.
     // Keep that exact coverage: it contains the EFI image, firmware allocations
@@ -604,10 +615,11 @@ fn capture_phys_ranges(db: &MemoryDb) -> bool {
     // begins above the top of RAM out of the map, and it excludes no usable
     // descriptor, because `top_address()` is the highest end among exactly
     // those (register 1.25).
-    for d in entries.iter().filter(|d| {
-        d.phys_start < mem_top
-            && (memory::is_usable(d.ty) || memory::is_firmware_data(d.ty))
-    }) {
+    for &index in order.iter() {
+        let d = &entries[usize::from(index)];
+        if d.phys_start >= mem_top || !(memory::is_usable(d.ty) || memory::is_firmware_data(d.ty)) {
+            continue;
+        }
         let Some(len) = d.page_count.checked_mul(PAGE_SIZE) else {
             continue;
         };
