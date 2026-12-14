@@ -10,7 +10,7 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/desktop-extent-d7e9886'
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/desktop-ordered-ranges'
     name: desktop-boot / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -23,13 +23,13 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: 'ecc16248d6b753cb172d0b141c5621b3ebe73846'
+      SOURCE_SHA: 'a9d2cbb81cf2ce5919b296362d4f4021d6f6aeea'
       REVISION: desktop-boot
     steps:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 'ecc16248d6b753cb172d0b141c5621b3ebe73846'
+          ref: 'a9d2cbb81cf2ce5919b296362d4f4021d6f6aeea'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -103,8 +103,9 @@ jobs:
         run: |
           set -euo pipefail
           file=kernel/src/mm/pmm.rs
-          test "$(git rev-parse HEAD:$file)" = 9e2b12b259f75fb5bc2ad7df6321f6e32bedfa16
+          test "$(git rev-parse HEAD:$file)" = e4faf0ea377079a0526d4770c2d894cbba9ddf6c
           fixture="$RUNNER_TEMP/fixture.rs"
+          sed -n '/^pub const MAX_DESCRIPTORS:/p' kernel/src/memory.rs > "$RUNNER_TEMP/descriptor_limit.rs"
           cat .github/host/physical_ranges.rs > "$fixture"
           sed -n '/^pub const MAX_PHYS_RANGES:/,/^impl PhysRange {/p' kernel/src/mm/mod.rs >> "$fixture"
           sed -n '/^impl PhysRange {/,/^}/p' kernel/src/mm/mod.rs | tail -n +2 >> "$fixture"
