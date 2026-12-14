@@ -127,6 +127,35 @@ fn interleaved_streams_land_in_their_own_message() {
 }
 
 #[test]
+fn a_token_that_decodes_to_nothing_leaves_no_chunk_gap() {
+    // The worker numbers chunks by what it publishes, not by token position:
+    // the middle token here is a `<|...|>` control token, which the tokenizer
+    // drops, so the decoded prefix does not grow at that step. Numbering by
+    // token position used to skip an index, and the panel then rejected every
+    // later chunk and lost the tail of the reply while DONE still settled.
+    let mut a = panel();
+    let r = a.submit("q");
+    let tokens: [&[u8]; 4] = [b"hel", b"", b"lo", b"!"];
+    let mut text = Vec::new();
+    let mut stream = aios_gguf::par::ChunkStream::new();
+    for token in tokens {
+        text.extend_from_slice(token);
+        if let Some((index, new_text)) = stream.next(&text) {
+            let new_text = std::str::from_utf8(new_text).expect("utf-8 chunk");
+            assert!(
+                a.on_event(chunk(r, index, new_text)),
+                "chunk {index} must land"
+            );
+        }
+    }
+    assert_eq!(stream.published(), 3, "three chunks, not four token slots");
+    assert_eq!(a.reordered_chunks(), 0, "no chunk arrived ahead of a gap");
+    assert_eq!(a.dropped_events(), 0);
+    assert!(a.on_event(LlmEvent::Done { req_id: r, tokens: 4 }));
+    assert_eq!(a.reply_text(r), Some("hello!"));
+}
+
+#[test]
 fn unknown_late_and_out_of_order_events_are_counted_not_applied() {
     let mut a = panel();
     let x = a.submit("q");

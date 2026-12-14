@@ -1277,6 +1277,34 @@ fn tokenizer_encodes_and_decodes_bpe() {
 }
 
 #[test]
+fn a_special_token_decoded_to_nothing_keeps_chunk_indexes_contiguous() {
+    // The real tokenizer drops `<|...|>` control tokens. A sequence that
+    // contains one must still publish 0, 1, 2, ... so the panel, which only
+    // appends contiguous chunks, keeps the whole reply.
+    let bytes = tokenizer_fixture();
+    let gguf = Gguf::parse(&bytes).unwrap();
+    let tok = Tokenizer::new(&gguf).unwrap();
+    let mut text = [0u8; 16];
+    let mut stream = crate::par::ChunkStream::new();
+    let ids = [0u32, 3, 1, 2]; // "a", <|end|> (no bytes), "b", "ab"
+    let expected: [&[u8]; 3] = [b"a", b"b", b"ab"];
+    let mut seen = 0usize;
+    for end in 1..=ids.len() {
+        let written = tok.decode(&ids[..end], &mut text).unwrap();
+        match stream.next(&text[..written]) {
+            Some((index, chunk)) => {
+                assert_eq!(index as usize, seen, "indexes count published chunks");
+                assert_eq!(chunk, expected[seen]);
+                seen += 1;
+            }
+            None => assert_eq!(ids[end - 1], 3, "only the special token is empty"),
+        }
+    }
+    assert_eq!(seen, 3);
+    assert_eq!(stream.published(), 3);
+}
+
+#[test]
 fn tokenizer_gpt2_byte_alphabet_and_rank_order() {
     // Qwen2 exports have no `<0xNN>` tokens and no `.scores`: space is U+0120
     // and merge priority is the array rank (lowest index wins).

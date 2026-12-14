@@ -40,7 +40,7 @@ use aios_bus::m2::{
 use aios_bus::schema::SchemaExpectation;
 use aios_bus::sys::{LatestSubscriber, Mapping, RingPublisher, RingSubscriber};
 use aios_gguf::model::{argmax, build_rope, forward_zone, prompt_capacity, rope_table_floats};
-use aios_gguf::par::{stop_after, Batch, Step, Stop, MAX_SLOTS, PREFILL_CHUNK};
+use aios_gguf::par::{stop_after, Batch, ChunkStream, Step, Stop, MAX_SLOTS, PREFILL_CHUNK};
 use aios_gguf::{
     context_gguf, forward, tiny_gguf, CpuCaps, Error, Gguf, KvCache, ModelConfig, ScratchLayout,
     Zone,
@@ -776,7 +776,10 @@ struct ParSeq<'a> {
     max_tokens: usize,
     ids: [u32; PAR_MAX_TOKENS],
     generated: usize,
-    emitted: usize,
+    /// Decoded-prefix streaming: bytes emitted so far and the next chunk index.
+    /// The index counts published chunks, so a token that decodes to no bytes
+    /// leaves no gap in the stream.
+    chunks: ChunkStream,
     prefill_start: u64,
     prefill_ns: u64,
     decode_start: u64,
@@ -806,7 +809,7 @@ impl<'a> ParSeq<'a> {
             max_tokens: 0,
             ids: [0; PAR_MAX_TOKENS],
             generated: 0,
-            emitted: 0,
+            chunks: ChunkStream::new(),
             prefill_start: 0,
             prefill_ns: 0,
             decode_start: 0,
@@ -1069,7 +1072,7 @@ fn admit_par(
     seq.available = available;
     seq.max_tokens = max_tokens;
     seq.generated = 0;
-    seq.emitted = 0;
+    seq.chunks.reset();
     seq.prefill_start = clock_ns();
     seq.prefill_ns = 0;
     seq.decode_start = 0;
@@ -1171,20 +1174,21 @@ fn sample_par(
     let written = tokenizer
         .decode(&seq.ids[..seq.generated], &mut text)
         .map_err(|_| 9isize)?;
-    if written > seq.emitted {
+    if let Some((index, new_text)) = seq.chunks.next(&text[..written]) {
+        // The panel receives chunks numbered by what was published, so a
+        // token that decodes to nothing does not leave a hole it would reject.
         let chunk = LlmResponse::chunk(
             seq.req_id,
             seq.trace_id,
             seq.seq_id,
-            (seq.generated - 1) as u32,
+            index,
             &seq.ids[seq.generated - 1..seq.generated],
-            &text[seq.emitted..written],
+            new_text,
         )
         .map_err(|_| 10isize)?;
         let mut raw = [0u8; LlmResponse::BYTES];
         chunk.to_bytes(&mut raw).map_err(|_| 10isize)?;
         publish_par(resp_pub, &raw, seq.req_id)?;
-        seq.emitted = written;
     }
     yield_();
 

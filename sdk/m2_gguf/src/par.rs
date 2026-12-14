@@ -80,6 +80,57 @@ pub const fn stop_after(pos: usize, seq_len: usize, tokens: u32, max_tokens: u32
     }
 }
 
+/// Numbers the text chunks a sequence publishes.
+///
+/// A token that decodes to no bytes (a `<|...|>` control token, which the
+/// tokenizer skips) publishes nothing. Numbering by token position would then
+/// skip an index, and a receiver that appends only contiguous chunks would
+/// reject every later chunk and lose the tail of the reply while still seeing
+/// the final DONE. The index therefore counts chunks actually published.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ChunkStream {
+    emitted: usize,
+    published: u32,
+}
+
+impl ChunkStream {
+    pub const fn new() -> Self {
+        Self {
+            emitted: 0,
+            published: 0,
+        }
+    }
+
+    /// Clear the counters for a newly admitted sequence.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// `text` is the whole decoded output so far. When it grew since the last
+    /// chunk, returns the chunk's index (0, 1, 2, ... with no gaps) and only
+    /// the new bytes.
+    pub fn next<'t>(&mut self, text: &'t [u8]) -> Option<(u32, &'t [u8])> {
+        if text.len() <= self.emitted {
+            return None;
+        }
+        let index = self.published;
+        let start = self.emitted;
+        self.emitted = text.len();
+        self.published = self.published.saturating_add(1);
+        Some((index, &text[start..]))
+    }
+
+    /// Chunks published so far; also the next index while no chunk is pending.
+    pub fn published(&self) -> u32 {
+        self.published
+    }
+
+    /// Bytes already published.
+    pub fn emitted(&self) -> usize {
+        self.emitted
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Slot {
     busy: bool,
@@ -413,6 +464,40 @@ mod tests {
         // The freed slots are reusable; cancellation is not a leak.
         assert_eq!(batch.admit(2, 4), Some(0));
         assert_eq!(batch.active(), 1);
+    }
+
+    #[test]
+    fn chunks_are_numbered_by_published_text_not_by_token_position() {
+        // One token in the middle decodes to no bytes, like a `<|...|>`
+        // control token. It must not consume a chunk index: the panel expects
+        // 0, 1, 2, ... and would reject a stream that skipped a number.
+        let mut stream = ChunkStream::new();
+        let mut text = [0u8; 8];
+        let mut len = 0usize;
+
+        text[len] = b'a';
+        len += 1;
+        assert_eq!(stream.next(&text[..len]), Some((0, &b"a"[..])));
+
+        // Empty-decoding token: the prefix did not grow, so nothing publishes.
+        assert_eq!(stream.next(&text[..len]), None);
+        assert_eq!(stream.published(), 1);
+
+        text[len] = b'b';
+        len += 1;
+        assert_eq!(stream.next(&text[..len]), Some((1, &b"b"[..])));
+
+        text[len] = b'c';
+        len += 1;
+        assert_eq!(stream.next(&text[..len]), Some((2, &b"c"[..])));
+        // A repeat of the same prefix is not a chunk either.
+        assert_eq!(stream.next(&text[..len]), None);
+        assert_eq!(stream.published(), 3);
+        assert_eq!(stream.emitted(), 3);
+
+        // A fresh sequence starts at zero again.
+        stream.reset();
+        assert_eq!(stream.next(b"z"), Some((0, &b"z"[..])));
     }
 
     #[test]
