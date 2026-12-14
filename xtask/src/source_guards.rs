@@ -3462,9 +3462,11 @@ fn ebs_c1_pre_exit_capacity_and_reservations() {
         memory.contains("pub const MAX_DESCRIPTORS: usize = 512"),
         "the snapshot cap stays 512"
     );
-    assert!(
-        memory.contains("pub const MAP_BUFFER_EXTRA_ENTRIES: usize = 8"),
-        "GetMemoryMap keeps the crate's 8-entry margin"
+    let capture = fn_body(&memory, "capture");
+    // Check the actual crate-owned map path, not an unused margin constant.
+    assert_ordered(
+        capture,
+        &["boot::memory_map(owner)", "for desc in map.entries()"],
     );
     assert!(
         !memory.contains(".take(MAX_DESCRIPTORS)") && !memory_raw.contains(".take(MAX_DESCRIPTORS)"),
@@ -3474,7 +3476,6 @@ fn ebs_c1_pre_exit_capacity_and_reservations() {
         !memory_raw.contains("8 GB") && !memory_raw.contains("8GB"),
         "do not claim an 8 GB map exceeds 512"
     );
-    let capture = fn_body(&memory, "capture");
     assert_ordered(
         capture,
         &["if len >= MAX_DESCRIPTORS", "CaptureError::ExceedsCapacity"],

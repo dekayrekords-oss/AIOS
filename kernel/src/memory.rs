@@ -25,19 +25,13 @@ const MIB: u64 = 1024 * 1024;
 /// constant and not a `boot_main` stack local.
 pub const MAX_DESCRIPTORS: usize = 512;
 
-/// Descriptors `uefi` 0.33 adds past the `GetMemoryMap` size query
-/// (`MemoryMapBackingMemory::safe_allocation_size_hint`, `EXTRA_ENTRIES`).
-/// `boot::memory_map` applies this margin to its own buffer. The stored
-/// snapshot still fails closed above [`MAX_DESCRIPTORS`].
-pub const MAP_BUFFER_EXTRA_ENTRIES: usize = 8;
-
 /// Why [`MemoryDb::capture`] produced no snapshot.
 pub enum CaptureError {
     /// `GetMemoryMap` failed. Boot services are still active.
     Firmware(uefi::Status),
     /// The map has more descriptors than [`MAX_DESCRIPTORS`]. The returned
-    /// buffer already includes [`MAP_BUFFER_EXTRA_ENTRIES`] of growth room;
-    /// a map that still does not fit is not stored.
+    /// buffer already includes the crate's growth margin; a map that still
+    /// does not fit is not stored.
     ExceedsCapacity,
 }
 
@@ -132,6 +126,9 @@ impl MemoryDb {
     ///
     /// A map longer than [`MAX_DESCRIPTORS`] is [`CaptureError::ExceedsCapacity`].
     /// The caller halts. This function does not keep a prefix.
+    /// `boot::memory_map` owns its allocation margin: uefi 0.33 adds eight
+    /// descriptors past the size query in
+    /// `MemoryMapBackingMemory::safe_allocation_size_hint` (`EXTRA_ENTRIES`).
     pub fn capture(owner: MemoryType) -> Result<Self, CaptureError> {
         let map = boot::memory_map(owner).map_err(|e| CaptureError::Firmware(e.status()))?;
         let mut entries = [MemoryDescriptor::default(); MAX_DESCRIPTORS];

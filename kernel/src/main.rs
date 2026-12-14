@@ -244,8 +244,18 @@ fn boot_main() -> Status {
         Err(memory::CaptureError::ExceedsCapacity) => {
             halt_post_exit(b"Memory: ERROR map exceeds the kernel buffer; halting\n");
         }
-        Err(memory::CaptureError::Firmware(_)) => {
-            raw_boot_message(b"Memory: ERROR capturing UEFI memory map\n");
+        Err(memory::CaptureError::Firmware(status)) => {
+            raw_boot_message(b"Memory: ERROR capturing UEFI memory map: 0x");
+            for digit in (0..usize::BITS / 4).rev() {
+                let nibble = ((status.0 >> (digit * 4)) & 0xf) as u8;
+                let byte = if nibble < 10 {
+                    b'0' + nibble
+                } else {
+                    b'a' + nibble - 10
+                };
+                arch::x86_64::serial::write_byte(byte);
+            }
+            raw_boot_message(b"\n");
             // Packaged fallback: an empty DB keeps the capture total (every
             // descriptor refused, none silently dropped). It never reaches the
             // shell — the pool refuses it moments later and the boot halts.
