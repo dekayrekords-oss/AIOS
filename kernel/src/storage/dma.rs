@@ -250,9 +250,4 @@ impl DmaPool {
     pub fn available(&self) -> usize {
         self.state.available()
     }
-
-    /// Frames this pool owns in total.
-    pub fn capacity(&self) -> usize {
-        self.state.capacity()
-    }
 }

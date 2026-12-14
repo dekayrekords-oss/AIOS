@@ -19,5 +19,3 @@ pub mod fsprobe;
 pub mod probe;
 pub mod validate;
 pub mod virtio_pci;
-
-pub use adapter::{BlockPort, PortError};

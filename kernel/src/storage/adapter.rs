@@ -285,13 +285,6 @@ pub struct BlockPort {
 }
 
 impl BlockPort {
-    /// Discover a virtio-blk device, bring it up, and build the session over it.
-    pub fn attach() -> Result<Self, PortError> {
-        let pci = super::virtio_pci::VirtioPciDevice::probe()
-            .ok_or(PortError::Attach(BackendError::NoDevice))?;
-        Self::attach_on(pci)
-    }
-
     /// Bring up a specific virtio-blk function.
     pub fn attach_on(pci: super::virtio_pci::VirtioPciDevice) -> Result<Self, PortError> {
         // Port identity: the device's PCI location. Handles this port issues
@@ -918,12 +911,6 @@ impl BlockPort {
     /// acknowledgement.
     pub fn recovery_failures(&self) -> u32 {
         self.recovery.consecutive_failures()
-    }
-
-    /// Requests the session still owns (parked + in flight). Non-zero after a
-    /// refused reset is expected: those buffers are still device-owned.
-    pub fn outstanding(&self) -> usize {
-        self.session.outstanding()
     }
 
     /// Refuse new work while the port is unavailable.

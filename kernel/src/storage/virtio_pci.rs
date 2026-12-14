@@ -148,67 +148,6 @@ fn map_mmio(base: u64, len: u64) -> Result<(), &'static str> {
     vmm::map_identity(pml4, base, end, attrs)
 }
 
-/// Dump a function's PCI capability chain and its sized BARs.
-///
-/// Bring-up diagnostic: when discovery finds nothing, this distinguishes a
-/// missing capability chain from one whose windows failed validation. It is
-/// what identified the 64-bit BAR living outside the identity map.
-pub fn dump_caps(bus: u32, dev: u32, func: u32) {
-    let cmd = pci::read_config_u32(bus, dev, func, 0x04);
-    crate::kprintln!(
-        "[BLK]   {:02x}:{:02x}.{} status=0x{:04x} caps_bit={}",
-        bus,
-        dev,
-        func,
-        cmd >> 16,
-        (cmd >> 16) & (1 << 4) != 0
-    );
-    if (cmd >> 16) & (1 << 4) == 0 {
-        return;
-    }
-    pci::write_config_u32(bus, dev, func, 0x04, cmd & !CMD_MEM_SPACE);
-    let mut bars: [Option<(u64, u64)>; 6] = [None; 6];
-    let mut i: usize = 0;
-    while i < 6 {
-        bars[i] = bar_window(bus, dev, func, i as u8);
-        if let Some((base, size)) = bars[i] {
-            crate::kprintln!("[BLK]   bar{} base=0x{:x} size=0x{:x}", i, base, size);
-        }
-        // The low dword's type bits say whether this BAR is 64-bit
-        // regardless of whether bar_window accepted or rejected it (a
-        // malformed-but-real 64-bit BAR still consumes two slots). A 64-bit
-        // BAR's upper dword is address bits, not an independent BAR header,
-        // and must never be probed as bar[i + 1].
-        let low = pci::read_config_u32(bus, dev, func, 0x10 + (i as u32) * 4);
-        i += if i < 5 && validate::is_64bit_memory_bar(low) {
-            2
-        } else {
-            1
-        };
-    }
-    pci::write_config_u32(bus, dev, func, 0x04, cmd);
-
-    let mut ptr = pci::read_config_u8(bus, dev, func, 0x34) & 0xFC;
-    let mut guard = 0;
-    while ptr != 0 && guard < 48 {
-        guard += 1;
-        let off = ptr as u32;
-        let id = pci::read_config_u8(bus, dev, func, off);
-        let next = pci::read_config_u8(bus, dev, func, off + 1) & 0xFC;
-        if id == CAP_ID_VENDOR {
-            crate::kprintln!(
-                "[BLK]   cap@0x{:02x} cfg_type={} bar={} off=0x{:x} len=0x{:x}",
-                off,
-                pci::read_config_u8(bus, dev, func, off + 3),
-                pci::read_config_u8(bus, dev, func, off + 4),
-                pci::read_config_u32(bus, dev, func, off + 8),
-                pci::read_config_u32(bus, dev, func, off + 12)
-            );
-        }
-        ptr = next;
-    }
-}
-
 impl VirtioPciDevice {
     /// Scan bus 0 for every virtio-blk function and resolve its capabilities.
     ///
@@ -244,11 +183,6 @@ impl VirtioPciDevice {
         found
     }
 
-    /// First virtio-blk function on the bus, if any.
-    pub fn probe() -> Option<Self> {
-        Self::probe_all().into_iter().next()
-    }
-
     fn resolve(bus: u32, dev: u32, func: u32) -> Option<Self> {
         let cmd = pci::read_config_u32(bus, dev, func, 0x04);
 
@@ -264,11 +198,10 @@ impl VirtioPciDevice {
         let mut i: usize = 0;
         while i < 6 {
             bars[i] = bar_window(bus, dev, func, i as u8);
-            // See dump_caps for why this skip is required: a 64-bit BAR's
-            // upper dword is address bits, not an independent BAR header,
-            // and must never be reprobed as bar[i + 1] -- doing so risks a
-            // destructive size-probe write landing on a register that is
-            // still part of a real, in-use BAR.
+            // A 64-bit BAR's upper dword is address bits, not an independent BAR
+            // header, and must never be reprobed as bar[i + 1] -- doing so
+            // risks a destructive size-probe write landing on a register
+            // that is still part of a real, in-use BAR.
             let low = pci::read_config_u32(bus, dev, func, 0x10 + (i as u32) * 4);
             i += if i < 5 && validate::is_64bit_memory_bar(low) {
                 2

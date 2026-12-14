@@ -151,10 +151,6 @@ unsafe fn w64(addr: u64, v: u64) {
 /// Why bring-up refused to proceed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendError {
-    /// No virtio-blk function on the bus, or its BARs are unreachable.
-    NoDevice,
-    /// The device rejected the negotiated feature set.
-    FeaturesRejected,
     /// The device reports queue 0 as unavailable (size 0).
     NoQueue,
     /// Frame allocation for ring memory failed.
@@ -189,22 +185,17 @@ pub struct MmioBackend {
 }
 
 impl MmioBackend {
-    /// Discover the device and take it through reset → ACKNOWLEDGE → DRIVER.
-    ///
-    /// Feature negotiation and queue setup happen through the
+    /// Bring up an already-discovered virtio-blk function: reset →
+    /// ACKNOWLEDGE → DRIVER, feature negotiation and queue setup through the
     /// [`VirtioBackend`] trait, driven by `VirtioBlkTransport::bring_up`.
-    pub fn attach(queue_size: u16) -> Result<Self, BackendError> {
-        let pci = VirtioPciDevice::probe().ok_or(BackendError::NoDevice)?;
-        Self::attach_on(pci, queue_size)
-    }
-
-    /// As [`Self::attach`], but on an already-discovered function. The machine
-    /// carries more than one virtio-blk device, so the caller chooses.
+    ///
+    /// The machine carries more than one virtio-blk device, so the caller
+    /// chooses the function.
     pub fn attach_on(pci: VirtioPciDevice, queue_size: u16) -> Result<Self, BackendError> {
         let cc = pci.common.base;
 
         // SAFETY: `cc` is the common-config window resolved and bounds-checked
-        // by `VirtioPciDevice::probe`.
+        // by `VirtioPciDevice::resolve`, which `probe_all` runs per function.
         unsafe {
             // Reset, and wait for the device to acknowledge it. A device
             // that never reads back zero is not in a known state, so there is
@@ -279,7 +270,7 @@ impl MmioBackend {
         if !validate::ring_size_fits_one_frame(size, 4096) {
             return None;
         }
-        let mut page = || crate::mm::alloc_frame_range(1).map(|f| f.start);
+        let page = || crate::mm::alloc_frame_range(1).map(|f| f.start);
         let desc = page()?;
         let avail = page()?;
         let used = page()?;
@@ -302,11 +293,6 @@ impl MmioBackend {
     /// The queue size actually programmed.
     pub fn queue_size(&self) -> u16 {
         self.rings.size
-    }
-
-    /// Capacity in 512-byte sectors, straight from the device config.
-    pub fn capacity_512(&self) -> u64 {
-        self.capacity
     }
 
     /// Program a queue's size and ring addresses, enable it, and tell the

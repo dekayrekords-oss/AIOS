@@ -362,7 +362,7 @@ fn gate(index: usize, pci: VirtioPciDevice) {
     mt.mount(&p("/data"), fs);
     crate::kprintln!("[FS] dev{}: {} mounted at /data", index, kind.name());
 
-    let mut r = match mt.resolve(&p("/data/README.TXT")) {
+    let r = match mt.resolve(&p("/data/README.TXT")) {
         Ok(r) => r,
         Err(e) => {
             crate::kprintln!(
@@ -399,7 +399,7 @@ fn gate(index: usize, pci: VirtioPciDevice) {
         readme.len()
     );
 
-    let mut r = match mt.resolve(&p("/data/docs/wip/NOTES.TXT")) {
+    let r = match mt.resolve(&p("/data/docs/wip/NOTES.TXT")) {
         Ok(r) => r,
         Err(e) => {
             crate::kprintln!(
@@ -457,7 +457,7 @@ fn gate(index: usize, pci: VirtioPciDevice) {
     );
 
     {
-        let mut r = match mt.resolve(&p("/data")) {
+        let r = match mt.resolve(&p("/data")) {
             Ok(r) => r,
             Err(e) => {
                 crate::kprintln!("[FS:FAIL] dev{}: resolve /data failed: {:?}", index, e);
@@ -501,7 +501,7 @@ fn gate(index: usize, pci: VirtioPciDevice) {
     // an `Ok`, which would mean the read-only guarantee leaked. The exact
     // variant is reported so the log says which layer refused.
     {
-        let mut r = match mt.resolve(&p("/data")) {
+        let r = match mt.resolve(&p("/data")) {
             Ok(r) => r,
             Err(e) => {
                 crate::kprintln!(
@@ -535,7 +535,7 @@ fn gate(index: usize, pci: VirtioPciDevice) {
         }
     }
     {
-        let mut r = match mt.resolve(&p("/data/README.TXT")) {
+        let r = match mt.resolve(&p("/data/README.TXT")) {
             Ok(r) => r,
             Err(e) => {
                 crate::kprintln!(
@@ -584,7 +584,7 @@ fn gate(index: usize, pci: VirtioPciDevice) {
 /// Resolve + slurp + pattern check for a fixture multi-cluster file, in the
 /// affirmative-proof order: absence and mismatch are fatal here.
 fn slurp_mounted(mt: &mut MountTable, mount_path: &Path, expect_len: usize, index: usize) -> bool {
-    let mut r = match mt.resolve(mount_path) {
+    let r = match mt.resolve(mount_path) {
         Ok(r) => r,
         Err(e) => {
             crate::kprintln!(
@@ -758,9 +758,8 @@ fn open_exfat_rw(index: usize, port: BlockPort) -> Option<MountTable> {
 /// file back through VFS and compare. `false` (after an `[FS:FAIL]`) on any
 /// error.
 fn rw_create_read(index: usize, mt: &mut MountTable, rel: &str, payload: &[u8]) -> bool {
-    let full = p(&alloc::format!("/data/{rel}"));
     {
-        let mut r = match mt.resolve(&p("/data")) {
+        let r = match mt.resolve(&p("/data")) {
             Ok(r) => r,
             Err(e) => {
                 crate::kprintln!("[FS:FAIL] dev{}: resolve /data failed: {:?}", index, e);
@@ -799,7 +798,7 @@ fn rw_create_read(index: usize, mt: &mut MountTable, rel: &str, payload: &[u8]) 
 /// Read `/data/<rel>` back through VFS and compare to `expect`.
 fn rw_expect_bytes(index: usize, mt: &mut MountTable, rel: &str, expect: &[u8]) -> bool {
     let full = p(&alloc::format!("/data/{rel}"));
-    let mut r = match mt.resolve(&full) {
+    let r = match mt.resolve(&full) {
         Ok(r) => r,
         Err(e) => {
             crate::kprintln!(
@@ -838,7 +837,7 @@ fn rw_expect_bytes(index: usize, mt: &mut MountTable, rel: &str, expect: &[u8]) 
 
 /// `stat` `/data/<rel>` through VFS and require `NotFound`.
 fn rw_expect_notfound(index: usize, mt: &mut MountTable, rel: &str) -> bool {
-    let mut r = match mt.resolve(&p("/data")) {
+    let r = match mt.resolve(&p("/data")) {
         Ok(r) => r,
         Err(e) => {
             crate::kprintln!("[FS:FAIL] dev{}: resolve /data failed: {:?}", index, e);
@@ -864,7 +863,7 @@ fn rw_expect_notfound(index: usize, mt: &mut MountTable, rel: &str) -> bool {
 
 /// `rename(from, to)` within the `/data` mount, through VFS.
 fn rw_rename(index: usize, mt: &mut MountTable, from: &str, to: &str) -> bool {
-    let mut r = match mt.resolve(&p("/data")) {
+    let r = match mt.resolve(&p("/data")) {
         Ok(r) => r,
         Err(e) => {
             crate::kprintln!("[FS:FAIL] dev{}: resolve /data failed: {:?}", index, e);
@@ -920,7 +919,7 @@ fn exfat_rw_gate(index: usize, pci: VirtioPciDevice, port: BlockPort) {
 
     // 2. cross-directory rename: SUB/INNER.TXT -> MOVED.TXT.
     {
-        let mut r = match mt.resolve(&p("/data")) {
+        let r = match mt.resolve(&p("/data")) {
             Ok(r) => r,
             Err(e) => {
                 crate::kprintln!("[FS:FAIL] dev{}: resolve /data failed: {:?}", index, e);
@@ -976,7 +975,7 @@ fn exfat_rw_gate(index: usize, pci: VirtioPciDevice, port: BlockPort) {
 
     // 5. remove.
     {
-        let mut r = match mt.resolve(&p("/data")) {
+        let r = match mt.resolve(&p("/data")) {
             Ok(r) => r,
             Err(e) => {
                 crate::kprintln!("[FS:FAIL] dev{}: resolve /data failed: {:?}", index, e);
