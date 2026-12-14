@@ -385,7 +385,8 @@ impl RegionClass {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Layout<'a> {
     /// Highest address covered by usable RAM. Anything mapped above this is
-    /// not backed by RAM and is therefore treated as device memory.
+    /// not backed by usable RAM and is therefore treated as device memory,
+    /// unless a firmware descriptor says the range is retained firmware RAM.
     pub mem_top: u64,
     /// The whole kernel image (fallback when sections cannot be split out).
     pub kernel_image: &'a [Range],
@@ -437,9 +438,47 @@ impl<'a> Layout<'a> {
     }
 }
 
+/// The user region a virtual address names, most specific first.
+fn user_region(virt: u64, layout: &Layout) -> Option<RegionClass> {
+    if Layout::in_any(layout.user_text, virt) {
+        Some(RegionClass::UserText)
+    } else if Layout::in_any(layout.user_rodata, virt) {
+        Some(RegionClass::UserRodata)
+    } else if Layout::in_any(layout.user_stack, virt) {
+        Some(RegionClass::UserStack)
+    } else if Layout::in_any(layout.user_heap, virt) {
+        Some(RegionClass::UserHeap)
+    } else if Layout::in_any(layout.user_data, virt) {
+        Some(RegionClass::UserData)
+    } else {
+        None
+    }
+}
+
+/// The kernel region a virtual address names, most specific first.
+fn supervisor_region(virt: u64, layout: &Layout) -> Option<RegionClass> {
+    if Layout::in_any(layout.stacks, virt) {
+        Some(RegionClass::KernelStack)
+    } else if Layout::in_any(layout.kernel_heap, virt) {
+        Some(RegionClass::KernelHeap)
+    } else if Layout::in_any(layout.kernel_text, virt) {
+        Some(RegionClass::KernelText)
+    } else if Layout::in_any(layout.kernel_rodata, virt) {
+        Some(RegionClass::KernelRodata)
+    } else if Layout::in_any(layout.kernel_data, virt) {
+        Some(RegionClass::KernelData)
+    } else if Layout::in_any(layout.kernel_image, virt) {
+        Some(RegionClass::KernelImage)
+    } else {
+        None
+    }
+}
+
 /// Classify one mapping.
 ///
 /// `virt` / `phys` are the mapped addresses; `attrs` is the raw leaf entry.
+/// Callers with retained firmware RAM use [`classify_with_firmware_ram`], and
+/// [`for_each_piece`] to cut a leaf where the answer can change.
 pub fn classify(virt: u64, phys: u64, attrs: Attrs, layout: &Layout) -> RegionClass {
     if !attrs.present() {
         return RegionClass::Unmapped;
@@ -453,46 +492,220 @@ pub fn classify(virt: u64, phys: u64, attrs: Attrs, layout: &Layout) -> RegionCl
     }
 
     if attrs.user() {
-        if Layout::in_any(layout.user_text, virt) {
-            return RegionClass::UserText;
-        }
-        if Layout::in_any(layout.user_rodata, virt) {
-            return RegionClass::UserRodata;
-        }
-        if Layout::in_any(layout.user_stack, virt) {
-            return RegionClass::UserStack;
-        }
-        if Layout::in_any(layout.user_heap, virt) {
-            return RegionClass::UserHeap;
-        }
-        if Layout::in_any(layout.user_data, virt) {
-            return RegionClass::UserData;
-        }
-        return RegionClass::UserOther;
+        return user_region(virt, layout).unwrap_or(RegionClass::UserOther);
     }
 
     // Supervisor: most specific region wins. Stacks and the heap are identified
     // by the kernel explicitly; text/rodata/data come from the image sections.
-    if Layout::in_any(layout.stacks, virt) {
-        return RegionClass::KernelStack;
-    }
-    if Layout::in_any(layout.kernel_heap, virt) {
-        return RegionClass::KernelHeap;
-    }
-    if Layout::in_any(layout.kernel_text, virt) {
-        return RegionClass::KernelText;
-    }
-    if Layout::in_any(layout.kernel_rodata, virt) {
-        return RegionClass::KernelRodata;
-    }
-    if Layout::in_any(layout.kernel_data, virt) {
-        return RegionClass::KernelData;
-    }
-    if Layout::in_any(layout.kernel_image, virt) {
-        return RegionClass::KernelImage;
-    }
+    supervisor_region(virt, layout).unwrap_or(RegionClass::KernelOther)
+}
 
-    RegionClass::KernelOther
+/// What the audit records for one piece of a mapping.
+///
+/// A piece is a run of pages inside one attribute-uniform run that all
+/// classify the same way; [`for_each_piece`] produces them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    /// First virtual address of the piece.
+    pub virt: u64,
+    /// Physical address backing `virt`.
+    pub phys: u64,
+    /// Number of 4 KiB pages in the piece.
+    pub pages: u64,
+    /// The class the piece is reported and counted as.
+    pub class: RegionClass,
+    /// The user region the piece's virtual address names, when it is a text,
+    /// rodata, stack or heap and the firmware rule reported the piece as
+    /// kernel memory instead. [`Piece::violations`] checks this class too, so
+    /// the firmware rule can never hide a finding.
+    pub also: Option<RegionClass>,
+}
+
+impl Piece {
+    /// The policy violations of this piece: those of `class`, and those of
+    /// `also` when it is set.
+    pub fn violations(self, attrs: Attrs) -> Violations {
+        let own = check(self.virt, attrs, self.class);
+        match self.also {
+            Some(plain) => own.union(check(self.virt, attrs, plain)),
+            None => own,
+        }
+    }
+}
+
+/// Classify one address with retained firmware RAM taken into account.
+///
+/// Firmware RAM is supervisor memory: a mapping that exposes it to Ring 3 is
+/// reported as a kernel page, so `UserAccessibleKernel` is raised, and a range
+/// above `mem_top` that a firmware descriptor covers is RAM rather than a
+/// device window. A known device window (`layout.mmio`) still wins.
+///
+/// The regions the layout names are looked up by virtual address here, ahead of
+/// the `mem_top` rule, so the firmware class cannot suppress a region finding:
+///
+/// * a supervisor page in a kernel text, rodata, data, image, heap or stack
+///   range keeps that class, and its rules still apply;
+/// * a Ring 3 page is reported as `KernelOther`, and when its virtual address
+///   names a user text, rodata, stack or heap, that class is returned beside
+///   it so [`Piece::violations`] checks it as well.
+///
+/// Returns the class to report and that second class, when there is one.
+pub fn classify_with_firmware_ram(
+    virt: u64,
+    phys: u64,
+    attrs: Attrs,
+    layout: &Layout,
+    firmware_ram: &[Range],
+) -> (RegionClass, Option<RegionClass>) {
+    if !attrs.present() || !Layout::in_any(firmware_ram, phys) || Layout::in_any(layout.mmio, phys)
+    {
+        return (classify(virt, phys, attrs, layout), None);
+    }
+    if attrs.user() {
+        let keep = match user_region(virt, layout) {
+            Some(region)
+                if region.is_text()
+                    || region.is_rodata()
+                    || region.is_stack()
+                    || region.is_heap() =>
+            {
+                Some(region)
+            }
+            _ => None,
+        };
+        return (RegionClass::KernelOther, keep);
+    }
+    (
+        supervisor_region(virt, layout).unwrap_or(RegionClass::KernelOther),
+        None,
+    )
+}
+
+/// Visit every piece of one attribute-uniform run, in address order.
+///
+/// A run is cut at every address where a classification rule can change its
+/// answer: `mem_top`, both ends of every device window and firmware range, and
+/// both ends of every kernel and user region the layout names. Every piece is
+/// therefore class-homogeneous, and a 1 GiB leaf costs one step per boundary
+/// rather than one per 4 KiB page.
+///
+/// `bytes` is the run's length; a run is a whole number of leaves, so it is a
+/// whole number of pages. The leaf size the walker reported is not changed by
+/// this: the caller keeps reporting it.
+///
+/// Neighbouring pieces that agree are visited as one: same class, same second
+/// class, and both addresses continuing. A cut that does not change the answer
+/// -- an adjacent descriptor, an end in a list the answer does not read --
+/// therefore costs no row and no finding. The run has one set of attributes,
+/// so they always agree.
+pub fn for_each_piece<F: FnMut(Piece)>(
+    virt: u64,
+    phys: u64,
+    bytes: u64,
+    attrs: Attrs,
+    layout: &Layout,
+    firmware_ram: &[Range],
+    mut visit: F,
+) {
+    let mut pending: Option<Piece> = None;
+    let mut offset = 0u64;
+    while offset < bytes {
+        let at_virt = virt.saturating_add(offset);
+        let at_phys = phys.saturating_add(offset);
+        let next = next_boundary(virt, phys, offset, bytes, layout, firmware_ram);
+        let (class, also) =
+            classify_with_firmware_ram(at_virt, at_phys, attrs, layout, firmware_ram);
+        let piece = Piece {
+            virt: at_virt,
+            phys: at_phys,
+            pages: (next - offset) / PAGE_SIZE,
+            class,
+            also,
+        };
+        offset = next;
+        pending = Some(match pending {
+            Some(open) if continues(open, piece) => Piece {
+                pages: open.pages.saturating_add(piece.pages),
+                ..open
+            },
+            Some(open) => {
+                visit(open);
+                piece
+            }
+            None => piece,
+        });
+    }
+    if let Some(open) = pending {
+        visit(open);
+    }
+}
+
+/// True when `next` follows `open` with the same classification, so the two
+/// can be visited as one piece.
+fn continues(open: Piece, next: Piece) -> bool {
+    let open_bytes = bytes_for_pages(open.pages);
+    open.class == next.class
+        && open.also == next.also
+        && next.virt == open.virt.saturating_add(open_bytes)
+        && next.phys == open.phys.saturating_add(open_bytes)
+}
+
+/// Offset from the start of a run of the next address at which a rule can
+/// change its answer, or `bytes` when there is none before the run ends.
+///
+/// A rule reads the address of a page, so a boundary that is not page-aligned
+/// takes effect at the next page boundary.
+fn next_boundary(
+    virt: u64,
+    phys: u64,
+    offset: u64,
+    bytes: u64,
+    layout: &Layout,
+    firmware_ram: &[Range],
+) -> u64 {
+    let mut next = bytes;
+    let mut consider = |addr: u64, base: u64| {
+        if let Some(off) = addr.checked_sub(base) {
+            let off = off.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+            if off > offset && off < next {
+                next = off;
+            }
+        }
+    };
+    consider(layout.mem_top, phys);
+    for ranges in [layout.mmio, firmware_ram] {
+        let mut i = 0;
+        while i < ranges.len() {
+            consider(ranges[i].start, phys);
+            if let Some(end) = ranges[i].end() {
+                consider(end, phys);
+            }
+            i += 1;
+        }
+    }
+    for ranges in [
+        layout.kernel_image,
+        layout.kernel_text,
+        layout.kernel_rodata,
+        layout.kernel_data,
+        layout.kernel_heap,
+        layout.stacks,
+        layout.user_text,
+        layout.user_rodata,
+        layout.user_data,
+        layout.user_stack,
+        layout.user_heap,
+    ] {
+        let mut i = 0;
+        while i < ranges.len() {
+            consider(ranges[i].start, virt);
+            if let Some(end) = ranges[i].end() {
+                consider(end, virt);
+            }
+            i += 1;
+        }
+    }
+    next
 }
 
 /// A policy violation found by the audit.
@@ -592,6 +805,11 @@ impl Violations {
 
     pub fn insert(&mut self, kind: ViolationKind) {
         self.0 |= kind.bit();
+    }
+
+    /// Every kind set in either set.
+    pub const fn union(self, other: Violations) -> Violations {
+        Violations(self.0 | other.0)
     }
 
     pub const fn count(self) -> u32 {

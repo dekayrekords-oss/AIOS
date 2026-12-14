@@ -623,67 +623,83 @@ pub fn audit(pml4: u64, layout: &audit::Layout) -> AuditReport {
         .filter_map(|r| r.end())
         .max()
         .unwrap_or(0);
-    let scan_top = SCAN_TOP.max(image_top);
+    // Retained firmware RAM can sit above the low window and above the image,
+    // so the scan has to reach the top of what the physical map publishes.
+    let mut physical = [PhysRange { start: 0, end: 0 }; MAX_PHYS_RANGES];
+    let physical_n = crate::mm::phys_ranges(&mut physical);
+    let physical_top = physical[..physical_n]
+        .iter()
+        .map(|r| r.end)
+        .max()
+        .unwrap_or(0);
+    let scan_top = SCAN_TOP.max(image_top).max(physical_top);
+
+    // The low identity window also contains holes: only firmware descriptors,
+    // not every published identity page, establish firmware RAM ownership.
+    let firmware_ram: alloc::vec::Vec<Range> = crate::memory::installed()
+        .entries()
+        .iter()
+        .filter(|d| crate::memory::is_firmware_data(d.ty))
+        .filter_map(|d| {
+            let end = crate::memory::descriptor_end(d.phys_start, d.page_count)?;
+            if !crate::mm::identity_covers(d.phys_start, end - d.phys_start) {
+                return None;
+            }
+            Range::from_bounds(d.phys_start, end)
+        })
+        .collect();
 
     let mut report = AuditReport::new(pml4, layout.mem_top, scan_top);
 
     vmm::walk_range(pml4, 0, scan_top, &mut |run: &Run| {
         let attrs = Attrs::new(run.attrs);
-        let end = run.virt.saturating_add(run.total_bytes());
         // A walk "run" is a maximal span of identical *page attributes*, but
         // the class of a page also depends on where it sits (kernel image,
-        // stack, user region…). Split each run at class boundaries, otherwise
-        // one attribute-uniform run would swallow the whole image and report a
-        // single class for it.
-        let step = run.size.max(crate::mm::PAGE_SIZE);
-        let pages_per_step = step / crate::mm::PAGE_SIZE;
-        let mut cursor = run.virt;
-        let mut phys = run.phys;
+        // stack, user region, device window, firmware RAM…). `for_each_piece`
+        // cuts the run at every address where that answer can change, so a
+        // 2 MiB or 1 GiB leaf that straddles a boundary is reported as several
+        // pieces instead of taking the class of its first address. The leaf
+        // size the walker reported is still what the rows and findings show.
+        audit::for_each_piece(
+            run.virt,
+            run.phys,
+            run.total_bytes(),
+            attrs,
+            layout,
+            &firmware_ram,
+            |piece| {
+                let range = Range::new(piece.virt, piece.pages);
 
-        while cursor < end {
-            let class = audit::classify(cursor, phys, attrs, layout);
-            let mut seg_pages = 0u64;
-            let mut p = cursor;
-            let mut ph = phys;
-            while p < end && audit::classify(p, ph, attrs, layout) == class {
-                seg_pages = seg_pages.saturating_add(pages_per_step);
-                p = p.saturating_add(step);
-                ph = ph.saturating_add(step);
-            }
-            let range = Range::new(cursor, seg_pages);
+                report.runs += 1;
+                report.mapped_pages = report.mapped_pages.saturating_add(piece.pages);
+                report.class_pages[piece.class as usize] =
+                    report.class_pages[piece.class as usize].saturating_add(piece.pages);
 
-            report.runs += 1;
-            report.mapped_pages = report.mapped_pages.saturating_add(seg_pages);
-            report.class_pages[class as usize] =
-                report.class_pages[class as usize].saturating_add(seg_pages);
+                if report.rows.len() < MAX_RUNS {
+                    report.rows.push(RunRow {
+                        class: piece.class,
+                        range,
+                        phys: piece.phys,
+                        attrs: run.attrs,
+                        size: run.size,
+                        level: run.level,
+                    });
+                } else {
+                    report.rows_suppressed += 1;
+                }
 
-            if report.rows.len() < MAX_RUNS {
-                report.rows.push(RunRow {
-                    class,
-                    range,
-                    phys,
-                    attrs: run.attrs,
-                    size: run.size,
-                    level: run.level,
-                });
-            } else {
-                report.rows_suppressed += 1;
-            }
-
-            for kind in audit::check(cursor, attrs, class).iter() {
-                report.record(Finding {
-                    kind,
-                    class,
-                    range,
-                    phys,
-                    attrs: run.attrs,
-                    size: run.size,
-                });
-            }
-
-            cursor = p;
-            phys = ph;
-        }
+                for kind in piece.violations(attrs).iter() {
+                    report.record(Finding {
+                        kind,
+                        class: piece.class,
+                        range,
+                        phys: piece.phys,
+                        attrs: run.attrs,
+                        size: run.size,
+                    });
+                }
+            },
+        );
     });
 
     // Guard pages. Checked separately because they are a statement about an

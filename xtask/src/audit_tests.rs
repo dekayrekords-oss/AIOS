@@ -14,10 +14,11 @@
 mod audit;
 
 use audit::{
-    align_up, cache_policy, check, check_user_copy, check_user_range, classify, guard_slot,
-    pages_in, perms, perms_to_attrs, ranges_disjoint, ranges_inside, scn, section_kind,
-    stable_attrs, stack_layout, stack_owns, Attrs, CachePolicy, Layout, Range, RegionClass,
-    SectionKind, UserRangeError, ViolationKind, Violations, PAGE_SIZE, USER_MIN, USER_TOP,
+    align_up, cache_policy, check, check_user_copy, check_user_range, classify,
+    classify_with_firmware_ram, for_each_piece, guard_slot, pages_in, perms, perms_to_attrs,
+    ranges_disjoint, ranges_inside, scn, section_kind, stable_attrs, stack_layout, stack_owns,
+    Attrs, CachePolicy, Layout, Piece, Range, RegionClass, SectionKind, UserRangeError,
+    ViolationKind, Violations, PAGE_SIZE, USER_MIN, USER_TOP,
 };
 
 // ---------------------------------------------------------------------------
@@ -809,4 +810,461 @@ fn guard_page_semantics_for_a_user_stack() {
         RegionClass::Unmapped
     );
     assert!(check(slot.start, absent, RegionClass::Unmapped).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Retained firmware RAM: leaf splitting and classification
+// ---------------------------------------------------------------------------
+
+/// Supervisor read/write, non-executable.
+fn sup_rw() -> Attrs {
+    Attrs::new(audit::flags::PRESENT | audit::flags::WRITABLE | audit::flags::NO_EXECUTE)
+}
+
+/// Supervisor read/execute.
+fn sup_rx() -> Attrs {
+    Attrs::new(audit::flags::PRESENT)
+}
+
+/// Every piece of one run, in address order.
+fn pieces_of(
+    virt: u64,
+    phys: u64,
+    bytes: u64,
+    attrs: Attrs,
+    layout: &Layout,
+    firmware: &[Range],
+) -> Vec<Piece> {
+    let mut out = Vec::new();
+    for_each_piece(virt, phys, bytes, attrs, layout, firmware, |p| out.push(p));
+    out
+}
+
+/// `(first virtual address, pages, class)` of every piece, for one assertion.
+fn shape(pieces: &[Piece]) -> Vec<(u64, u64, RegionClass)> {
+    pieces.iter().map(|p| (p.virt, p.pages, p.class)).collect()
+}
+
+#[test]
+fn a_run_with_no_boundary_inside_it_is_one_piece() {
+    let layout = kernel_layout(&[], &[], &[], &[], &[]);
+    let pieces = pieces_of(0x10_0000, 0x10_0000, 8 * PAGE_SIZE, sup_rw(), &layout, &[]);
+    assert_eq!(
+        shape(&pieces),
+        vec![(0x10_0000, 8, RegionClass::KernelOther)]
+    );
+    assert_eq!(pieces[0].phys, 0x10_0000);
+    assert_eq!(pieces[0].also, None);
+}
+
+#[test]
+fn a_leaf_that_starts_in_user_ram_and_ends_in_firmware_ram_is_split() {
+    let layout = kernel_layout(&[], &[], &[], &[], &[]);
+    // A 2 MiB leaf (512 pages) at 0x20_0000: its first 16 pages are ordinary
+    // RAM, the remaining 496 are firmware RAM.
+    let firmware = [Range::new(0x21_0000, 496)];
+    let pieces = pieces_of(
+        0x20_0000,
+        0x20_0000,
+        0x20_0000,
+        user_rw(),
+        &layout,
+        &firmware,
+    );
+    assert_eq!(
+        shape(&pieces),
+        vec![
+            (0x20_0000, 16, RegionClass::UserOther),
+            (0x21_0000, 496, RegionClass::KernelOther),
+        ]
+    );
+    assert!(pieces[0].violations(user_rw()).is_empty());
+    // The first address of the leaf is user memory; the firmware page inside
+    // it must still be reported as a kernel page Ring 3 can reach.
+    assert!(pieces[1]
+        .violations(user_rw())
+        .contains(ViolationKind::UserAccessibleKernel));
+}
+
+#[test]
+fn a_leaf_that_starts_in_firmware_ram_and_ends_above_it_is_split() {
+    let layout = kernel_layout(&[], &[], &[], &[], &[]);
+    // Firmware RAM above mem_top for the first 16 pages of a 2 MiB leaf; the
+    // rest is above mem_top with no descriptor, so it is device memory.
+    let firmware = [Range::new(0x8000_0000, 16)];
+    let pieces = pieces_of(
+        0x8000_0000,
+        0x8000_0000,
+        0x20_0000,
+        sup_rw(),
+        &layout,
+        &firmware,
+    );
+    assert_eq!(
+        shape(&pieces),
+        vec![
+            (0x8000_0000, 16, RegionClass::KernelOther),
+            (0x8001_0000, 496, RegionClass::Mmio),
+        ]
+    );
+    assert!(
+        pieces[0].violations(sup_rw()).is_empty(),
+        "firmware RAM is not a cacheable device window"
+    );
+    // The first address of the leaf is firmware RAM; the device memory after
+    // it must still be reported.
+    assert!(pieces[1]
+        .violations(sup_rw())
+        .contains(ViolationKind::CacheableMmio));
+}
+
+#[test]
+fn a_leaf_mixing_a_device_window_and_firmware_ram_reports_both() {
+    // A device window inside a firmware range, in the middle of a 2 MiB leaf.
+    let window = [Range::new(0x4000_8000, 8)];
+    let layout = kernel_layout(&[], &[], &[], &[], &window);
+    let firmware = [Range::new(0x4000_0000, 32)];
+    let pieces = pieces_of(
+        0x4000_0000,
+        0x4000_0000,
+        0x20_0000,
+        user_rw(),
+        &layout,
+        &firmware,
+    );
+    assert_eq!(
+        shape(&pieces),
+        vec![
+            (0x4000_0000, 8, RegionClass::KernelOther),
+            (0x4000_8000, 8, RegionClass::Mmio),
+            (0x4001_0000, 16, RegionClass::KernelOther),
+            (0x4002_0000, 480, RegionClass::UserOther),
+        ]
+    );
+    assert!(pieces[0]
+        .violations(user_rw())
+        .contains(ViolationKind::UserAccessibleKernel));
+    // The known window wins over the descriptor that covers it, and keeps its
+    // own findings.
+    let device = pieces[1].violations(user_rw());
+    assert!(device.contains(ViolationKind::UserAccessibleMmio));
+    assert!(device.contains(ViolationKind::CacheableMmio));
+    assert!(pieces[2]
+        .violations(user_rw())
+        .contains(ViolationKind::UserAccessibleKernel));
+    assert!(pieces[3].violations(user_rw()).is_empty());
+}
+
+#[test]
+fn a_one_gib_leaf_is_split_at_its_boundaries() {
+    let layout = kernel_layout(&[], &[], &[], &[], &[]);
+    // 1 GiB from 0x6000_0000 (262144 pages): mem_top at 0x8000_0000 and one
+    // firmware page there are the only boundaries inside it.
+    let firmware = [Range::new(0x8000_0000, 1)];
+    let pieces = pieces_of(
+        0x6000_0000,
+        0x6000_0000,
+        0x4000_0000,
+        user_rw(),
+        &layout,
+        &firmware,
+    );
+    assert_eq!(
+        shape(&pieces),
+        vec![
+            (0x6000_0000, 131072, RegionClass::UserOther),
+            (0x8000_0000, 1, RegionClass::KernelOther),
+            (0x8000_1000, 131071, RegionClass::Mmio),
+        ]
+    );
+    let total: u64 = pieces.iter().map(|p| p.pages).sum();
+    assert_eq!(total, 262144, "the pieces must tile the whole leaf");
+    assert!(pieces[1]
+        .violations(user_rw())
+        .contains(ViolationKind::UserAccessibleKernel));
+}
+
+#[test]
+fn firmware_ram_above_mem_top_is_kernel_memory_not_a_device_window() {
+    let layout = kernel_layout(&[], &[], &[], &[], &[]);
+    let firmware = [Range::new(0x1_0000_0000, 4)];
+    let pieces = pieces_of(
+        0x1_0000_0000,
+        0x1_0000_0000,
+        4 * PAGE_SIZE,
+        sup_rw(),
+        &layout,
+        &firmware,
+    );
+    assert_eq!(
+        shape(&pieces),
+        vec![(0x1_0000_0000, 4, RegionClass::KernelOther)]
+    );
+    assert!(pieces[0].violations(sup_rw()).is_empty());
+    // Without a descriptor the same pages are device memory.
+    let plain = pieces_of(
+        0x1_0000_0000,
+        0x1_0000_0000,
+        4 * PAGE_SIZE,
+        sup_rw(),
+        &layout,
+        &[],
+    );
+    assert_eq!(plain[0].class, RegionClass::Mmio);
+    assert!(plain[0]
+        .violations(sup_rw())
+        .contains(ViolationKind::CacheableMmio));
+}
+
+#[test]
+fn a_user_accessible_firmware_page_is_reported_as_kernel_memory() {
+    let layout = kernel_layout(&[], &[], &[], &[], &[]);
+    let firmware = [Range::new(0x5000, 1)];
+    let (class, also) = classify_with_firmware_ram(0x5000, 0x5000, user_rw(), &layout, &firmware);
+    assert_eq!(class, RegionClass::KernelOther);
+    assert_eq!(also, None);
+    let piece = Piece {
+        virt: 0x5000,
+        phys: 0x5000,
+        pages: 1,
+        class,
+        also,
+    };
+    assert!(piece
+        .violations(user_rw())
+        .contains(ViolationKind::UserAccessibleKernel));
+    // The same page with no descriptor is ordinary user memory.
+    assert_eq!(
+        classify(0x5000, 0x5000, user_rw(), &layout),
+        RegionClass::UserOther
+    );
+}
+
+#[test]
+fn a_writable_executable_firmware_page_is_still_reported() {
+    let layout = kernel_layout(&[], &[], &[], &[], &[]);
+    let firmware = [Range::new(0x5000, 1)];
+    let wxu = Attrs::new(audit::flags::PRESENT | audit::flags::WRITABLE | audit::flags::USER);
+    let pieces = pieces_of(0x5000, 0x5000, PAGE_SIZE, wxu, &layout, &firmware);
+    assert_eq!(pieces[0].class, RegionClass::KernelOther);
+    let found = pieces[0].violations(wxu);
+    assert!(found.contains(ViolationKind::WritableExecutable));
+    assert!(found.contains(ViolationKind::UserAccessibleKernel));
+}
+
+#[test]
+fn the_firmware_class_does_not_suppress_text_rodata_or_stack_findings() {
+    let text = [Range::new(0x1000, 1)];
+    let rodata = [Range::new(0x2000, 1)];
+    let stacks = [Range::new(0x3000, 2)];
+    let layout = kernel_layout(&text, &rodata, &[], &stacks, &[]);
+    // The descriptors cover the kernel text, rodata and stack pages.
+    let firmware = [Range::new(0x1000, 3)];
+    let writable = sup_rw();
+
+    let t = pieces_of(0x1000, 0x1000, PAGE_SIZE, writable, &layout, &firmware);
+    assert_eq!(t[0].class, RegionClass::KernelText);
+    assert!(t[0]
+        .violations(writable)
+        .contains(ViolationKind::WritableText));
+
+    let r = pieces_of(0x2000, 0x2000, PAGE_SIZE, writable, &layout, &firmware);
+    assert_eq!(r[0].class, RegionClass::KernelRodata);
+    assert!(r[0]
+        .violations(writable)
+        .contains(ViolationKind::WritableRodata));
+
+    let s = pieces_of(0x3000, 0x3000, PAGE_SIZE, sup_rx(), &layout, &firmware);
+    assert_eq!(s[0].class, RegionClass::KernelStack);
+    assert!(s[0]
+        .violations(sup_rx())
+        .contains(ViolationKind::ExecutableStack));
+
+    // A Ring 3 page over firmware RAM is kernel memory, and the user text it
+    // sits in is still checked.
+    let user_text = [Range::new(0x40_0000, 1)];
+    let user_layout = Layout {
+        user_text: &user_text,
+        ..kernel_layout(&[], &[], &[], &[], &[])
+    };
+    let user_firmware = [Range::new(0x40_0000, 1)];
+    let p = pieces_of(
+        0x40_0000,
+        0x40_0000,
+        PAGE_SIZE,
+        user_rw(),
+        &user_layout,
+        &user_firmware,
+    );
+    assert_eq!(p[0].class, RegionClass::KernelOther);
+    assert_eq!(p[0].also, Some(RegionClass::UserText));
+    let both = p[0].violations(user_rw());
+    assert!(both.contains(ViolationKind::UserAccessibleKernel));
+    assert!(both.contains(ViolationKind::WritableText));
+
+    // The same holds when the firmware RAM is above mem_top, where the plain
+    // rules would call the page device memory.
+    let high = Layout {
+        mem_top: 0x800,
+        ..kernel_layout(&text, &rodata, &[], &stacks, &[])
+    };
+    let high_firmware = [Range::new(0x1000, 1)];
+    let h = pieces_of(0x1000, 0x1000, PAGE_SIZE, writable, &high, &high_firmware);
+    assert_eq!(h[0].class, RegionClass::KernelText);
+    let found = h[0].violations(writable);
+    assert!(found.contains(ViolationKind::WritableText));
+    assert!(!found.contains(ViolationKind::CacheableMmio));
+}
+
+#[test]
+fn many_irrelevant_firmware_boundaries_give_one_piece() {
+    let layout = kernel_layout(&[], &[], &[], &[], &[]);
+    // 65 one-page descriptors side by side: every page boundary is a cut, and
+    // every cut lands inside the same class and the same violation.
+    let firmware: Vec<Range> = (0..65u64)
+        .map(|i| Range::new(0x10_0000 + i * PAGE_SIZE, 1))
+        .collect();
+    let wxe = Attrs::new(audit::flags::PRESENT | audit::flags::WRITABLE);
+    let pieces = pieces_of(
+        0x10_0000,
+        0x10_0000,
+        65 * PAGE_SIZE,
+        wxe,
+        &layout,
+        &firmware,
+    );
+    assert_eq!(
+        shape(&pieces),
+        vec![(0x10_0000, 65, RegionClass::KernelOther)]
+    );
+    let found = pieces[0].violations(wxe);
+    assert!(found.contains(ViolationKind::WritableExecutable));
+    assert_eq!(found.count(), 1, "one piece must give one finding, not 65");
+}
+
+#[test]
+fn a_run_whose_virtual_and_physical_addresses_differ_is_split_in_both_spaces() {
+    // Virtual 0x40_0000 is backed by physical 0x10_0000. The user text range is
+    // a virtual boundary and the firmware descriptor a physical one.
+    let user_text = [Range::new(0x40_2000, 4)];
+    let layout = Layout {
+        user_text: &user_text,
+        ..kernel_layout(&[], &[], &[], &[], &[])
+    };
+    let firmware = [Range::new(0x10_4000, 2)];
+    let pieces = pieces_of(
+        0x40_0000,
+        0x10_0000,
+        8 * PAGE_SIZE,
+        user_rw(),
+        &layout,
+        &firmware,
+    );
+    assert_eq!(
+        shape(&pieces),
+        vec![
+            (0x40_0000, 2, RegionClass::UserOther),
+            (0x40_2000, 2, RegionClass::UserText),
+            (0x40_4000, 2, RegionClass::KernelOther),
+            (0x40_6000, 2, RegionClass::UserOther),
+        ]
+    );
+    for piece in &pieces {
+        assert_eq!(piece.phys, piece.virt - 0x30_0000);
+    }
+    assert_eq!(pieces[2].also, Some(RegionClass::UserText));
+    assert!(pieces[2]
+        .violations(user_rw())
+        .contains(ViolationKind::UserAccessibleKernel));
+}
+
+#[test]
+fn an_unaligned_region_end_takes_effect_at_the_next_page() {
+    let layout = kernel_layout(&[], &[], &[], &[], &[]);
+    // A descriptor from 0x10_0800 to 0x10_1800: of the four pages of the run,
+    // only the one at 0x10_1000 has its address inside it.
+    let firmware = [Range::new(0x10_0800, 1)];
+    let pieces = pieces_of(
+        0x10_0000,
+        0x10_0000,
+        4 * PAGE_SIZE,
+        user_rw(),
+        &layout,
+        &firmware,
+    );
+    assert_eq!(
+        shape(&pieces),
+        vec![
+            (0x10_0000, 1, RegionClass::UserOther),
+            (0x10_1000, 1, RegionClass::KernelOther),
+            (0x10_2000, 2, RegionClass::UserOther),
+        ]
+    );
+}
+
+#[test]
+fn an_unaligned_mem_top_takes_effect_at_the_next_page() {
+    // `mem_top` is the one boundary that need not be page aligned.
+    let layout = Layout {
+        mem_top: 0x8000_0800,
+        ..kernel_layout(&[], &[], &[], &[], &[])
+    };
+    let pieces = pieces_of(
+        0x8000_0000,
+        0x8000_0000,
+        4 * PAGE_SIZE,
+        sup_rw(),
+        &layout,
+        &[],
+    );
+    assert_eq!(
+        shape(&pieces),
+        vec![
+            (0x8000_0000, 1, RegionClass::KernelOther),
+            (0x8000_1000, 3, RegionClass::Mmio),
+        ]
+    );
+    assert!(pieces[1]
+        .violations(sup_rw())
+        .contains(ViolationKind::CacheableMmio));
+}
+
+#[test]
+fn a_user_rodata_stack_or_heap_page_over_firmware_ram_keeps_its_rule() {
+    let user_rodata = [Range::new(0x40_0000, 1)];
+    let user_stack = [Range::new(0x40_1000, 1)];
+    let user_heap = [Range::new(0x40_2000, 1)];
+    let layout = Layout {
+        user_rodata: &user_rodata,
+        user_stack: &user_stack,
+        user_heap: &user_heap,
+        ..kernel_layout(&[], &[], &[], &[], &[])
+    };
+    let firmware = [Range::new(0x40_0000, 3)];
+
+    // Writable: rodata must still report WritableRodata.
+    let r = pieces_of(
+        0x40_0000,
+        0x40_0000,
+        PAGE_SIZE,
+        user_rw(),
+        &layout,
+        &firmware,
+    );
+    assert_eq!(r[0].class, RegionClass::KernelOther);
+    assert_eq!(r[0].also, Some(RegionClass::UserRodata));
+    let found = r[0].violations(user_rw());
+    assert!(found.contains(ViolationKind::UserAccessibleKernel));
+    assert!(found.contains(ViolationKind::WritableRodata));
+
+    // Executable: stack and heap must still report their own kinds.
+    let x = Attrs::new(audit::flags::PRESENT | audit::flags::USER);
+    let s = pieces_of(0x40_1000, 0x40_1000, PAGE_SIZE, x, &layout, &firmware);
+    assert_eq!(s[0].class, RegionClass::KernelOther);
+    assert_eq!(s[0].also, Some(RegionClass::UserStack));
+    assert!(s[0].violations(x).contains(ViolationKind::ExecutableStack));
+    let h = pieces_of(0x40_2000, 0x40_2000, PAGE_SIZE, x, &layout, &firmware);
+    assert_eq!(h[0].class, RegionClass::KernelOther);
+    assert_eq!(h[0].also, Some(RegionClass::UserHeap));
+    assert!(h[0].violations(x).contains(ViolationKind::ExecutableHeap));
 }
