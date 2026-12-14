@@ -655,9 +655,11 @@ pub fn classify_timeout(origin: TimeoutOrigin, state: &TimeoutState) -> TimeoutV
     } else if origin == TimeoutOrigin::Rpc {
         error_type = GspErrorType::RpcTimeout;
     } else {
-        // 3. Nothing matched and the origin was not an RPC poll.
+        // 3. Nothing matched and the origin was not an RPC poll. The
+        // initializer's value is exactly this case, so return it rather than
+        // repeating the literal: one default, one place to edit.
         return TimeoutVerdict {
-            error_type: GspErrorType::NoError,
+            error_type,
             error_num: 0,
             fatal: false,
             containment_code: 0,

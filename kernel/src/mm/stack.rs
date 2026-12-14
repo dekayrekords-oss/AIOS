@@ -6,14 +6,12 @@
 
 use crate::mm;
 use crate::mm::address_space::{AddressSpace, UserPageFlags, VmError};
-use crate::mm::audit::{stack_layout, Range};
+use crate::mm::audit::Range;
 use crate::mm::vmm;
 use crate::mm::vmm::flags;
 
 /// Number of guard pages (always 1: unmapped).
 const GUARD_PAGES: u64 = 1;
-/// Default kernel stack size in pages (16 pages × 4 KiB = 64 KiB).
-const STACK_PAGES: u64 = 16;
 
 /// Maximum number of kernel stacks the audit registry tracks.
 const MAX_REGISTERED: usize = 32;
@@ -124,11 +122,6 @@ pub struct KernelStack {
 }
 
 impl KernelStack {
-    /// Allocate a new kernel stack: guard page (unmapped) + mapped pages.
-    pub fn new() -> Result<Self, &'static str> {
-        Self::with_size(STACK_PAGES)
-    }
-
     /// Allocate a kernel stack with `stack_pages` usable pages.
     ///
     /// Three problems sat here unnoticed while nothing constructed one:
@@ -230,28 +223,8 @@ impl KernelStack {
     pub fn release(self) {
         let stack_start = self.base + GUARD_PAGES * crate::mm::PAGE_SIZE;
         unregister(stack_start);
-        let _ = mm::with(|fa| fa.free(stack_start, self.total_pages - GUARD_PAGES));
+        let _ = mm::with(|fa| fa.free(stack_start, self.total_pages() - GUARD_PAGES));
     }
-}
-
-/// Allocate a kernel stack and return its top (RSP0 value).
-/// Used during early boot and per-CPU initialization.
-pub fn alloc_kernel_stack(pages: u64) -> Result<u64, &'static str> {
-    let stack = KernelStack::with_size(pages)?;
-    // Leak the KernelStack — it's owned for the lifetime of the thread
-    // and freed when the thread exits.
-    let top = stack.top();
-    core::mem::forget(stack);
-    Ok(top)
-}
-
-/// Set up the Interrupt Stack Table (IST) for a given stack pointer.
-/// Called during TSS initialization.
-pub fn setup_ist(ist_entry: usize, stack_top: u64) {
-    // The TSS is configured via arch::init_gdt which calls tss.set_kernel_stack.
-    // IST entries are set separately; for now we rely on the boot CPU's IST.
-    let _ = ist_entry;
-    let _ = stack_top;
 }
 
 // ---------------------------------------------------------------------------

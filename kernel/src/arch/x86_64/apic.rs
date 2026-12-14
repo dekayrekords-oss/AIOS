@@ -56,12 +56,10 @@ pub const LAPIC_VER: u32 = 0x30;
 pub const LAPIC_TPR: u32 = 0x80;
 pub const LAPIC_EOI: u32 = 0xB0;
 pub const LAPIC_SPURIOUS: u32 = 0xF0;
-pub const LAPIC_ICR_LOW: u32 = 0x300;
 pub const LAPIC_LVT_TIMER: u32 = 0x320;
 pub const LAPIC_LVT_PCINT: u32 = 0x340;
 pub const LAPIC_LVT_LINT0: u32 = 0x350;
 pub const LAPIC_LVT_LINT1: u32 = 0x360;
-pub const LAPIC_LVT_ERROR: u32 = 0x370;
 pub const LAPIC_TIMER_INITCNT: u32 = 0x380;
 /// Current-count register: counts down from INITCNT, read-only.
 pub const LAPIC_TIMER_CURCNT: u32 = 0x390;
@@ -872,19 +870,6 @@ impl IrqTrapFrame {
     }
 }
 
-impl IrqTrapFrame {
-    /// True when the interrupt was taken from Ring 3 (`cs.rpl == 3`).
-    ///
-    /// This is the test a scheduler needs before it may switch away from the
-    /// interrupted context: only a Ring-3 delivery leaves *all* of the
-    /// interrupted state in the frame. A Ring-0 delivery interrupted a kernel
-    /// control path, and the kernel stack underneath it — not this frame — is
-    /// what would have to be resumed.
-    pub fn from_user(&self) -> bool {
-        self.cs & 0x3 == 0x3
-    }
-}
-
 impl IrqFrame {
     /// True when the interrupt was taken from Ring 3 (`cs.rpl == 3`).
     pub fn from_user(&self) -> bool {
@@ -907,37 +892,37 @@ impl IrqFrame {
     }
 }
 
-/// The shared interrupt entry assembly.
-///
-/// Entry state: `[rsp]` is the vector pushed by the per-vector stub and
-/// `[rsp + 8]` is the raw hardware frame. No register has been modified yet,
-/// so every interrupted value — RCX included — is still live.
-///
-/// # The hardware frame is five qwords, always
-///
-/// Every IRQ gate is installed with IST index 1, so delivery *always* performs
-/// a stack switch — and a stack switch makes the CPU push SS:RSP:RFLAGS:CS:RIP
-/// even when the interrupted code was already at CPL 0. The frame is therefore
-/// uniformly `[rip][cs][rflags][rsp][ss]`, not three qwords from Ring 0 and
-/// five from Ring 3. (Verified by dumping the frame from the dispatcher: with
-/// `IST1 = 0x516000` the `IrqFrame` base lands at `0x515f58`, i.e.
-/// `IST1 - (120 + 8 + 40)`, for a CPL-0 delivery as well.)
-///
-/// The return is the payoff: because the delivery switched stacks, `iretq`
-/// runs the *stack-switch* return path and pops all five qwords, reloading RSP
-/// and SS from the frame. The interrupted stack pointer therefore comes back
-/// whether the CPU was at CPL 0 or CPL 3, and the same two instructions
-/// (`add rsp, 128; iretq`) are correct for both.
-///
-/// (An earlier revision of this file assumed the frame was three qwords on a
-/// CPL-0 delivery and tried to rebuild a short frame on the interrupted stack
-/// before returning. That was wrong: the CPU pops the full five because the
-/// IST switch is a stack switch regardless of privilege change, so the short
-/// frame made `iretq` load RSP and SS from whatever followed it.)
-///
-/// It saves all 15 GPRs *below* the vector slot, calls the Rust dispatcher
-/// with `(vector, &IrqFrame)` per the SysV ABI, then restores the GPRs and
-/// returns through the frame as described above.
+// The shared interrupt entry assembly.
+//
+// Entry state: `[rsp]` is the vector pushed by the per-vector stub and
+// `[rsp + 8]` is the raw hardware frame. No register has been modified yet,
+// so every interrupted value — RCX included — is still live.
+//
+// # The hardware frame is five qwords, always
+//
+// Every IRQ gate is installed with IST index 1, so delivery *always* performs
+// a stack switch — and a stack switch makes the CPU push SS:RSP:RFLAGS:CS:RIP
+// even when the interrupted code was already at CPL 0. The frame is therefore
+// uniformly `[rip][cs][rflags][rsp][ss]`, not three qwords from Ring 0 and
+// five from Ring 3. (Verified by dumping the frame from the dispatcher: with
+// `IST1 = 0x516000` the `IrqFrame` base lands at `0x515f58`, i.e.
+// `IST1 - (120 + 8 + 40)`, for a CPL-0 delivery as well.)
+//
+// The return is the payoff: because the delivery switched stacks, `iretq`
+// runs the *stack-switch* return path and pops all five qwords, reloading RSP
+// and SS from the frame. The interrupted stack pointer therefore comes back
+// whether the CPU was at CPL 0 or CPL 3, and the same two instructions
+// (`add rsp, 128; iretq`) are correct for both.
+//
+// (An earlier revision of this file assumed the frame was three qwords on a
+// CPL-0 delivery and tried to rebuild a short frame on the interrupted stack
+// before returning. That was wrong: the CPU pops the full five because the
+// IST switch is a stack switch regardless of privilege change, so the short
+// frame made `iretq` load RSP and SS from whatever followed it.)
+//
+// It saves all 15 GPRs *below* the vector slot, calls the Rust dispatcher
+// with `(vector, &IrqFrame)` per the SysV ABI, then restores the GPRs and
+// returns through the frame as described above.
 core::arch::global_asm!(
     r#"
     .text

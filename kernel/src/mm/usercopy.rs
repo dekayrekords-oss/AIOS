@@ -263,62 +263,6 @@ pub fn probe_write_range(addr: u64, len: usize) -> Result<(), UserMemoryError> {
     Ok(())
 }
 
-/// Read one `Copy` value from a user address.
-///
-/// Probes the value's whole footprint first, so an unmapped or read-protected
-/// address kills only the calling process. Uses an unaligned read: user
-/// buffers carry no alignment guarantee.
-pub fn read_user_value<T: Copy>(addr: u64) -> Result<T, UserMemoryError> {
-    let len = core::mem::size_of::<T>();
-    probe_read_range(addr, len)?;
-    // SAFETY: probe_read_range verified every page in [addr, addr+len) is
-    // readable, so this read cannot fault.
-    Ok(unsafe { core::ptr::read_unaligned(addr as *const T) })
-}
-
-/// Write one `Copy` value to a user address.
-///
-/// Probes the footprint for writability first, so a read-only or unmapped
-/// destination kills only the calling process.
-pub fn write_user_value<T: Copy>(addr: u64, value: T) -> Result<(), UserMemoryError> {
-    let len = core::mem::size_of::<T>();
-    probe_write_range(addr, len)?;
-    // SAFETY: probe_write_range verified every page in [addr, addr+len) is
-    // writable, so this write cannot fault.
-    unsafe { core::ptr::write_unaligned(addr as *mut T, value) };
-    Ok(())
-}
-
-/// Copy a NUL-terminated string out of user space, bounded by `max_len`.
-///
-/// Returns the bytes without the terminator. A string that is not terminated
-/// within `max_len` is rejected with [`UserMemoryError::TooLong`] rather than
-/// copied truncated, so callers never see an unterminated buffer. `max_len`
-/// itself is capped at [`MAX_USER_COPY`].
-///
-/// Probes each byte before reading it, so an unmapped page kills only the
-/// calling process instead of faulting part-way through the copy.
-pub fn copy_user_string(addr: u64, max_len: usize) -> Result<alloc::vec::Vec<u8>, UserMemoryError> {
-    let max_len = if max_len > MAX_USER_COPY {
-        MAX_USER_COPY
-    } else {
-        max_len
-    };
-    validate_user_range(addr, max_len, UserAccess::Read)?;
-
-    let mut out = alloc::vec::Vec::new();
-    let mut i = 0usize;
-    while i < max_len {
-        let byte = read_user_value::<u8>(addr + i as u64)?;
-        if byte == 0 {
-            return Ok(out);
-        }
-        out.push(byte);
-        i += 1;
-    }
-    Err(UserMemoryError::TooLong)
-}
-
 /// Copy data from user space to a kernel buffer.
 ///
 /// `src_addr` is a user-space address; `dst` is a kernel buffer of at least

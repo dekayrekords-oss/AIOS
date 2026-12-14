@@ -7744,12 +7744,7 @@ pub fn map_shm_handle(
     prot_bits: u64,
 ) -> Result<u64, &'static str> {
     let prot = crate::mm::shm_model::parse_prot(prot_bits).ok_or("invalid shm prot")?;
-    let need = match prot {
-        crate::mm::shm_model::ShmProt::ReadOnly => crate::ipc::Rights::READ,
-        crate::mm::shm_model::ShmProt::ReadWrite => {
-            crate::ipc::Rights::READ | crate::ipc::Rights::WRITE
-        }
-    };
+    let need = crate::ipc::Rights::from_bits(crate::mm::shm_model::required_rights_bits(prot));
     let (region_id, pin) = {
         let mut sg = lock_sched();
         // `current_pid_checked` takes this same lock. Calling it here deadlocks

@@ -399,19 +399,6 @@ impl CpuLocal {
         self.resched_taken.load(Ordering::Relaxed)
     }
 
-    /// Whether a reschedule is pending (reporting only: it does not consume).
-    #[inline]
-    pub fn reschedule_pending(&self) -> bool {
-        self.need_resched.load(Ordering::SeqCst)
-    }
-
-    /// Raise the request from the local CPU without an IPI (a wakeup that
-    /// happened to target the CPU that caused it).
-    #[inline]
-    pub(crate) fn request_reschedule_local(&self) {
-        self.need_resched.store(true, Ordering::SeqCst);
-    }
-
     // ── Gate 5A: leave the park loop and start scheduling ──────────────────
 
     /// Ask this CPU to leave its park loop and enter its scheduler loop.
@@ -790,14 +777,6 @@ pub fn cpu_slot_mut(cpu_id: usize) -> &'static mut CpuLocal {
 pub fn cpu_slot(cpu_id: usize) -> &'static CpuLocal {
     // SAFETY: shared reads only.
     unsafe { &*CPUS[slot_index(cpu_id)].0.get() }
-}
-
-/// Return a slice of the apic ids (for printing).
-pub fn apic_ids() -> alloc::vec::Vec<u32> {
-    let count = APIC_COUNT.load(Ordering::SeqCst);
-    (0..count)
-        .map(|i| APIC_IDS[i].load(Ordering::SeqCst))
-        .collect()
 }
 
 // ── CPU-set queries (Stage 4/5 need these to iterate CPUs) ────────────────

@@ -96,7 +96,6 @@ impl AmdviUnit {
     #[inline] fn read64(&self, offset: u64) -> u64 { unsafe { core::ptr::read_volatile((self.register_base + offset) as *const u64) } }
     #[inline] fn write64(&self, offset: u64, value: u64) { unsafe { core::ptr::write_volatile((self.register_base + offset) as *mut u64, value) } }
     #[inline] fn read32(&self, offset: u64) -> u32 { unsafe { core::ptr::read_volatile((self.register_base + offset) as *const u32) } }
-    #[inline] fn write32(&self, offset: u64, value: u32) { unsafe { core::ptr::write_volatile((self.register_base + offset) as *mut u32, value) } }
     fn init(&mut self) -> Result<(), &'static str> {
         if self.initialized { return Ok(()) }
         mm::vmm::map_identity(mm::kernel_pml4(), self.register_base, self.register_base + 0x3000, mm::PAGE_FLAGS::PRESENT | mm::PAGE_FLAGS::WRITABLE)?;
@@ -473,6 +472,5 @@ impl crate::iommu::IommuBackend for Backend {
         unmap_dma(dev.segment, dev.bus, dev.dev, dev.func, iova, len)
     }
     fn report(&self) { report_vtd() }
-    fn fault_status(&self) -> u32 { fault_status() }
     fn report_faults(&self) -> bool { report_faults() }
 }

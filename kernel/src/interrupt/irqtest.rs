@@ -393,19 +393,19 @@ extern "C" {
     fn irq_probe_spin(stop_at: u64, tick_slot: *const u64, tsc_deadline: u64) -> u64;
 }
 
-/// Kernel-side counterpart of the Ring-3 `irq_probe` program.
-///
-/// Holds a distinct sentinel in all fifteen GPRs and spins until the per-CPU
-/// tick counter reaches `stop_at` (or the TSC passes `tsc_deadline`),
-/// re-verifying every register on each pass. Returns 0 when all registers
-/// survived, `SPIN_TIMEOUT` when the deadline passed, and otherwise the 1-based
-/// index of the first register that did not.
-///
-/// The tick counter is read through the caller's pointer, so no register is
-/// spent on it. RAX is checked first each pass and is then free to be used as
-/// scratch for the two loop tests; RDTSC also clobbers RDX, which is reloaded
-/// from the golden table immediately afterwards so its own check still means
-/// something.
+// Kernel-side counterpart of the Ring-3 `irq_probe` program.
+//
+// Holds a distinct sentinel in all fifteen GPRs and spins until the per-CPU
+// tick counter reaches `stop_at` (or the TSC passes `tsc_deadline`),
+// re-verifying every register on each pass. Returns 0 when all registers
+// survived, `SPIN_TIMEOUT` when the deadline passed, and otherwise the 1-based
+// index of the first register that did not.
+//
+// The tick counter is read through the caller's pointer, so no register is
+// spent on it. RAX is checked first each pass and is then free to be used as
+// scratch for the two loop tests; RDTSC also clobbers RDX, which is reloaded
+// from the golden table immediately afterwards so its own check still means
+// something.
 core::arch::global_asm!(
     r#"
     .text

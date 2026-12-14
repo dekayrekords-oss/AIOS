@@ -306,9 +306,9 @@ pub fn required_rights_bits(prot: ShmProt) -> u16 {
 
 /// Check whether `held_rights_bits` authorizes `prot`.
 ///
-/// Production API. `map_shm_handle` inlines the same `READ` / `READ | WRITE`
-/// match at `proc.rs:7747-7752` and does not call this. Kept public for the
-/// GPU6 path and the host tests; the unused warning stays until a caller lands.
+/// Production API for the GPU6 path and host tests. `map_shm_handle` uses
+/// `required_rights_bits` to build the mask checked by `HandleTable::get`.
+/// This predicate's unused warning stays until its own caller lands.
 pub fn rights_allow_prot(held_rights_bits: u16, prot: ShmProt) -> bool {
     let need = required_rights_bits(prot);
     (held_rights_bits & need) == need

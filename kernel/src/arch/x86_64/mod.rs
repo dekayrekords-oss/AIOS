@@ -22,10 +22,10 @@ static KERNEL_PML4: AtomicU64 = AtomicU64::new(0);
 /// The GDT (statically allocated).
 static mut GDT: gdt::Gdt = gdt::Gdt::empty();
 
-/// Syscall dispatch function (implemented in syscall.rs).
-/// Receives a pointer to the SyscallFrame on the stack.
+// `aios_syscall_dispatch` (defined in syscall.rs) is called by symbol name
+// from the syscall entry assembly below, so it needs no Rust declaration:
+// nothing in Rust code takes its address, and the linker resolves the symbol.
 extern "C" {
-    fn aios_syscall_dispatch(frame: *mut crate::syscall::SyscallFrame) -> u64;
     /// Restore a saved kernel context. `(ctx, code, cr3) -> !`.
     fn aios_resume_kernel(ctx: *const KernelCtx, code: u64, cr3: u64) -> !;
     /// Enter Ring 3. `(ctx, entry) -> u64`, the exit code the process reported.

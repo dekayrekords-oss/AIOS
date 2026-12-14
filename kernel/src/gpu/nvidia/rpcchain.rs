@@ -12,7 +12,7 @@
 //! No `crate::` dependencies and no allocator, so `xtask/src/gpu_tests.rs`
 //! compiles this exact file.
 
-use super::framing::{read_u32, read_u64, write_u32, write_u64, FrameError, RpcHeader};
+use super::framing::{read_u32, read_u64, FrameError, RpcHeader};
 
 // ── The handshake is GMCAPI, not an RM RPC ─────────────────────────────────
 //

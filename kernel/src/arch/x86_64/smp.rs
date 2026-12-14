@@ -679,8 +679,7 @@ fn send_sipi(apic_id: u32) {
 // | which CPUs exist                       | [`online_mask`] / [`online_count`] |
 // | which CPU am I                         | [`this_cpu_id`]               |
 // | poke one CPU, do not wait              | [`send_ipi`]                  |
-// | poke a set of CPUs, do not wait        | [`broadcast_ipi`] / [`broadcast_others`] |
-// | poke a set and wait for them to answer | [`ipi_request`] + [`ipi_await`], or [`request_and_await`] |
+// | poke a set and wait for them to answer | [`acquire_ipi_lock`] + [`ipi_request_locked`] + [`ipi_await_locked`] + [`release_ipi_lock`] |
 //
 // ─── Contract ─────────────────────────────────────────────────────────────
 //
@@ -689,7 +688,7 @@ fn send_sipi(apic_id: u32) {
 // * **Every CPU in a mask must be online and must be taking interrupts.** A
 //   parked AP is fine — it is in `hlt` with IF set, so an IPI wakes it. A CPU
 //   that never came up is not: [`send_ipi`] refuses it and returns false, and
-//   it shows up in the [`ipi_await`] result rather than hanging the caller.
+//   it shows up in the await result rather than hanging the caller.
 // * **Delivery is fire-and-forget unless you ask for an ack.** Nothing
 //   guarantees the target has *done* anything by the time [`send_ipi`]
 //   returns; it guarantees only that the ICR accepted the interrupt.
@@ -697,13 +696,14 @@ fn send_sipi(apic_id: u32) {
 //   target CPU reached its interrupt handler and ran your vector's handler".
 //   For a shootdown you would invalidate *after* the request and await the ack
 //   *before* assuming the invalidate is visible; do not reverse those.
-// * **`ipi_await` is bounded.** It returns the mask of CPUs that did not ack
-//   within the timeout rather than hanging. A returned mask of 0 means every
-//   target answered.
-// * **Requests are serialized.** [`ipi_request`] takes an internal lock, so
-//   only one request/await pair may be in flight across the whole kernel. That
-//   is a deliberate simplification: it makes the epoch accounting below exact
-//   instead of merely probably right. Do not call it from interrupt context.
+// * **The await is bounded.** [`ipi_await_locked`] returns the mask of CPUs
+//   that did not ack within the timeout rather than hanging. A returned mask
+//   of 0 means every target answered.
+// * **Requests are serialized.** A request takes the internal lock (via
+//   [`acquire_ipi_lock`]), so only one request/await pair may be in flight
+//   across the whole kernel. That is a deliberate simplification: it makes the
+//   epoch accounting below exact instead of merely probably right. Do not call
+//   it from interrupt context.
 //
 // ─── Adding a consumer (read this, Gate 5B) ───────────────────────────────
 //
@@ -756,16 +756,6 @@ impl IpiReason {
             2 => IpiReason::StartScheduler,
             3 => IpiReason::TlbShootdown,
             _ => IpiReason::None,
-        }
-    }
-
-    /// Human-readable name, for reporting.
-    pub fn name(self) -> &'static str {
-        match self {
-            IpiReason::None => "none",
-            IpiReason::Reschedule => "reschedule",
-            IpiReason::StartScheduler => "start-scheduler",
-            IpiReason::TlbShootdown => "tlb-shootdown",
         }
     }
 }
@@ -967,13 +957,11 @@ pub fn tlb_shootdown_stats() -> TlbShootdownStats {
     }
 }
 
-/// Per-CPU IPI accounting: how many were delivered, why the last one arrived,
-/// and the epoch it was acknowledged against.
+/// Per-CPU IPI accounting: how many were delivered, and the epoch the last one
+/// was acknowledged against.
 struct IpiCounters {
     /// IPIs this CPU has handled.
     received: AtomicUsize,
-    /// The reason carried by the most recent one.
-    last_reason: core::sync::atomic::AtomicU8,
     /// The highest request epoch this CPU has acknowledged.
     acked_epoch: core::sync::atomic::AtomicU64,
     /// The reason the currently pending request is asking for.
@@ -983,14 +971,13 @@ struct IpiCounters {
 static IPI: [IpiCounters; percpu::MAX_CPUS] = {
     const Z: IpiCounters = IpiCounters {
         received: AtomicUsize::new(0),
-        last_reason: core::sync::atomic::AtomicU8::new(0),
         acked_epoch: core::sync::atomic::AtomicU64::new(0),
         pending_reason: core::sync::atomic::AtomicU8::new(0),
     };
     [Z; percpu::MAX_CPUS]
 };
 
-/// Monotonic request counter. `ipi_request` takes the next value; a target
+/// Monotonic request counter. A request takes the next value; a target
 /// acks by publishing it, which is what makes "did *this* request get there"
 /// a question with a definite answer rather than "did *an* IPI get there".
 static IPI_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -1068,42 +1055,11 @@ fn send_ipi_raw(apic_id: u32, vector: u8) {
     send_ipi_icr(apic_id, 0x0000_4000 | (vector as u32));
 }
 
-/// Send `vector` to every CPU in `mask`, this one included.
-///
-/// Returns the mask of CPUs it was actually sent to (i.e. `mask` intersected
-/// with the online set). The caller decides whether a reduced mask matters.
-pub fn broadcast_ipi(mask: u32, vector: u8) -> u32 {
-    let mut sent = 0u32;
-    for cpu in 0..percpu::MAX_CPUS {
-        if mask & (1 << cpu) == 0 {
-            continue;
-        }
-        if send_ipi(cpu, vector) {
-            sent |= 1 << cpu;
-        }
-    }
-    sent
-}
-
-/// Send `vector` to every *other* online CPU.
-pub fn broadcast_others(vector: u8) -> u32 {
-    let me = this_cpu_id();
-    let mut sent = 0u32;
-    for cpu in 0..percpu::MAX_CPUS {
-        if cpu == me || !cpu_online(cpu) {
-            continue;
-        }
-        if send_ipi(cpu, vector) {
-            sent |= 1 << cpu;
-        }
-    }
-    sent
-}
-
 /// A request for acknowledgement: the epoch handed out, and who was asked.
 ///
-/// Produced by [`ipi_request`] and consumed by [`ipi_await`]. It carries no
-/// borrow, so a caller can send to several CPUs and await them all later.
+/// Produced by [`ipi_request_locked`] and consumed by [`ipi_await_locked`]. It
+/// carries no borrow, so a caller can send to several CPUs and await them all
+/// later.
 #[derive(Clone, Copy)]
 pub struct IpiTicket {
     /// The CPUs the request was sent to (subset of what was asked for).
@@ -1112,21 +1068,7 @@ pub struct IpiTicket {
     pub epoch: u64,
 }
 
-/// Send [`RESCHEDULE_VECTOR`] to every CPU in `mask` and return a ticket that
-/// [`ipi_await`] can wait on.
-///
-/// `reason` is recorded on each target before the interrupt is raised, so the
-/// handler there knows what it is being woken for.
-///
-/// This CPU is acked inline when it is in the mask: a self-IPI would be
-/// delivered through the same LAPIC the caller is about to poll, and the
-/// handler runs with the request still in flight.
-pub fn ipi_request(mask: u32, reason: IpiReason) -> IpiTicket {
-    acquire_ipi_lock();
-    ipi_request_locked(mask, reason)
-}
-
-/// The body of [`ipi_request`], for a caller that already holds [`IPI_LOCK`].
+/// The body of a request, for a caller that already holds [`IPI_LOCK`].
 ///
 /// [`tlb_shootdown`] needs this: it has to publish the shootdown range and
 /// send the IPI without another CPU's request landing in between and
@@ -1146,7 +1088,7 @@ fn ipi_request_locked(mask: u32, reason: IpiReason) -> IpiTicket {
             .store(reason as u8, core::sync::atomic::Ordering::SeqCst);
         if cpu == me {
             // Handled on this side: no ICR write, and the ack is published
-            // directly so `ipi_await` sees it.
+            // directly so the await sees it.
             ack_ipi(epoch, reason);
             sent |= 1 << cpu;
             continue;
@@ -1169,17 +1111,8 @@ fn ipi_request_locked(mask: u32, reason: IpiReason) -> IpiTicket {
 /// target CPUs, not a failure of the transport: it is what lets a caller say
 /// "CPU 3 never answered" instead of hanging.
 ///
-/// Releases the request lock, so the next [`ipi_request`] can proceed.
-pub fn ipi_await(ticket: &IpiTicket, timeout_ms: u64) -> u32 {
-    let pending = ipi_await_locked(ticket, timeout_ms);
-    release_ipi_lock();
-    pending
-}
-
-/// The body of [`ipi_await`], for a caller that already holds [`IPI_LOCK`].
-///
-/// The caller owns releasing it — see [`ipi_request_locked`] for why the pair
-/// has to be splittable.
+/// The caller owns releasing the lock — see [`ipi_request_locked`] for why the
+/// pair has to be splittable.
 fn ipi_await_locked(ticket: &IpiTicket, timeout_ms: u64) -> u32 {
     let mut pending = ticket.mask;
     let done = wait_until(
@@ -1213,15 +1146,6 @@ fn unacked(ticket: &IpiTicket) -> u32 {
     pending
 }
 
-/// Send an IPI to `mask` and wait for every target to acknowledge it.
-///
-/// The convenience form of [`ipi_request`] + [`ipi_await`]. Returns the mask of
-/// CPUs that did not answer within `timeout_ms`.
-pub fn request_and_await(mask: u32, reason: IpiReason, timeout_ms: u64) -> u32 {
-    let ticket = ipi_request(mask, reason);
-    ipi_await(&ticket, timeout_ms)
-}
-
 /// Ask every other CPU to re-evaluate its runqueue. Fire and forget.
 ///
 /// This is what the scheduler uses when it makes a thread runnable on a CPU
@@ -1239,8 +1163,8 @@ pub fn reschedule(cpu_id: usize) -> bool {
 ///
 /// Two obligations, in this order: publish the ack so a request awaiting it can
 /// finish, and raise this CPU's reschedule flag so its scheduler notices. The
-/// ack comes first because a caller blocked in [`ipi_await`] is otherwise
-/// waiting on a CPU that is about to go off and do something else.
+/// ack comes first because a caller blocked in the await is otherwise waiting
+/// on a CPU that is about to go off and do something else.
 pub fn on_reschedule_ipi() {
     let cpu = percpu::current().cpu_id.min(percpu::MAX_CPUS - 1);
     let reason = IpiReason::from_u8(
@@ -1248,9 +1172,6 @@ pub fn on_reschedule_ipi() {
             .pending_reason
             .swap(IpiReason::None as u8, core::sync::atomic::Ordering::SeqCst),
     );
-    IPI[cpu]
-        .last_reason
-        .store(reason as u8, core::sync::atomic::Ordering::SeqCst);
     IPI[cpu]
         .received
         .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
@@ -1295,7 +1216,7 @@ pub fn on_reschedule_ipi() {
         return;
     }
 
-    // Ack first for the reschedule cases: a caller blocked in `ipi_await` is
+    // Ack first for the reschedule cases: a caller blocked in the await is
     // otherwise waiting on a CPU that is about to go off and do something
     // else. The ack here means "I saw the request", not "I did the work",
     // which is the right meaning when the work is just a flag.
@@ -1316,46 +1237,25 @@ fn ack_ipi(epoch: u64, _reason: IpiReason) {
 pub struct IpiStats {
     /// IPIs this CPU has handled.
     pub received: u64,
-    /// The reason carried by the most recent one.
-    pub last_reason: IpiReason,
-    /// The highest request epoch this CPU has acknowledged.
-    pub acked_epoch: u64,
 }
 
 /// Snapshot of CPU `cpu_id`'s IPI counters.
 pub fn ipi_stats(cpu_id: usize) -> IpiStats {
     if cpu_id >= percpu::MAX_CPUS {
-        return IpiStats {
-            received: 0,
-            last_reason: IpiReason::None,
-            acked_epoch: 0,
-        };
+        return IpiStats { received: 0 };
     }
     IpiStats {
         received: IPI[cpu_id]
             .received
             .load(core::sync::atomic::Ordering::SeqCst) as u64,
-        last_reason: IpiReason::from_u8(
-            IPI[cpu_id]
-                .last_reason
-                .load(core::sync::atomic::Ordering::SeqCst),
-        ),
-        acked_epoch: IPI[cpu_id]
-            .acked_epoch
-            .load(core::sync::atomic::Ordering::SeqCst),
     }
-}
-
-/// The epoch the next [`ipi_request`] will hand out (reporting only).
-pub fn ipi_epoch() -> u64 {
-    IPI_EPOCH.load(core::sync::atomic::Ordering::SeqCst)
 }
 
 /// Spin until the IPI request lock is free, with interrupts off.
 ///
 /// Interrupts are disabled so a handler on this CPU cannot find the lock held
 /// by its own interrupted code and spin forever. The lock is held only for the
-/// send plus the await, and [`ipi_await`] is bounded, so this cannot hang.
+/// send plus the await, and the await is bounded, so this cannot hang.
 ///
 /// Known limit (measured, not fixed): a CPU spinning here cannot take the IPI
 /// of the holder, so if it is also one of the holder's targets the holder's
@@ -1642,7 +1542,7 @@ pub fn start_scheduler_on_all_cpus(limit: usize) -> usize {
 /// Returns false (without sending anything) when the CPU is not parked in a
 /// state that can be started: already scheduling (a previous call succeeded),
 /// or failed to launch. The reason is recorded before the ICR write, the same
-/// ordering `ipi_request` uses, so the handler cannot read a stale reason.
+/// ordering the request path uses, so the handler cannot read a stale reason.
 pub fn kick_cpu(cpu: usize) -> bool {
     let cl = percpu::cpu_slot(cpu);
     if cl.state() != percpu::CpuState::Parked {
@@ -2006,7 +1906,7 @@ pub fn init(_db: &crate::memory::MemoryDb) {
 
     crate::kprintln!("[SMP] step 7: calibrate and start the LAPIC timer");
     let (bus_hz, tsc_hz) = apic::timer_calibrate();
-    let mode = apic::timer_start(apic::LAPIC_TIMER_VECTOR, TIMER_PERIOD_US);
+    let _mode = apic::timer_start(apic::LAPIC_TIMER_VECTOR, TIMER_PERIOD_US);
 
     // The BSP is a CPU too. `ap_main` never runs on it, so its half of the
     // per-CPU bookkeeping — the online claim, the exactly-once counter and the

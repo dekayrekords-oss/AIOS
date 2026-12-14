@@ -15,7 +15,6 @@
 //! ```
 
 use core::arch::asm;
-use core::mem::MaybeUninit;
 
 /// GDT entry (8 bytes, repr(C) so the array is contiguous).
 #[repr(C, packed)]
@@ -264,10 +263,10 @@ pub unsafe fn reload_kernel_segments() {
     reload_kernel_cs();
 }
 
-/// Reload CS into the kernel code segment (KERNEL_CS = 0x08) via a far return.
-/// Must be called with the kernel GDT (a DPL-0 code descriptor at `KERNEL_CS`)
-/// already loaded. Implemented in raw assembly (labels are disallowed in
-/// inline `asm!`, so this is a `global_asm!` external function).
+// Reload CS into the kernel code segment (KERNEL_CS = 0x08) via a far return.
+// Must be called with the kernel GDT (a DPL-0 code descriptor at `KERNEL_CS`)
+// already loaded. Implemented in raw assembly (labels are disallowed in
+// inline `asm!`, so this is a `global_asm!` external function).
 core::arch::global_asm!(
     r#"
     .text
@@ -285,7 +284,7 @@ reload_cs_done:
     ret
 "#,
 );
-/// Raw pointer to the CS-reload routine (see `global_asm!` above).
+// Raw pointer to the CS-reload routine (see `global_asm!` above).
 extern "C" {
     fn reload_kernel_cs();
 }

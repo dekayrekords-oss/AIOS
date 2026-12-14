@@ -36,14 +36,30 @@ pub struct Rsdp {
     pub reserved: [u8; 3],
 }
 
-/// XSDT entry: array of 64-bit physical addresses.
-fn parse_xsdt(xsdt_phys: u64) -> Option<&'static [u64]> {
-    let hdr = unsafe { &*(xsdt_phys as *const AcpiHeader) };
-    let entries_start = xsdt_phys + core::mem::size_of::<AcpiHeader>() as u64;
-    let entry_count = ((hdr.length as u64) - core::mem::size_of::<AcpiHeader>() as u64) / 8;
-    let slice =
-        unsafe { core::slice::from_raw_parts(entries_start as *const u64, entry_count as usize) };
-    Some(slice)
+/// XSDT entries: 64-bit physical addresses, read as validated byte chunks.
+///
+/// The XSDT header is 36 bytes, so the entry array starts at header+36 — a
+/// 4-mod-8 address whenever the table itself is 8-byte aligned. Handing that
+/// address to `from_raw_parts::<u64>` breaks the slice-alignment precondition
+/// even on x86, so each entry is instead read as eight bytes and assembled
+/// with `from_le_bytes`. The table length is read unaligned and checked
+/// before the entry count is derived: a length below the header size used to
+/// underflow the subtraction and describe an oversized slice.
+fn parse_xsdt(xsdt_phys: u64) -> Option<Vec<u64>> {
+    let hdr_len = core::mem::size_of::<AcpiHeader>();
+    let length = unsafe { core::ptr::read_unaligned((xsdt_phys + 4) as *const u32) } as usize;
+    if length < hdr_len {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut off = hdr_len;
+    while off + 8 <= length {
+        let bytes: [u8; 8] =
+            unsafe { core::ptr::read_unaligned((xsdt_phys as usize + off) as *const [u8; 8]) };
+        entries.push(u64::from_le_bytes(bytes));
+        off += 8;
+    }
+    Some(entries)
 }
 
 /// Find the RSDP through the UEFI configuration table.
@@ -71,7 +87,6 @@ pub fn find_rsdp() -> Option<u64> {
 /// Parsed MADT (Multiple APIC Description Table) data.
 pub struct MadtInfo {
     pub local_apic_addr: u64,
-    pub local_apic_interrupt_base: u32,
     pub processors: Vec<MadtProcessor>,
     pub io_apics: Vec<IoApicEntry>,
     pub interrupt_overrides: Vec<InterruptOverride>,
@@ -152,7 +167,6 @@ pub fn discover() -> Result<Madt, &'static str> {
 #[derive(Clone, Copy, Debug)]
 pub struct McfgRegion {
     pub base: u64,
-    pub segment: u16,
     pub start_bus: u8,
     pub end_bus: u8,
 }
@@ -160,7 +174,6 @@ pub struct McfgRegion {
 static MCFG_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0); // 0=uninit,1=none,2=ready
 static mut MCFG_REGION: McfgRegion = McfgRegion {
     base: 0,
-    segment: 0,
     start_bus: 0,
     end_bus: 0,
 };
@@ -192,7 +205,6 @@ fn parse_mcfg_region() -> Option<McfgRegion> {
             if base != 0 && segment == 0 {
                 return Some(McfgRegion {
                     base,
-                    segment,
                     start_bus,
                     end_bus,
                 });
@@ -214,7 +226,6 @@ pub fn mcfg_region() -> Option<McfgRegion> {
     unsafe {
         MCFG_REGION = parsed.unwrap_or(McfgRegion {
             base: 0,
-            segment: 0,
             start_bus: 0,
             end_bus: 0,
         });
@@ -223,10 +234,6 @@ pub fn mcfg_region() -> Option<McfgRegion> {
     parsed
 }
 
-/// Find the MCFG base address for ECAM (segment 0).
-pub fn mcfg_base() -> Option<u64> {
-    mcfg_region().map(|r| r.base)
-}
 /// Parse the MADT to discover CPU and interrupt-controller topology.
 pub fn parse_madt() -> Option<MadtInfo> {
     let rsdp = find_rsdp()?;
@@ -367,7 +374,6 @@ pub fn parse_madt() -> Option<MadtInfo> {
 
     Some(MadtInfo {
         local_apic_addr,
-        local_apic_interrupt_base: if pc_at_mode { 0 } else { 0 },
         processors,
         io_apics,
         interrupt_overrides,
@@ -613,7 +619,6 @@ pub struct IvrsIvhd {
     pub register_base: u64,
     pub segment_number: u16,
     pub device_id: u16,
-    pub flags: u8,
 }
 
 /// Parse the IVRS (AMD I/O Virtualization Reporting Structure) table.
@@ -624,7 +629,7 @@ pub fn parse_ivrs() -> Option<Vec<IvrsIvhd>> {
     if xsdt_addr == 0 { return None; }
     let entries = parse_xsdt(xsdt_addr)?;
     let mut ivrs_addr = 0;
-    for &entry_addr in entries {
+    for &entry_addr in entries.iter() {
         if entry_addr == 0 { continue; }
         let hdr = unsafe { &*(entry_addr as *const AcpiHeader) };
         if &hdr.signature == b"IVRS" { ivrs_addr = entry_addr; break; }
@@ -646,7 +651,7 @@ pub fn parse_ivrs() -> Option<Vec<IvrsIvhd>> {
             let device_id = u16::from_le_bytes([table_data[offset + 4], table_data[offset + 5]]);
             let register_base = u64::from_le_bytes(table_data[offset + 8..offset + 16].try_into().unwrap());
             let segment_number = if entry_length >= 20 { u16::from_le_bytes([table_data[offset + 16], table_data[offset + 17]]) } else { 0 };
-            ivhds.push(IvrsIvhd { register_base, segment_number, device_id, flags: table_data[offset + 1] });
+            ivhds.push(IvrsIvhd { register_base, segment_number, device_id });
         }
         offset += entry_length;
     }
@@ -659,7 +664,7 @@ pub fn parse_ivrs() -> Option<Vec<IvrsIvhd>> {
                 if register_base != 0 {
                     let device_id = u16::from_le_bytes([table_data[candidate + 4], table_data[candidate + 5]]);
                     let segment_number = u16::from_le_bytes([table_data[candidate + 16], table_data[candidate + 17]]);
-                    ivhds.push(IvrsIvhd { register_base, segment_number, device_id, flags: table_data[candidate + 1] });
+                    ivhds.push(IvrsIvhd { register_base, segment_number, device_id });
                     break;
                 }
             }
@@ -678,7 +683,7 @@ pub fn parse_dmar() -> Option<Vec<DmarDrhd>> {
     }
     let entries = parse_xsdt(xsdt_addr)?;
     let mut dmar_addr: u64 = 0;
-    for &entry_addr in entries {
+    for &entry_addr in entries.iter() {
         if entry_addr == 0 {
             continue;
         }

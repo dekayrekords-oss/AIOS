@@ -3645,9 +3645,10 @@ fn test_destroy_after_migrate() -> Outcome {
     let (gen_at, pending_at) = shootdown_rt::pending_info(pid);
     let st = shootdown_rt::stats();
     crate::kprintln!(
-        "multicore: {name}: pid={pid} from=cpu{from} to=cpu{to} migrated={migrated}          mask=0x{mask_at:x} gen={gen_at} pending={pending_at}          issued={} incomplete={} timed_out={} destroy_waits={}",
+        "multicore: {name}: pid={pid} from=cpu{from} to=cpu{to} migrated={migrated}          mask=0x{mask_at:x} gen={gen_at} pending={pending_at}          issued={} incomplete={} completed={} timed_out={} destroy_waits={}",
         st.issued,
         st.incomplete,
+        st.completed,
         st.timed_out,
         st.destroy_waits
     );

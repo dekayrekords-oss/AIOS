@@ -20,19 +20,9 @@ pub fn read_config_u32(bus: u32, dev: u32, func: u32, offset: u32) -> u32 {
     arch_pci::read_config_u32(bus, dev, func, offset)
 }
 
-/// Write a 32-bit PCI config register (ECAM when available).
-pub fn write_config_u32(bus: u32, dev: u32, func: u32, offset: u32, value: u32) {
-    arch_pci::write_config_u32(bus, dev, func, offset, value)
-}
-
 /// Read a 16-bit PCI config register (ECAM when available).
 pub fn read_config_u16(bus: u32, dev: u32, func: u32, offset: u32) -> u16 {
     arch_pci::read_config_u16(bus, dev, func, offset)
-}
-
-/// Write a 16-bit PCI config register (ECAM when available).
-pub fn write_config_u16(bus: u32, dev: u32, func: u32, offset: u32, value: u16) {
-    arch_pci::write_config_u16(bus, dev, func, offset, value)
 }
 
 /// A single PCI function discovered on any bus.
@@ -480,15 +470,6 @@ pub fn remap_bar(vbase: u64, bar_phys: u64, size: u64, wc: bool) -> Option<()> {
     Some(())
 }
 
-/// Map a BAR's first page uncached (UC). Returns virtual address, or None.
-pub fn map_bar_uncached(bar_phys: u64) -> Option<u64> {
-    map_bar(bar_phys, crate::mm::PAGE_SIZE, false)
-}
-
-/// Map a BAR's first page write-combining (WC). Returns virtual address, or None.
-pub fn map_bar_wc(bar_phys: u64) -> Option<u64> {
-    map_bar(bar_phys, crate::mm::PAGE_SIZE, true)
-}
 /// Collect all PCI devices into a Vec.
 pub fn list_devices() -> alloc::vec::Vec<PciDevice> {
     let mut v = alloc::vec::Vec::new();

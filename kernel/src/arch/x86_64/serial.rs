@@ -284,8 +284,3 @@ impl fmt::Write for SerialWriter {
         Ok(())
     }
 }
-
-pub fn write_fmt(args: fmt::Arguments<'_>) {
-    let _ = fmt::write(&mut SerialWriter, args);
-    write_str("\r\n");
-}

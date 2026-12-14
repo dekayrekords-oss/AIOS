@@ -142,9 +142,7 @@ pub struct MsixTableEntry {
 pub struct MsixCap {
     pub cap_offset: u8,
     pub table_offset: u32,
-    pub table_bir: u8, // BAR Indicator Register (0-5)
-    pub pba_offset: u32,
-    pub pba_bir: u8,
+    pub table_bir: u8,   // BAR Indicator Register (0-5)
     pub table_size: u16, // number of vectors (N = table_size + 1)
 }
 
@@ -167,7 +165,6 @@ pub struct MsixVector {
     pub data: u32,
     /// Mask bit read back after programming (must still be set at that point).
     pub masked: bool,
-    pub handler: IrqHandler,
 }
 
 /// One enabled MSI-X function. Owns the vector block and the table mapping so
@@ -281,12 +278,9 @@ pub fn parse_msix_cap(bus: u32, dev: u32, func: u32) -> Option<MsixCap> {
             }
             let msg_ctrl = pci::read_config_u16(bus, dev, func, off + 2);
             let table_info = pci::read_config_u32(bus, dev, func, off + 4);
-            let pba_info = pci::read_config_u32(bus, dev, func, off + 8);
 
             let table_bir = (table_info & 0x7) as u8;
             let table_offset = table_info & 0xFFFF_FFF8;
-            let pba_bir = (pba_info & 0x7) as u8;
-            let pba_offset = pba_info & 0xFFFF_FFF8;
             let table_size = (msg_ctrl & MSIX_CTRL_TABLE_SIZE_MASK) + 1; // N = size + 1
 
             // BIR indexes one of the six 32-bit BARs; BIR 6/7 are reserved.
@@ -298,8 +292,6 @@ pub fn parse_msix_cap(bus: u32, dev: u32, func: u32) -> Option<MsixCap> {
                 cap_offset: ptr,
                 table_offset,
                 table_bir,
-                pba_offset,
-                pba_bir,
                 table_size,
             });
         }
@@ -538,29 +530,6 @@ fn configure_msix_entry(
     write_entry(table_va, entry_index, addr_lo, vector as u32);
 }
 
-/// Enable MSI-X on the device.
-pub fn enable_msix(dev: &hw_pci::PciDevice, cap: &MsixCap) {
-    // Read the Message Control register.
-    let msg_ctrl_off = cap.cap_offset as u32 + 2;
-    let msg_ctrl = pci::read_config_u16(dev.bus, dev.dev, dev.func, msg_ctrl_off);
-    // Enable MSI-X, unmask all vectors.
-    let next = (msg_ctrl | MSIX_CTRL_ENABLE) & !MSIX_CTRL_MASK_ALL;
-    pci::write_config_u16(dev.bus, dev.dev, dev.func, msg_ctrl_off, next);
-}
-
-/// Disable MSI-X on the device.
-pub fn disable_msix(dev: &hw_pci::PciDevice, cap: &MsixCap) {
-    let msg_ctrl_off = cap.cap_offset as u32 + 2;
-    let msg_ctrl = pci::read_config_u16(dev.bus, dev.dev, dev.func, msg_ctrl_off);
-    pci::write_config_u16(
-        dev.bus,
-        dev.dev,
-        dev.func,
-        msg_ctrl_off,
-        msg_ctrl & !MSIX_CTRL_ENABLE,
-    );
-}
-
 /// Read the MSI-X Enable bit, so a test can prove the device was put back.
 pub fn msix_enabled(dev: &hw_pci::PciDevice) -> bool {
     let Some(cap) = parse_msix_cap(dev.bus, dev.dev, dev.func) else {
@@ -754,7 +723,6 @@ pub fn msix_enable(dev: &hw_pci::PciDevice, handler: IrqHandler) -> Option<MsixB
             addr_lo,
             data,
             masked: vector_ctrl & MSIX_ENTRY_MASK != 0,
-            handler,
         };
         let bad = configured.addr_lo != want_addr
             || configured.data != vector as u32

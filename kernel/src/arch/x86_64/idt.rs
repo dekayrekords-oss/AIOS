@@ -425,7 +425,6 @@ pub extern "C" fn generic_exception_handler(vector: u64, frame: *mut ExceptionFr
         }
         if pf.instruction {
             s[i..i + 6].copy_from_slice(b"INSTR ");
-            i += 6;
         }
         Some(s)
     } else {
@@ -485,26 +484,26 @@ pub extern "C" fn generic_exception_handler(vector: u64, frame: *mut ExceptionFr
     }
 }
 
-/// Common exception entry assembly.
-///
-/// This is the single target all per-vector stub fragments jump to.
-/// Entry state: RSP points at the stack vector slot; no GPR was modified.
-///
-/// It:
-/// 1. Saves all 15 GPRs (building a SavedRegs)
-/// 2. Leaves RSP pointing at the start of ExceptionFrame
-///    (SavedRegs + vector + InterruptFrame)
-/// 3. Aligns RSP to 16 bytes and provides 32 bytes of MS ABI shadow space
-/// 4. Calls generic_exception_handler(vector, &ExceptionFrame)
-/// 5. Never returns — the Rust handler terminates, halts, or repairs the frame.
-///
-/// SavedRegs layout (15 entries, 120 bytes):
-///   r15(0), r14(8), r13(16), r12(24), rbp(32), rbx(40),
-///   r11(48), r10(56), r9(64), r8(72), rax(80), rcx(88), rdx(96), rsi(104), rdi(112)
-///
-/// ExceptionFrame = SavedRegs (120 bytes), vector (8 bytes), then
-/// InterruptFrame (48 bytes). The vector lives on the stack so every
-/// interrupted GPR, including RCX, is preserved verbatim.
+// Common exception entry assembly.
+//
+// This is the single target all per-vector stub fragments jump to.
+// Entry state: RSP points at the stack vector slot; no GPR was modified.
+//
+// It:
+// 1. Saves all 15 GPRs (building a SavedRegs)
+// 2. Leaves RSP pointing at the start of ExceptionFrame
+//    (SavedRegs + vector + InterruptFrame)
+// 3. Aligns RSP to 16 bytes and provides 32 bytes of MS ABI shadow space
+// 4. Calls generic_exception_handler(vector, &ExceptionFrame)
+// 5. Never returns — the Rust handler terminates, halts, or repairs the frame.
+//
+// SavedRegs layout (15 entries, 120 bytes):
+//   r15(0), r14(8), r13(16), r12(24), rbp(32), rbx(40),
+//   r11(48), r10(56), r9(64), r8(72), rax(80), rcx(88), rdx(96), rsi(104), rdi(112)
+//
+// ExceptionFrame = SavedRegs (120 bytes), vector (8 bytes), then
+// InterruptFrame (48 bytes). The vector lives on the stack so every
+// interrupted GPR, including RCX, is preserved verbatim.
 core::arch::global_asm!(
     r#"
     .text

@@ -505,9 +505,9 @@ impl<M: MsgqMemory> Msgq<M> {
     /// without it a relaxed-memory CPU can let the pointer update reach memory
     /// before the payload, and the GSP then reads the previous message.
     pub fn tx_submit_buffers(&mut self, n: u32) -> Result<(), MsgqError> {
-        let Some(tx) = self.tx else {
+        if self.tx.is_none() {
             return Err(MsgqError::NotLinked);
-        };
+        }
         if !self.tx_linked {
             return Err(MsgqError::NotLinked);
         }
