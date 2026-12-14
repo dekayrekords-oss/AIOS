@@ -128,11 +128,10 @@ fn relocate_bsp_stack(db: &memory::MemoryDb) -> ! {
     unsafe {
         tail_jump_to_stack(
             top,
-            boot_tail as extern "C" fn(&memory::MemoryDb) -> Status as usize,
-            db as *const memory::MemoryDb,
-        );
+            boot_tail as extern "C" fn(*const core::ffi::c_void) -> Status as usize,
+            (db as *const memory::MemoryDb).cast(),
+        )
     }
-    unreachable!()
 }
 
 /// Set `rsp` to the low BSP kernel stack, stage the continuation's argument,
@@ -148,7 +147,7 @@ core::arch::global_asm!(
 );
 
 extern "C" {
-    fn tail_jump_to_stack(top: u64, cont: usize, arg0: *const memory::MemoryDb) -> !;
+    fn tail_jump_to_stack(top: u64, cont: usize, arg0: *const core::ffi::c_void) -> !;
 }
 
 #[entry]
@@ -216,7 +215,11 @@ fn boot_main() -> Status {
 }
 
 /// Continuation that runs entirely on the BSP's dedicated low kernel stack.
-extern "C" fn boot_tail(db: &memory::MemoryDb) -> Status {
+/// `db` is `*const c_void` so `MemoryDb` stays out of this `extern "C"` type.
+extern "C" fn boot_tail(db: *const core::ffi::c_void) -> Status {
+    // SAFETY: relocate_bsp_stack passes its live MemoryDb reference unchanged
+    // through the assembly trampoline, which only moves the pointer register.
+    let db = unsafe { &*db.cast::<memory::MemoryDb>() };
     crate::kprintln!("[BOOTPHASE] kernel_init_start tsc={}", crate::arch::x86_64::apic::rdtsc());
     // Initialize ACPI parsing and APIC (needs paging active for MMIO).
     acpi::report();

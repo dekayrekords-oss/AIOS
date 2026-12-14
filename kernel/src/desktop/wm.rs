@@ -1915,8 +1915,9 @@ static BORROWED: AtomicBool = AtomicBool::new(false);
 /// How many times [`with`] or [`init`] refused a re-entrant entry.
 static REENTRANCY_REFUSALS: AtomicU32 = AtomicU32::new(0);
 
-/// How many re-entrant entries have been refused. Zero in a correct program:
-/// every path that takes the borrow releases it before calling out.
+/// How many re-entrant entries have been refused. Zero in a correct program.
+/// `compose_and_present` holds this borrow across the blit; the blit does not
+/// re-enter `wm`. Every other path releases the borrow before calling out.
 #[cfg(test)]
 pub fn reentrancy_refusals() -> u32 {
     REENTRANCY_REFUSALS.load(Ordering::Relaxed)

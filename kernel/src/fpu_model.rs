@@ -284,6 +284,7 @@ impl FpuSaveArea {
     }
 
     /// Read `XCOMP_BV` header field.
+    #[cfg(test)]
     pub fn xcomp_bv(&self) -> u64 {
         u64::from_le_bytes([
             self.bytes[XCOMP_BV_OFFSET],

@@ -91,6 +91,10 @@ impl ResourceQuotas {
     }
 
     /// GPU service: `Normal` plus the supervisor-issued `Device` capability.
+    ///
+    /// Production API (`docs/GEMINI_BUS_LEDGER.md`, `docs/plans/GPU6_DMA_BUFFERS.md`).
+    /// No kernel caller yet; left public so the unused warning stays until the
+    /// DMA path lands.
     pub const fn gpu_service_default() -> Self {
         let mut q = Self::normal_default();
         q.max_pinned_pages = MAX_PINNED_PAGES; // 512 MiB
@@ -200,6 +204,9 @@ pub const fn round_dmem_bytes(bytes: u64) -> Option<u64> {
 
 /// Check whether `usage` may pin `pages` more host pages for DMA within
 /// `quotas`, leaving at least `headroom_pages` PMM pages free.
+///
+/// Production API for the GPU6 DMA path. No kernel caller yet; left public
+/// so the unused warning stays until that path lands.
 pub const fn check_pinned_alloc_quota(
     quotas: ResourceQuotas,
     usage: ResourceUsage,
@@ -223,6 +230,9 @@ pub const fn check_pinned_alloc_quota(
 /// Check whether `usage` may allocate `bytes` more device memory (VRAM) within
 /// `quotas` and the device's current grantable bytes. Bytes are rounded up to
 /// [`DMEM_UNIT_BYTES`]; the device ledger is the second, outer gate.
+///
+/// Production API for the GPU6 DMA path. No kernel caller yet; left public
+/// so the unused warning stays until that path lands.
 pub const fn check_dmem_alloc_quota(
     quotas: ResourceQuotas,
     usage: ResourceUsage,
@@ -295,6 +305,10 @@ pub fn required_rights_bits(prot: ShmProt) -> u16 {
 }
 
 /// Check whether `held_rights_bits` authorizes `prot`.
+///
+/// Production API. `map_shm_handle` inlines the same `READ` / `READ | WRITE`
+/// match at `proc.rs:7747-7752` and does not call this. Kept public for the
+/// GPU6 path and the host tests; the unused warning stays until a caller lands.
 pub fn rights_allow_prot(held_rights_bits: u16, prot: ShmProt) -> bool {
     let need = required_rights_bits(prot);
     (held_rights_bits & need) == need
@@ -317,11 +331,13 @@ pub fn validate_create(pages: u64, flags: u64) -> Result<u64, &'static str> {
 /// Validate a non-zero caller `vaddr_hint` for `pages`, returning the exclusive
 /// end address `[vaddr, end)` when canonical, page-aligned, non-overflowing,
 /// and within `[USER_SHM_MIN_HINT, user_top]`.
+#[cfg(test)]
 pub fn validate_hint_vaddr(vaddr: u64, pages: u64, user_top: u64) -> Option<u64> {
     validate_hint_vaddr_aligned(vaddr, pages, user_top, PAGE_SIZE)
 }
 
-/// Alignment-parameterized variant of [`validate_hint_vaddr`] (used for `SHM_HUGE`).
+/// Alignment-parameterized variant of the test-only `validate_hint_vaddr`
+/// wrapper (used for `SHM_HUGE`).
 pub fn validate_hint_vaddr_aligned(
     vaddr: u64,
     pages: u64,
@@ -345,6 +361,7 @@ pub fn validate_hint_vaddr_aligned(
 
 /// Pick the lowest page-aligned virtual address in `[base, limit)` for `pages`
 /// that does not overlap any existing `(vaddr, pages)` pair.
+#[cfg(test)]
 pub fn choose_auto_vaddr(
     existing: &[(u64, u64)],
     pages: u64,
@@ -354,8 +371,8 @@ pub fn choose_auto_vaddr(
     choose_auto_vaddr_aligned(existing, pages, base, limit, PAGE_SIZE)
 }
 
-/// Alignment-parameterized variant of [`choose_auto_vaddr`] (e.g. `HUGE_PAGE_SIZE`
-/// for `SHM_HUGE` regions).
+/// Alignment-parameterized variant of the test-only `choose_auto_vaddr`
+/// wrapper (e.g. `HUGE_PAGE_SIZE` for `SHM_HUGE` regions).
 pub fn choose_auto_vaddr_aligned(
     existing: &[(u64, u64)],
     pages: u64,

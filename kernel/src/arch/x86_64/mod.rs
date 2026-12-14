@@ -528,13 +528,11 @@ impl Architecture for X8664 {
                     core::ptr::addr_of_mut!(idt::STUBS).cast::<u8>().add(offset),
                     16,
                 );
-                unsafe {
-                    (*core::ptr::addr_of_mut!(IDT)).set_trap(
-                        vector as usize,
-                        stub_addr,
-                        gdt::KERNEL_CS,
-                    );
-                }
+                (*core::ptr::addr_of_mut!(IDT)).set_trap(
+                    vector as usize,
+                    stub_addr,
+                    gdt::KERNEL_CS,
+                );
             }
             let base = &raw const IDT as *const Idt as u64;
             let limit = (core::mem::size_of::<Idt>() - 1) as u16;
