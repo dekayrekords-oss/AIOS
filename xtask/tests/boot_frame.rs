@@ -1,0 +1,148 @@
+// Host-only substitute for the firmware API. The kernel's actual boot,
+// framebuffer validation, desktop layout and compositor modules run unchanged.
+extern crate alloc;
+extern crate self as uefi;
+#[path = "../src/desktop_preview.rs"]
+mod desktop;
+#[path = "../../kernel/src/graphics/framebuffer.rs"]
+mod framebuffer;
+#[path = "../../kernel/src/graphics/boot.rs"]
+mod acquire;
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use desktop::wm;
+use proto::console::gop::*;
+
+pub mod proto {
+    pub mod console {
+        pub mod gop {
+            #[derive(Copy, Clone)]
+            pub enum PixelFormat { Rgb, Bgr, BltOnly }
+            #[derive(Copy, Clone)]
+            pub struct ModeInfo(pub usize, pub usize, pub usize, pub PixelFormat);
+            impl ModeInfo {
+                pub fn resolution(&self) -> (usize, usize) { (self.0, self.1) }
+                pub fn stride(&self) -> usize { self.2 }
+                pub fn pixel_format(&self) -> PixelFormat { self.3 }
+            }
+            #[derive(Clone)]
+            pub struct Mode(pub ModeInfo, pub usize, pub usize);
+            impl Mode {
+                pub fn info(&self) -> &ModeInfo { &self.0 }
+                pub fn as_mut_ptr(&mut self) -> *mut u8 { self.1 as *mut u8 }
+                pub fn size(&self) -> usize { self.2 }
+            }
+            pub struct GraphicsOutput {
+                pub current: Mode, pub choices: Vec<Mode>, pub refuse: bool,
+            }
+            impl GraphicsOutput {
+                pub fn modes(&self) -> impl Iterator<Item=Mode> + '_ { self.choices.iter().cloned() }
+                pub fn current_mode_info(&self) -> ModeInfo { self.current.0 }
+                pub fn set_mode(&mut self, m:&Mode) -> Result<(),()> {
+                    super::super::super::SETS.with(|n| n.set(n.get()+1));
+                    self.current=m.clone();
+                    if self.refuse { Err(()) } else { Ok(()) }
+                }
+                pub fn frame_buffer(&mut self) -> Mode {
+                    assert!(!matches!(self.current.0.3, PixelFormat::BltOnly));
+                    self.current.clone()
+                }
+            }
+        }
+    }
+}
+thread_local! {
+    static DEVICE: RefCell<Option<GraphicsOutput>> = const { RefCell::new(None) };
+    static SETS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
+pub mod boot {
+    pub fn get_handle_for_protocol<T>() -> Result<(),()> { Ok(()) }
+    pub fn open_protocol_exclusive<T>(_: ()) -> Result<super::GraphicsOutput,()> {
+        super::DEVICE.with(|g|g.take().ok_or(()))
+    }
+}
+fn mode(w:usize, h:usize, addr:usize) -> Mode {
+    Mode(ModeInfo(w,h,w,PixelFormat::Bgr), addr, w*h*4)
+}
+fn run(current:Mode, choices:Vec<Mode>, refuse:bool, sets:usize) ->
+    Result<framebuffer::FramebufferDescriptor,framebuffer::FramebufferError> {
+    DEVICE.with(|g|g.replace(Some(GraphicsOutput{current,choices,refuse})));
+    SETS.with(|s|s.set(0));
+    let result=acquire::acquire_gop().map(|g|g.desc);
+    SETS.with(|s|assert_eq!(s.get(),sets));
+    result
+}
+#[test]
+fn valid_current_mode_avoids_set() {
+    let mut current=mode(1024,768,4096);
+    current.0.2=1040;
+    current.2=1040*768*4;
+    let desc=run(current,vec![mode(1280,800,8192)],false,0).unwrap();
+    assert_eq!((desc.phys_addr,desc.stride,desc.size_bytes),(4096,1040,1040*768*4));
+}
+#[test]
+fn largest_fitting_mode_uses_first_tie_and_new_buffer() {
+    let mut invalid=mode(1280,800,4096);
+    invalid.0.3=PixelFormat::BltOnly;
+    let mut first=mode(1280,800,0x5000);
+    first.0.3=PixelFormat::Rgb;
+    let desc=run(invalid.clone(),vec![invalid,mode(1024,768,0x2000),
+        mode(1920,1080,0x3000),first,mode(1280,800,0x6000)],false,1).unwrap();
+    assert_eq!((desc.phys_addr,desc.width,desc.height,desc.format),
+        (0x5000,1280,800,framebuffer::PixelFormat::Rgb));
+}
+#[test]
+fn failed_set_rechecks_what_firmware_left_current() {
+    let desc=run(mode(1,1,4096),vec![mode(1280,800,0x9000)],true,1).unwrap();
+    assert_eq!(desc.phys_addr,0x9000);
+}
+#[test]
+fn invalid_stride_and_tiny_layout_are_rejected() {
+    let mut short=mode(1280,800,4096);
+    short.0.2=1279;
+    let mut overflow=short.clone();
+    overflow.0.2=usize::MAX;
+    assert!(run(short.clone(),vec![short,overflow,mode(32,32,4096)],false,0).is_err());
+}
+#[test]
+fn invalid_post_set_buffer_is_never_published() {
+    for addr in [0,usize::MAX-200,4096] {
+        let mut bad=mode(1280,800,addr);
+        if addr==4096 { bad.2-=1; }
+        assert!(run(mode(1,1,4096),vec![bad],false,1).is_err());
+    }
+}
+struct Pixels(AtomicUsize);
+impl wm::PixelAllocator for Pixels {
+    fn alloc(&self,n:usize)->Option<wm::PixelBuf>{
+        let b=wm::HEAP_PIXELS.alloc(n)?;
+        self.0.fetch_add(b.words(),Ordering::Relaxed);
+        Some(b)
+    }
+    unsafe fn free(&self, b:wm::PixelBuf){
+        self.0.fetch_sub(b.words(),Ordering::Relaxed);
+        // SAFETY: all buffers came from HEAP_PIXELS and transfer ownership back once.
+        unsafe { wm::HEAP_PIXELS.free(b); }
+    }
+}
+#[test]
+fn owned_compositor_releases_back_and_client_buffers_once() {
+    static P:Pixels=Pixels(AtomicUsize::new(0));
+    let screen=wm::ScreenInfo::new(1024,768,aios_text_render::PixelFormat::GOP_BGR);
+    for _ in 0..2 {
+        assert!(matches!(wm::init_with_ownership(screen,&P),Ok(wm::Startup::New)));
+        let initial=P.0.load(Ordering::Relaxed);
+        assert!(initial>0);
+        wm::create_window("first",wm::Rect::new(8,8,200,140)).unwrap();
+        wm::create_window("second",wm::Rect::new(28,28,200,140)).unwrap();
+        let full=P.0.load(Ordering::Relaxed);
+        assert!(full>initial);
+        assert!(matches!(wm::init_with_ownership(screen,&P),Ok(wm::Startup::Existing)));
+        assert_eq!(full,P.0.load(Ordering::Relaxed));
+        wm::dispose_owned().unwrap();
+        assert!(!wm::is_ready());
+        assert!(matches!(wm::dispose_owned(),Err(wm::WmError::NotInitialised)));
+        assert_eq!(0,P.0.load(Ordering::Relaxed));
+    }
+}

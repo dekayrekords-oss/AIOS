@@ -6,19 +6,17 @@ const LOW: u64 = 1 << 31;
 #[derive(Clone, Copy)]
 enum Kind { Ram, Firmware, Reserved }
 mod memory {
-    use super::Kind;
+    use super::{Kind, PAGE_SIZE};
     include!("descriptor_limit.rs");
     pub fn is_usable(t: Kind) -> bool { matches!(t, Kind::Ram) }
     pub fn is_firmware_data(t: Kind) -> bool { matches!(t, Kind::Firmware) }
 }
 struct Entry { phys_start: u64, page_count: u64, ty: Kind }
-struct MemoryDb(Vec<Entry>);
+use memory::{descriptor_end, is_usable};
+struct MemoryDb { entries: Vec<Entry>, len: usize }
 impl MemoryDb {
-    fn entries(&self) -> &[Entry] { &self.0 }
-    fn top_address(&self) -> u64 {
-        self.0.iter().filter(|e| memory::is_usable(e.ty))
-            .map(|e| e.phys_start + e.page_count * PAGE_SIZE).max().unwrap_or(0)
-    }
+    fn new(entries: Vec<Entry>) -> Self { Self { len: entries.len(), entries } }
+    fn entries(&self) -> &[Entry] { &self.entries }
 }
 macro_rules! info { ($($arg:tt)*) => { let _ = format_args!($($arg)*); } }
 thread_local! {
@@ -29,7 +27,7 @@ fn set_phys_ranges(ranges: &[PhysRange]) -> bool {
     true
 }
 fn capture(entries: Vec<Entry>) -> Vec<(u64,u64)> {
-    assert!(capture_phys_ranges(&MemoryDb(entries)));
+    assert!(capture_phys_ranges(&MemoryDb::new(entries)));
     OUTPUT.with(|o| o.take().expect("no published ranges"))
         .into_iter().map(|r| (r.start,r.end)).collect()
 }
@@ -85,7 +83,7 @@ fn exactly_128_ranges_with_low_window() {
 }
 #[test]
 fn refuses_129_distinct_ranges_without_publishing() {
-    assert!(!capture_phys_ranges(&MemoryDb(islands(128))));
+    assert!(!capture_phys_ranges(&MemoryDb::new(islands(128))));
     OUTPUT.with(|o| assert!(o.borrow().is_none()));
 }
 #[test]
@@ -106,4 +104,28 @@ fn contiguous_firmware_map_is_order_independent() {
     let parts = (0..256).step_by(2).chain((1..256).step_by(2))
         .map(|i| entry(high+i*PAGE_SIZE,high+(i+1)*PAGE_SIZE,Kind::Ram)).collect();
     assert_eq!(capture(parts),vec![(0,LOW),(high,high+256*PAGE_SIZE)]);
+}
+
+#[test]
+fn overflow_refuses_publication() {
+    for bad in [
+        Entry { phys_start: LOW, page_count: u64::MAX / PAGE_SIZE + 1, ty: Kind::Ram },
+        Entry { phys_start: u64::MAX - PAGE_SIZE + 1, page_count: 1, ty: Kind::Ram },
+        Entry { phys_start: LOW, page_count: u64::MAX / PAGE_SIZE, ty: Kind::Firmware },
+    ] {
+        let db = MemoryDb::new(vec![entry(0, 2 * LOW, Kind::Ram), bad]);
+        assert!(!capture_phys_ranges(&db));
+        OUTPUT.with(|o| assert!(o.borrow().is_none()));
+    }
+}
+#[test]
+fn repeated_overlapping_entries_are_coalesced() {
+    for i in 0..4 {
+        let h = 2 * LOW;
+        let p = PAGE_SIZE;
+        let mut entries = vec![entry(h,h+3*p,Kind::Ram),entry(h+p,h+2*p,Kind::Ram),
+            entry(h,h+3*p,Kind::Ram),entry(h+2*p,h+4*p,Kind::Ram)];
+        entries.rotate_left(i);
+        assert_eq!(capture(entries), vec![(0, LOW), (h, h+4*p)]);
+    }
 }
