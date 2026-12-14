@@ -88,8 +88,8 @@ pub fn is_firmware_data(ty: MemoryType) -> bool {
 /// sibling list in `capture_phys_ranges`), never handed to the frame
 /// allocator: no table is copied, and `acpi::check_tables`, `parse_madt`,
 /// `parse_dmar`, `parse_ivrs` and `parse_mcfg_region` all re-read the
-/// firmware pages after boot. The kernel also never calls
-/// ExitBootServices, so reclaim memory is not the OS's to reuse.
+/// firmware pages after boot. ExitBootServices is not sufficient to reclaim
+/// pages whose tables these readers still reference.
 pub fn is_acpi_reclaim(ty: MemoryType) -> bool {
     matches!(ty, MemoryType::ACPI_RECLAIM)
 }

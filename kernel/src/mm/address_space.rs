@@ -62,7 +62,6 @@ const _: () = {
 pub enum VmError {
     NoMemory,
     InvalidRange,
-    AlreadyMapped,
 }
 
 /// A process address space: a PML4 with kernel pages identity-mapped as
@@ -70,8 +69,6 @@ pub enum VmError {
 pub struct AddressSpace {
     /// Physical address of the root PML4 page.
     root: PhysFrame,
-    /// Highest identity-mapped kernel address (mem_top).
-    kernel_map_top: u64,
 }
 
 impl AddressSpace {
@@ -79,7 +76,6 @@ impl AddressSpace {
     /// extents as supervisor-only pages so the kernel is always reachable, then
     /// caller maps user pages on top.
     pub fn new_user() -> Result<Self, VmError> {
-        let mem_top = crate::mm::mem_top();
         let mut phys = [PhysRange { start: 0, end: 0 }; MAX_PHYS_RANGES];
         let phys_n = crate::mm::phys_ranges(&mut phys);
         let pml4_frame = mm::alloc_frame().ok_or(VmError::NoMemory)?;
@@ -89,7 +85,6 @@ impl AddressSpace {
 
         let space = AddressSpace {
             root: pml4_frame,
-            kernel_map_top: mem_top,
         };
 
         // Mirror the kernel's identity mapping as supervisor-only. The USER
@@ -239,17 +234,6 @@ impl AddressSpace {
         self.root.start
     }
 
-    /// Map a single user page at `virt` → `phys`.
-    pub fn map_user(
-        &self,
-        virt: u64,
-        phys: PhysFrame,
-        page_flags: UserPageFlags,
-    ) -> Result<(), VmError> {
-        let attrs = page_flags.to_page_attrs();
-        vmm::map_page(self.root.start, virt, phys.start, attrs).map_err(|_| VmError::NoMemory)
-    }
-
     /// Map a range of user pages. `virt` must be page-aligned.
     pub fn map_user_range(
         &self,
@@ -268,16 +252,6 @@ impl AddressSpace {
             vmm::map_page(self.root.start, v, p, attrs).map_err(|_| VmError::NoMemory)?;
         }
         Ok(())
-    }
-
-    /// Clear `WRITABLE` on `[virt, virt+pages)`. Does not flush; the caller
-    /// publishes `Op::RevokeWrite` afterwards, before treating the demotion
-    /// as visible to any other CPU.
-    pub fn revoke_write(&self, virt: u64, pages: u64) -> Result<vmm::ProtectOutcome, VmError> {
-        if virt % vmm::PAGE_SIZE != 0 || pages == 0 {
-            return Err(VmError::InvalidRange);
-        }
-        vmm::revoke_write(self.root.start, virt, pages).map_err(|_| VmError::NoMemory)
     }
 
     /// Map a range of kernel pages as supervisor (identity-mapped).
@@ -299,18 +273,6 @@ impl AddressSpace {
                 .map_err(|_| VmError::NoMemory)?;
         }
         Ok(())
-    }
-
-    /// Load this address space into CR3.
-    pub fn activate(&self) {
-        unsafe {
-            vmm::load_cr3(self.root.start);
-        }
-    }
-
-    /// Returns the PML4 physical frame.
-    pub fn pml4_frame(&self) -> PhysFrame {
-        self.root
     }
 
     /// Walk the page-table hierarchy and free every page-table page that belongs

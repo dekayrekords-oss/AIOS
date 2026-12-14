@@ -51,8 +51,6 @@ pub enum FrameError {
     OutOfRange,
     Reserved,
     DoubleFree,
-    NotAllocated,
-    NoMemory,
 }
 
 /// Authoritative frame allocation trait.
@@ -105,8 +103,8 @@ fn is_pool_owned(ty: uefi::boot::MemoryType) -> bool {
 /// `None` on a malformed descriptor (end overflow — see
 /// [`memory::descriptor_end`]) or on an empty result. Shared by the pre-exit
 /// bitmap sizing (plan C2: the slice length is the region-derived bit count)
-/// and [`FrameAlloc::new`], so both sides derive the same count from the same
-/// immutable snapshot.
+/// and [`FrameAlloc::new`]. Each uses its own immutable snapshot; the final
+/// regions must fit in the bitmap allocated from the earlier sizing map.
 fn build_regions(db: &MemoryDb) -> Option<Vec<(u64, u64)>> {
     let mut raw: Vec<(u64, u64)> = db
         .entries()
@@ -200,11 +198,10 @@ fn take_bitmap() -> Option<&'static mut [u64]> {
 /// Allocate the frame bitmap with boot services, before ExitBootServices
 /// (plan C2 step 2 / Stanley's C4 gate).
 ///
-/// The slice length is the region-derived bit count: the same
-/// [`build_regions`] computation [`FrameAlloc::new`] performs, over the same
-/// immutable snapshot, so the pre-exit allocation sizes the bitmap exactly
-/// as the post-exit construction consumes it. This is the only place in the
-/// pool that calls `allocate_pool`.
+/// The slice length is derived from this sizing snapshot. [`FrameAlloc::new`]
+/// uses the same [`build_regions`] computation on the final snapshot and
+/// refuses construction if those regions need a larger bitmap. This is the
+/// only place in the pool that calls `allocate_pool`.
 pub fn alloc_bitmap(db: &MemoryDb) -> Option<&'static mut [u64]> {
     let regions = build_regions(db)?;
     let words = bitmap_words(&regions)?;
@@ -234,17 +231,12 @@ impl FrameAlloc {
             info!("mm: frame bitmap was not allocated pre-exit; refusing pool");
             return None;
         };
-        // The slice must cover the count this snapshot derives. It is sized
-        // pre-exit (plan C2) from the sizing map, and the two snapshots are
-        // taken at different instants, so the derived count can only shrink:
-        // everything allocated between them (`alloc_bitmap`'s own LOADER_DATA,
-        // the crate's map buffer) is a type the filter drops, and an
-        // allocation can split a range but not raise the pool's high-water —
-        // physical RAM does not move. Equality would refuse a boot whose
-        // high-water fell; a larger slice is accepted and its tail past the
-        // regions is inert (allocation walks the regions, not the bitmap).
-        // A slice that is too small covers no new pages above the old
-        // high-water, so it is a wrong slot, not a reason to guess.
+        // The bitmap was sized pre-exit from an earlier map. Descriptor
+        // changes between that map and this final snapshot can grow or shrink
+        // the region-derived requirement. A larger slice is safe: allocation
+        // walks the regions, so its tail is inert. If the final regions need
+        // more words than the installed slice contains, refuse construction
+        // rather than assume coverage or allocate after ExitBootServices.
         if free.len() < bitmap_words(&regions)? {
             info!("mm: pre-exit bitmap is smaller than the regions need; refusing pool");
             return None;
@@ -340,7 +332,7 @@ impl FrameAlloc {
 
     #[inline]
     fn page_of(addr: u64) -> usize {
-        (addr / PAGE_SIZE) as usize
+        PhysFrame::from_addr(addr).number() as usize
     }
 
     fn overlaps_reserved(&self, addr: u64, pages: u64) -> bool {
@@ -475,7 +467,7 @@ impl FrameAlloc {
     fn snapshot(&self) -> FrameSnapshot {
         FrameSnapshot {
             regions: self.regions.len(),
-            total: self.total,
+            total: self.total_pages(),
             allocated: self.allocated,
             bitmap_pages: self.bitmap_pages,
             first_region: self.regions.first().map(|&(start, _)| start),
@@ -851,11 +843,6 @@ pub fn alloc_frame() -> Option<PhysFrame> {
 /// `pmm.frames` on the way out, and printing under it is lock-ordering rule 3.
 pub fn free_frame(addr: u64) -> Result<(), FrameError> {
     with(|fa| <FrameAlloc as FrameAllocator>::free(fa, PhysFrame::from_addr(addr), 1))
-}
-
-#[deprecated(note = "use alloc_frame() which returns PhysFrame")]
-pub fn alloc_frame_addr() -> Option<u64> {
-    alloc_frame().map(|f| f.start)
 }
 
 pub fn alloc_frame_range(pages: u64) -> Option<PhysFrame> {
