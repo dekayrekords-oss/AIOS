@@ -34,6 +34,21 @@ fn comp(w: usize, h: usize) -> Compositor {
     Compositor::new(screen(w, h)).expect("screen accepted")
 }
 
+#[test]
+fn failed_or_partial_present_retries_full_damage() {
+    let mut c = comp(320, 200);
+    assert_eq!(c.compose_and_present(|_, _, _| 0), 0);
+    assert_eq!(c.compose_and_present(|report, _, _| {
+        assert!(report.full);
+        report.pixels - 1
+    }), 0);
+    assert_eq!(c.compose_and_present(|report, _, _| {
+        assert!(report.full);
+        report.pixels
+    }), 320 * 200);
+    assert_eq!(c.compose_and_present(|_, _, _| panic!("no damage to present")), 0);
+}
+
 fn key(k: Key, action: Action, alt: bool) -> KeyEvent {
     KeyEvent {
         key: k,

@@ -605,7 +605,7 @@ pub type KeyHandler = fn(WinId, &KeyEvent);
 /// safe: the borrow is over before the callback is invoked, so a handler that
 /// calls `wm::damage_window` or `wm::with_window_surface` takes a fresh,
 /// unaliased borrow instead of a second `&mut` of the same cell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub enum KeyRoute {
     /// The window manager consumed the event (`Alt+Tab`); the id is the window
     /// that now has focus.
@@ -1362,6 +1362,23 @@ impl Compositor {
         report
     }
 
+    /// Compose and retain damage for retry unless every reported pixel transfers.
+    pub fn compose_and_present(
+        &mut self,
+        present: impl FnOnce(&ComposeReport, &[u32], ScreenInfo) -> usize,
+    ) -> usize {
+        let report = self.compose();
+        if report.is_empty() {
+            return 0;
+        }
+        let transferred = present(&report, self.back_buffer(), self.screen);
+        if transferred != report.pixels {
+            self.damage.mark_all();
+            return 0;
+        }
+        transferred
+    }
+
     /// Paint one clipped region: wallpaper, windows bottom to top, cursor.
     fn paint(&mut self, clip: Rect) {
         let screen = self.screen;
@@ -2085,6 +2102,13 @@ pub fn damage_all() {
 /// See [`Compositor::compose`].
 pub fn compose() -> ComposeReport {
     with(|c| c.compose()).unwrap_or(ComposeReport::EMPTY)
+}
+
+/// Compose and transfer while holding the same compositor borrow.
+pub fn compose_and_present(
+    present: impl FnOnce(&ComposeReport, &[u32], ScreenInfo) -> usize,
+) -> usize {
+    with(|c| c.compose_and_present(present)).unwrap_or(0)
 }
 
 /// The back buffer and the screen it belongs to, for the glue's blit.

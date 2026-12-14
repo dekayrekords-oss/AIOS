@@ -815,7 +815,8 @@ pub fn init(mem_top: u64) -> Result<u64, &'static str> {
 
     // Map linear framebuffer if acquired during boot
     if let Err(e) = crate::graphics::map_framebuffer(frame.start) {
-        crate::kprintln!("paging: failed to map framebuffer: {}", e);
+        crate::graphics::disable_after_mapping_failure();
+        crate::kprintln!("paging: failed to map framebuffer: {}; graphics disabled", e);
     }
 
     crate::mm::set_kernel_pml4(frame.start);

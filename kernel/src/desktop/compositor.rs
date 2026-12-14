@@ -94,11 +94,7 @@ pub fn is_ready() -> bool {
 /// was damaged or the compositor is not up. Safe to call as often as the
 /// caller likes — an empty damage list costs one comparison and no lock.
 pub fn present() -> usize {
-    let report = wm::compose();
-    if report.is_empty() {
-        return 0;
-    }
-    let blitted = wm::with_back_buffer(|back, screen| {
+    wm::compose_and_present(|report, back, screen| {
         graphics::with_surface(|hw| {
             let mut total = 0usize;
             for rect in report.rects() {
@@ -111,10 +107,6 @@ pub fn present() -> usize {
                 );
             }
             total
-        })
-    });
-    match blitted {
-        Some(Some(pixels)) => pixels,
-        _ => 0,
-    }
+        }).unwrap_or(0)
+    })
 }

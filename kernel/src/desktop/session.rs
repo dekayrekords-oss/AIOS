@@ -308,7 +308,10 @@ pub fn boot() -> bool {
     wm::set_cursor_visible(true);
     wm::set_pointer(screen.width as i32 / 2, screen.height as i32 / 2);
     wm::damage_all();
-    compositor::present();
+    if compositor::present() == 0 {
+        crate::kprintln!("[DESKTOP] first frame was not presented");
+        return false;
+    }
 
     s.last_refresh = now_tsc();
     s.running = true;

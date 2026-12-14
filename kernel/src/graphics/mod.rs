@@ -73,6 +73,11 @@ pub fn descriptor() -> Option<FramebufferDescriptor> {
     }
 }
 
+/// Disable framebuffer access after the kernel mapping could not be established.
+pub fn disable_after_mapping_failure() {
+    STATE.store(3, Ordering::Release);
+}
+
 /// Identity-map the framebuffer extent in a PML4 page table.
 pub fn map_framebuffer(pml4_phys: u64) -> Result<(), &'static str> {
     let Some(desc) = descriptor() else {
