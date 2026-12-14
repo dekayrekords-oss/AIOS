@@ -1,17 +1,17 @@
 name: AIOS public host checks
-run-name: Graphics, platform state and desktop link checks
+run-name: Desktop present retry, memory reservations and kernel link
 'on':
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: aios-desktop-platform
+  group: aios-desktop-boot
   cancel-in-progress: false
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/desktop-platform-4203a150'
-    name: desktop-platform / ${{ matrix.check }}
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/desktop-boot-ebfb7f8'
+    name: desktop-boot / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -23,13 +23,13 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: '1ec0131e0fa161f257c9b3aad43cc0481effebec'
-      REVISION: desktop-platform
+      SOURCE_SHA: '1e7bf8c18e8791fc1ed0e87e6bf077a5cc3d8f40'
+      REVISION: desktop-boot
     steps:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '1ec0131e0fa161f257c9b3aad43cc0481effebec'
+          ref: '1e7bf8c18e8791fc1ed0e87e6bf077a5cc3d8f40'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -48,7 +48,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release -p aios-gguf --lib -- --test-threads=2 | tee "$RUNNER_TEMP/gguf.log"
-          cargo test --locked --release -p xtask --bin xtask -- assistant_tests:: llm_bridge_tests:: llm_start_gate_tests:: desktop_tests:: sync_diag_tests:: bootcfg_tests:: graphics_tests:: fpu_model_tests:: shm_tests:: gpu_tests::pinned_quota_model gpu_tests::dmem_quota_model source_guards::boot_battery_ source_guards::m2_2_fpu_ --test-threads=1 | tee "$RUNNER_TEMP/desktop.log"
+          cargo test --locked --release -p xtask --bin xtask -- assistant_tests:: llm_bridge_tests:: llm_start_gate_tests:: desktop_tests:: sync_diag_tests:: bootcfg_tests:: graphics_tests:: fpu_model_tests:: shm_tests:: gpu_tests::pinned_quota_model gpu_tests::dmem_quota_model source_guards::boot_battery_ source_guards::m2_2_fpu_ source_guards::boot_retries_a_failed_first_present_without_sleeping source_guards::boot_r1_acpi_reclaim_never_enters_the_frame_pool source_guards::memory_db_lives_in_a_kernel_static_not_on_the_boot_stack source_guards::ebs_c1_pre_exit_capacity_and_reservations --test-threads=1 | tee "$RUNNER_TEMP/desktop.log"
           cd "$RUNNER_TEMP"
           for log in gguf.log desktop.log; do
             grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$log" >> "$GITHUB_STEP_SUMMARY"
@@ -63,10 +63,10 @@ jobs:
           grep -F 'a_transport_that_never_starts_fails_every_pending_prompt ... ok' desktop.log
           grep -F 'the_third_consecutive_failure_gives_up_on_that_attempt ... ok' desktop.log
           grep -F 'bootcfg_tests::' desktop.log
-          for required in graphics_tests::test_partial_presentation_vs_full_redraw_oracle graphics_tests::test_complete_damage_transitions_matrix fpu_model_tests::save_area_sanitization_prevents_gpf_and_cross_thread_leaks shm_tests::hint_validation_enforces_alignment_bounds_and_overflow gpu_tests::pinned_quota_model gpu_tests::dmem_quota_model source_guards::boot_battery_returns_to_the_console source_guards::m2_2_fpu_context_isolation_and_parity_guards; do
+          for required in source_guards::boot_retries_a_failed_first_present_without_sleeping source_guards::boot_r1_acpi_reclaim_never_enters_the_frame_pool source_guards::memory_db_lives_in_a_kernel_static_not_on_the_boot_stack source_guards::ebs_c1_pre_exit_capacity_and_reservations graphics_tests::test_partial_presentation_vs_full_redraw_oracle graphics_tests::test_complete_damage_transitions_matrix fpu_model_tests::save_area_sanitization_prevents_gpf_and_cross_thread_leaks shm_tests::hint_validation_enforces_alignment_bounds_and_overflow gpu_tests::pinned_quota_model gpu_tests::dmem_quota_model source_guards::boot_battery_returns_to_the_console source_guards::m2_2_fpu_context_isolation_and_parity_guards; do
             grep -F "$required ... ok" desktop.log
           done
-          if [[ "$REVISION" == desktop-platform ]]; then
+          if [[ "$REVISION" == desktop-boot ]]; then
             grep -F 'chunks_are_numbered_by_published_text_not_by_token_position ... ok' gguf.log
             grep -F 'a_special_token_decoded_to_nothing_keeps_chunk_indexes_contiguous ... ok' gguf.log
             grep -F 'a_token_that_decodes_to_nothing_leaves_no_chunk_gap ... ok' desktop.log
