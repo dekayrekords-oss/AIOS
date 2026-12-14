@@ -286,11 +286,14 @@ fn rollback(s: &mut Session, guard: &Attempt) {
         return;
     }
     let mut stranded = false;
-    for (idx, win) in guard.windows.iter().enumerate() {
-        if *win == WinId::INVALID {
+    // Reverse creation order, as before: the last window this attempt made is
+    // the first one back.
+    for idx in (0..guard.windows.len()).rev() {
+        let win = guard.windows[idx];
+        if win == WinId::INVALID {
             continue;
         }
-        if !wm::destroy_window(*win) {
+        if !wm::destroy_window(win) {
             stranded = true;
             continue;
         }
