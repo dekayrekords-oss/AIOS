@@ -96,6 +96,10 @@ struct Session {
     /// Where the terminal's cursor was before the last edit, so its old cell
     /// is repainted along with the new one.
     last_cursor: (usize, usize),
+    /// Set when a rollback could not return everything its attempt took.
+    /// Terminal: a later attempt would adopt a compositor whose owner is
+    /// unknown, so the desktop stays down and the serial console carries on.
+    rollback_incomplete: bool,
 }
 
 struct SessionCell(UnsafeCell<Session>);
@@ -116,6 +120,7 @@ static SESSION: SessionCell = SessionCell(UnsafeCell::new(Session {
     last_refresh: 0,
     last_data: BarData::UNAVAILABLE,
     last_cursor: (0, 0),
+    rollback_incomplete: false,
 }));
 
 fn session() -> &'static mut Session {
@@ -255,15 +260,18 @@ struct Attempt {
 /// own to stop and one that already existed must survive. Then the windows
 /// this attempt created, in reverse creation order, and then the compositor
 /// itself — but only when this attempt installed it; a compositor that
-/// existed before the attempt belongs to whoever installed it.
+/// existed before the attempt belongs to whoever installed it, and [`boot`]
+/// refuses to adopt one at all (Angela's review, MUST 1).
 ///
 /// A refused borrow is reported, never treated as a completed cleanup, and
 /// nothing referenced is released when that happens (a caller that assumed
-/// otherwise would double-free on the next attempt). The session fields this
-/// attempt set are invalidated so a retry starts from a clean slate; the
-/// fields only read while `running` (`last_data`, `last_refresh`) are
-/// overwritten by any retry before a reader exists, and `running` itself
-/// stays false.
+/// otherwise would double-free on the next attempt). An incomplete cleanup
+/// also sets `rollback_incomplete`, which makes the session non-retryable:
+/// the alternative is a retry adopting a compositor whose owner is unknown.
+/// The session fields this attempt set are invalidated so a retry starts from
+/// a clean slate; the fields only read while `running` (`last_data`,
+/// `last_refresh`) are overwritten by any retry before a reader exists, and
+/// `running` itself stays false.
 ///
 /// A partial hardware blit cannot be undone: rollback returns the software
 /// surfaces, and the framebuffer keeps whatever pixels the failed attempts
@@ -271,8 +279,12 @@ struct Attempt {
 fn rollback(s: &mut Session, guard: &Attempt) {
     if guard.assistant {
         // Window and state only — `dispose_window`, not `close`, so no
-        // transport is stopped.
-        super::assistant_window::dispose_window();
+        // transport is stopped. A refusal keeps the assistant's ownership
+        // (its window and surface are still out there) and is reported here
+        // rather than hidden.
+        if super::assistant_window::dispose_window().is_err() {
+            s.rollback_incomplete = true;
+        }
     }
     let mut incomplete = false;
     for win in guard.windows.iter().rev() {
@@ -287,6 +299,10 @@ fn rollback(s: &mut Session, guard: &Attempt) {
         crate::kprintln!(
             "[DESKTOP] rollback incomplete: a surface may still be held; not retrying cleanly"
         );
+        // Terminal on purpose: a retry would adopt the still-live compositor,
+        // and MUST 1's refusal would then keep the desktop down for good
+        // anyway — saying it once, here, is the honest record.
+        s.rollback_incomplete = true;
     }
     s.bar = WinId::INVALID;
     s.term = WinId::INVALID;
@@ -297,10 +313,11 @@ fn rollback(s: &mut Session, guard: &Attempt) {
 /// Creates the wallpaper, the top bar and both windows, focuses the terminal
 /// window, and prints [`READY_MARKER`] only after a complete first transfer.
 /// A zero transfer is retried [`FIRST_PRESENT_ATTEMPTS`] times, with no sleep.
-/// Returns `false` — and leaves the framebuffer console untouched — when
-/// there is no framebuffer, the compositor refuses the screen, the screen is
-/// too small for the layout, or no first-present attempt completes a full
-/// transfer.
+/// Returns `false` — leaving the framebuffer console untouched — when there
+/// is no framebuffer, the compositor refuses the screen, or the screen is too
+/// small for the layout. An exhausted first present returns `false` too, but
+/// by then a partial blit may already have written pixels: the rollback
+/// returns the software surfaces, not the framebuffer.
 ///
 /// The attempt is transactional: from the compositor install onward, a
 /// failure rolls back through one path ([`rollback`]) that returns the
@@ -348,23 +365,43 @@ pub fn boot() -> bool {
         return false;
     }
 
-    // Ownership starts here. The compositor answer decides what a later failure
-    // is allowed to dispose; a preexisting one is never torn down.
+    // A previous attempt that could not return everything it took leaves a
+    // compositor whose owner is unknown; starting another one would adopt it
+    // (and MUST 1 below refuses that), so the desktop stays down.
+    if s.rollback_incomplete {
+        crate::kprintln!(
+            "[DESKTOP] a previous rollback was incomplete; the desktop stays on the serial console"
+        );
+        return false;
+    }
+
+    // Ownership starts here, and a first session needs the exclusive one. A
+    // compositor that already exists belongs to whoever installed it —
+    // mutating another owner's theme, wallpaper, windows, focus or pointer,
+    // and rolling that back, is exactly what this transaction must not do
+    // (Angela's review, MUST 1) — so an adopted compositor is refused before
+    // anything is touched.
     let compositor = match compositor::init_from_graphics() {
-        Ok(ownership) => ownership,
+        Ok(ownership @ wm::Startup::New) => ownership,
+        Ok(wm::Startup::Existing) => {
+            crate::kprintln!("[DESKTOP] a compositor already exists; leaving it to its owner");
+            return false;
+        }
         Err(_) => return false,
     };
-    let Some(screen) = wm::screen() else {
-        return false;
-    };
-    wm::set_theme(s.look.wm_theme());
-    wm::set_wallpaper(s.look.wm_wallpaper());
-
+    // The guard exists from the moment this attempt owns the compositor, so
+    // every later failure — including a refused screen query — rolls back.
     let mut guard = Attempt {
         compositor,
         windows: [WinId::INVALID; 3],
         assistant: false,
     };
+    let Some(screen) = wm::screen() else {
+        rollback(s, &guard);
+        return false;
+    };
+    wm::set_theme(s.look.wm_theme());
+    wm::set_wallpaper(s.look.wm_wallpaper());
 
     let bar = match wm::create_window_with(layout::BAR_TITLE, rect(layout.bar), WindowKind::Panel) {
         Ok(id) => id,

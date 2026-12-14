@@ -190,8 +190,40 @@ fn open_without_transport(rect: Rect) -> Option<WinId> {
             pending: Vec::new(),
         });
     }
-    service();
+    // The render, not `service` (see [`render`]): the deferred boot path must
+    // be side-effect-free for a transport that already exists.
+    if let Some(s) = state() {
+        render(s, win);
+    }
     Some(win)
+}
+
+/// Paint the panel into its window surface and mark the rows that changed.
+///
+/// The construction path calls this instead of [`service`] because a fresh
+/// panel has no keys, no pending prompts and no replies: the render is the
+/// whole first paint, and skipping `service` keeps a deferred boot from
+/// touching a bridge that already exists — `service` reaps and supervises
+/// workers and drains replies (Angela's review, SHOULD).
+fn render(s: &mut State, win: WinId) {
+    let Some(client) = wm::window_client_rect(win) else {
+        return;
+    };
+    let cell = s.cell;
+    let mut damage = RenderDamage::NONE;
+    wm::with_window_surface(win, |surface| {
+        damage = s.panel.render(surface, cell, cell);
+    });
+    if damage.full {
+        wm::damage_window(win);
+        return;
+    }
+    for &row in damage.rows() {
+        wm::damage_window_rect(
+            win,
+            Rect::new(0, row as i32 * cell as i32, client.w, cell as u32),
+        );
+    }
 }
 
 /// [`open`] without the transport start: the construction half the session's
@@ -248,14 +280,24 @@ pub fn start_transport() {
 /// that already existed (a launcher reopen before a second boot attempt)
 /// must survive. Do not use this on the runtime path — [`close`] there stops
 /// the transport, which is what a launcher close means.
-pub fn dispose_window() {
-    if let Some(s) = state() {
-        let _ = wm::destroy_window(s.win);
+///
+/// `Err` when the window manager refuses the destroy: the window and its
+/// surface are still out there, so the state is **kept** — dropping it would
+/// hide a live surface and let a later teardown claim it had cleaned up
+/// (Angela's review, MUST 2). The caller must surface that refusal.
+pub fn dispose_window() -> Result<(), &'static str> {
+    let Some(s) = state() else {
+        return Ok(());
+    };
+    let win = s.win;
+    if !wm::destroy_window(win) {
+        return Err("assistant window survived the rollback");
     }
     // SAFETY: see StateCell.
     unsafe {
         *STATE.0.get() = None;
     }
+    Ok(())
 }
 
 /// The assistant window, once [`open`] has run.
@@ -336,24 +378,7 @@ pub fn service() {
         let _ = panel.on_event(event);
     });
 
-    let Some(client) = wm::window_client_rect(win) else {
-        return;
-    };
-    let cell = s.cell;
-    let mut damage = RenderDamage::NONE;
-    wm::with_window_surface(win, |surface| {
-        damage = s.panel.render(surface, cell, cell);
-    });
-    if damage.full {
-        wm::damage_window(win);
-        return;
-    }
-    for &row in damage.rows() {
-        wm::damage_window_rect(
-            win,
-            Rect::new(0, row as i32 * cell as i32, client.w, cell as u32),
-        );
-    }
+    render(s, win);
 }
 
 /// Submit `prompt` as if it had been typed. Returns its `req_id`.
