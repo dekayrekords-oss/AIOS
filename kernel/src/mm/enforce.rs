@@ -208,17 +208,19 @@ fn phase_split(pml4: u64, sections: &sections::KernelSections, carve: &[Range]) 
     // this from `0..mem_top`: on q35 the 2..4 GiB MMIO hole lies below the
     // top of RAM, and the kernel deliberately no longer maps that hole.
     //
-    // An empty table is not a `[0, mem_top)` map: `vmm::init` refuses it.
-    // This branch still covers `0..mem_top` so a missed publication cannot
-    // look like a successful pass that protects nothing.
+    // An empty table is not a `[0, mem_top)` map: `vmm::init` refuses it, and
+    // a failed capture halts before the pool exists — so an empty table
+    // contributes no outside-image extents rather than the contiguous
+    // fallback this code used to apply.
     let mut physical = [PhysRange { start: 0, end: 0 }; MAX_PHYS_RANGES];
     let physical_n = crate::mm::phys_ranges(&mut physical);
     let mut outside = [Range::new(0, 0); MAX_PHYS_RANGES * 2];
-    let outside_n = if physical_n == 0 {
-        outside_image(sections.image(), crate::mm::mem_top(), &mut outside)
-    } else {
-        outside_image_ranges(sections.image(), &physical[..physical_n], &mut outside)
-    };
+    // An empty table is not a `[0, mem_top)` map, so it contributes no
+    // outside-image extents: the old fallback arm derived them from mem_top,
+    // which contradicted the fail-closed policy (and was unreachable on a
+    // successful boot, since a failed capture halts before the pool exists and
+    // `vmm::init` refuses an empty map).
+    let outside_n = outside_image_ranges(sections.image(), &physical[..physical_n], &mut outside);
     for r in &outside[..outside_n] {
         push(*r);
     }
@@ -270,10 +272,11 @@ fn subtract(ranges: &[Range], except: &[Range], out: &mut [Range]) -> usize {
 
 /// The parts of each retained physical extent that lie outside the kernel image.
 ///
-/// The extent-aware counterpart of [`outside_image`], and the one used whenever
-/// the boot-time capture succeeded. It walks the same table `vmm::init` built
-/// the identity map from, so the pass protects exactly what is mapped: no MMIO
-/// hole, and nothing the map does not cover.
+/// The only outside-image walk there is: it replaced the old `[0, mem_top)`
+/// fallback, which described a region the fail-closed policy no longer maps.
+/// It walks the same table `vmm::init` built the identity map from, so the
+/// pass protects exactly what is mapped: no MMIO hole, and nothing the map
+/// does not cover.
 ///
 /// Extents are rounded *inward* to whole pages. Rounding outward would hand
 /// `protect` a page the identity map may not cover, and a protect of an unmapped
@@ -293,31 +296,6 @@ fn outside_image_ranges(image: Range, physical: &[PhysRange], out: &mut [Range])
             continue;
         }
         n += subtract(&[r], &except, &mut out[n..]);
-    }
-    n
-}
-
-/// The parts of `[0, mem_top)` that are outside the kernel image.
-///
-/// Retained for the fallback path: when the extent capture cannot be
-/// represented the kernel maps `[0, mem_top)` contiguously, and the pass has to
-/// describe the same region it mapped.
-fn outside_image(image: Range, mem_top: u64, out: &mut [Range]) -> usize {
-    let mut n = 0usize;
-    if let Some(r) = Range::from_bounds(0, image.start) {
-        if !r.is_empty() && n < out.len() {
-            out[n] = r;
-            n += 1;
-        }
-    }
-    let image_end = image.end_saturating();
-    if image_end < mem_top {
-        if let Some(r) = Range::from_bounds(image_end, mem_top & !(crate::mm::PAGE_SIZE - 1)) {
-            if !r.is_empty() && n < out.len() {
-                out[n] = r;
-                n += 1;
-            }
-        }
     }
     n
 }

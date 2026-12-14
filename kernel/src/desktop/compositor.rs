@@ -68,7 +68,13 @@ pub mod guest_test;
 /// `Rgb` → `PixelFormat::GOP_RGB`), allocates the back buffer and marks the
 /// whole screen damaged. Returns `Err` with a static reason when there is no
 /// framebuffer or when the compositor refuses the screen.
-pub fn init_from_graphics() -> Result<(), &'static str> {
+/// Bring the compositor up from the stored GOP descriptor, reporting whether
+/// it was installed by this call.
+///
+/// The ownership answer is what makes a failed session boot transactional:
+/// only the attempt that installed the compositor may dispose it (Angela's
+/// first-present rollback design, item 1).
+pub fn init_from_graphics() -> Result<wm::Startup, &'static str> {
     let Some(desc) = graphics::descriptor() else {
         return Err("no GOP framebuffer");
     };
@@ -76,7 +82,7 @@ pub fn init_from_graphics() -> Result<(), &'static str> {
         GopFormat::Bgr => CrateFormat::GOP_BGR,
         GopFormat::Rgb => CrateFormat::GOP_RGB,
     };
-    wm::init_with(
+    wm::init_with_ownership(
         ScreenInfo::new(desc.width, desc.height, format),
         &PMM_PIXELS,
     )

@@ -27,6 +27,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::assistant::{Assistant, LlmEvent, RenderDamage, Role};
 use super::wm::{self, Rect, WinId};
@@ -85,6 +86,12 @@ unsafe impl Sync for StateCell {}
 
 static STATE: StateCell = StateCell(UnsafeCell::new(None));
 
+/// Whether the window the last [`open_deferred`] returned was created by that
+/// call (as opposed to adopted from an earlier open). Desktop thread only,
+/// exactly like `STATE`: the session reads it immediately after the call it
+/// made, in the same thread.
+static CREATED_BY_LAST_OPEN: AtomicBool = AtomicBool::new(false);
+
 /// Bytes the panel itself needs for a `cols` x `rows` grid: two cell grids at
 /// eight bytes a cell, plus room for the transcript.
 fn panel_bytes(cols: usize, rows: usize) -> usize {
@@ -99,12 +106,30 @@ fn state() -> Option<&'static mut State> {
     unsafe { (*STATE.0.get()).as_mut() }
 }
 
-/// Open the assistant window with its outer frame at `rect` and paint it once.
+/// Open the assistant window with its outer frame at `rect`, paint it once,
+/// and bring the transport up.
 ///
 /// Returns the window id, or `None` when the client area is too small for a
 /// usable panel — in which case no window is left behind. Opening twice returns
 /// the window that already exists.
+///
+/// This is the runtime path (the launcher's reopen). The session's boot
+/// attempt uses [`open_deferred`], which leaves the transport start until a
+/// committed first present so a failed attempt never starts one.
 pub fn open(rect: Rect) -> Option<WinId> {
+    let win = open_without_transport(rect)?;
+    // The launcher can close this window, which takes the transport down with
+    // it; opening it again has to bring the transport back, or a prompt typed
+    // into the reopened window would stay pending for ever. Idempotent, so an
+    // open that finds the window already there costs nothing and leaks nothing.
+    super::llm_bridge_glue::start_transport();
+    service();
+    Some(win)
+}
+
+/// The construction half of [`open`]: the window, its state and its first
+/// paint, with no transport start.
+fn open_without_transport(rect: Rect) -> Option<WinId> {
     if let Some(s) = state() {
         return Some(s.win);
     }
@@ -165,13 +190,72 @@ pub fn open(rect: Rect) -> Option<WinId> {
             pending: Vec::new(),
         });
     }
-    // The launcher can close this window, which takes the transport down with
-    // it; opening it again has to bring the transport back, or a prompt typed
-    // into the reopened window would stay pending for ever. Idempotent, so an
-    // open that finds the window already there costs nothing and leaks nothing.
-    super::llm_bridge_glue::start_transport();
     service();
     Some(win)
+}
+
+/// [`open`] without the transport start: the construction half the session's
+/// boot attempt uses.
+///
+/// The window, its state and its first paint are exactly `open`'s — the
+/// initial composite is unchanged — but the bridge transport is **not**
+/// started. Boot defers the start until the first present has committed
+/// (Angela's first-present rollback design, item 3), so a failed attempt
+/// never creates — and never has to stop — the helper and projector
+/// processes. The runtime path (the launcher reopening the window) keeps
+/// using [`open`], which starts the transport as before.
+///
+/// Returns the window id as `open` does, including the preexisting window.
+pub fn open_deferred(rect: Rect) -> Option<WinId> {
+    let preexisting = state().is_some();
+    let win = match open_without_transport(rect) {
+        Some(win) => win,
+        None => {
+            // Nothing was created, so the answer is "not ours" whatever an
+            // earlier call left in the flag.
+            CREATED_BY_LAST_OPEN.store(false, Ordering::Relaxed);
+            return None;
+        }
+    };
+    // The caller cannot tell a preexisting window from a new one by the id,
+    // so record the ownership here: the rollback path asks
+    // [`created_by_last_open`].
+    CREATED_BY_LAST_OPEN.store(!preexisting, Ordering::Relaxed);
+    Some(win)
+}
+
+/// Whether the window [`open_deferred`] just returned was created by that
+/// call (as opposed to adopted from an earlier open).
+pub fn created_by_last_open() -> bool {
+    CREATED_BY_LAST_OPEN.load(Ordering::Relaxed)
+}
+
+/// Start the transport for the open assistant window, if there is one.
+///
+/// Idempotent (the glue's `start_transport` is), so the session may call it
+/// once after a committed first present and the launcher path is unaffected.
+/// No window, no transport: a small screen's desktop stays without a bridge.
+pub fn start_transport() {
+    if state().is_some() {
+        super::llm_bridge_glue::start_transport();
+    }
+}
+
+/// Remove the assistant window and its state without stopping the transport.
+///
+/// This is the rollback half of [`open_deferred]: the boot attempt's window
+/// never started a transport, so there is nothing to stop, and a transport
+/// that already existed (a launcher reopen before a second boot attempt)
+/// must survive. Do not use this on the runtime path — [`close`] there stops
+/// the transport, which is what a launcher close means.
+pub fn dispose_window() {
+    if let Some(s) = state() {
+        let _ = wm::destroy_window(s.win);
+    }
+    // SAFETY: see StateCell.
+    unsafe {
+        *STATE.0.get() = None;
+    }
 }
 
 /// The assistant window, once [`open`] has run.

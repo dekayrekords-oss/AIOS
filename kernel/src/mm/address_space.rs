@@ -113,16 +113,18 @@ impl AddressSpace {
         // own leaf says. Doing this in one pass NX'd the PDPT and PD entries
         // and hung the first process with no exception and no reset — the
         // kernel stopped mid-`jump_user` and the serial log just ended.
-        if phys_n == 0 {
-            // The descriptor list could not be retained. Preserve the old
-            // contiguous mirror rather than risk leaving the kernel unable to
-            // reach firmware-owned data. That is slow on a large split map,
-            // but still correct.
+        // An empty published list mirrors nothing: it is NOT a `[0, mem_top)` map.
+        // That is the fail-closed policy (`vmm::init` refuses an empty extent
+        // table, and a failed capture halts before the pool exists), and this
+        // branch used to contradict it by sweeping the whole low address space
+        // instead. The branch is unreachable on a successful boot either way;
+        // the mirror it used to paint is what the policy no longer permits.
+        for r in &phys[..phys_n] {
             if space
                 .map_kernel_shared(
-                    0,
-                    0,
-                    mem_top.div_ceil(vmm::PAGE_SIZE),
+                    r.start,
+                    r.start,
+                    r.pages(),
                     flags::PRESENT | flags::WRITABLE,
                 )
                 .is_err()
@@ -130,37 +132,22 @@ impl AddressSpace {
                 space.destroy();
                 return Err(VmError::NoMemory);
             }
-        } else {
-            for r in &phys[..phys_n] {
-                if space
-                    .map_kernel_shared(
-                        r.start,
-                        r.start,
-                        r.pages(),
-                        flags::PRESENT | flags::WRITABLE,
-                    )
-                    .is_err()
-                {
-                    space.destroy();
-                    return Err(VmError::NoMemory);
-                }
-            }
         }
 
         // Pass 2 sets NX on every mirrored extent except the image's text and
         // writable sections. The intermediate entries already exist, so
         // `get_or_create` takes its "already present" branch and touches the
         // leaves only.
-        let mut whole = [Range::new(0, mem_top); MAX_PHYS_RANGES];
-        let whole_n = if phys_n == 0 {
-            whole[0] = Range::new(0, mem_top.div_ceil(vmm::PAGE_SIZE));
-            1
-        } else {
-            for (dst, src) in whole.iter_mut().zip(&phys[..phys_n]) {
-                *dst = Range::new(src.start, src.pages());
-            }
-            phys_n
-        };
+        // An empty published list NX-es nothing: it is not a `[0, mem_top)` map.
+        // That is the same fail-closed reading pass 1 and `mm::enforce` use —
+        // this pass used to mirror the contiguous range here, contradicting
+        // the comment above and the policy. The branch is unreachable on a
+        // successful boot either way.
+        let mut whole = [Range::new(0, 0); MAX_PHYS_RANGES];
+        for (dst, src) in whole.iter_mut().zip(&phys[..phys_n]) {
+            *dst = Range::new(src.start, src.pages());
+        }
+        let whole_n = phys_n;
         if let Some(sections) = sections::kernel_sections() {
             // Kernel data and bss stay executable. This is not an oversight
             // and must not be tightened here: the exception and IRQ entry

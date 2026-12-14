@@ -19,7 +19,11 @@
 //! for it. Every step can refuse: with no framebuffer, an
 //! unsupported format, or a screen too small for the layout, [`boot`] returns
 //! `false` having changed nothing that matters, and the boot falls back to
-//! the serial console exactly as before.
+//! the serial console exactly as before. A failure *after* the compositor is
+//! up is transactional instead: [`rollback`] returns the windows, the
+//! assistant and the compositor this attempt took — and only those — so the
+//! next attempt starts from a clean slate and a preexisting compositor,
+//! assistant or transport is preserved exactly.
 //!
 //! ## Hosting the shell
 //!
@@ -228,12 +232,83 @@ fn damage_term(s: &mut Session, dmg: Damage) {
 
 /// Build the session and paint the first frame.
 ///
+/// What one [`boot`] attempt owns, so a failure after ownership begins returns
+/// exactly what this attempt took and preserves everything that existed before
+/// it (Angela's first-present rollback design, item 2).
+struct Attempt {
+    /// Whether this attempt installed the compositor.
+    compositor: wm::Startup,
+    /// The windows this attempt created, in creation order; `WinId::INVALID`
+    /// where the attempt failed before creating that one.
+    windows: [WinId; 3],
+    /// Whether this attempt created the assistant window (as opposed to
+    /// adopting the one an earlier open left behind).
+    assistant: bool,
+}
+
+/// Return everything `guard` says this attempt took, through the one rollback
+/// path every post-ownership failure shares.
+///
+/// The assistant window goes first — a newly created assistant is cleaned up
+/// before the compositor is disposed, and without stopping a transport: the
+/// boot attempt never starts one (see [`boot`]), so there is nothing of its
+/// own to stop and one that already existed must survive. Then the windows
+/// this attempt created, in reverse creation order, and then the compositor
+/// itself — but only when this attempt installed it; a compositor that
+/// existed before the attempt belongs to whoever installed it.
+///
+/// A refused borrow is reported, never treated as a completed cleanup, and
+/// nothing referenced is released when that happens (a caller that assumed
+/// otherwise would double-free on the next attempt). The session fields this
+/// attempt set are invalidated so a retry starts from a clean slate; the
+/// fields only read while `running` (`last_data`, `last_refresh`) are
+/// overwritten by any retry before a reader exists, and `running` itself
+/// stays false.
+///
+/// A partial hardware blit cannot be undone: rollback returns the software
+/// surfaces, and the framebuffer keeps whatever pixels the failed attempts
+/// already transferred.
+fn rollback(s: &mut Session, guard: &Attempt) {
+    if guard.assistant {
+        // Window and state only — `dispose_window`, not `close`, so no
+        // transport is stopped.
+        super::assistant_window::dispose_window();
+    }
+    let mut incomplete = false;
+    for win in guard.windows.iter().rev() {
+        if *win != WinId::INVALID && !wm::destroy_window(*win) {
+            incomplete = true;
+        }
+    }
+    if guard.compositor == wm::Startup::New && wm::dispose_owned().is_err() {
+        incomplete = true;
+    }
+    if incomplete {
+        crate::kprintln!(
+            "[DESKTOP] rollback incomplete: a surface may still be held; not retrying cleanly"
+        );
+    }
+    s.bar = WinId::INVALID;
+    s.term = WinId::INVALID;
+    s.info = WinId::INVALID;
+    s.win.reset();
+}
+
 /// Creates the wallpaper, the top bar and both windows, focuses the terminal
 /// window, and prints [`READY_MARKER`] only after a complete first transfer.
 /// A zero transfer is retried [`FIRST_PRESENT_ATTEMPTS`] times, with no sleep.
 /// Returns `false` — and leaves the framebuffer console untouched — when
 /// there is no framebuffer, the compositor refuses the screen, the screen is
-/// too small for the layout, or no first-present attempt completes a full transfer.
+/// too small for the layout, or no first-present attempt completes a full
+/// transfer.
+///
+/// The attempt is transactional: from the compositor install onward, a
+/// failure rolls back through one path ([`rollback`]) that returns the
+/// windows, the assistant and the compositor this attempt took — and only
+/// those — so a preexisting compositor, assistant or transport survives a
+/// failed boot exactly as it was. The bridge transport starts only after a
+/// committed first present, so a failed attempt never creates the helper and
+/// projector processes it would otherwise have to stop.
 pub fn boot() -> bool {
     let s = session();
     if s.running {
@@ -273,27 +348,48 @@ pub fn boot() -> bool {
         return false;
     }
 
-    if compositor::init_from_graphics().is_err() {
-        return false;
-    }
+    // Ownership starts here. The compositor answer decides what a later failure
+    // is allowed to dispose; a preexisting one is never torn down.
+    let compositor = match compositor::init_from_graphics() {
+        Ok(ownership) => ownership,
+        Err(_) => return false,
+    };
     let Some(screen) = wm::screen() else {
         return false;
     };
     wm::set_theme(s.look.wm_theme());
     wm::set_wallpaper(s.look.wm_wallpaper());
 
+    let mut guard = Attempt {
+        compositor,
+        windows: [WinId::INVALID; 3],
+        assistant: false,
+    };
+
     let bar = match wm::create_window_with(layout::BAR_TITLE, rect(layout.bar), WindowKind::Panel) {
         Ok(id) => id,
-        Err(_) => return false,
+        Err(_) => {
+            rollback(s, &guard);
+            return false;
+        }
     };
+    guard.windows[0] = bar;
     let term = match wm::create_window(layout::TERM_TITLE, rect(layout.terminal)) {
         Ok(id) => id,
-        Err(_) => return false,
+        Err(_) => {
+            rollback(s, &guard);
+            return false;
+        }
     };
+    guard.windows[1] = term;
     let info_win = match wm::create_window(layout::INFO_TITLE, rect(layout.info)) {
         Ok(id) => id,
-        Err(_) => return false,
+        Err(_) => {
+            rollback(s, &guard);
+            return false;
+        }
     };
+    guard.windows[2] = info_win;
     s.bar = bar;
     s.term = term;
     s.info = info_win;
@@ -304,7 +400,11 @@ pub fn boot() -> bool {
     // room for a usable panel, so a small screen keeps the three windows. The
     // launcher toggles the same rectangle, so both go through one function.
     if let Some(rect) = assistant_rect(&layout) {
-        let _ = super::assistant_window::open(rect);
+        // The deferred open records whether the window is this attempt's to
+        // roll back; the transport start waits for a committed present.
+        if super::assistant_window::open_deferred(rect).is_some() {
+            guard.assistant = super::assistant_window::created_by_last_open();
+        }
     }
 
     let data = bar_data(&info::read());
@@ -331,12 +431,16 @@ pub fn boot() -> bool {
     }
     if presented == 0 {
         crate::kprintln!("[DESKTOP] first frame was not presented");
+        rollback(s, &guard);
         return false;
     }
 
     s.last_refresh = now_tsc();
     s.running = true;
     crate::kprintln!("{}", READY_MARKER);
+    // Ownership is committed, so the transport starts now — after the first
+    // full transfer, never before it.
+    super::assistant_window::start_transport();
     true
 }
 

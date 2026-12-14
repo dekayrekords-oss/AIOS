@@ -184,17 +184,55 @@ fn firmware_stack_extent() -> (u64, u64) {
 }
 
 #[inline(never)]
+/// Raw halt: a preformatted string, one raw byte at a time, and nothing else.
+///
+/// Used where the formatted logger is unavailable or unsafe. After the
+/// handoff its scratch buffer lived on the firmware stack this function
+/// abandoned at `exit_boot_services`, and the shell must not start on a map
+/// the kernel could not fully adopt. Before the handoff (the LoadedImage
+/// failure, plan step 4) a formatted print would use a stack buffer on the
+/// live firmware stack, which is the corruption `vmm::capture_kernel_image`'s
+/// note records. COM1 is plain port I/O, so it is safe in both places, and the
+/// halt is deliberately silent beyond the string.
+fn halt_post_exit(msg: &[u8]) -> ! {
+    for &byte in msg {
+        arch::x86_64::serial::write_byte(byte);
+    }
+    loop {}
+}
+
 fn boot_main() -> Status {
     // Order matters: the serial console must be live before any logging starts.
     arch::initialize();
     logger::init();
 
-    // The memory map is an atomic firmware snapshot; capture it once and keep it
-    // for the lifetime of the kernel (Phase 1b "descriptor DB"). The local
-    // exists only until `install` moves it into the kernel static. The
-    // firmware stack is abandoned at `relocate_bsp_stack`.
-    // `install` stays on this pre-exit snapshot. A later commit installs the
-    // map from the handoff; this commit does not move `install`.
+    // Initialize the kernel heap before any alloc usage: `mm::init`'s region
+    // building takes a `Vec`, and so does the pool's bitmap split. `HEAP_MEM`
+    // is image memory, so this uses no boot service.
+    mm::heap::init();
+
+    // LoadedImage extent before the pool records it. The handle drops inside
+    // the capture. HEAP_MEM and MEMORY_DB are statics inside that extent.
+    // The GetMemoryMap scratch buffer is freed when `capture` returns; its
+    // type is loader data, which the pool filter does not admit.
+    if !mm::vmm::capture_kernel_image() {
+        // Plan step 4: halt with a preformatted string and a raw byte write,
+        // not a formatted log — a formatted print uses a stack buffer on the
+        // firmware stack, and that buffer is what corrupted the first process
+        // exit (see the note in `vmm::capture_kernel_image`).
+        halt_post_exit(b"Memory: ERROR LoadedImage extent unavailable; halting\n");
+    }
+
+    // GOP, one shot: select, SetMode only when the current mode is unacceptable,
+    // read the mode and the framebuffer again, store that descriptor. Headless
+    // is a successful result. The exclusive handle drops inside the acquire.
+    graphics::init_boot_graphics();
+
+    // Sizing GetMemoryMap, still boot services. A `Firmware` error keeps the
+    // packaged empty-DB fallback — the empty map is not installed, and
+    // `alloc_bitmap` refuses it (no regions) with the usual halt before the
+    // handoff, so the fallback records the failure rather than promising a
+    // shell. A map longer than the kernel buffer halts here too.
     let captured = match memory::MemoryDb::capture(MemoryType::LOADER_DATA) {
         Ok(db) => db,
         Err(memory::CaptureError::ExceedsCapacity) => {
@@ -207,13 +245,45 @@ fn boot_main() -> Status {
         }
         Err(memory::CaptureError::Firmware(e)) => {
             info!("Memory: ERROR capturing UEFI memory map: {e:?}");
-            // Packaged fallback: an empty DB still lets the shell run.
+            // Packaged fallback: an empty DB keeps the capture total (every
+            // descriptor refused, none silently dropped). It never reaches the
+            // shell — the pool refuses it moments later and the boot halts.
             memory::MemoryDb::empty()
         }
     };
-    memory::install(captured);
+
+    // Plan C2: `allocate_pool` is a boot service, so the frame bitmap is
+    // allocated here — the last boot-service allocation before the handoff —
+    // and `FrameAlloc::new` (inside `mm::init`, below) only consumes it. Same
+    // fail-closed halt as the steps around it.
+    let Some(bitmap) = mm::pmm::alloc_bitmap(&captured) else {
+        info!("Memory: ERROR frame bitmap allocation failed; halting");
+        loop {}
+    };
+    mm::pmm::install_bitmap(bitmap);
+
+    // The handoff (EBS C4). The crate tries GetMemoryMap + ExitBootServices
+    // twice and cold-resets if both attempts fail, so a return is a successful
+    // exit and its map is the only accurate one. Nothing of ours runs inside
+    // that two-try loop: no log, no allocate, no protocol, no pool free, and
+    // no second retry around the call — the failure policy is the crate's
+    // COLD reset.
+    let final_map = unsafe { uefi::boot::exit_boot_services(MemoryType::LOADER_DATA) };
+
+    // Copy the final map into the kernel's buffer and publish it once. A map
+    // longer than the buffer is a halt, never a prefix — and this halt is
+    // post-exit, so it is the raw-serial `halt_post_exit`, not the formatted
+    // logger.
+    let Some(final_db) = memory::MemoryDb::from_final_map(&final_map) else {
+        halt_post_exit(b"Memory: ERROR final map exceeds the kernel buffer; halting\n");
+    };
+    memory::install(final_db);
     let db = memory::installed();
 
+    // Boot manifest, after the single install (D1). `memory::report` reads the
+    // installed static — a `db` captured before `install` would panic on the
+    // one-shot publish — and PCI enumeration stays before `vmm::init` because
+    // ECAM resolves through the kernel page tables.
     info!("AIOS Kernel {}", kernel_version());
     info!("Architecture: {}", arch::name());
 
@@ -226,22 +296,9 @@ fn boot_main() -> Status {
     info!("VirtIO:");
     hardware::pci::report_virtio();
 
-    // Query UEFI GOP before ExitBootServices / paging switch
-    graphics::init_boot_graphics();
-
     info!("Hardware discovery complete.");
     info!("Type 'help' at the aios> prompt. Boot shell ready.");
 
-    // Initialize the kernel heap before any alloc usage (mm::init uses Vec).
-    mm::heap::init();
-    // LoadedImage extent before the pool records it. The handle drops inside
-    // the capture. HEAP_MEM and MEMORY_DB are statics inside that extent.
-    // The GetMemoryMap scratch buffer is freed when `capture` returns; its
-    // type is loader data, which the pool filter does not admit.
-    if !mm::vmm::capture_kernel_image() {
-        info!("Memory: ERROR LoadedImage extent unavailable; halting");
-        loop {}
-    }
     if !mm::init(db) {
         info!("mm: frame allocator failed; halting");
         loop {}
@@ -276,7 +333,13 @@ fn boot_main() -> Status {
 
     // Phase 3 handover: set up GDT (Ring 3 / TSS / sysret), paging, IDT,
     // and syscall MSRs before entering userland.
-    let ksp = mm::vmm::init(db.top_address()).expect("paging init failed");
+    // Refuse a malformed map (a usable descriptor's end overflows) with the same
+    // fail-closed halt the pool and the extent capture use.
+    let Some(top) = db.top_address() else {
+        info!("Memory: ERROR usable descriptor end overflows; halting");
+        loop {}
+    };
+    let ksp = mm::vmm::init(top).expect("paging init failed");
     let stack_top =
         crate::mm::with(|fa| fa.alloc(16)).expect("no IST stack") + 16 * mm::vmm::PAGE_SIZE;
     arch::init_gdt(stack_top);

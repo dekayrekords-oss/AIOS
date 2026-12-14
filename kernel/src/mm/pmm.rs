@@ -12,6 +12,8 @@
 //! (B0 §8.3). Accessors drop the lock before any output (lock-ordering
 //! rule 3). Recursive acquire is fatal under DIAG.
 
+use core::cell::UnsafeCell;
+
 use crate::lock_src::KernelLock;
 use crate::memory::{self, MemoryDb};
 use crate::mm::{
@@ -96,80 +98,172 @@ fn is_pool_owned(ty: uefi::boot::MemoryType) -> bool {
     )
 }
 
+/// Build the pool's page regions from the memory snapshot: filtered (usable,
+/// not pool-owned, not ACPI reclaim), clamped to the 1 MiB floor, page-rounded,
+/// sorted and coalesced.
+///
+/// `None` on a malformed descriptor (end overflow — see
+/// [`memory::descriptor_end`]) or on an empty result. Shared by the pre-exit
+/// bitmap sizing (plan C2: the slice length is the region-derived bit count)
+/// and [`FrameAlloc::new`], so both sides derive the same count from the same
+/// immutable snapshot.
+fn build_regions(db: &MemoryDb) -> Option<Vec<(u64, u64)>> {
+    let mut raw: Vec<(u64, u64)> = db
+        .entries()
+        .iter()
+        .filter(|d| {
+            memory::is_usable(d.ty) && !is_pool_owned(d.ty) && !memory::is_acpi_reclaim(d.ty)
+        })
+        .map(|d| (d.phys_start, d.page_count))
+        .collect();
+
+    let mut regions: Vec<(u64, u64)> = Vec::new();
+    for (start, pages) in raw.drain(..) {
+        // A descriptor whose end overflows is malformed firmware input:
+        // refuse the pool rather than build a region from a wrapped end.
+        let Some(mut e) = memory::descriptor_end(start, pages) else {
+            return None;
+        };
+        let mut s = start;
+        if s < MIB {
+            s = MIB;
+        }
+        s = (s + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        e &= !(PAGE_SIZE - 1);
+        if e > s {
+            regions.push((s, (e - s) / PAGE_SIZE));
+        }
+    }
+    regions.sort_unstable_by_key(|&(s, _)| s);
+
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (s, p) in regions {
+        if let Some(last) = merged.last_mut() {
+            if memory::descriptor_end(last.0, last.1) == Some(s) {
+                last.1 += p;
+                continue;
+            }
+        }
+        merged.push((s, p));
+    }
+    if merged.is_empty() {
+        return None;
+    }
+    Some(merged)
+}
+
+/// Bitmap length the regions need: one bit per page frame below the highest
+/// region end, rounded up to whole words. `None` when the count is zero,
+/// overflows, or cannot be addressed on this target.
+fn bitmap_words(regions: &[(u64, u64)]) -> Option<usize> {
+    let mut max_page = 0u64;
+    for &(s, p) in regions {
+        max_page = max_page.max(memory::descriptor_end(s, p)? / PAGE_SIZE);
+    }
+    let bits = usize::try_from(max_page).ok()?;
+    if bits == 0 {
+        return None;
+    }
+    Some(bits.div_ceil(64))
+}
+
+/// One-shot slot for the pre-exit-allocated frame bitmap.
+///
+/// `allocate_pool` is a boot service, so plan C2 allocates the bitmap before
+/// ExitBootServices and [`FrameAlloc::new`] only consumes it afterwards — the
+/// C4 gate Stanley pinned (post-exit `FrameAlloc::new` must never call
+/// `allocate_pool`). Written once on the BSP in `boot_main`, read once by
+/// `FrameAlloc::new`; both run before any AP starts, so no lock is needed.
+struct BitmapSlot(UnsafeCell<Option<&'static mut [u64]>>);
+// SAFETY: the write happens on the BSP before SMP bring-up and the read after
+// it in the same boot thread's continuation; `install` then `take` is a
+// happens-before chain through the boot sequence, not concurrent access.
+unsafe impl Sync for BitmapSlot {}
+
+static BITMAP: BitmapSlot = BitmapSlot(UnsafeCell::new(None));
+
+/// Install the bitmap allocated by the pre-exit step (plan C2).
+///
+/// Called once from `boot_main`, on the BSP, before ExitBootServices.
+pub fn install_bitmap(free: &'static mut [u64]) {
+    // SAFETY: BSP-only, once, before any AP starts (see `BitmapSlot`).
+    unsafe { *BITMAP.0.get() = Some(free) };
+}
+
+/// Take the installed bitmap. `None` when the pre-exit allocation did not
+/// run: the caller refuses the pool rather than reaching for a boot service.
+fn take_bitmap() -> Option<&'static mut [u64]> {
+    // SAFETY: BSP-only, once, after `install` (see `BitmapSlot`).
+    unsafe { (*BITMAP.0.get()).take() }
+}
+
+/// Allocate the frame bitmap with boot services, before ExitBootServices
+/// (plan C2 step 2 / Stanley's C4 gate).
+///
+/// The slice length is the region-derived bit count: the same
+/// [`build_regions`] computation [`FrameAlloc::new`] performs, over the same
+/// immutable snapshot, so the pre-exit allocation sizes the bitmap exactly
+/// as the post-exit construction consumes it. This is the only place in the
+/// pool that calls `allocate_pool`.
+pub fn alloc_bitmap(db: &MemoryDb) -> Option<&'static mut [u64]> {
+    let regions = build_regions(db)?;
+    let words = bitmap_words(&regions)?;
+    let byte_len = words * 8;
+
+    let ptr = uefi::boot::allocate_pool(uefi::boot::MemoryType::LOADER_DATA, byte_len).ok()?;
+    // SAFETY: `allocate_pool` returned at least `byte_len` writable bytes of
+    // LOADER_DATA that outlive the handoff (the kernel never frees them), and
+    // a `[u64]` view needs no more than 8-byte alignment, which UEFI pool
+    // allocations satisfy.
+    let free: &'static mut [u64] =
+        unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr().cast::<u64>(), words) };
+    free.fill(u64::MAX);
+    Some(free)
+}
+
 impl FrameAlloc {
+    /// Build the live allocator from the pre-exit-allocated bitmap.
+    ///
+    /// No `allocate_pool` here: plan C2 moved that boot-service call to
+    /// [`alloc_bitmap`], which `boot_main` runs before ExitBootServices.
     pub fn new(db: &MemoryDb) -> Option<Self> {
-        let mut raw: Vec<(u64, u64)> = db
-            .entries()
-            .iter()
-            .filter(|d| {
-                memory::is_usable(d.ty) && !is_pool_owned(d.ty) && !memory::is_acpi_reclaim(d.ty)
-            })
-            .map(|d| (d.phys_start, d.page_count))
-            .collect();
-
-        let mut regions: Vec<(u64, u64)> = Vec::new();
-        for (start, pages) in raw.drain(..) {
-            let mut s = start;
-            let mut e = start + pages * PAGE_SIZE;
-            if s < MIB {
-                s = MIB;
-            }
-            s = (s + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-            e &= !(PAGE_SIZE - 1);
-            if e > s {
-                regions.push((s, (e - s) / PAGE_SIZE));
-            }
-        }
-        regions.sort_unstable_by_key(|&(s, _)| s);
-
-        let mut merged: Vec<(u64, u64)> = Vec::new();
-        for (s, p) in regions {
-            if let Some(last) = merged.last_mut() {
-                if last.0 + last.1 * PAGE_SIZE == s {
-                    last.1 += p;
-                    continue;
-                }
-            }
-            merged.push((s, p));
-        }
-        let regions = merged;
-
-        if regions.is_empty() {
+        let regions = build_regions(db)?;
+        let Some(free) = take_bitmap() else {
+            // The pre-exit step did not run: refuse the pool rather than
+            // reaching for a boot service (Stanley's C4 gate).
+            info!("mm: frame bitmap was not allocated pre-exit; refusing pool");
+            return None;
+        };
+        // The slice must cover the count this snapshot derives. It is sized
+        // pre-exit (plan C2) from the sizing map, and the two snapshots are
+        // taken at different instants, so the derived count can only shrink:
+        // everything allocated between them (`alloc_bitmap`'s own LOADER_DATA,
+        // the crate's map buffer) is a type the filter drops, and an
+        // allocation can split a range but not raise the pool's high-water —
+        // physical RAM does not move. Equality would refuse a boot whose
+        // high-water fell; a larger slice is accepted and its tail past the
+        // regions is inert (allocation walks the regions, not the bitmap).
+        // A slice that is too small covers no new pages above the old
+        // high-water, so it is a wrong slot, not a reason to guess.
+        if free.len() < bitmap_words(&regions)? {
+            info!("mm: pre-exit bitmap is smaller than the regions need; refusing pool");
             return None;
         }
-
         let total: u64 = regions.iter().map(|&(_, p)| p).sum();
-        let max_page = regions
-            .iter()
-            .map(|(s, p)| (s + p * PAGE_SIZE) / PAGE_SIZE)
-            .max()
-            .unwrap_or(0);
-        let bits = max_page as usize;
-        if bits == 0 {
-            return None;
-        }
-        let words = bits.div_ceil(64);
-        let byte_len = words * 8;
-
-        let bitmap_ptr =
-            uefi::boot::allocate_pool(uefi::boot::MemoryType::LOADER_DATA, byte_len).ok()?;
-        let free: &'static mut [u64] =
-            unsafe { core::slice::from_raw_parts_mut(bitmap_ptr.as_ptr().cast::<u64>(), words) };
-        free.fill(u64::MAX);
-
+        let bitmap_addr = free.as_ptr() as u64;
+        let bitmap_pages = ((free.len() * 8) as u64).div_ceil(PAGE_SIZE);
         let mut alloc = FrameAlloc {
             regions,
             free,
             total,
             allocated: 0,
-            bitmap_pages: (byte_len as u64).div_ceil(PAGE_SIZE),
+            bitmap_pages,
             reserved: Vec::new(),
         };
         // LOADER_DATA backing for this bitmap. `reserve_range` records it
         // even when the address is outside the filtered pool, and it does
         // not index `free` for an out-of-pool page.
-        let bitmap_addr = bitmap_ptr.as_ptr() as u64;
-        alloc.reserve_range(bitmap_addr, (byte_len as u64).div_ceil(PAGE_SIZE));
+        alloc.reserve_range(bitmap_addr, bitmap_pages);
         alloc.reserve_kernel_own();
         Some(alloc)
     }
@@ -221,7 +315,8 @@ impl FrameAlloc {
 
     /// Reserve kernel-owned physical ranges. Called once during init.
     fn reserve_kernel_own(&mut self) {
-        // Bitmap backing was recorded by `FrameAlloc::new` before this call.
+        // Bitmap backing was allocated pre-exit (`alloc_bitmap`) and installed into
+        // the allocator by `FrameAlloc::new` before this call.
         // `boot_main` records the LoadedImage extent, the firmware stack, and
         // the framebuffer aperture once those extents exist. `HEAP_MEM` and
         // `MEMORY_DB` are statics inside the image extent.
@@ -623,7 +718,12 @@ fn capture_phys_ranges(db: &MemoryDb) -> bool {
         start: 0,
         end: Q35_LOW_RAM_END,
     };
-    let mem_top = db.top_address();
+    // Refuse a malformed map here rather than deriving a bound from a wrapped
+    // end: `top_address` is the shared checked validation (memory.rs).
+    let Some(mem_top) = db.top_address() else {
+        info!("mm: usable descriptor end overflows; refusing map");
+        return false;
+    };
     let mut n = 1usize;
     // Above the low window the map follows the firmware's types, with one
     // addition: `is_firmware_data` names memory the allocator must never own
@@ -645,11 +745,12 @@ fn capture_phys_ranges(db: &MemoryDb) -> bool {
         if d.phys_start >= mem_top || !(memory::is_usable(d.ty) || memory::is_firmware_data(d.ty)) {
             continue;
         }
-        let Some(len) = d.page_count.checked_mul(PAGE_SIZE) else {
-            continue;
-        };
-        let Some(end) = d.phys_start.checked_add(len) else {
-            continue;
+        // The same shared checked validation the pool uses: a malformed
+        // descriptor refuses the whole map instead of being skipped, so a
+        // wrapped end can never silently drop a range the boot still needs.
+        let Some(end) = memory::descriptor_end(d.phys_start, d.page_count) else {
+            info!("mm: descriptor end overflows; refusing map");
+            return false;
         };
         let start = d.phys_start.max(Q35_LOW_RAM_END);
         if start >= end || start >= mem_top {
@@ -664,8 +765,7 @@ fn capture_phys_ranges(db: &MemoryDb) -> bool {
     let pages: u64 = out[..n].iter().map(|r| r.pages()).sum();
     info!(
         "mm: {n} physical extents, {} pages (mem_top=0x{:x})",
-        pages,
-        db.top_address()
+        pages, mem_top
     );
     set_phys_ranges(&out[..n])
 }

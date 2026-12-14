@@ -1,34 +1,149 @@
 //! UEFI GOP discovery and framebuffer acquisition before ExitBootServices.
+//!
+//! One open of the protocol. When the current mode is already a keeper, it
+//! is stored as read. Otherwise one listed mode is selected and set, and the
+//! descriptor is built from a fresh `current_mode_info` and `frame_buffer`
+//! after that call. A base or a size taken before `set_mode` is not stored.
+//! The exclusive handle drops when this function returns, before the caller
+//! stores the descriptor.
 
 use super::framebuffer::{FramebufferDescriptor, FramebufferError, PixelFormat};
+use crate::desktop::layout;
+use crate::desktop::wm::{MAX_SCREEN_H, MAX_SCREEN_W};
 use uefi::boot;
-use uefi::proto::console::gop::GraphicsOutput;
+use uefi::proto::console::gop::{GraphicsOutput, Mode, ModeInfo};
 
-/// Query the UEFI Graphics Output Protocol and extract the active mode descriptor.
-pub fn acquire_gop() -> Result<FramebufferDescriptor, FramebufferError> {
+/// A descriptor safe to store, plus the serial reason it was chosen.
+pub struct AcquiredGop {
+    pub desc: FramebufferDescriptor,
+    pub reason: &'static str,
+}
+
+/// Open GOP once, maybe change mode, and return the descriptor to store.
+///
+/// The handle is a local. It is closed on every return path.
+pub fn acquire_gop() -> Result<AcquiredGop, FramebufferError> {
     let handle = boot::get_handle_for_protocol::<GraphicsOutput>()
         .map_err(|_| FramebufferError::DeviceNotFound)?;
 
     let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(handle)
         .map_err(|_| FramebufferError::ProtocolOpenFailed)?;
 
-    let mode_info = gop.current_mode_info();
-    let (width, height) = mode_info.resolution();
-    let stride = mode_info.stride();
-    let uefi_format = mode_info.pixel_format();
+    let rejected = match read_keeper(&mut gop) {
+        Ok(desc) => {
+            return Ok(AcquiredGop {
+                desc,
+                reason: "current mode fits",
+            });
+        }
+        Err(e) => e,
+    };
 
-    let format = match uefi_format {
+    let Some(pick) = pick_mode(&gop) else {
+        // Nothing to set. The live mode is not a keeper, so store nothing.
+        return Err(rejected);
+    };
+
+    if gop.set_mode(&pick).is_err() {
+        // Do not assume the mode from before the call is still current.
+        return accept_current(
+            &mut gop,
+            "set mode failed; stored the mode firmware left current",
+        );
+    }
+
+    match read_keeper(&mut gop) {
+        Ok(desc) => Ok(AcquiredGop {
+            desc,
+            reason: "set the largest fitting mode",
+        }),
+        Err(_) => accept_current(
+            &mut gop,
+            "post-set read was not a keeper; stored the next read",
+        ),
+    }
+}
+
+/// Return the live mode when it is a keeper. The caller stores that descriptor.
+fn accept_current(
+    gop: &mut GraphicsOutput,
+    reason: &'static str,
+) -> Result<AcquiredGop, FramebufferError> {
+    match read_keeper(gop) {
+        Ok(desc) => Ok(AcquiredGop { desc, reason }),
+        Err(e) => Err(e),
+    }
+}
+
+/// Greatest pixel area, then the lowest mode index.
+///
+/// `GraphicsOutput::modes` walks indexes in order and skips a query that
+/// fails, so the first mode of a given area is the lowest index.
+fn pick_mode(gop: &GraphicsOutput) -> Option<Mode> {
+    let mut best: Option<(u64, Mode)> = None;
+    for mode in gop.modes() {
+        let info = mode.info();
+        if !mode_info_fits(info) {
+            continue;
+        }
+        let (width, height) = info.resolution();
+        let area = (width as u64).saturating_mul(height as u64);
+        let replace = match best {
+            Some((best_area, _)) => area > best_area,
+            None => true,
+        };
+        if replace {
+            best = Some((area, mode));
+        }
+    }
+    best.map(|(_, mode)| mode)
+}
+
+fn mode_info_fits(info: &ModeInfo) -> bool {
+    let (width, height) = info.resolution();
+    let stride = info.stride();
+    let rgb_or_bgr = matches!(
+        info.pixel_format(),
+        uefi::proto::console::gop::PixelFormat::Rgb
+            | uefi::proto::console::gop::PixelFormat::Bgr
+    );
+    rgb_or_bgr && geometry_fits(width, height, stride)
+}
+
+/// Resolution, stride, and desktop fit. The framebuffer base is not known yet.
+fn geometry_fits(width: usize, height: usize, stride: usize) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_SCREEN_W
+        && height <= MAX_SCREEN_H
+        && stride >= width
+        && stride
+            .checked_mul(4)
+            .and_then(|row| row.checked_mul(height))
+            .is_some()
+        && layout::compute(width, height).is_some()
+}
+
+/// Read the mode that is current now and accept it only when it is a keeper.
+///
+/// Pixel format is checked before `frame_buffer`, which refuses a blit-only
+/// mode. The pointer and the size come from this call, not from an earlier one.
+fn read_keeper(gop: &mut GraphicsOutput) -> Result<FramebufferDescriptor, FramebufferError> {
+    let info = gop.current_mode_info();
+    let (width, height) = info.resolution();
+    let stride = info.stride();
+    let format = match info.pixel_format() {
         uefi::proto::console::gop::PixelFormat::Rgb => PixelFormat::Rgb,
         uefi::proto::console::gop::PixelFormat::Bgr => PixelFormat::Bgr,
         _ => return Err(FramebufferError::UnsupportedFormat),
     };
-
+    if !geometry_fits(width, height, stride) {
+        return Err(FramebufferError::DoesNotFitDesktop);
+    }
     let mut fb = gop.frame_buffer();
     let phys_addr = fb.as_mut_ptr() as u64;
     let size_bytes = fb.size();
-
     let desc = FramebufferDescriptor::new(width, height, stride, format, phys_addr, size_bytes);
-
     desc.validate()?;
     Ok(desc)
 }

@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use log::info;
 use uefi::boot;
 use uefi::boot::MemoryType;
-use uefi::mem::memory_map::{MemoryDescriptor, MemoryMap};
+use uefi::mem::memory_map::{MemoryDescriptor, MemoryMap, MemoryMapOwned};
 
 const PAGE_SIZE: u64 = 4096;
 const MIB: u64 = 1024 * 1024;
@@ -154,6 +154,28 @@ impl MemoryDb {
         }
     }
 
+    /// Adopt the map the handoff returned (EBS C4).
+    ///
+    /// `exit_boot_services` validates its own key before it exits, so the map
+    /// it hands back — the `GetMemoryMap` it took immediately before that
+    /// firmware call, descriptor types included — is the one the exit was
+    /// performed against. Every descriptor is copied into the kernel's buffer:
+    /// `None` when the map is longer than [`MAX_DESCRIPTORS`], which is the
+    /// caller's post-exit halt. No prefix is kept, and the sizing map this
+    /// buffer previously held is not consulted.
+    pub fn from_final_map(map: &MemoryMapOwned) -> Option<Self> {
+        let mut entries = [MemoryDescriptor::default(); MAX_DESCRIPTORS];
+        let mut len = 0usize;
+        for desc in map.entries() {
+            if len >= MAX_DESCRIPTORS {
+                return None;
+            }
+            entries[len] = *desc;
+            len += 1;
+        }
+        Some(MemoryDb { entries, len })
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -172,15 +194,34 @@ impl MemoryDb {
     }
 
     /// Highest physical address covered by any usable memory descriptor.
-    pub fn top_address(&self) -> u64 {
-        self.entries
-            .iter()
-            .take(self.len)
-            .filter(|d| is_usable(d.ty))
-            .map(|d| d.phys_start + d.page_count * PAGE_SIZE)
-            .max()
-            .unwrap_or(0)
+    ///
+    /// `None` when a usable descriptor's end overflows `u64`: the malformed
+    /// descriptor is refused, never wrapped into a bound. Every consumer that
+    /// needs this bound fails closed on `None` (see [`descriptor_end`]).
+    pub fn top_address(&self) -> Option<u64> {
+        let mut top = 0u64;
+        for d in self.entries.iter().take(self.len) {
+            if !is_usable(d.ty) {
+                continue;
+            }
+            top = top.max(descriptor_end(d.phys_start, d.page_count)?);
+        }
+        Some(top)
     }
+}
+
+/// The exclusive end of a descriptor's page range, checked.
+///
+/// `phys_start + page_count * PAGE_SIZE` over `u64` is malformed firmware
+/// input, and every consumer that trusts an end — [`MemoryDb::top_address`]
+/// (mem_top), `FrameAlloc::new`'s regions, `capture_phys_ranges` — would
+/// otherwise wrap it into a bound built from garbage. `None` is the refusal:
+/// callers fail closed (refuse the map or the pool) rather than silently
+/// wrapping.
+pub fn descriptor_end(phys_start: u64, page_count: u64) -> Option<u64> {
+    page_count
+        .checked_mul(PAGE_SIZE)
+        .and_then(|len| phys_start.checked_add(len))
 }
 
 /// One-shot slot for the boot snapshot.
@@ -235,8 +276,14 @@ pub fn report(db: &MemoryDb) {
     let mut max_end = 0u64;
     for (i, desc) in db.entries().iter().enumerate() {
         let pages = desc.page_count;
-        let size_kib = pages * PAGE_SIZE / 1024;
-        max_end = max_end.max(desc.phys_start + pages * PAGE_SIZE);
+        // Diagnostic only: the bound is printed, never trusted, so saturating
+        // arithmetic keeps the log honest for a malformed descriptor while the
+        // policy consumers refuse it through `descriptor_end`.
+        let end = desc
+            .phys_start
+            .saturating_add(pages.saturating_mul(PAGE_SIZE));
+        let size_kib = end.saturating_sub(desc.phys_start) / 1024;
+        max_end = max_end.max(end);
         // First few regions only keep the log readable.
         if i < 12 {
             info!(
@@ -260,7 +307,9 @@ pub fn report(db: &MemoryDb) {
 pub fn report_all(db: &MemoryDb) {
     for (i, desc) in db.entries().iter().enumerate() {
         let pages = desc.page_count;
-        let size_kib = pages * PAGE_SIZE / 1024;
+        // Diagnostic only (see `report`): saturating so a malformed descriptor
+        // cannot wrap the printed size.
+        let size_kib = pages.saturating_mul(PAGE_SIZE) / 1024;
         info!(
             "  atom[{i}]: start=0x{:016x} pages={pages:>6} ({size_kib:>7} KiB)  {type}",
             desc.phys_start,

@@ -3201,8 +3201,9 @@ fn boot_r1_acpi_reclaim_never_enters_the_frame_pool() {
     // re-reads the table pages in place, so ACPI reclaim memory must be mapped
     // but never pool-eligible. `is_usable` still names reclaim (so
     // `usable_pages`, `top_address()` and the identity-extent filter keep
-    // their values); the exclusion lives in `FrameAlloc::new`'s filter, pinned
-    // here at text level.
+    // their values); the exclusion lives in the one region filter, pinned
+    // here at text level (EBS C2 moved that filter into `build_regions`,
+    // which `FrameAlloc::new` and the pre-exit `alloc_bitmap` both call).
     let k_mem = without_comments(include_str!("../../kernel/src/memory.rs"));
     let k_pmm = without_comments(include_str!("../../kernel/src/mm/pmm.rs"));
     assert!(
@@ -3429,6 +3430,10 @@ fn memory_db_lives_in_a_kernel_static_not_on_the_boot_stack() {
 /// EBS commit 1, still before any handoff. The snapshot must not keep a
 /// silent prefix, reservations outside the pool must not index the bitmap,
 /// and the LoadedImage extent has to be captured before it is reserved.
+///
+/// The ordered `boot_main` list below was re-cited when C4 moved the single
+/// `install` from the pre-exit snapshot to the copied final map; every other
+/// assertion is the commit-1 contract unchanged.
 #[test]
 fn ebs_c1_pre_exit_capacity_and_reservations() {
     let memory_raw = include_str!("../../kernel/src/memory.rs");
@@ -3465,21 +3470,21 @@ fn ebs_c1_pre_exit_capacity_and_reservations() {
     );
 
     let boot = fn_body(&main, "boot_main");
+    // The cutover order C4 leaves behind (commits 1-3 did not exit and did not
+    // move `mm::init`; this list is the post-C4 order, re-cited in C4).
     assert_ordered(
         boot,
         &[
-            "CaptureError::ExceedsCapacity",
-            "memory::install(captured)",
             "mm::vmm::capture_kernel_image()",
+            "CaptureError::ExceedsCapacity",
+            "mm::pmm::alloc_bitmap(",
+            "exit_boot_services(",
+            "memory::install(final_db)",
             "mm::init(db)",
             "firmware_stack_extent()",
             "graphics::descriptor()",
             "reserve_range(image_base, image_pages)",
         ],
-    );
-    assert!(
-        !boot.contains("exit_boot_services("),
-        "this commit does not hand off"
     );
     let stack = fn_body(&main, "firmware_stack_extent");
     assert!(
@@ -3514,12 +3519,205 @@ fn ebs_c1_pre_exit_capacity_and_reservations() {
         !init.contains("capture_kernel_image"),
         "vmm::init must not open LoadedImage; boot_main already did"
     );
+    // C4 added the one handoff, in boot_main only (the commit-1 state was
+    // "no exit anywhere"; the cutover is that one call and nothing else).
+    assert_eq!(
+        main.matches("exit_boot_services(").count(),
+        1,
+        "the handoff is called exactly once, from boot_main"
+    );
+    assert!(
+        boot.contains("exit_boot_services("),
+        "the one handoff call is in boot_main"
+    );
     assert!(
         !memory.contains("exit_boot_services(")
             && !pmm.contains("exit_boot_services(")
-            && !vmm.contains("exit_boot_services(")
-            && !main.contains("exit_boot_services("),
-        "commit 1 does not call the handoff"
+            && !vmm.contains("exit_boot_services("),
+        "no other kernel module calls the handoff"
+    );
+}
+
+/// EBS commit 2: the bitmap allocation is a boot service, so it runs before
+/// ExitBootServices and `FrameAlloc::new` only consumes the slice. This is
+/// the C4 gate Stanley pinned (post-exit `FrameAlloc::new` must never call
+/// `allocate_pool`), and it is also what keeps C1's no-LoadedImage
+/// `vmm::init` from regressing while this commit lands.
+#[test]
+fn ebs_c2_bitmap_allocated_before_exit_only() {
+    let main = without_comments(include_str!("../../kernel/src/main.rs"));
+    let pmm = without_comments(include_str!("../../kernel/src/mm/pmm.rs"));
+    let vmm = without_comments(include_str!("../../kernel/src/mm/vmm.rs"));
+
+    // The pre-exit step exists, is ordered before the pool is built, and the
+    // pool refuses rather than reaching for a boot service when it did not
+    // run.
+    let boot = fn_body(&main, "boot_main");
+    assert_ordered(
+        boot,
+        &[
+            "mm::vmm::capture_kernel_image()",
+            "mm::pmm::alloc_bitmap(",
+            "mm::pmm::install_bitmap(bitmap)",
+            "mm::init(db)",
+        ],
+    );
+
+    // Exactly one `allocate_pool` call site in the file, inside the pre-exit
+    // allocator; the post-exit constructor is free of it.
+    assert_eq!(
+        pmm.matches("uefi::boot::allocate_pool(").count(),
+        1,
+        "the bitmap allocation is the one and only allocate_pool in pmm.rs"
+    );
+    let alloc = fn_body(&pmm, "alloc_bitmap");
+    assert!(
+        alloc.contains("uefi::boot::allocate_pool("),
+        "the pre-exit allocator is where the pool call lives"
+    );
+    let new = fn_body(&pmm, "new");
+    assert!(
+        !new.contains("allocate_pool"),
+        "FrameAlloc::new must not call a boot service (Stanley's C4 gate)"
+    );
+    assert!(
+        new.contains("take_bitmap"),
+        "FrameAlloc::new consumes the pre-exit slice"
+    );
+    // The slice length is the region-derived bit count on both sides.
+    assert!(
+        fn_body(&pmm, "bitmap_words").contains("descriptor_end"),
+        "the bitmap length derives from the checked region ends"
+    );
+    // C1's invariant survives this commit: vmm::init still does not open
+    // LoadedImage.
+    let init = fn_body(&vmm, "init");
+    assert!(
+        !init.contains("capture_kernel_image"),
+        "vmm::init must not open LoadedImage; boot_main already did"
+    );
+    assert!(
+        !pmm.contains("exit_boot_services(") && !vmm.contains("exit_boot_services("),
+        "commit 2 does not call the handoff"
+    );
+}
+
+/// EBS commit 4: the cutover. One `exit_boot_services`, the crate's two-try
+/// loop with no second retry of ours around it, one copy of the final map
+/// into the kernel buffer (no prefix, no `.take`), one `install`, and the
+/// boot manifest between `install` and `vmm::init` (D1). After the return the
+/// only `uefi::` use left is `with_config_table`.
+#[test]
+fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
+    let main = without_comments(include_str!("../../kernel/src/main.rs"));
+    let memory = without_comments(include_str!("../../kernel/src/memory.rs"));
+    let pmm = without_comments(include_str!("../../kernel/src/mm/pmm.rs"));
+    let vmm = without_comments(include_str!("../../kernel/src/mm/vmm.rs"));
+    let acpi = without_comments(include_str!("../../kernel/src/acpi/mod.rs"));
+
+    let boot = fn_body(&main, "boot_main");
+
+    // The cutover order, item by item (plan v2.1's boot_main list).
+    assert_ordered(
+        boot,
+        &[
+            "arch::initialize()",
+            "logger::init()",
+            "mm::heap::init()",
+            "mm::vmm::capture_kernel_image()",
+            "graphics::init_boot_graphics()",
+            "MemoryDb::capture",
+            "mm::pmm::alloc_bitmap(",
+            "mm::pmm::install_bitmap(bitmap)",
+            "exit_boot_services(",
+            "MemoryDb::from_final_map",
+            "memory::install(final_db)",
+            "memory::report(db)",
+            "mm::init(db)",
+            "proc::init()",
+            "mm::vmm::init(top)",
+        ],
+    );
+
+    // One handoff, and ours is silent across the crate's two-try loop: no
+    // log, no allocate, no protocol, no pool free, and no second retry.
+    assert_eq!(boot.matches("exit_boot_services(").count(), 1);
+    assert!(
+        !boot.contains("for _ in 0..2") && !boot.contains("loop { unsafe"),
+        "no hand-rolled retry around the crate's two-try exit"
+    );
+    // The copy keeps every descriptor or halts: no prefix, no `.take`.
+    let from_final = fn_body(&memory, "from_final_map");
+    assert!(
+        from_final.contains("if len >= MAX_DESCRIPTORS") && from_final.contains("return None"),
+        "an over-long final map is refused whole, not silently truncated"
+    );
+    assert!(
+        !from_final.contains(".take(") && !memory.contains(".take(MAX_DESCRIPTORS)"),
+        "the final map is copied, never truncated"
+    );
+    // One install.
+    assert_eq!(boot.matches("memory::install(").count(), 1);
+    // The post-exit halt is raw: preformatted string, raw serial bytes, no
+    // formatted logger (its buffer died with the firmware stack).
+    let halt = fn_body(&main, "halt_post_exit");
+    assert!(
+        halt.contains("serial::write_byte")
+            && !halt.contains("info!")
+            && !halt.contains("kprintln!"),
+        "the post-exit halt writes raw serial bytes only"
+    );
+
+    // D2: the post-SetMode aperture is reserved through the record-only path,
+    // which is the pool's `reserve_range` with its bounded `mark_free`.
+    assert_ordered(
+        &pmm,
+        &[
+            "self.reserved.push((s, rounded))",
+            "if start_page >= bits",
+            "self.mark_free(s, in_bitmap, false)",
+        ],
+    );
+    // Boot manifest between install and vmm::init (D1): `memory::report` reads
+    // the installed static, and PCI stays before the paging handoff.
+    assert_ordered(
+        boot,
+        &[
+            "memory::install(final_db)",
+            "memory::report(db)",
+            "hardware::pci::enumerate()",
+            "mm::vmm::init(top)",
+        ],
+    );
+    // Stanley's gates survive the cutover.
+    let init = fn_body(&vmm, "init");
+    assert!(
+        !init.contains("capture_kernel_image"),
+        "vmm::init must not open LoadedImage"
+    );
+    let new = fn_body(&pmm, "new");
+    assert!(
+        !new.contains("allocate_pool"),
+        "post-exit FrameAlloc::new must never call allocate_pool"
+    );
+    // The only `uefi::` use left past the return is the configuration-table
+    // read ACPI needs; every other module's uefi use is pre-exit.
+    assert!(
+        acpi.contains("with_config_table"),
+        "ACPI keeps the legal configuration-table read"
+    );
+    assert!(
+        !memory.contains("boot::memory_map(") || memory.matches("boot::memory_map(").count() == 1,
+        "the sizing GetMemoryMap is the only memory_map call"
+    );
+    let capture = fn_body(&memory, "capture");
+    assert!(
+        capture.contains("boot::memory_map("),
+        "the sizing call lives in MemoryDb::capture"
+    );
+    assert!(
+        !pmm.contains("memory_map(") && !vmm.contains("memory_map("),
+        "no module other than memory calls GetMemoryMap"
     );
 }
 

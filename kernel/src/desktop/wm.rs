@@ -1128,6 +1128,28 @@ impl Compositor {
         true
     }
 
+    /// Return every surface this compositor owns to `alloc` and drop the rest
+    /// (the disposal half of [`wm::dispose_owned`]).
+    ///
+    /// Takes `self` by value and drains the window table before freeing the
+    /// back buffer, so each client surface and the back buffer move exactly
+    /// once: the compositor is already out of the global, no `destroy_window`
+    /// can reach these windows, and the emptied table drops nothing that owns
+    /// a surface (`PixelBuf` is `Copy`; the allocator is the owner). There is
+    /// no framebuffer work here — a partial blit has already changed pixels
+    /// the software side cannot take back.
+    fn dispose(mut self) {
+        for window in self.windows.drain(..) {
+            // SAFETY: the surface came from this compositor's allocator, the
+            // window is out of the table, and the compositor is out of the
+            // global, so nothing else references it.
+            unsafe { self.alloc.free(window.client) };
+        }
+        // SAFETY: same argument for the back buffer; `self` is consumed, so
+        // this is the only free of it.
+        unsafe { self.alloc.free(self.back) };
+    }
+
     /// How many windows exist.
     #[cfg(test)]
     pub fn window_count(&self) -> usize {
@@ -1948,6 +1970,29 @@ pub fn init(screen: ScreenInfo) -> Result<(), WmError> {
 /// [`init`] with the surfaces taken from `alloc`. The kernel passes a
 /// page-allocator implementation so the desktop stops costing kernel heap.
 pub fn init_with(screen: ScreenInfo, alloc: &'static dyn PixelAllocator) -> Result<(), WmError> {
+    init_with_ownership(screen, alloc).map(|_| ())
+}
+
+/// Whether a successful [`init_with_ownership`] installed a new compositor or
+/// adopted the one already installed for the same screen.
+///
+/// The session's boot attempt needs this: only an attempt that *installed* the
+/// compositor may dispose it on a later failure. Tearing down a compositor
+/// that existed before the attempt would destroy state this attempt never
+/// owned (Angela's first-present rollback design, item 1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Startup {
+    /// This call installed the compositor.
+    New,
+    /// A compositor for the same screen was already installed.
+    Existing,
+}
+
+/// [`init_with`], reporting whether the compositor is new to this caller.
+pub fn init_with_ownership(
+    screen: ScreenInfo,
+    alloc: &'static dyn PixelAllocator,
+) -> Result<Startup, WmError> {
     if BORROWED.swap(true, Ordering::Acquire) {
         REENTRANCY_REFUSALS.fetch_add(1, Ordering::Relaxed);
         return Err(WmError::Busy);
@@ -1955,15 +2000,49 @@ pub fn init_with(screen: ScreenInfo, alloc: &'static dyn PixelAllocator) -> Resu
     // SAFETY: see WmCell; BORROWED is set, so this is the only live `&mut`.
     let slot = unsafe { &mut *WM.0.get() };
     let result = match slot {
-        Some(existing) if existing.screen() == screen => Ok(()),
+        Some(existing) if existing.screen() == screen => Ok(Startup::Existing),
         Some(_) => Err(WmError::AlreadyInitialised),
         None => match Compositor::new_with(screen, alloc) {
             Ok(compositor) => {
                 *slot = Some(compositor);
-                Ok(())
+                Ok(Startup::New)
             }
             Err(e) => Err(e),
         },
+    };
+    BORROWED.store(false, Ordering::Release);
+    result
+}
+
+/// Dispose the installed compositor and every surface it owns (EBS-era
+/// DESKTOP rollback, Angela's design item 4).
+///
+/// Takes the compositor out of the global under the same `BORROWED`
+/// exclusion every other entry point uses, then returns each window's client
+/// buffer and the back buffer to the compositor's own allocator — each
+/// exactly once, because the compositor is out of the global before any
+/// buffer moves and `destroy_window` can no longer reach it. Callers must
+/// only invoke this for a compositor their attempt installed (see
+/// [`Startup::New`]): disposing a preexisting compositor would free buffers
+/// this caller never owned.
+///
+/// `Err(WmError::Busy)` when the borrow is refused — the caller must report
+/// that rather than treat it as a completed cleanup, and nothing referenced
+/// is released. `Err(WmError::NotInitialised)` when there is nothing to
+/// dispose.
+pub fn dispose_owned() -> Result<(), WmError> {
+    if BORROWED.swap(true, Ordering::Acquire) {
+        REENTRANCY_REFUSALS.fetch_add(1, Ordering::Relaxed);
+        return Err(WmError::Busy);
+    }
+    // SAFETY: see WmCell; BORROWED is set, so this is the only live `&mut`.
+    let slot = unsafe { &mut *WM.0.get() };
+    let result = match slot.take() {
+        Some(compositor) => {
+            compositor.dispose();
+            Ok(())
+        }
+        None => Err(WmError::NotInitialised),
     };
     BORROWED.store(false, Ordering::Release);
     result

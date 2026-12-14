@@ -39,9 +39,11 @@ pub fn init_boot_graphics() {
     }
 
     match boot::acquire_gop() {
-        Ok(desc) => {
+        Ok(got) => {
+            let desc = got.desc;
             info!(
-                "[GRAPHICS] GOP acquired: {}x{} stride={} fmt={} phys=0x{:x} size={} KiB",
+                "[GRAPHICS] GOP acquired ({}): {}x{} stride={} fmt={} phys=0x{:x} size={} KiB",
+                got.reason,
                 desc.width,
                 desc.height,
                 desc.stride,
@@ -79,6 +81,9 @@ pub fn disable_after_mapping_failure() {
 }
 
 /// Identity-map the framebuffer extent in a PML4 page table.
+///
+/// The only extent is [`descriptor`], the one store in [`init_boot_graphics`].
+/// This function does not keep a base, a size, or a pointer of its own.
 pub fn map_framebuffer(pml4_phys: u64) -> Result<(), &'static str> {
     let Some(desc) = descriptor() else {
         return Ok(());
@@ -156,6 +161,9 @@ where
 }
 
 /// Clear the entire hardware screen to `color` under the device lock with interrupts disabled.
+///
+/// The write goes through [`with_surface`], which reads the stored descriptor
+/// and no earlier framebuffer pointer.
 pub fn clear_screen(color: Color) {
     with_surface(|hw| {
         hw.clear(color);
