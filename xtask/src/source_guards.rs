@@ -1100,6 +1100,13 @@ fn fn_body<'a>(source: &'a str, name: &str) -> &'a str {
                     i += 1;
                 }
             }
+            // A lifetime or label starts with an apostrophe too. A single
+            // identifier character followed by a quote is a char literal.
+            b'\'' if bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                && bytes.get(i + 2) != Some(&b'\'') =>
+            {
+                i += 1;
+            }
             // String or char literal. `\` escapes the next byte, so a `\"` or
             // a `'\''` does not end it early.
             b'"' | b'\'' => {
@@ -1141,6 +1148,8 @@ fn fn_body<'a>(source: &'a str, name: &str) -> &'a str {
 #[test]
 fn the_body_matcher_survives_braces_inside_literals() {
     let src = concat!(
+        "pub fn earlier() { let word: &'static str = \"}\"; let c = 'z'; }\n",
+        "pub fn named() { let _: &'a str = \"{\"; 'done: loop { break 'done; } }\n",
         "pub fn victim() -> u8 {\n",
         "    let s = \"}\";\n",
         "    let t = \"a {b} c\";\n",
@@ -1150,6 +1159,8 @@ fn the_body_matcher_survives_braces_inside_literals() {
         "}\n",
         "pub fn after() -> u8 { 9 }\n",
     );
+    assert_eq!(fn_body(src, "earlier"), "{ let word: &'static str = \"}\"; let c = 'z'; }");
+    assert_eq!(fn_body(src, "named"), "{ let _: &'a str = \"{\"; 'done: loop { break 'done; } }");
     let body = fn_body(src, "victim");
     assert!(body.contains("if true"), "body was truncated: {body:?}");
     assert!(body.contains("a {b} c"), "body was truncated: {body:?}");
@@ -3388,11 +3399,15 @@ fn memory_db_lives_in_a_kernel_static_not_on_the_boot_stack() {
     assert_ordered(
         boot,
         &[
-            "memory::install(captured)",
+            "uefi::boot::exit_boot_services(",
+            "memory::MemoryDb::from_final_map(&final_map)",
+            "memory::install(final_db)",
             "let db = memory::installed()",
             "relocate_bsp_stack(db)",
         ],
     );
+    assert_eq!(boot.matches("memory::install(").count(), 1);
+    assert!(!boot.contains("relocate_bsp_stack(&final_db)"));
     assert!(
         !boot.contains("relocate_bsp_stack(&captured)"),
         "the jump must not borrow the capture local"
