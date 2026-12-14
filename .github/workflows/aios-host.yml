@@ -1,5 +1,5 @@
 name: AIOS public host checks
-run-name: High-memory mapping regression, desktop checks and UEFI link
+run-name: Reserved frames, physical ranges, desktop checks and UEFI link
 'on':
   workflow_dispatch:
 permissions:
@@ -10,7 +10,7 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/desktop-ordered-ranges'
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/desktop-reserved-da98f1ea'
     name: desktop-boot / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -18,18 +18,18 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        check: [host-tests, bridge-worker-kernel, physical-ranges]
+        check: [host-tests, bridge-worker-kernel, physical-ranges, reservations]
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: 'a9d2cbb81cf2ce5919b296362d4f4021d6f6aeea'
+      SOURCE_SHA: '367b041e525dad4a6ad85217aa6abd3d74d9d36b'
       REVISION: desktop-boot
     steps:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 'a9d2cbb81cf2ce5919b296362d4f4021d6f6aeea'
+          ref: '367b041e525dad4a6ad85217aa6abd3d74d9d36b'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -103,7 +103,7 @@ jobs:
         run: |
           set -euo pipefail
           file=kernel/src/mm/pmm.rs
-          test "$(git rev-parse HEAD:$file)" = e4faf0ea377079a0526d4770c2d894cbba9ddf6c
+          test "$(git rev-parse HEAD:$file)" = aeb765be73a1d9e7573767381beafbde9b51dc75
           fixture="$RUNNER_TEMP/fixture.rs"
           sed -n '/^pub const MAX_DESCRIPTORS:/p' kernel/src/memory.rs > "$RUNNER_TEMP/descriptor_limit.rs"
           cat .github/host/physical_ranges.rs > "$fixture"
@@ -113,3 +113,23 @@ jobs:
           rustc --edition=2021 --test "$fixture" -o "$RUNNER_TEMP/check"
           "$RUNNER_TEMP/check" | tee "$RUNNER_TEMP/new.log"
           grep -F 'test result: ok. 7 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/new.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Test actual pool accounting on synthetic memory
+        if: matrix.check == 'reservations'
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=kernel/src/mm/pmm.rs
+          fixture="$RUNNER_TEMP/reservations.rs"
+          {
+            cat .github/host/reservations.rs
+            sed -n '/^pub const USER_LINK_BASE_LOW:/p; /^pub const USER_IMAGE_BASE:/p; /^pub const USER_IMAGE_LIMIT:/p; /^pub const fn overlaps_user_window(/,/^}/p' kernel/src/mm/mod.rs
+            sed -n '/^\/\/\/ A physical 4 KiB frame/,/^fn rounded_reserve(/p' "$file"
+            sed -n '/^fn rounded_reserve(/,/^}/p' "$file" | tail -n +2
+            echo 'impl FrameAlloc {'
+            sed -n '/^    pub fn reserve_range(/,/^    }$/p; /^    fn page_of(/,/^    }$/p; /^    fn overlaps_reserved(/,/^    }$/p; /^    fn spans_regions(/,/^    }$/p; /^    fn mark_free(/,/^    }$/p; /^    fn is_free_range(/,/^    }$/p; /^    fn assert_not_reserved(/,/^    }$/p; /^    pub fn free_pages(/,/^    }$/p' "$file"
+            echo '}'
+            sed -n '/^impl FrameAllocator for FrameAlloc {/,/^}/p; /^\/\/\/ Why a reserving allocation was refused/,/^}/p; /^fn allocate_reserving(/,/^}/p' "$file"
+          } > "$fixture"
+          rustc --edition=2021 --test "$fixture" -o "$RUNNER_TEMP/reservations"
+          "$RUNNER_TEMP/reservations" | tee "$RUNNER_TEMP/alloc.log"
+          grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/alloc.log" >> "$GITHUB_STEP_SUMMARY"
