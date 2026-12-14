@@ -208,11 +208,9 @@ fn phase_split(pml4: u64, sections: &sections::KernelSections, carve: &[Range]) 
     // this from `0..mem_top`: on q35 the 2..4 GiB MMIO hole lies below the
     // top of RAM, and the kernel deliberately no longer maps that hole.
     //
-    // An empty table means the capture could not be represented and `vmm::init`
-    // fell back to the contiguous `[0, mem_top)` map. Follow it rather than
-    // protecting nothing: an empty target list here is indistinguishable from a
-    // successful pass, and would leave every page outside the image both
-    // writable and executable.
+    // An empty table is not a `[0, mem_top)` map: `vmm::init` refuses it.
+    // This branch still covers `0..mem_top` so a missed publication cannot
+    // look like a successful pass that protects nothing.
     let mut physical = [PhysRange { start: 0, end: 0 }; MAX_PHYS_RANGES];
     let physical_n = crate::mm::phys_ranges(&mut physical);
     let mut outside = [Range::new(0, 0); MAX_PHYS_RANGES * 2];

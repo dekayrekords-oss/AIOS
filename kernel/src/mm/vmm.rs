@@ -788,35 +788,30 @@ pub fn init(mem_top: u64) -> Result<u64, &'static str> {
     // at 2..4 GiB and the remainder above 4 GiB, so the highest usable address
     // on a 4 GiB machine is 6 GiB. A linear `0..mem_top` sweep maps 1.5 M pages
     // where 512 K exist, and the kernel pays that again in every process
-    // mirror. An empty table means the map could not be represented, so fall
-    // back to the old contiguous behaviour — slow beats unmapped.
+    // mirror. No published extent means capture refused the map. Do not sweep
+    // the hole.
     let mut ranges = [PhysRange { start: 0, end: 0 }; MAX_PHYS_RANGES];
     let mapped_ranges = crate::mm::phys_ranges(&mut ranges);
     if mapped_ranges == 0 {
-        crate::kprintln!("paging: mapping identity 0..0x{:x} (contiguous)", mem_top);
-    } else {
-        let total: u64 = ranges[..mapped_ranges].iter().map(|r| r.pages()).sum();
-        crate::kprintln!(
-            "paging: mapping identity {mapped_ranges} extents, {total} pages (top 0x{:x})",
-            mem_top
-        );
+        return Err("paging: no physical extents published");
     }
+    let total: u64 = ranges[..mapped_ranges].iter().map(|r| r.pages()).sum();
+    crate::kprintln!(
+        "paging: mapping identity {mapped_ranges} extents, {total} pages (top 0x{:x})",
+        mem_top
+    );
     // The running kernel executes from the identity-mapped region, so it must
     // be mapped executable (no NX bit). NX on the code pages would cause an
     // instruction-fetch fault immediately after `load_cr3`, triple-faulting
     // (the exception handlers share the same mapping). Data regions can be
     // hardened separately once a proper kernel code/data split exists.
-    if mapped_ranges == 0 {
-        map_identity(frame.start, 0, mem_top, flags::PRESENT | flags::WRITABLE)?;
-    } else {
-        for r in &ranges[..mapped_ranges] {
-            map_identity(
-                frame.start,
-                r.start,
-                r.end,
-                flags::PRESENT | flags::WRITABLE,
-            )?;
-        }
+    for r in &ranges[..mapped_ranges] {
+        map_identity(
+            frame.start,
+            r.start,
+            r.end,
+            flags::PRESENT | flags::WRITABLE,
+        )?;
     }
 
     // Map linear framebuffer if acquired during boot

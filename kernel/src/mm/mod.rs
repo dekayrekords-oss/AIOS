@@ -54,8 +54,10 @@ pub fn mem_top() -> u64 {
 ///
 /// UEFI maps often contain many small allocation fragments; this fixed bound
 /// keeps the per-process mirror scratch storage bounded while comfortably
-/// covering the observed q35 maps. If it is exceeded, mapping deliberately
-/// falls back to the old contiguous behaviour rather than dropping an extent.
+/// covering the observed q35 maps. Fragments that touch are coalesced before
+/// this bound is applied. If the coalesced list still does not fit, boot
+/// refuses the map: it does not publish an empty table, and it does not sweep
+/// `0..mem_top`.
 pub const MAX_PHYS_RANGES: usize = 128;
 
 /// One contiguous physical extent the firmware marked usable, `[start, end)`.
@@ -157,19 +159,18 @@ pub fn phys_ranges(out: &mut [PhysRange]) -> usize {
 /// Reads the table in place so a caller on a bounded kernel stack can ask
 /// "would this fault?" without copying [`MAX_PHYS_RANGES`] ranges out first.
 ///
-/// An unpublished or empty table answers `true`: that is the fallback in
-/// `pmm::capture_phys_ranges`, where the map really is the contiguous
-/// `0..mem_top` sweep and this list decides nothing. Refusing then would turn
-/// a slow-but-correct fallback into a false alarm.
+/// An unpublished table, and a published table whose length is zero, answers
+/// `false`. Neither is a contiguous `0..mem_top` map. A `true` answer here
+/// would let a firmware read treat a hole as mapped.
 pub fn identity_covers(addr: u64, len: u64) -> bool {
     use core::sync::atomic::Ordering;
 
     if PHYS_RANGES_STATE.load(Ordering::Acquire) != 2 {
-        return true;
+        return false;
     }
     let table = unsafe { &*PHYS_RANGES.inner.get() };
     if table.len == 0 {
-        return true;
+        return false;
     }
     let Some(end) = addr.checked_add(len) else {
         return false;

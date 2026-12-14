@@ -494,6 +494,69 @@ impl FrameAllocator for FrameAlloc {
     }
 }
 
+/// Insert `[start, end)` into the sorted, non-overlapping prefix `out[..*n]`.
+///
+/// `out[i].end == start` and `out[i].start == end` touch, so they merge. A
+/// range that would occupy a new slot once `*n` is [`MAX_PHYS_RANGES`] returns
+/// `false` and leaves `out` and `n` unchanged.
+fn insert_coalesced(
+    out: &mut [PhysRange; MAX_PHYS_RANGES],
+    n: &mut usize,
+    start: u64,
+    end: u64,
+) -> bool {
+    let mut i = 0;
+    while i < *n && out[i].end < start {
+        i += 1;
+    }
+    if i == *n {
+        if *n >= MAX_PHYS_RANGES {
+            return false;
+        }
+        out[*n] = PhysRange { start, end };
+        *n += 1;
+        return true;
+    }
+    if out[i].start > end {
+        if *n >= MAX_PHYS_RANGES {
+            return false;
+        }
+        let mut j = *n;
+        while j > i {
+            out[j] = out[j - 1];
+            j -= 1;
+        }
+        out[i] = PhysRange { start, end };
+        *n += 1;
+        return true;
+    }
+    if start < out[i].start {
+        out[i].start = start;
+    }
+    if end > out[i].end {
+        out[i].end = end;
+    }
+    let mut k = i + 1;
+    while k < *n && out[k].start <= out[i].end {
+        if out[k].end > out[i].end {
+            out[i].end = out[k].end;
+        }
+        k += 1;
+    }
+    let drop = k - (i + 1);
+    if drop > 0 {
+        let mut dst = i + 1;
+        let mut src = k;
+        while src < *n {
+            out[dst] = out[src];
+            dst += 1;
+            src += 1;
+        }
+        *n -= drop;
+    }
+    true
+}
+
 /// Publish usable physical extents, coalesced.
 ///
 /// The old identity map swept `0..mem_top`, which appears safe only while RAM
@@ -505,18 +568,17 @@ impl FrameAllocator for FrameAlloc {
 /// what `acpi::check_tables` reads, so dropping them reintroduces register
 /// 1.25. The LAPIC and I/O APIC remain explicitly mapped by `smp::map_mmio`.
 ///
-/// On any failure — an unsorted map, or more distinct extents than
-/// [`MAX_PHYS_RANGES`] — this publishes an empty table, and callers fall back
-/// to the old contiguous sweep. Slow but correct beats fast but unmapped.
-fn capture_phys_ranges(db: &MemoryDb) {
+/// Each tail is merged into the list before the [`MAX_PHYS_RANGES`] cap, so
+/// adjacent fragments share one slot. If the coalesced list still does not
+/// fit, this publishes nothing and returns `false`. [`init`] then refuses to
+/// build the frame pool. An empty table is not a contiguous map.
+fn capture_phys_ranges(db: &MemoryDb) -> bool {
     const Q35_LOW_RAM_END: u64 = 0x8000_0000;
     let entries = db.entries();
 
     // UEFI normally hands the map over in ascending physical order, but that
-    // order is not a contract this mapper needs to rely on. Keep each relevant
-    // entry ordered with insertion sort: the observed maps have about a hundred
-    // descriptors, so this small fixed-buffer O(n²) path is simpler and safer
-    // than requiring an allocator before paging is live.
+    // order is not a contract. Merge each tail into the sorted list as it
+    // arrives, so adjacent fragments share a slot before the cap is applied.
     let mut out = [PhysRange { start: 0, end: 0 }; MAX_PHYS_RANGES];
     // The <=2 GiB configurations that already pass map the entire low window.
     // Keep that exact coverage: it contains the EFI image, firmware allocations
@@ -556,42 +618,19 @@ fn capture_phys_ranges(db: &MemoryDb) {
         if start >= end || start >= mem_top {
             continue;
         }
-        if n >= MAX_PHYS_RANGES {
-            info!("mm: >{MAX_PHYS_RANGES} physical extents; keeping contiguous mapping");
-            set_phys_ranges(&[]);
-            return;
-        }
-        let mut at = n;
-        while at > 1 && out[at - 1].start > start {
-            out[at] = out[at - 1];
-            at -= 1;
-        }
-        out[at] = PhysRange { start, end };
-        n += 1;
-    }
-
-    // Coalesce touching high-RAM ranges after sorting, while retaining the
-    // real 2..4 GiB q35 MMIO hole between the fixed low window and high RAM.
-    let mut merged = 1usize;
-    for i in 1..n {
-        let r = out[i];
-        if r.start <= out[merged - 1].end {
-            if r.end > out[merged - 1].end {
-                out[merged - 1].end = r.end;
-            }
-        } else {
-            out[merged] = r;
-            merged += 1;
+        if !insert_coalesced(&mut out, &mut n, start, end) {
+            info!("mm: >{MAX_PHYS_RANGES} physical extents after coalescing; refusing map");
+            return false;
         }
     }
 
-    let pages: u64 = out[..merged].iter().map(|r| r.pages()).sum();
+    let pages: u64 = out[..n].iter().map(|r| r.pages()).sum();
     info!(
-        "mm: {merged} physical extents, {} pages (mem_top=0x{:x})",
+        "mm: {n} physical extents, {} pages (mem_top=0x{:x})",
         pages,
         db.top_address()
     );
-    set_phys_ranges(&out[..merged]);
+    set_phys_ranges(&out[..n])
 }
 
 /// Live frame allocator. Class `pmm`, rank 2, task context only.
@@ -619,7 +658,10 @@ pub fn counters_lockfree() -> (u64, u64) {
 }
 
 pub fn init(db: &MemoryDb) -> bool {
-    capture_phys_ranges(db);
+    if !capture_phys_ranges(db) {
+        info!("mm: physical extent table does not fit; halting");
+        return false;
+    }
     let allocator = match FrameAlloc::new(db) {
         Some(fa) => fa,
         None => {

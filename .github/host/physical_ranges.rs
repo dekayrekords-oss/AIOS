@@ -23,11 +23,12 @@ macro_rules! info { ($($arg:tt)*) => { let _ = format_args!($($arg)*); } }
 thread_local! {
     static OUTPUT: std::cell::RefCell<Option<Vec<PhysRange>>> = const { std::cell::RefCell::new(None) };
 }
-fn set_phys_ranges(ranges: &[PhysRange]) {
+fn set_phys_ranges(ranges: &[PhysRange]) -> bool {
     OUTPUT.with(|o| assert!(o.replace(Some(ranges.to_vec())).is_none()));
+    true
 }
 fn capture(entries: Vec<Entry>) -> Vec<(u64,u64)> {
-    capture_phys_ranges(&MemoryDb(entries));
+    assert!(capture_phys_ranges(&MemoryDb(entries)));
     OUTPUT.with(|o| o.take().expect("no published ranges"))
         .into_iter().map(|r| (r.start,r.end)).collect()
 }
@@ -62,4 +63,46 @@ fn unsorted_descriptors_preserve_real_holes() {
         entry(high+p,high+2*p,Kind::Ram),
         entry(0x10_0000,LOW,Kind::Ram),
     ]), vec![(0,LOW),(high,high+4*p)]);
+}
+fn islands(n: u64) -> Vec<Entry> {
+    (0..n).map(|i| {
+        let start = LOW*2 + 2*i*PAGE_SIZE;
+        entry(start, start+PAGE_SIZE, Kind::Ram)
+    }).collect()
+}
+#[test]
+fn exactly_128_ranges_with_low_window() {
+    let mut parts = islands(127);
+    parts.reverse();
+    let ranges = capture(parts);
+    assert_eq!(ranges.len(), 128);
+    assert_eq!(ranges[0], (0, LOW));
+    for (i, &(start,end)) in ranges[1..].iter().enumerate() {
+        assert_eq!(start, LOW*2 + 2*i as u64*PAGE_SIZE);
+        assert_eq!(end, start+PAGE_SIZE);
+    }
+}
+#[test]
+fn refuses_129_distinct_ranges_without_publishing() {
+    assert!(!capture_phys_ranges(&MemoryDb(islands(128))));
+    OUTPUT.with(|o| assert!(o.borrow().is_none()));
+}
+#[test]
+fn late_bridge_at_capacity_recovers_a_slot() {
+    let mut parts = islands(127);
+    let high = LOW*2;
+    parts.push(entry(high+PAGE_SIZE,high+2*PAGE_SIZE,Kind::Ram));
+    parts.push(entry(high+254*PAGE_SIZE,high+255*PAGE_SIZE,Kind::Ram));
+    let ranges = capture(parts);
+    assert_eq!(ranges.len(),128);
+    assert_eq!(ranges[1], (high,high+3*PAGE_SIZE));
+    assert_eq!(ranges[127], (high+254*PAGE_SIZE,high+255*PAGE_SIZE));
+}
+#[test]
+fn contiguous_firmware_map_is_order_independent() {
+    // Disjoint, adjacent descriptors. Even pages precede the gaps they flank.
+    let high = LOW*2;
+    let parts = (0..256).step_by(2).chain((1..256).step_by(2))
+        .map(|i| entry(high+i*PAGE_SIZE,high+(i+1)*PAGE_SIZE,Kind::Ram)).collect();
+    assert_eq!(capture(parts),vec![(0,LOW),(high,high+256*PAGE_SIZE)]);
 }
