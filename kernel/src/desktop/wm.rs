@@ -86,13 +86,12 @@ pub const TITLE_BAR_H: i32 = 20;
 /// Largest title-bar height [`set_title_bar_height`](Compositor::set_title_bar_height)
 /// accepts. The 8x8 font is drawn at scale 2 inside it, so anything above this
 /// is a bar with a lot of empty space.
+#[cfg(test)]
 pub const MAX_TITLE_BAR_H: i32 = 64;
 
 /// Thickness of a window's border, in pixels, on all four sides.
 pub const BORDER: i32 = 1;
 
-/// Title bar height plus both borders: the smallest legal frame height.
-pub const MIN_FRAME_H: i32 = TITLE_BAR_H + 2 * BORDER + 1;
 
 /// Smallest legal frame width (one client pixel plus both borders).
 pub const MIN_FRAME_W: i32 = 2 * BORDER + 1;
@@ -101,10 +100,6 @@ pub const MIN_FRAME_W: i32 = 2 * BORDER + 1;
 /// boundary; nothing is allocated for a title.
 pub const TITLE_MAX: usize = 48;
 
-/// Events retained per window when no [`KeyHandler`] is registered. This is
-/// `aios_ps2kbd`'s own queue, so overflow drops the oldest non-release event
-/// and never blocks.
-pub const KEY_QUEUE_CAP: usize = aios_ps2kbd::QUEUE_CAPACITY;
 
 /// Damage rectangles one [`compose`](Compositor::compose) can report. Past
 /// this the compositor merges rectangles into the last one and counts the merge
@@ -141,8 +136,10 @@ pub const DRAG_MIN_VISIBLE: i32 = 24;
 pub const BUTTON_LEFT: u8 = 1 << 0;
 /// Right mouse button. Reserved: the window manager consumes no right-click
 /// action tonight, but it tracks the bit so a driver can pass the raw state.
+#[cfg(test)]
 pub const BUTTON_RIGHT: u8 = 1 << 1;
 /// Middle mouse button. Reserved, as [`BUTTON_RIGHT`].
+#[cfg(test)]
 pub const BUTTON_MIDDLE: u8 = 1 << 2;
 
 /// The arrow cursor: `0` transparent, `1` outline, `2` fill. Row 0 is the top.
@@ -178,6 +175,7 @@ impl WinId {
     pub const INVALID: WinId = WinId(0);
 
     /// The raw id.
+    #[cfg(test)]
     pub const fn raw(self) -> u32 {
         self.0
     }
@@ -568,7 +566,7 @@ pub enum WmError {
     AlreadyInitialised,
     /// `MAX_WINDOWS` windows already exist.
     TooManyWindows,
-    /// The frame is smaller than `MIN_FRAME_W` x `MIN_FRAME_H`, or its client
+    /// The frame is too small for its borders and title bar, or its client
     /// area would be empty.
     InvalidRect,
     /// The screen is zero-sized or larger than `MAX_SCREEN_W` x `MAX_SCREEN_H`.
@@ -576,8 +574,6 @@ pub enum WmError {
     /// The client surface would need more than `MAX_WINDOW_PIXELS` pixels.
     /// Refused before anything is allocated, so nothing is left half-built.
     OutOfMemory,
-    /// The id does not name a live window.
-    UnknownWindow,
     /// A call tried to take the compositor borrow while one was already live.
     /// The kernel-facing [`handle_key`](crate::desktop::wm::handle_key) invokes
     /// handlers outside its borrow, so this should never happen; it exists so a
@@ -1133,12 +1129,14 @@ impl Compositor {
     }
 
     /// How many windows exist.
+    #[cfg(test)]
     pub fn window_count(&self) -> usize {
         self.windows.len()
     }
 
     /// Window ids from the bottom of the z-order to the top. Allocates; for
     /// tests and the smoke harness, not for a redraw path.
+    #[cfg(test)]
     pub fn z_order(&self) -> Vec<WinId> {
         self.windows.iter().map(|w| w.id).collect()
     }
@@ -1155,11 +1153,13 @@ impl Compositor {
     }
 
     /// The title of `win`.
+    #[cfg(test)]
     pub fn window_title(&self, win: WinId) -> Option<&str> {
         self.index_of(win).map(|i| self.windows[i].title.as_str())
     }
 
     /// Replace a title. Returns whether the id named a live window.
+    #[cfg(test)]
     pub fn set_title(&mut self, win: WinId, title: &str) -> bool {
         let Some(idx) = self.index_of(win) else {
             return false;
@@ -1169,22 +1169,6 @@ impl Compositor {
         true
     }
 
-    /// Move a window's frame to `(x, y)`, size unchanged. Unlike a drag this
-    /// does not clamp: an off-screen frame is legal and simply draws nothing.
-    pub fn move_window(&mut self, win: WinId, x: i32, y: i32) -> bool {
-        let Some(idx) = self.index_of(win) else {
-            return false;
-        };
-        let old = self.windows[idx].frame;
-        let new = Rect::new(x, y, old.w, old.h);
-        if new == old {
-            return true;
-        }
-        self.windows[idx].frame = new;
-        self.damage.push(old);
-        self.damage.push(new);
-        true
-    }
 
     /// Bring `win` to the top of the z-order. Focus is unchanged.
     pub fn raise(&mut self, win: WinId) -> bool {
@@ -1646,6 +1630,7 @@ impl Compositor {
     }
 
     /// Whether the cursor sprite is painted.
+    #[cfg(test)]
     pub fn cursor_visible(&self) -> bool {
         self.cursor_visible
     }
@@ -1654,7 +1639,8 @@ impl Compositor {
 
     /// Register a key callback for `win`. With a handler, keys for the focused
     /// window are delivered to it and nothing is queued; without one they go to
-    /// the window's [`KEY_QUEUE_CAP`]-deep queue.
+    /// the window's bounded key queue.
+    #[cfg(test)]
     pub fn set_key_handler(&mut self, win: WinId, handler: KeyHandler) -> bool {
         match self.index_of(win) {
             Some(idx) => {
@@ -1759,6 +1745,7 @@ impl Compositor {
     }
 
     /// How many key events are queued for `win`.
+    #[cfg(test)]
     pub fn pending_keys(&self, win: WinId) -> usize {
         self.index_of(win)
             .map(|i| self.windows[i].keys.len())
@@ -1773,6 +1760,7 @@ impl Compositor {
     }
 
     /// Drop every queued key event for `win`.
+    #[cfg(test)]
     pub fn clear_keys(&mut self, win: WinId) -> bool {
         match self.index_of(win) {
             Some(idx) => {
@@ -1791,10 +1779,6 @@ impl Compositor {
         self.damage.mark_all();
     }
 
-    /// The current wallpaper.
-    pub fn wallpaper(&self) -> Wallpaper {
-        self.wallpaper
-    }
 
     /// Replace the frame/cursor colours and mark every window damaged.
     pub fn set_theme(&mut self, theme: Theme) {
@@ -1812,10 +1796,6 @@ impl Compositor {
         }
     }
 
-    /// The current theme.
-    pub fn theme(&self) -> Theme {
-        self.theme
-    }
 
     /// Set the title-bar height for windows created from now on.
     ///
@@ -1823,6 +1803,7 @@ impl Compositor {
     /// is refused while any window exists: destroy them, set the height, create
     /// them again. `0` or less and anything above [`MAX_TITLE_BAR_H`] are
     /// refused as well. Returns whether the height was applied.
+    #[cfg(test)]
     pub fn set_title_bar_height(&mut self, height: i32) -> bool {
         if !self.windows.is_empty() || height < 1 || height > MAX_TITLE_BAR_H {
             return false;
@@ -1835,6 +1816,7 @@ impl Compositor {
     }
 
     /// The title-bar height new windows get.
+    #[cfg(test)]
     pub fn title_bar_height(&self) -> i32 {
         self.title_bar_h
     }
@@ -1842,6 +1824,7 @@ impl Compositor {
     /// Replace the cursor sprite: `0` transparent, `1` outline, `2` fill, one
     /// byte per pixel, `CURSOR_W` x `CURSOR_H`. Any other value is refused.
     /// The sprite keeps its hotspot; see [`set_cursor_hotspot`](Compositor::set_cursor_hotspot).
+    #[cfg(test)]
     pub fn set_cursor_sprite(&mut self, rows: &[[u8; CURSOR_W]; CURSOR_H]) -> bool {
         if rows.iter().any(|row| row.iter().any(|&v| v > 2)) {
             return false;
@@ -1858,12 +1841,14 @@ impl Compositor {
     }
 
     /// The cursor sprite in use.
+    #[cfg(test)]
     pub fn cursor_sprite(&self) -> &[[u8; CURSOR_W]; CURSOR_H] {
         &self.cursor_sprite
     }
 
     /// Set which sprite pixel sits under the pointer position. Refused when it
     /// is outside the sprite.
+    #[cfg(test)]
     pub fn set_cursor_hotspot(&mut self, x: i32, y: i32) -> bool {
         if x < 0 || y < 0 || x >= CURSOR_W as i32 || y >= CURSOR_H as i32 {
             return false;
@@ -1884,6 +1869,7 @@ impl Compositor {
     }
 
     /// The sprite pixel that sits under the pointer position.
+    #[cfg(test)]
     pub fn cursor_hotspot(&self) -> (i32, i32) {
         self.cursor_hot
     }
@@ -1901,9 +1887,6 @@ fn truncate_title(title: &str) -> String {
     String::from(&title[..end])
 }
 
-/// The compositor's key queue type, named so a caller can reason about the
-/// overflow policy without importing `aios_ps2kbd`.
-pub type KeyQueue = EventQueue;
 
 // ---------------------------------------------------------------------------
 // Kernel-facing free functions over one global compositor.
@@ -1934,6 +1917,7 @@ static REENTRANCY_REFUSALS: AtomicU32 = AtomicU32::new(0);
 
 /// How many re-entrant entries have been refused. Zero in a correct program:
 /// every path that takes the borrow releases it before calling out.
+#[cfg(test)]
 pub fn reentrancy_refusals() -> u32 {
     REENTRANCY_REFUSALS.load(Ordering::Relaxed)
 }
@@ -1955,6 +1939,7 @@ fn with<R>(f: impl FnOnce(&mut Compositor) -> R) -> Option<R> {
 /// Initialise the global compositor for `screen`. Allocates the back buffer.
 /// A second call with a different screen is refused; with the same screen it
 /// is a no-op, so a re-entrant boot path cannot leak a buffer.
+#[cfg(test)]
 pub fn init(screen: ScreenInfo) -> Result<(), WmError> {
     init_with(screen, &HEAP_PIXELS)
 }
@@ -2009,10 +1994,6 @@ pub fn create_window_with(title: &str, rect: Rect, kind: WindowKind) -> Result<W
     }
 }
 
-/// See [`Compositor::window_kind`].
-pub fn window_kind(win: WinId) -> Option<WindowKind> {
-    with(|c| c.window_kind(win)).flatten()
-}
 
 /// See [`Compositor::destroy_window`].
 pub fn destroy_window(win: WinId) -> bool {
@@ -2020,14 +2001,11 @@ pub fn destroy_window(win: WinId) -> bool {
 }
 
 /// See [`Compositor::window_count`].
+#[cfg(test)]
 pub fn window_count() -> usize {
     with(|c| c.window_count()).unwrap_or(0)
 }
 
-/// See [`Compositor::z_order`].
-pub fn z_order() -> Vec<WinId> {
-    with(|c| c.z_order()).unwrap_or_default()
-}
 
 /// See [`Compositor::window_rect`].
 pub fn window_rect(win: WinId) -> Option<Rect> {
@@ -2040,24 +2018,13 @@ pub fn window_client_rect(win: WinId) -> Option<Rect> {
 }
 
 /// See [`Compositor::window_title`]. Clones the title out of the global.
+#[cfg(test)]
 pub fn window_title(win: WinId) -> Option<String> {
     with(|c| c.window_title(win).map(String::from)).flatten()
 }
 
-/// See [`Compositor::set_title`].
-pub fn set_title(win: WinId, title: &str) -> bool {
-    with(|c| c.set_title(win, title)).unwrap_or(false)
-}
 
-/// See [`Compositor::move_window`].
-pub fn move_window(win: WinId, x: i32, y: i32) -> bool {
-    with(|c| c.move_window(win, x, y)).unwrap_or(false)
-}
 
-/// See [`Compositor::raise`].
-pub fn raise(win: WinId) -> bool {
-    with(|c| c.raise(win)).unwrap_or(false)
-}
 
 /// See [`Compositor::focus`].
 pub fn focus(win: WinId) -> bool {
@@ -2069,10 +2036,6 @@ pub fn focused() -> Option<WinId> {
     with(|c| c.focused()).flatten()
 }
 
-/// See [`Compositor::window_at`].
-pub fn window_at(x: i32, y: i32) -> Option<WinId> {
-    with(|c| c.window_at(x, y)).flatten()
-}
 
 /// See [`Compositor::with_window_surface`].
 pub fn with_window_surface<R>(win: WinId, f: impl FnOnce(&mut Surface<'_>) -> R) -> Option<R> {
@@ -2145,12 +2108,9 @@ pub fn set_cursor_visible(visible: bool) {
     with(|c| c.set_cursor_visible(visible));
 }
 
-/// See [`Compositor::cursor_visible`].
-pub fn cursor_visible() -> bool {
-    with(|c| c.cursor_visible()).unwrap_or(false)
-}
 
 /// See [`Compositor::set_key_handler`].
+#[cfg(test)]
 pub fn set_key_handler(win: WinId, handler: KeyHandler) -> bool {
     with(|c| c.set_key_handler(win, handler)).unwrap_or(false)
 }
@@ -2200,6 +2160,7 @@ pub fn poll_key_byte(win: WinId) -> Option<u8> {
 }
 
 /// See [`Compositor::pending_keys`].
+#[cfg(test)]
 pub fn pending_keys(win: WinId) -> usize {
     with(|c| c.pending_keys(win)).unwrap_or(0)
 }
@@ -2209,57 +2170,14 @@ pub fn dropped_keys(win: WinId) -> u32 {
     with(|c| c.dropped_keys(win)).unwrap_or(0)
 }
 
-/// See [`Compositor::clear_keys`].
-pub fn clear_keys(win: WinId) -> bool {
-    with(|c| c.clear_keys(win)).unwrap_or(false)
-}
 
 /// See [`Compositor::set_wallpaper`].
 pub fn set_wallpaper(wallpaper: Wallpaper) {
     with(|c| c.set_wallpaper(wallpaper));
 }
 
-/// See [`Compositor::wallpaper`].
-pub fn wallpaper() -> Wallpaper {
-    with(|c| c.wallpaper()).unwrap_or(Wallpaper::Solid(Rgb::BLACK))
-}
 
 /// See [`Compositor::set_theme`].
 pub fn set_theme(theme: Theme) {
     with(|c| c.set_theme(theme));
-}
-
-/// See [`Compositor::theme`].
-pub fn theme() -> Theme {
-    with(|c| c.theme()).unwrap_or(Theme::DEFAULT)
-}
-
-/// See [`Compositor::set_title_bar_height`].
-pub fn set_title_bar_height(height: i32) -> bool {
-    with(|c| c.set_title_bar_height(height)).unwrap_or(false)
-}
-
-/// See [`Compositor::title_bar_height`].
-pub fn title_bar_height() -> i32 {
-    with(|c| c.title_bar_height()).unwrap_or(TITLE_BAR_H)
-}
-
-/// See [`Compositor::set_cursor_sprite`].
-pub fn set_cursor_sprite(rows: &[[u8; CURSOR_W]; CURSOR_H]) -> bool {
-    with(|c| c.set_cursor_sprite(rows)).unwrap_or(false)
-}
-
-/// See [`Compositor::cursor_sprite`]. `None` when the compositor is not up.
-pub fn cursor_sprite() -> Option<[[u8; CURSOR_W]; CURSOR_H]> {
-    with(|c| *c.cursor_sprite())
-}
-
-/// See [`Compositor::set_cursor_hotspot`].
-pub fn set_cursor_hotspot(x: i32, y: i32) -> bool {
-    with(|c| c.set_cursor_hotspot(x, y)).unwrap_or(false)
-}
-
-/// See [`Compositor::cursor_hotspot`]. `None` when the compositor is not up.
-pub fn cursor_hotspot() -> Option<(i32, i32)> {
-    with(|c| c.cursor_hotspot())
 }

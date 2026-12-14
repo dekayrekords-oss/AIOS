@@ -44,43 +44,6 @@ pub struct SystemInfo {
     pub clock: Option<WallClock>,
 }
 
-impl SystemInfo {
-    /// What a provider returns when it can measure nothing. The session
-    /// renders this as `--` in place of each number rather than as a zero.
-    pub const UNAVAILABLE: SystemInfo = SystemInfo {
-        uptime_secs: 0,
-        cpu_online: 0,
-        cpu_total: 0,
-        mem_total_kb: 0,
-        mem_used_kb: 0,
-        clock: None,
-    };
-
-    /// Whether any field carries a real measurement.
-    pub const fn is_available(&self) -> bool {
-        self.cpu_total != 0 || self.mem_total_kb != 0 || self.uptime_secs != 0
-    }
-
-    /// Memory in use as a percentage of total, `0..=100`, or `None` when the
-    /// total is unknown or zero.
-    pub const fn mem_used_percent(&self) -> Option<u8> {
-        if self.mem_total_kb == 0 {
-            return None;
-        }
-        let pct = (self.mem_used_kb as u128 * 100) / (self.mem_total_kb as u128);
-        Some(if pct > 100 { 100 } else { pct as u8 })
-    }
-
-    /// Uptime as `(hours, minutes, seconds)`.
-    pub const fn uptime_hms(&self) -> (u64, u64, u64) {
-        (
-            self.uptime_secs / 3600,
-            (self.uptime_secs / 60) % 60,
-            self.uptime_secs % 60,
-        )
-    }
-}
-
 /// Read one snapshot. See the module documentation for the rules.
 ///
 /// Every source is a lock-free atomic read, so this runs on the desktop

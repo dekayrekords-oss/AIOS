@@ -49,14 +49,3 @@ pub mod termwin;
 pub mod topbar;
 pub mod vt_policy;
 pub mod wm;
-
-/// Initialize the desktop subsystem (terminal emulator + device graph).
-pub fn init() {
-    terminal::init();
-    graph::init();
-}
-
-/// Write to the global desktop terminal.
-pub fn write_str(s: &str) {
-    terminal::write_str(s);
-}

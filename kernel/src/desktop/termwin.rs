@@ -144,6 +144,7 @@ impl<const COLS: usize, const ROWS: usize> TermWin<COLS, ROWS> {
     }
 
     /// The grid's cells, row-major.
+    #[cfg(test)]
     pub fn cells(&self) -> &[[Cell; COLS]; ROWS] {
         self.term.cells()
     }

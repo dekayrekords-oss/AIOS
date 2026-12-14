@@ -185,6 +185,7 @@ pub enum BridgeError {
 
 /// A snapshot of the counters, for a status line or a test.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(test)]
 pub struct BridgeStatus {
     /// Requests queued for the helper.
     pub requests_queued: u32,
@@ -219,6 +220,7 @@ pub fn init(region: &mut BridgeRegion) {
 }
 
 /// Whether `region` was initialised by this version of the module.
+#[cfg(test)]
 pub fn is_ready(region: &BridgeRegion) -> bool {
     region.header.magic == BRIDGE_MAGIC && region.header.version == BRIDGE_VERSION
 }
@@ -228,6 +230,7 @@ pub fn is_ready(region: &BridgeRegion) -> bool {
 ///
 /// `req_id` is the caller's; this module never allocates ids, so the panel's
 /// "one id per message" rule holds across the bridge.
+#[cfg(test)]
 pub fn submit(
     region: &mut BridgeRegion,
     req_id: u64,
@@ -259,6 +262,7 @@ pub fn submit(
 
 /// Take the oldest queued request, or `None` when the ring is empty. The
 /// helper's half of the request ring.
+#[cfg(test)]
 pub fn take_request(region: &mut BridgeRegion) -> Option<BridgeRequest> {
     if !is_ready(region) || region.header.req_head == region.header.req_tail {
         return None;
@@ -272,6 +276,7 @@ pub fn take_request(region: &mut BridgeRegion) -> Option<BridgeRequest> {
 /// Queue a chunk for the kernel. Returns `false` — and increments
 /// `resp_full_refusals` — when the response ring is full; the caller keeps the
 /// chunk and retries, because dropping a chunk loses tokens.
+#[cfg(test)]
 pub fn push_response(region: &mut BridgeRegion, response: &BridgeResponse) -> bool {
     if !is_ready(region) {
         return false;
@@ -296,6 +301,7 @@ pub fn push_response(region: &mut BridgeRegion, response: &BridgeResponse) -> bo
 
 /// Take the oldest queued chunk, or `None` when the ring is empty. The kernel's
 /// half of the response ring.
+#[cfg(test)]
 pub fn poll_response(region: &mut BridgeRegion) -> Option<BridgeResponse> {
     if !is_ready(region) || region.header.resp_head == region.header.resp_tail {
         return None;
@@ -307,6 +313,7 @@ pub fn poll_response(region: &mut BridgeRegion) -> Option<BridgeResponse> {
 }
 
 /// The counters, for a status line or a test.
+#[cfg(test)]
 pub fn status(region: &BridgeRegion) -> BridgeStatus {
     BridgeStatus {
         requests_queued: region.header.req_head.wrapping_sub(region.header.req_tail),
@@ -359,9 +366,14 @@ pub fn response_text(response: &BridgeResponse) -> &[u8] {
 /// `responses_forwarded`, `resp_full_refusals`, `helper_alive` and `resps[]`.
 pub mod raw {
     use super::{
-        BridgeError, BridgeHeader, BridgeRegion, BridgeRequest, BridgeResponse, BridgeStatus,
-        BRIDGE_MAGIC, BRIDGE_VERSION, PROMPT_CAP, REQ_SLOTS, RESP_SLOTS, TEXT_CAP,
+        BridgeError, BridgeHeader, BridgeRegion, BridgeRequest, BridgeResponse, BRIDGE_MAGIC,
+        BRIDGE_VERSION, PROMPT_CAP, REQ_SLOTS, RESP_SLOTS, TEXT_CAP,
     };
+    // `raw::status` (below) is test-only, and so is `BridgeStatus` itself: a
+    // non-test build compiles this module (kernel `desktop::llm_bridge` and the
+    // helper through `#[path]`), so the import is gated to match.
+    #[cfg(test)]
+    use super::BridgeStatus;
 
     /// A volatile snapshot of the whole header: one read per tick, so no
     /// decision can use a value the compiler cached earlier.
@@ -575,6 +587,7 @@ pub mod raw {
     /// # Safety
     ///
     /// `region` must point to a live `BridgeRegion`.
+    #[cfg(test)]
     pub unsafe fn status(region: *const BridgeRegion) -> BridgeStatus {
         let header = header(region);
         BridgeStatus {

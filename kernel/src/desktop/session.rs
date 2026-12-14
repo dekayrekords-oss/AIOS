@@ -664,9 +664,3 @@ pub fn route_key(byte: u8) -> Option<u8> {
     compositor::present();
     None
 }
-
-/// Whether the launcher's menu is up.
-pub fn launcher_open() -> bool {
-    let s = session();
-    s.running && s.launcher.is_open()
-}
