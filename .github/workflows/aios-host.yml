@@ -1,5 +1,5 @@
 name: AIOS public host checks
-run-name: First-present policy and desktop host regression tests
+run-name: High-memory mapping regression, desktop checks and UEFI link
 'on':
   workflow_dispatch:
 permissions:
@@ -10,7 +10,7 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/desktop-boot-docguard'
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/desktop-highmap-d872f19'
     name: desktop-boot / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -18,20 +18,20 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        check: [host-tests]
+        check: [host-tests, bridge-worker-kernel, physical-ranges]
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: '473fdf7768492b69e34258a5413034ff072817a4'
+      SOURCE_SHA: '259406d491416c6310e83ab63bbcf65ab042b89c'
       REVISION: desktop-boot
     steps:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '473fdf7768492b69e34258a5413034ff072817a4'
+          ref: '259406d491416c6310e83ab63bbcf65ab042b89c'
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: 3
       - name: Verify the source and compiler
         shell: bash
         run: |
@@ -72,3 +72,57 @@ jobs:
             grep -F 'a_token_that_decodes_to_nothing_leaves_no_chunk_gap ... ok' desktop.log
           fi
           git -C "$GITHUB_WORKSPACE" diff --exit-code --stat HEAD
+      - name: Build and embed the bridge and worker, then link the UEFI kernel
+        if: matrix.check == 'bridge-worker-kernel'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git ls-files 'kernel/embedded/*' | wc -l)" -eq 34
+          CARGO_BUILD_RUSTFLAGS="-C panic=abort -C relocation-model=static -C opt-level=3 --remap-path-prefix=$PWD=/aios" \
+            cargo build --locked --release --target x86_64-unknown-none -p m2_llm_worker -p llm_bridge
+          worker=target/x86_64-unknown-none/release/m2_llm_worker
+          embed=kernel/embedded/m2_llm_worker
+          bridge=target/x86_64-unknown-none/release/llm_bridge
+          test -s "$bridge"
+          cp "$bridge" kernel/embedded/llm_bridge
+          test -s "$worker"
+          cp "$worker" "$embed"
+          cmp "$worker" "$embed"
+          cmp "$bridge" kernel/embedded/llm_bridge
+          git diff --exit-code HEAD -- . ':(exclude)kernel/embedded/llm_bridge' ':(exclude)kernel/embedded/m2_llm_worker'
+          cargo build --locked --release --target x86_64-unknown-uefi -p aios-kernel
+          image=target/x86_64-unknown-uefi/release/aios-kernel.efi
+          test -s "$image"
+          cmp "$worker" "$embed"
+          cmp "$bridge" kernel/embedded/llm_bridge
+          git diff --exit-code HEAD -- . ':(exclude)kernel/embedded/llm_bridge' ':(exclude)kernel/embedded/m2_llm_worker'
+          sha256sum "$bridge" "$worker" "$image" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Exercise the kernel extent calculation before and after the fix
+        if: matrix.check == 'physical-ranges'
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=kernel/src/mm/pmm.rs
+          test "$(git rev-parse HEAD~2:$file)" = 2415f4a358b41d569ea5ef91e609ad4300591838
+          test "$(git rev-parse HEAD:$file)" = 73201e74b63bfd9a04cb2e877089671a295e29b2
+          for version in HEAD~2 HEAD; do
+            fixture="$RUNNER_TEMP/fixture.rs"
+            cat .github/host/physical_ranges.rs > "$fixture"
+            sed -n '/^pub const MAX_PHYS_RANGES:/,/^impl PhysRange {/p' kernel/src/mm/mod.rs >> "$fixture"
+            sed -n '/^impl PhysRange {/,/^}/p' kernel/src/mm/mod.rs | tail -n +2 >> "$fixture"
+            git show "$version:$file" | sed -n '/^fn capture_phys_ranges(/,/^}/p' >> "$fixture"
+            test "$(grep -c '^fn capture_phys_ranges(' "$fixture")" = 1
+            rustc --edition=2021 --test "$fixture" -o "$RUNNER_TEMP/check"
+            if [[ "$version" == HEAD~2 ]]; then
+              rc=0
+              "$RUNNER_TEMP/check" --exact crossing_keeps_high_tail > "$RUNNER_TEMP/old.log" 2>&1 || rc=$?
+              test "$rc" = 101
+              grep -F 'allocator-owned tail is absent' "$RUNNER_TEMP/old.log"
+              grep -F 'left: [(0, 2147483648)]' "$RUNNER_TEMP/old.log"
+              grep -F 'right: [(0, 3221225472)]' "$RUNNER_TEMP/old.log"
+              echo 'Original missed 1 GiB of the crossing descriptor as expected.' >> "$GITHUB_STEP_SUMMARY"
+            else
+              "$RUNNER_TEMP/check" | tee "$RUNNER_TEMP/new.log"
+              grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/new.log" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
