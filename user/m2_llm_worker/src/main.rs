@@ -34,12 +34,13 @@
 
 use aios_bus::m2::{
     topic_config, ContextDelta, ContextSnapshot, LlmRequest, LlmResponse, NO_STOP_TOKEN,
-    REQ_FLAG_PROMPT_TOKENS, REQ_FLAG_STOP_ON_EOS, RESP_STATUS_DONE, TOPIC_CONTEXT_DELTAS,
-    TOPIC_CONTEXT_NOW, TOPIC_LLM_REQUEST, TOPIC_LLM_RESPONSE,
+    REQ_FLAG_PROMPT_TOKENS, REQ_FLAG_STOP_ON_EOS, RESP_STATUS_DONE, RESP_STATUS_ERROR,
+    TOPIC_CONTEXT_DELTAS, TOPIC_CONTEXT_NOW, TOPIC_LLM_REQUEST, TOPIC_LLM_RESPONSE,
 };
 use aios_bus::schema::SchemaExpectation;
 use aios_bus::sys::{LatestSubscriber, Mapping, RingPublisher, RingSubscriber};
 use aios_gguf::model::{argmax, build_rope, forward_zone, prompt_capacity, rope_table_floats};
+use aios_gguf::par::{stop_after, Batch, Step, Stop, MAX_SLOTS, PREFILL_CHUNK};
 use aios_gguf::{
     context_gguf, forward, tiny_gguf, CpuCaps, Error, Gguf, KvCache, ModelConfig, ScratchLayout,
     Zone,
@@ -57,6 +58,23 @@ const PROMPT_IDS: &[u32] = &[1, 3]; // <bos>, "A"
 /// streaming loader replaces the static buffers and lifts this bound.
 const MAX_SEQ: usize = 16;
 const TOKENS: usize = 4;
+/// Continuous batching (`par`): each sequence samples at most this many
+/// tokens, so the fixed per-sequence id buffer stays small.
+const PAR_MAX_TOKENS: usize = TOKENS;
+/// One `par` worker serves this long without a request before exiting. The
+/// desktop supervisor spawns another when a prompt arrives; a guest test can
+/// pass an explicit request count instead.
+const PAR_IDLE_NS: u64 = 30_000_000_000;
+/// The per-sequence KV arena and the shared forward scratch must fit these
+/// fixed buffers. The fixture needs well under them; MODEL-1's loader sizes a
+/// real arena and lifts both bounds.
+const PAR_ARENA_FLOATS: usize = 1024;
+const PAR_SCRATCH_FLOATS: usize = 1024;
+const PAR_ROPE_FLOATS: usize = 64;
+/// A streamed chunk that cannot enter a full response ring is retried for this
+/// long before the worker is declared broken; the helper drains continuously,
+/// so reaching it means the transport died.
+const PAR_PUBLISH_NS: u64 = 5_000_000_000;
 const REQ_ID: u64 = 0x4D32_4D32;
 const EXPECTED_BYTE: u8 = b'A';
 /// Metric-region layout for `run`/`disk_run`: words 0..8 are the per-request
@@ -389,7 +407,10 @@ fn generate(
         ids[generated] = id;
         generated += 1;
         yield_();
-        if pos < available && generated < max_tokens {
+        if stop_after(pos, available, generated as u32, max_tokens as u32) != Stop::Continue {
+            break;
+        }
+        if generated < max_tokens {
             forward(
                 &loaded.gguf,
                 cfg,
@@ -731,6 +752,957 @@ fn run(
         return 11;
     }
     0
+}
+
+// ---------------------------------------------------------------------------
+// `par`: continuous batching
+// ---------------------------------------------------------------------------
+
+/// One sequence's private KV and request state. The weights, RoPE tables and
+/// forward scratch are shared by the batch; only K/V and the sampler state are
+/// per sequence.
+struct ParSeq<'a> {
+    kv: KvCache<'a>,
+    active: bool,
+    req_id: u64,
+    trace_id: u64,
+    seq_id: u32,
+    flags: u32,
+    prompt_ids: [u32; 48],
+    prompt_len: usize,
+    prompt_next: usize,
+    pos: usize,
+    available: usize,
+    max_tokens: usize,
+    ids: [u32; PAR_MAX_TOKENS],
+    generated: usize,
+    emitted: usize,
+    prefill_start: u64,
+    prefill_ns: u64,
+    decode_start: u64,
+    admitted_ns: u64,
+    first_ns: u64,
+    /// The last token sampled for this sequence, still to be forwarded. The
+    /// shared forward scratch holds one slot's logits at a time, so a unit
+    /// forwards and then samples without another slot in between; the sample
+    /// waits here for the next unit.
+    pending: u32,
+}
+
+impl<'a> ParSeq<'a> {
+    fn new(kv: KvCache<'a>) -> Self {
+        Self {
+            kv,
+            active: false,
+            req_id: 0,
+            trace_id: 0,
+            seq_id: 0,
+            flags: 0,
+            prompt_ids: [0; 48],
+            prompt_len: 0,
+            prompt_next: 0,
+            pos: 0,
+            available: 0,
+            max_tokens: 0,
+            ids: [0; PAR_MAX_TOKENS],
+            generated: 0,
+            emitted: 0,
+            prefill_start: 0,
+            prefill_ns: 0,
+            decode_start: 0,
+            admitted_ns: 0,
+            first_ns: 0,
+            pending: 0,
+        }
+    }
+
+    /// Drop this sequence and its KV, as when the panel closes or the glue
+    /// stops the worker. The arena is static, so releasing means marking the
+    /// slot idle and resetting every zone; nothing is left owning a sequence.
+    fn cancel(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.kv.zone_reset(Zone::Pinned);
+        self.kv.zone_reset(Zone::Delta);
+        self.kv.zone_reset(Zone::Ephemeral);
+        self.active = false;
+    }
+}
+
+/// Carve one sequence's six KV slices out of its arena chunk.
+fn carve_kv<'a>(
+    cfg: &ModelConfig,
+    chunk: &'a mut [f32],
+    seq_len: usize,
+) -> Result<KvCache<'a>, Error> {
+    let row = |cap: usize| -> Result<usize, Error> {
+        cap.checked_mul(cfg.layers)
+            .and_then(|n| n.checked_mul(cfg.kv_dim()))
+            .ok_or(Error::Overflow)
+    };
+    let pinned = row(2)?;
+    let delta = row(2)?;
+    let ephemeral = row(seq_len)?;
+    let need = pinned
+        .checked_add(delta)
+        .and_then(|n| n.checked_add(ephemeral))
+        .and_then(|n| n.checked_mul(2))
+        .ok_or(Error::Overflow)?;
+    if chunk.len() < need {
+        return Err(Error::BufferTooSmall);
+    }
+    let (pk, rest) = chunk.split_at_mut(pinned);
+    let (pv, rest) = rest.split_at_mut(pinned);
+    let (dk, rest) = rest.split_at_mut(delta);
+    let (dv, rest) = rest.split_at_mut(delta);
+    let (ek, rest) = rest.split_at_mut(ephemeral);
+    let (ev, _) = rest.split_at_mut(ephemeral);
+    KvCache::new(cfg, pk, pv, dk, dv, ek, ev, 2, 2, seq_len)
+}
+
+/// Publish one response, yielding while the ring is full. A streamed token is
+/// never dropped for a full ring; only a transport that stays full until the
+/// deadline is treated as dead.
+fn publish_par(resp_pub: &mut RingPublisher, raw: &[u8], req_id: u64) -> Result<(), isize> {
+    let deadline = clock_ns().saturating_add(PAR_PUBLISH_NS);
+    loop {
+        if resp_pub.publish(raw, clock_ns(), req_id).is_ok() {
+            return Ok(());
+        }
+        if clock_ns() >= deadline {
+            return Err(10);
+        }
+        yield_();
+    }
+}
+
+/// A per-request failure (bad prompt) settles that one request without taking
+/// the batch down.
+fn reply_par_error(
+    resp_pub: &mut RingPublisher,
+    req: &LlmRequest,
+    reason: &[u8],
+) -> Result<(), isize> {
+    let mut resp = LlmResponse {
+        req_id: req.req_id,
+        trace_id: req.trace_id,
+        seq_id: req.seq_id,
+        tokens_generated: 0,
+        prefill_ns: 0,
+        decode_ns: 0,
+        tok_per_sec_x100: 0,
+        status: RESP_STATUS_ERROR,
+        chunk_index: 0,
+        chunk_token_count: 0,
+        text: [0u8; LlmResponse::TEXT_BYTES],
+        chunk_tokens: [0u32; 2],
+    };
+    let n = reason.len().min(resp.text.len());
+    resp.text[..n].copy_from_slice(&reason[..n]);
+    let mut raw = [0u8; LlmResponse::BYTES];
+    resp.to_bytes(&mut raw).map_err(|_| 10isize)?;
+    publish_par(resp_pub, &raw, req.req_id)
+}
+
+/// Refuse one request whose prompt does not fit, using the same reply text as
+/// the prompt-length fix. Unlike the `run` path this cannot end the worker: a
+/// full response ring is retried like any streamed token, so a refusal that
+/// arrives while four sequences are decoding does not take the batch down.
+fn refuse_par_too_long(
+    resp_pub: &mut RingPublisher,
+    req: &LlmRequest,
+    needed: u32,
+    limit: u32,
+    bytes: bool,
+) -> Result<(), isize> {
+    let resp = LlmResponse::prompt_too_long(
+        req.req_id,
+        req.trace_id,
+        req.seq_id,
+        needed,
+        limit,
+        if bytes { b" bytes" } else { b" tokens" },
+    )
+    .map_err(|_| 10isize)?;
+    let mut raw = [0u8; LlmResponse::BYTES];
+    resp.to_bytes(&mut raw).map_err(|_| 10isize)?;
+    publish_par(resp_pub, &raw, req.req_id)
+}
+
+fn read_par_request(sub: &RingSubscriber, raw: &mut [u8; LlmRequest::BYTES]) -> Option<LlmRequest> {
+    loop {
+        match sub.read(raw) {
+            Ok(aios_bus::ring::Read::Sample(_)) => {
+                if let Ok(req) = LlmRequest::from_bytes(raw) {
+                    return Some(req);
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Prepare one admitted request: reset its zones, add the context rows, and
+/// stage the prompt. A refusal publishes one reply and leaves the slot free.
+#[allow(clippy::too_many_arguments)]
+fn admit_par(
+    seq: &mut ParSeq<'_>,
+    batch: &mut Batch,
+    loaded: &Loaded<'_>,
+    req: &LlmRequest,
+    delta_tokens: usize,
+    resp_pub: &mut RingPublisher,
+    seq_len: usize,
+) -> Result<bool, isize> {
+    let cfg = &loaded.cfg;
+    let context_tokens = 1 + delta_tokens.min(2);
+    seq.kv.zone_reset(Zone::Pinned);
+    seq.kv.zone_reset(Zone::Delta);
+    seq.kv.zone_reset(Zone::Ephemeral);
+    let dim = cfg.kv_dim().min(8);
+    for index in 0..context_tokens {
+        let zone = if index == 0 {
+            Zone::Pinned
+        } else {
+            Zone::Delta
+        };
+        if seq.kv.begin_token(zone).is_err() {
+            return Err(9);
+        }
+        for layer in 0..cfg.layers {
+            let zeros = [0f32; 8];
+            if seq
+                .kv
+                .write_layer(zone, layer, &zeros[..dim], &zeros[..dim])
+                .is_err()
+            {
+                return Err(9);
+            }
+        }
+    }
+
+    let mut prompt_len = 0usize;
+    if req.flags & REQ_FLAG_PROMPT_TOKENS != 0 {
+        while prompt_len < seq.prompt_ids.len() {
+            match req.prompt_token(prompt_len) {
+                Some(id) => {
+                    seq.prompt_ids[prompt_len] = id;
+                    prompt_len += 1;
+                }
+                None => break,
+            }
+        }
+    } else {
+        let text = req.prompt_text();
+        let tokenizer = match aios_gguf::Tokenizer::new(&loaded.gguf) {
+            Ok(t) => t,
+            Err(_) => {
+                reply_par_error(resp_pub, req, b"the model has no tokenizer")?;
+                return Ok(false);
+            }
+        };
+        match tokenizer.encode(text, &mut seq.prompt_ids) {
+            Ok(n) => prompt_len = n,
+            Err(Error::BufferTooSmall) => {
+                let limit = prompt_capacity(seq_len, context_tokens).min(seq.prompt_ids.len());
+                refuse_par_too_long(
+                    resp_pub,
+                    req,
+                    u32::try_from(text.len()).unwrap_or(u32::MAX),
+                    u32::try_from(limit).unwrap_or(u32::MAX),
+                    true,
+                )?;
+                return Ok(false);
+            }
+            Err(_) => {
+                reply_par_error(
+                    resp_pub,
+                    req,
+                    b"the prompt is not in the model's vocabulary",
+                )?;
+                return Ok(false);
+            }
+        }
+    }
+    if prompt_len == 0 {
+        reply_par_error(resp_pub, req, b"the prompt has no tokens")?;
+        return Ok(false);
+    }
+    let available = prompt_capacity(seq_len, context_tokens);
+    if prompt_len > available {
+        refuse_par_too_long(
+            resp_pub,
+            req,
+            u32::try_from(prompt_len).unwrap_or(u32::MAX),
+            u32::try_from(available).unwrap_or(u32::MAX),
+            false,
+        )?;
+        return Ok(false);
+    }
+    for &id in &seq.prompt_ids[..prompt_len] {
+        if id as usize >= cfg.vocab_size {
+            reply_par_error(
+                resp_pub,
+                req,
+                b"the prompt contains a token the model does not know",
+            )?;
+            return Ok(false);
+        }
+    }
+
+    let max_tokens = (req.max_tokens as usize).min(PAR_MAX_TOKENS).max(1);
+    if batch.admit(prompt_len, max_tokens as u32).is_none() {
+        // The caller only admits while `free_slots() > 0`, so this is a policy
+        // bug, never a busy refusal. A request that does not fit waits in the
+        // request ring, in FIFO order.
+        return Err(12);
+    }
+    seq.active = true;
+    seq.req_id = req.req_id;
+    seq.trace_id = req.trace_id;
+    seq.seq_id = req.seq_id;
+    seq.flags = req.flags;
+    seq.prompt_len = prompt_len;
+    seq.prompt_next = 0;
+    seq.pos = context_tokens;
+    seq.available = available;
+    seq.max_tokens = max_tokens;
+    seq.generated = 0;
+    seq.emitted = 0;
+    seq.prefill_start = clock_ns();
+    seq.prefill_ns = 0;
+    seq.decode_start = 0;
+    seq.admitted_ns = seq.prefill_start;
+    seq.first_ns = 0;
+    Ok(true)
+}
+
+/// Finish one sequence: a DONE reply (its text already streamed in chunks),
+/// then free the slot so a queued request can join on the next pass.
+fn finish_par(
+    seq: &mut ParSeq<'_>,
+    slot: usize,
+    batch: &mut Batch,
+    resp_pub: &mut RingPublisher,
+) -> Result<(), isize> {
+    let now = clock_ns();
+    let decode_ns = if seq.decode_start == 0 {
+        0
+    } else {
+        now.saturating_sub(seq.decode_start)
+    };
+    let rate = if decode_ns == 0 {
+        0
+    } else {
+        ((seq.generated as u64) * 100_000_000 / decode_ns) as u32
+    };
+    let resp = LlmResponse::final_reply(
+        seq.req_id,
+        seq.trace_id,
+        seq.seq_id,
+        seq.generated as u32,
+        seq.prefill_ns,
+        decode_ns,
+        rate,
+        b"",
+    )
+    .map_err(|_| 10isize)?;
+    let mut raw = [0u8; LlmResponse::BYTES];
+    resp.to_bytes(&mut raw).map_err(|_| 10isize)?;
+    publish_par(resp_pub, &raw, seq.req_id)?;
+
+    let first_ns = if seq.first_ns == 0 { now } else { seq.first_ns };
+    out("m2: par req=");
+    out_dec(seq.req_id);
+    out(" tokens=");
+    out_dec(seq.generated as u64);
+    out(" first_ms=");
+    out_dec(first_ns.saturating_sub(seq.admitted_ns) / 1_000_000);
+    out(" total_ms=");
+    out_dec(now.saturating_sub(seq.admitted_ns) / 1_000_000);
+    out("\n");
+
+    seq.active = false;
+    batch.complete(slot);
+    Ok(())
+}
+
+/// One unit of work for one sequence. `Step::Prefill` forwards a bounded
+/// prompt chunk; `Step::Decode` samples and streams one token, then forwards it
+/// for the next step.
+#[allow(clippy::too_many_arguments)]
+/// Sample from the logits of the forward that just ran for `seq`, stream the
+/// new text, and remember the token for the next unit. Returns `false` when the
+/// sequence is finished (end of text, budget or context) and its slot is free.
+fn sample_par(
+    seq: &mut ParSeq<'_>,
+    slot: usize,
+    batch: &mut Batch,
+    loaded: &Loaded<'_>,
+    scratch: &mut aios_gguf::Scratch<'_>,
+    resp_pub: &mut RingPublisher,
+    seq_len: usize,
+) -> Result<bool, isize> {
+    let id = argmax(scratch.logits).map_err(|_| 9isize)? as u32;
+    let eos = if seq.flags & REQ_FLAG_STOP_ON_EOS != 0 {
+        aios_gguf::Tokenizer::new(&loaded.gguf)
+            .ok()
+            .and_then(|t| t.eos())
+    } else {
+        None
+    };
+    if Some(id as usize) == eos {
+        finish_par(seq, slot, batch, resp_pub)?;
+        return Ok(false);
+    }
+    seq.ids[seq.generated] = id;
+    seq.generated += 1;
+    seq.pending = id;
+    batch.note_decoded(slot);
+    if seq.first_ns == 0 {
+        seq.first_ns = clock_ns();
+    }
+
+    // The panel gets the new text bytes, not the whole prefix: decode the
+    // growing sequence and send only what is new.
+    let tokenizer = aios_gguf::Tokenizer::new(&loaded.gguf).map_err(|_| 9isize)?;
+    let mut text = [0u8; LlmResponse::TEXT_BYTES];
+    let written = tokenizer
+        .decode(&seq.ids[..seq.generated], &mut text)
+        .map_err(|_| 9isize)?;
+    if written > seq.emitted {
+        let chunk = LlmResponse::chunk(
+            seq.req_id,
+            seq.trace_id,
+            seq.seq_id,
+            (seq.generated - 1) as u32,
+            &seq.ids[seq.generated - 1..seq.generated],
+            &text[seq.emitted..written],
+        )
+        .map_err(|_| 10isize)?;
+        let mut raw = [0u8; LlmResponse::BYTES];
+        chunk.to_bytes(&mut raw).map_err(|_| 10isize)?;
+        publish_par(resp_pub, &raw, seq.req_id)?;
+        seq.emitted = written;
+    }
+    yield_();
+
+    if stop_after(
+        seq.pos,
+        seq_len,
+        seq.generated as u32,
+        seq.max_tokens as u32,
+    ) != Stop::Continue
+    {
+        finish_par(seq, slot, batch, resp_pub)?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// One unit of work for one sequence, with the shared scratch kept coherent.
+///
+/// `Step::Prefill` forwards a bounded prompt chunk; when that chunk finishes
+/// the prompt, the logits of its last token are live, so the first token is
+/// sampled right there. `Step::Decode` forwards the token sampled by the
+/// previous unit and samples the next one. Forwarding and sampling always sit
+/// next to each other, so no other slot can overwrite the logits in between.
+#[allow(clippy::too_many_arguments)]
+fn step_par(
+    seq: &mut ParSeq<'_>,
+    step: Step,
+    slot: usize,
+    batch: &mut Batch,
+    loaded: &Loaded<'_>,
+    scratch: &mut aios_gguf::Scratch<'_>,
+    rope: &aios_gguf::model::RopeTables<'_>,
+    resp_pub: &mut RingPublisher,
+    seq_len: usize,
+) -> Result<(), isize> {
+    let cfg = &loaded.cfg;
+    match step {
+        Step::Prefill { count } => {
+            debug_assert!(count <= PREFILL_CHUNK);
+            for _ in 0..count {
+                let id = seq.prompt_ids[seq.prompt_next] as usize;
+                forward_zone(
+                    &loaded.gguf,
+                    cfg,
+                    id,
+                    seq.pos,
+                    &mut seq.kv,
+                    scratch,
+                    rope,
+                    Zone::Ephemeral,
+                    CpuCaps::BASELINE,
+                )
+                .map_err(|_| 9isize)?;
+                seq.prompt_next += 1;
+                seq.pos += 1;
+            }
+            if seq.prompt_next < seq.prompt_len {
+                return Ok(());
+            }
+            let now = clock_ns();
+            seq.prefill_ns = now.saturating_sub(seq.prefill_start);
+            seq.decode_start = now;
+            let _ = sample_par(seq, slot, batch, loaded, scratch, resp_pub, seq_len)?;
+        }
+        Step::Decode => {
+            if seq.pos >= seq_len {
+                finish_par(seq, slot, batch, resp_pub)?;
+                return Ok(());
+            }
+            forward(
+                &loaded.gguf,
+                cfg,
+                seq.pending as usize,
+                seq.pos,
+                &mut seq.kv,
+                scratch,
+                rope,
+                CpuCaps::BASELINE,
+            )
+            .map_err(|_| 9isize)?;
+            seq.pos += 1;
+            let _ = sample_par(seq, slot, batch, loaded, scratch, resp_pub, seq_len)?;
+        }
+    }
+    Ok(())
+}
+
+/// `par`: one model load, as many sequences as the arena holds, and
+/// each request streamed as it decodes.
+///
+/// `requests == 0` means serve until `idle_ms` passes without activity (the
+/// desktop case); a positive count makes a guest check deterministic.
+#[allow(clippy::too_many_arguments)]
+fn par(
+    now_h: u64,
+    delta_data_h: u64,
+    delta_tail_h: u64,
+    req_data_h: u64,
+    req_tail_h: u64,
+    resp_data_h: u64,
+    resp_tail_h: u64,
+    metric_h: u64,
+    requests: u64,
+    idle_ms: u64,
+) -> isize {
+    let _ = now_h; // par reads the delta ring; the snapshot is the live path's job
+    let delta_cfg = match topic_config(TOPIC_CONTEXT_DELTAS) {
+        Some(c) => c,
+        None => return 3,
+    };
+    let deltas = match unsafe {
+        RingSubscriber::open_sized(
+            delta_data_h,
+            delta_cfg.required_bytes().unwrap_or(0),
+            delta_tail_h,
+            Some(SchemaExpectation::new(
+                aios_bus::m2::CONTEXT_DELTAS_SCHEMA_ID,
+                aios_bus::m2::SCHEMA_VERSION,
+            )),
+        )
+    } {
+        Ok(s) => s,
+        Err(_) => return 5,
+    };
+    let mut delta_raw = [0u8; ContextDelta::BYTES];
+    let mut delta_tokens = 0usize;
+    while let Ok(aios_bus::ring::Read::Sample(_)) = deltas.read(&mut delta_raw) {
+        if ContextDelta::from_bytes(&delta_raw).is_ok() {
+            delta_tokens += 1;
+        }
+    }
+
+    let req_cfg = match topic_config(TOPIC_LLM_REQUEST) {
+        Some(c) => c,
+        None => return 3,
+    };
+    let requests_sub = match unsafe {
+        RingSubscriber::open_sized(
+            req_data_h,
+            req_cfg.required_bytes().unwrap_or(0),
+            req_tail_h,
+            Some(SchemaExpectation::new(
+                aios_bus::m2::LLM_REQUEST_SCHEMA_ID,
+                aios_bus::m2::SCHEMA_VERSION,
+            )),
+        )
+    } {
+        Ok(s) => s,
+        Err(_) => return 6,
+    };
+    let resp_cfg = match topic_config(TOPIC_LLM_RESPONSE) {
+        Some(c) => c,
+        None => return 3,
+    };
+    let mut resp_pub = match RingPublisher::open(
+        resp_data_h,
+        resp_cfg.required_bytes().unwrap_or(0),
+        resp_tail_h,
+        resp_cfg,
+    ) {
+        Ok(p) => p,
+        Err(_) => return 7,
+    };
+
+    let mut model_buf = [0u8; 4096];
+    let loaded = match load_model(&mut model_buf) {
+        Ok(l) => l,
+        Err(_) => return 8,
+    };
+    let cfg = &loaded.cfg;
+    let seq_len = cfg.context_len.min(MAX_SEQ);
+    let layout = match ScratchLayout::new(cfg, seq_len) {
+        Ok(l) => l,
+        Err(_) => return 8,
+    };
+    if layout.total_floats() > PAR_SCRATCH_FLOATS {
+        return 8;
+    }
+    let mut scratch_buf = [0f32; PAR_SCRATCH_FLOATS];
+    let mut scratch = match layout.split(&mut scratch_buf[..layout.total_floats()]) {
+        Ok(s) => s,
+        Err(_) => return 8,
+    };
+    let pairs = rope_table_floats(cfg, seq_len);
+    if pairs > PAR_ROPE_FLOATS {
+        return 8;
+    }
+    let mut cos = [0f32; PAR_ROPE_FLOATS];
+    let mut sin = [0f32; PAR_ROPE_FLOATS];
+    let rope = match build_rope(cfg, seq_len, &mut cos[..pairs], &mut sin[..pairs]) {
+        Ok(r) => r,
+        Err(_) => return 8,
+    };
+
+    // One arena carved into whole per-sequence KV chunks. The admission
+    // policy computes how many fit; this loop builds exactly that many
+    // sequences and leaves the rest of the fixed bookkeeping idle.
+    let mut arena = [0f32; PAR_ARENA_FLOATS];
+    let per_seq_bytes =
+        aios_gguf::par::per_seq_kv_bytes(cfg.layers as usize, cfg.kv_dim(), seq_len);
+    let mut batch = Batch::for_arena(core::mem::size_of_val(&arena), per_seq_bytes);
+    let max_active = batch.capacity();
+    let chunk = PAR_ARENA_FLOATS / max_active;
+    let mut seqs: [Option<ParSeq<'_>>; MAX_SLOTS] = core::array::from_fn(|_| None);
+    {
+        let mut chunks = arena.chunks_mut(chunk);
+        for slot in seqs.iter_mut().take(max_active) {
+            let Some(chunk) = chunks.next() else {
+                return 8;
+            };
+            let kv = match carve_kv(cfg, chunk, seq_len) {
+                Ok(kv) => kv,
+                Err(_) => return 8,
+            };
+            *slot = Some(ParSeq::new(kv));
+        }
+    }
+
+    let metric_map = if metric_h != 0 {
+        match Mapping::map(metric_h, SHM_PROT_RW) {
+            Ok(m) => Some(m),
+            Err(_) => return 9,
+        }
+    } else {
+        None
+    };
+
+    let mut served = 0u64;
+    let mut done = 0u64;
+    let mut refused = 0u64;
+    let idle_ns = if idle_ms == 0 {
+        PAR_IDLE_NS
+    } else {
+        idle_ms.saturating_mul(1_000_000)
+    };
+    let mut last_activity = clock_ns();
+    let mut exit_code = 0isize;
+    'batch: loop {
+        // Admission between steps: a request that arrived while the batch was
+        // decoding joins as soon as a slot is free. A request that does not
+        // fit stays in the ring, in FIFO order; it is never refused for being
+        // busy.
+        while batch.free_slots() > 0 {
+            let Some(slot) = seqs
+                .iter()
+                .position(|s| !s.as_ref().is_some_and(|seq| seq.active))
+            else {
+                break;
+            };
+            let mut raw = [0u8; LlmRequest::BYTES];
+            let Some(req) = read_par_request(&requests_sub, &mut raw) else {
+                break;
+            };
+            let Some(seq) = seqs[slot].as_mut() else {
+                exit_code = 12;
+                break 'batch;
+            };
+            match admit_par(
+                seq,
+                &mut batch,
+                &loaded,
+                &req,
+                delta_tokens,
+                &mut resp_pub,
+                seq_len,
+            ) {
+                Ok(true) => {
+                    served += 1;
+                    last_activity = clock_ns();
+                }
+                Ok(false) => {
+                    refused += 1;
+                    last_activity = clock_ns();
+                }
+                Err(code) => {
+                    exit_code = code;
+                    break 'batch;
+                }
+            }
+        }
+
+        // One unit per active slot, round-robin. A long prefill yields after
+        // its chunk, so an already-decoding sequence keeps making progress.
+        let mut stepped = false;
+        for _ in 0..batch.capacity() {
+            let Some((slot, step)) = batch.step() else {
+                break;
+            };
+            stepped = true;
+            let Some(seq) = seqs[slot].as_mut() else {
+                exit_code = 12;
+                break 'batch;
+            };
+            if let Err(code) = step_par(
+                seq,
+                step,
+                slot,
+                &mut batch,
+                &loaded,
+                &mut scratch,
+                &rope,
+                &mut resp_pub,
+                seq_len,
+            ) {
+                exit_code = code;
+                break 'batch;
+            }
+            if !seq.active {
+                done += 1;
+            }
+            last_activity = clock_ns();
+        }
+        if requests > 0 && done >= requests {
+            break;
+        }
+        if !stepped && clock_ns().saturating_sub(last_activity) >= idle_ns {
+            break;
+        }
+        if !stepped {
+            yield_();
+        }
+    }
+
+    // Cancellation path: every exit — idle, request count, or a transport
+    // error — releases the running sequences and their KV in one place.
+    for seq in seqs.iter_mut().flatten() {
+        seq.cancel();
+    }
+    batch.cancel_all();
+
+    // Publish the counters before any exit path returns: a failed run is the
+    // one whose numbers matter most, and returning early used to leave the
+    // metric region reading all zeroes.
+    if let Some(map) = &metric_map {
+        let words = unsafe { core::slice::from_raw_parts_mut(map.base() as *mut u64, 8) };
+        words[0] = done;
+        words[1] = batch.max_active_seen() as u64;
+        words[2] = served;
+        words[3] = refused;
+        words[4] = exit_code as u64;
+    }
+    if exit_code != 0 {
+        return exit_code;
+    }
+    out("m2: llm_par served=");
+    out_dec(served);
+    out(" done=");
+    out_dec(done);
+    out(" max_active=");
+    out_dec(batch.max_active_seen() as u64);
+    out(" refused=");
+    out_dec(refused);
+    out("\n");
+    if requests > 0 && done == 0 {
+        return 11;
+    }
+    0
+}
+
+/// Seed `count` distinct requests for the continuous-batching guest check.
+fn issue_par_requests(data_h: u64, tail_h: u64, count: u64, base_id: u64) -> isize {
+    let cfg = match topic_config(TOPIC_LLM_REQUEST) {
+        Some(c) => c,
+        None => return 3,
+    };
+    let len = match cfg.required_bytes() {
+        Ok(n) => n,
+        Err(_) => return 3,
+    };
+    let mut pub_ = match RingPublisher::open(data_h, len, tail_h, cfg) {
+        Ok(p) => p,
+        Err(_) => return 4,
+    };
+    let mut raw = [0u8; LlmRequest::BYTES];
+    for i in 0..count.max(1) {
+        let mut req = LlmRequest {
+            req_id: base_id.wrapping_add(i),
+            trace_id: 0xA11CE,
+            max_tokens: TOKENS as u32,
+            flags: REQ_FLAG_PROMPT_TOKENS | REQ_FLAG_STOP_ON_EOS,
+            prompt: [0; 192],
+            seq_id: 7 + i as u32,
+            stop_token: NO_STOP_TOKEN,
+        };
+        if req.set_prompt_tokens(PROMPT_IDS).is_err() || req.to_bytes(&mut raw).is_err() {
+            return 5;
+        }
+        if pub_.publish(&raw, clock_ns(), req.req_id).is_err() {
+            return 6;
+        }
+    }
+    0
+}
+
+/// Read the response ring from an independent process and require `expected`
+/// distinct DONE replies. Prints per-request stream latency and total text.
+fn par_verify(data_h: u64, tail_h: u64, expected: u64) -> isize {
+    let cfg = match topic_config(TOPIC_LLM_RESPONSE) {
+        Some(c) => c,
+        None => return 3,
+    };
+    let len = match cfg.required_bytes() {
+        Ok(n) => n,
+        Err(_) => return 3,
+    };
+    // The publisher initialises the ring; retry until the par worker's open
+    // has happened (or the deadline passes). The verifier starts BEFORE the
+    // worker, so the first attempts map an uninitialised header and fail.
+    // `open_sized_borrowed` leaves the granted handles intact across a failed
+    // attach; `open_sized` (owned) would close them on the first failure and
+    // every retry would then read a dead handle.
+    let open_deadline = clock_ns().saturating_add(10_000_000_000);
+    let sub = loop {
+        match unsafe {
+            RingSubscriber::open_sized_borrowed(
+                data_h,
+                len,
+                tail_h,
+                Some(SchemaExpectation::new(
+                    aios_bus::m2::LLM_RESPONSE_SCHEMA_ID,
+                    aios_bus::m2::SCHEMA_VERSION,
+                )),
+            )
+        } {
+            Ok(s) => break s,
+            Err(_) => {
+                if clock_ns() >= open_deadline {
+                    return 4;
+                }
+                yield_();
+            }
+        }
+    };
+
+    const CAP: usize = 32;
+    let mut ids = [0u64; CAP];
+    let mut first_ns = [0u64; CAP];
+    let mut tokens = [0u64; CAP];
+    let mut seen = 0usize;
+    let mut done = 0usize;
+    let mut chunks = 0u64;
+    let mut text_bytes = 0usize;
+    let mut raw = [0u8; LlmResponse::BYTES];
+    let wait_deadline = clock_ns().saturating_add(20_000_000_000);
+    while (done as u64) < expected && clock_ns() < wait_deadline {
+        match sub.read(&mut raw) {
+            Ok(aios_bus::ring::Read::Sample(_)) => {
+                let Ok(resp) = LlmResponse::from_bytes(&raw) else {
+                    continue;
+                };
+                let mut index = None;
+                for i in 0..seen {
+                    if ids[i] == resp.req_id {
+                        index = Some(i);
+                        break;
+                    }
+                }
+                let i = match index {
+                    Some(i) => i,
+                    None if seen < CAP => {
+                        ids[seen] = resp.req_id;
+                        first_ns[seen] = clock_ns();
+                        seen += 1;
+                        seen - 1
+                    }
+                    None => return 7,
+                };
+                match resp.status {
+                    aios_bus::m2::RESP_STATUS_RUNNING => {
+                        chunks += 1;
+                        text_bytes += resp.text().len();
+                    }
+                    RESP_STATUS_DONE => {
+                        tokens[i] = resp.tokens_generated as u64;
+                        let now = clock_ns();
+                        out("m2: par_verify req=");
+                        out_dec(resp.req_id);
+                        out(" stream_ms=");
+                        out_dec(now.saturating_sub(first_ns[i]) / 1_000_000);
+                        out(" tokens=");
+                        out_dec(tokens[i]);
+                        out("\n");
+                        done += 1;
+                    }
+                    _ => return 8,
+                }
+            }
+            Ok(aios_bus::ring::Read::Empty) => {
+                yield_();
+            }
+            Err(_) => return 5,
+        }
+    }
+    let mut total_tokens = 0u64;
+    for &t in &tokens[..seen] {
+        total_tokens += t;
+    }
+    out("m2: par_verify done=");
+    out_dec(done as u64);
+    out(" expected=");
+    out_dec(expected);
+    out(" chunks=");
+    out_dec(chunks);
+    out(" text=");
+    out_dec(text_bytes as u64);
+    out(" tokens=");
+    out_dec(total_tokens);
+    out("\n");
+    if done as u64 == expected
+        && seen as u64 == expected
+        && chunks > 0
+        && text_bytes > 0
+        && total_tokens == expected * TOKENS as u64
+    {
+        0
+    } else {
+        7
+    }
 }
 
 /// M3-6 live-context serve loop: persistent three-zone KV across two turns.
@@ -1102,7 +2074,10 @@ fn live(
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
             yield_();
-            if pos < seq_len && generated < max_tokens {
+            if stop_after(pos, seq_len, generated as u32, max_tokens as u32) != Stop::Continue {
+                break;
+            }
+            if generated < max_tokens {
                 if forward(
                     &loaded.gguf,
                     cfg,
@@ -1434,6 +2409,41 @@ pub extern "C" fn prog_main(argc: isize, argv: *const *const u8) -> isize {
             parse_u64(unsafe { arg_str(argv, 7) }, 0),
             parse_u64(unsafe { arg_str(argv, 8) }, 0),
             parse_u64(unsafe { arg_str(argv, 9) }, 0),
+        ),
+        "par" if argc >= 8 => {
+            // Optional argv[9] = metric handle, argv[10] = request count,
+            // argv[11] = idle milliseconds. `argc` is checked for each so a
+            // short desktop spawn never reads past the vector.
+            let opt = |index: isize, default: u64| -> u64 {
+                if index < argc {
+                    parse_u64(unsafe { arg_str(argv, index as usize) }, default)
+                } else {
+                    default
+                }
+            };
+            par(
+                parse_u64(unsafe { arg_str(argv, 2) }, 0),
+                parse_u64(unsafe { arg_str(argv, 3) }, 0),
+                parse_u64(unsafe { arg_str(argv, 4) }, 0),
+                parse_u64(unsafe { arg_str(argv, 5) }, 0),
+                parse_u64(unsafe { arg_str(argv, 6) }, 0),
+                parse_u64(unsafe { arg_str(argv, 7) }, 0),
+                parse_u64(unsafe { arg_str(argv, 8) }, 0),
+                opt(9, 0),
+                opt(10, 0),
+                opt(11, 0),
+            )
+        }
+        "par_seed" if argc >= 6 => issue_par_requests(
+            parse_u64(unsafe { arg_str(argv, 2) }, 0),
+            parse_u64(unsafe { arg_str(argv, 3) }, 0),
+            parse_u64(unsafe { arg_str(argv, 4) }, 1),
+            parse_u64(unsafe { arg_str(argv, 5) }, REQ_ID),
+        ),
+        "par_verify" if argc >= 5 => par_verify(
+            parse_u64(unsafe { arg_str(argv, 2) }, 0),
+            parse_u64(unsafe { arg_str(argv, 3) }, 0),
+            parse_u64(unsafe { arg_str(argv, 4) }, 1),
         ),
         "quota_probe" => quota_probe(parse_u64(unsafe { arg_str(argv, 2) }, 64)),
         "file_probe" if argc >= 4 => file_probe(

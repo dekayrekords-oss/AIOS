@@ -12,7 +12,7 @@
 //!   on_event()    <-------  drain()   <-- bridge ----    (agent/llm/request,
 //!                                                         agent/llm/response)
 //!                                                              ^
-//!                                              m2_llm_worker run  (answers)
+//!                                              m2_llm_worker par  (answers)
 //! ```
 //!
 //! Nothing here ever waits. The session loop calls [`service`] once per tick;
@@ -74,12 +74,10 @@ const REGIONS: usize = 8;
 /// Generation budget asked of the worker for every request.
 const MAX_TOKENS: u32 = 32;
 
-/// Requests one worker is allowed to serve before it exits. The worker gives
-/// up two seconds after it starts if no request arrives, so it is a burst
-/// server, not a daemon; [`supervise`] starts another when there is work.
-const WORKER_REQUESTS: &str = "16";
-
-/// How long after a spawn another one may be attempted.
+/// How long after a spawn another one may be attempted. The `par` worker has
+/// no request cap: it stays until the transport is stopped or its idle
+/// deadline passes, so one model load serves every prompt in the window.
+/// [`supervise`] starts a fresh worker whenever the previous one has exited.
 const RESPAWN_GAP_NS: u64 = 250_000_000;
 
 /// Worker spawns allowed without a single response coming back. A request that
@@ -705,17 +703,7 @@ fn supervise(g: &mut Glue, header: &BridgeHeader) -> bool {
         grant(ids[RESP_DATA], RW),
         grant(ids[RESP_TAIL], RW),
     ];
-    let args = [
-        "run",
-        "$0",
-        "$1",
-        "$2",
-        "$3",
-        "$4",
-        "$5",
-        "$6",
-        WORKER_REQUESTS,
-    ];
+    let args = ["par", "$0", "$1", "$2", "$3", "$4", "$5", "$6"];
     g.spawns_since_progress = g.spawns_since_progress.saturating_add(1);
     g.last_spawn_ns = now;
     g.received_at_spawn = g.received;

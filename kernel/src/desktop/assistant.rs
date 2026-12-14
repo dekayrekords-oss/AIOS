@@ -282,7 +282,19 @@ impl Assistant {
                     self.drop_one();
                     return false;
                 }
-                let reordered = chunk_index != self.messages[idx].next_chunk;
+                // Append only the next chunk: a gap means an earlier chunk has
+                // not arrived, and a repeat is already in the transcript. The
+                // transport preserves order, so this only guards a broken
+                // sender; DONE still settles the reply below even if a chunk
+                // was lost.
+                if chunk_index != self.messages[idx].next_chunk {
+                    if chunk_index < self.messages[idx].next_chunk {
+                        self.drop_one();
+                    } else {
+                        self.reordered_chunks = self.reordered_chunks.saturating_add(1);
+                    }
+                    return false;
+                }
                 self.messages[idx].next_chunk = chunk_index.saturating_add(1);
                 let mut truncated = self.messages[idx].truncated;
                 append_bounded(
@@ -292,9 +304,6 @@ impl Assistant {
                     &mut truncated,
                 );
                 self.messages[idx].truncated = truncated;
-                if reordered {
-                    self.reordered_chunks = self.reordered_chunks.saturating_add(1);
-                }
                 true
             }
             LlmEvent::Done { req_id, .. } => {

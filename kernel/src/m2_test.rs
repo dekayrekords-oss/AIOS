@@ -105,6 +105,7 @@ pub fn run_all() -> (u32, u32, u32) {
     });
     record(test_rogue_llm_write_contained());
     record(test_tiered_load_cold_vs_warm());
+    record(test_llm_par_concurrent());
 
     (passed, failed, skipped)
 }
@@ -1027,5 +1028,144 @@ fn test_rogue_llm_write_contained() -> Outcome {
             Outcome::fail(name, "READ-only SHM write was not faulted cleanly")
         }
         None => Outcome::fail(name, "rogue_write child failed to reap"),
+    }
+}
+
+/// LLM-PAR guest check: five distinct requests enter the request ring before
+/// the worker starts, and one long-lived `par` worker answers all five. Four
+/// run at once (the batch's slot count) and the fifth joins as a slot frees.
+///
+/// The metric region carries `done`, `max_active`, `served` and `refused`; the
+/// per-request admitted→first→done times are printed by the worker itself, and
+/// an independent verifier process reads the streamed replies out of the
+/// response ring, so the worker cannot witness its own output.
+fn test_llm_par_concurrent() -> Outcome {
+    let name = "m2.llm_par_concurrent";
+    crate::kprintln!("[TEST:BEGIN] {name}");
+
+    if let Err(skip) = binaries_ready(name, &["world_projector", "m2_llm_worker"]) {
+        return skip;
+    }
+
+    const REQUESTS: u64 = 5;
+    let active0 = shared_channel::active_count();
+    let regions = match Regions::create() {
+        Ok(r) => r,
+        Err(e) => return Outcome::fail(name, e),
+    };
+
+    // The par worker drains the delta ring at startup, so it must be live.
+    let init_context = [
+        regions.grant(0, Rights::READ | Rights::WRITE),
+        regions.grant(1, Rights::READ | Rights::WRITE),
+        regions.grant(2, Rights::READ | Rights::WRITE),
+    ];
+    let projector_init = match proc::spawn_with_grants(
+        "world_projector",
+        &["init", "$0", "$1", "$2"],
+        &init_context,
+    ) {
+        Ok((pid, _)) => pid,
+        Err(e) => return Outcome::fail(name, e),
+    };
+    if reap(projector_init) != Some(0) {
+        return Outcome::fail(name, "world_projector init failed");
+    }
+
+    // Five distinct requests, queued before the worker opens the ring.
+    let seed = [
+        regions.grant(3, Rights::READ | Rights::WRITE),
+        regions.grant(4, Rights::READ | Rights::WRITE),
+    ];
+    let seed_pid = match proc::spawn_with_grants(
+        "m2_llm_worker",
+        &["par_seed", "$0", "$1", "5", "1295142912"],
+        &seed,
+    ) {
+        Ok((pid, _)) => pid,
+        Err(e) => return Outcome::fail(name, e),
+    };
+    if reap(seed_pid) != Some(0) {
+        return Outcome::fail(name, "the par request seed failed");
+    }
+
+    // The verifier runs alongside the worker: 5 requests * (4 RUNNING chunks
+    // + 1 DONE) = 25 messages, which would overflow the 16-slot response ring
+    // if nobody drained it. The worker blocks on publish (never drops), so the
+    // verifier must consume concurrently.
+    let verify_grants = [
+        regions.grant(5, Rights::READ),
+        regions.grant(6, Rights::READ | Rights::WRITE),
+    ];
+    let verifier_pid = match proc::spawn_with_grants(
+        "m2_llm_worker",
+        &["par_verify", "$0", "$1", "5"],
+        &verify_grants,
+    ) {
+        Ok((pid, _)) => pid,
+        Err(e) => return Outcome::fail(name, e),
+    };
+
+    // argv[9] is the metric region, argv[10] = 5 requests, argv[11] = idle
+    // milliseconds. A positive count makes the worker exit when the batch is
+    // done instead of waiting for its long-lived idle deadline.
+    let worker_grants = [
+        regions.grant(0, Rights::READ),
+        regions.grant(1, Rights::READ),
+        regions.grant(2, Rights::READ | Rights::WRITE),
+        regions.grant(3, Rights::READ),
+        regions.grant(4, Rights::READ | Rights::WRITE),
+        regions.grant(5, Rights::READ | Rights::WRITE),
+        regions.grant(6, Rights::READ | Rights::WRITE),
+        regions.grant(12, Rights::READ | Rights::WRITE),
+    ];
+    crate::kprintln!("m2: {name} requests={REQUESTS} slots=arena class=BestEffort");
+    let started = crate::syscall::clock_ns_now();
+    let worker_pid = match proc::spawn_with_grants_quotas_and_class(
+        "m2_llm_worker",
+        &[
+            "par", "$0", "$1", "$2", "$3", "$4", "$5", "$6", "$7", "5", "0",
+        ],
+        &worker_grants,
+        None,
+        proc::SchedClass::BestEffort,
+        shm_model::ResourceQuotas::best_effort_default(),
+    ) {
+        Ok((pid, _)) => pid,
+        Err(e) => {
+            let _ = reap(verifier_pid);
+            return Outcome::fail(name, e);
+        }
+    };
+    let worker_rc = reap(worker_pid);
+    let verifier_rc = reap(verifier_pid);
+    let elapsed_ms = crate::syscall::clock_ns_now().saturating_sub(started) / 1_000_000;
+
+    let metrics = unsafe {
+        crate::mm::shared_channel::phys_base(regions.id(12))
+            .map(|base| core::slice::from_raw_parts(base as *const u64, 8))
+    };
+    let done = metrics.map(|m| m[0]).unwrap_or(0);
+    let max_active = metrics.map(|m| m[1]).unwrap_or(0);
+    let served = metrics.map(|m| m[2]).unwrap_or(0);
+    let refused = metrics.map(|m| m[3]).unwrap_or(0);
+    let verified = verifier_rc == Some(0);
+
+    drop(regions);
+    let active1 = shared_channel::active_count();
+    let clean = worker_rc == Some(0)
+        && verified
+        && done == REQUESTS
+        && served == REQUESTS
+        && refused == 0
+        && max_active >= 4
+        && active1 == active0;
+    crate::kprintln!(
+        "m2: {name} worker={worker_rc:?} verified={verified} verifier={verifier_rc:?} done={done} served={served} refused={refused} max_active={max_active} elapsed_ms={elapsed_ms} active=({active0}->{active1})"
+    );
+    if clean {
+        Outcome::pass(name)
+    } else {
+        Outcome::fail(name, "continuous batching did not serve every request")
     }
 }

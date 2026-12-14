@@ -158,6 +158,38 @@ fn bridge_inner(_name: &str, width: usize, height: usize) -> Result<&'static str
         return Err("an unanswerable prompt did not show an error");
     }
 
+    // LLM-PAR: four answerable prompts at once, all inside one worker lifetime.
+    // Before continuous batching the second prompt waited for the first whole
+    // reply; now the four sequences interleave and stream. A new spawn during
+    // the burst would mean the worker died or the transport fell back.
+    let spawns_before = crate::desktop::llm_bridge_glue::stats().worker_spawns;
+    let mut burst = [0u64; 4];
+    let mut sent_ns = [0u64; 4];
+    for (i, id) in burst.iter_mut().enumerate() {
+        *id = assistant_window::say("AAAA").ok_or("say() found no assistant window")?;
+        sent_ns[i] = crate::syscall::clock_ns_now();
+    }
+    if !pump_until_settled(20_000_000_000) {
+        return Err("a concurrent burst never settled");
+    }
+    for i in 0..burst.len() {
+        if assistant_window::reply_failed(burst[i]) {
+            return Err("a concurrent reply came back as an error");
+        }
+        if !assistant_window::reply_ready(burst[i]) {
+            return Err("a concurrent reply arrived empty");
+        }
+        let now = crate::syscall::clock_ns_now();
+        crate::kprintln!(
+            "[DESKTOP] assistant concurrent req={} latency_ms={}",
+            burst[i],
+            now.saturating_sub(sent_ns[i]) / 1_000_000
+        );
+    }
+    if crate::desktop::llm_bridge_glue::stats().worker_spawns != spawns_before {
+        return Err("the concurrent burst needed another worker");
+    }
+
     // The exchange is in the transcript; put it on the framebuffer too, so a
     // screendump taken right after this check shows the reply in the panel.
     if crate::desktop::compositor::present() == 0 {

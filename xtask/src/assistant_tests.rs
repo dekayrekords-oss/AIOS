@@ -131,10 +131,18 @@ fn unknown_late_and_out_of_order_events_are_counted_not_applied() {
     let mut a = panel();
     let x = a.submit("q");
 
-    // Out of order: applied (text is text) but counted.
-    assert!(a.on_event(chunk(x, 3, "late")));
+    // A chunk that arrives before its predecessor is counted, never appended
+    // ahead of the missing one: the transcript is always in chunk order.
+    assert!(!a.on_event(chunk(x, 3, "late")));
     assert_eq!(a.reordered_chunks(), 1);
-    assert_eq!(a.reply_text(x), Some("late"));
+    assert_eq!(a.reply_text(x), Some(""));
+
+    // The missing chunks append in order; the retried late chunk then lands.
+    assert!(a.on_event(chunk(x, 0, "first ")));
+    assert!(a.on_event(chunk(x, 1, "second ")));
+    assert!(a.on_event(chunk(x, 2, "third ")));
+    assert!(a.on_event(chunk(x, 3, "late")));
+    assert_eq!(a.reply_text(x), Some("first second third late"));
 
     // Unknown request.
     assert!(!a.on_event(chunk(999, 0, "ghost")));
@@ -143,7 +151,7 @@ fn unknown_late_and_out_of_order_events_are_counted_not_applied() {
     // After Done, the request is finished and later events are refused.
     assert!(a.on_event(LlmEvent::Done {
         req_id: x,
-        tokens: 1
+        tokens: 4
     }));
     assert!(!a.on_event(chunk(x, 4, "after done")));
     assert!(!a.on_event(LlmEvent::Done {
@@ -153,7 +161,7 @@ fn unknown_late_and_out_of_order_events_are_counted_not_applied() {
     assert_eq!(a.dropped_events(), 3);
     assert_eq!(
         a.reply_text(x),
-        Some("late"),
+        Some("first second third late"),
         "a refused event changes nothing"
     );
 }
