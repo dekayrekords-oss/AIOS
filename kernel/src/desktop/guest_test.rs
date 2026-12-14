@@ -23,6 +23,17 @@ const CHECKS: [&str; 3] = [
 ];
 
 /// Run the check. Returns `(passed, failed, skipped)` for the battery's tally.
+///
+/// The installer's answer is kept, not dropped: only [`wm::Startup::New`]
+/// grants this battery ownership of the compositor and everything inside it,
+/// and the one epilogue ([`release`]) returns all of that on every
+/// post-install path — including a failed check, whose bodies report their
+/// verdicts through the loop below instead of returning from here. A battery
+/// that left its compositor installed took the desktop with it: the
+/// session's boot then found an existing compositor and refused to adopt it
+/// (the first review finding), so a default boot never reached the desktop. A
+/// preexisting compositor belongs to whoever installed it, so the checks
+/// SKIP rather than touching or freeing another owner's state.
 pub fn run() -> (u32, u32, u32) {
     let mut passed = 0;
     let mut failed = 0;
@@ -48,11 +59,27 @@ pub fn run() -> (u32, u32, u32) {
         }
         return (passed, failed, skipped);
     }
-    if let Err(reason) = compositor::init_from_graphics() {
+    let ownership = match compositor::init_from_graphics() {
+        Ok(ownership) => ownership,
+        Err(reason) => {
+            for name in CHECKS {
+                crate::kprintln!("[TEST:BEGIN] {name}");
+                crate::kprintln!("[TEST:FAIL] {name} reason=\"{reason}\"");
+                failed += 1;
+            }
+            return (passed, failed, skipped);
+        }
+    };
+    // Nothing of ours to run, and nothing of ours to release: the compositor,
+    // its windows and its surfaces are whoever installed them's, so the
+    // battery does not touch them.
+    if ownership != wm::Startup::New {
         for name in CHECKS {
             crate::kprintln!("[TEST:BEGIN] {name}");
-            crate::kprintln!("[TEST:FAIL] {name} reason=\"{reason}\"");
-            failed += 1;
+            crate::kprintln!(
+                "[TEST:SKIP] {name} reason=\"a compositor already exists; leaving it to its owner\""
+            );
+            skipped += 1;
         }
         return (passed, failed, skipped);
     }
@@ -83,7 +110,54 @@ pub fn run() -> (u32, u32, u32) {
             }
         }
     }
+    // One epilogue for every post-install path: the check bodies above return
+    // their verdicts through the tally, so a failed check releases exactly
+    // what a passed one does. A refusal is a failed check, never a claimed
+    // cleanup: something of ours is still installed, and the session's boot
+    // then refuses to adopt what the battery could not release.
+    crate::kprintln!("[TEST:BEGIN] desktop.compositor_release");
+    match release() {
+        Ok(()) => {
+            crate::kprintln!("[TEST:PASS] desktop.compositor_release");
+            passed += 1;
+        }
+        Err(reason) => {
+            crate::kprintln!("[TEST:FAIL] desktop.compositor_release reason=\"{reason}\"");
+            failed += 1;
+        }
+    }
     (passed, failed, skipped)
+}
+
+/// Return everything the battery installed: the assistant window and its
+/// state first, then the compositor.
+///
+/// This is the one cleanup epilogue [`run`] runs on every post-install path,
+/// so a failed check releases exactly what a passed one does.
+///
+/// The order is ownership: the assistant window lives *inside* the compositor,
+/// so disposing the compositor first would leave its id dangling. A refused
+/// destroy keeps the window and its surface, so the compositor is then left
+/// in place rather than freed under a window that is still out there.
+///
+/// `Err` when a refusal leaves something installed, and the caller reports
+/// that instead of assuming a cleanup that did not happen.
+fn release() -> Result<(), &'static str> {
+    // The window and its state only — not `close`, which also stops the
+    // transport; the transport stop comes after, unconditionally, because a
+    // failed check can leave it running with the window already gone.
+    if crate::desktop::assistant_window::win().is_some() {
+        if let Err(reason) = crate::desktop::assistant_window::dispose_window() {
+            return Err(reason);
+        }
+    }
+    // This battery's own transport: the checks start it, and at battery time
+    // no other transport can exist — the session has not booted yet.
+    crate::desktop::llm_bridge_glue::stop();
+    if wm::dispose_owned().is_err() {
+        return Err("the compositor refused its disposal");
+    }
+    Ok(())
 }
 
 /// DESKTOP-7: the assistant's transport end to end. A prompt goes into the

@@ -250,60 +250,84 @@ struct Attempt {
 /// Return everything `guard` says this attempt took, through the one rollback
 /// path every post-ownership failure shares.
 ///
-/// The assistant window goes first — a newly created assistant is cleaned up
-/// before the compositor is disposed, and without stopping a transport: the
-/// boot attempt never starts one (see [`boot`]), so there is nothing of its
-/// own to stop and one that already existed must survive. Then the windows
-/// this attempt created, in reverse creation order, and then the compositor
-/// itself — but only when this attempt installed it; a compositor that
-/// existed before the attempt belongs to whoever installed it, and [`boot`]
-/// refuses to adopt one at all (Angela's review, MUST 1).
+/// The release order is ownership, deepest first: the assistant window, then
+/// this attempt's windows, then the compositor itself — and only when this
+/// attempt installed it. A compositor that existed before the attempt belongs
+/// to whoever installed it, and [`boot`] refuses to adopt one at all
+/// (the first review finding).
 ///
-/// A refused borrow is reported, never treated as a completed cleanup, and
-/// nothing referenced is released when that happens (a caller that assumed
-/// otherwise would double-free on the next attempt). An incomplete cleanup
-/// also sets `rollback_incomplete`, which makes the session non-retryable:
-/// the alternative is a retry adopting a compositor whose owner is unknown.
-/// The session fields this attempt set are invalidated so a retry starts from
-/// a clean slate; the fields only read while `running` (`last_data`,
-/// `last_refresh`) are overwritten by any retry before a reader exists, and
-/// `running` itself stays false.
+/// A refusal stops the release rather than continuing past it: a window the
+/// manager refuses to destroy keeps its surface inside the compositor, so
+/// disposing that compositor would strand the id (the second
+/// review finding — the assistant's refusal used to be recorded and then the
+/// compositor was freed anyway). Everything a refused release left behind
+/// stays owned and recorded: the session fields keep naming the windows that
+/// are still alive, and only the reclaimed ones are invalidated.
+///
+/// Any refusal also sets `rollback_incomplete`, which makes the session
+/// non-retryable: the alternative is a retry adopting a compositor whose
+/// owner is unknown. `running` itself stays false.
 ///
 /// A partial hardware blit cannot be undone: rollback returns the software
 /// surfaces, and the framebuffer keeps whatever pixels the failed attempts
 /// already transferred.
 fn rollback(s: &mut Session, guard: &Attempt) {
-    if guard.assistant {
-        // Window and state only — `dispose_window`, not `close`, so no
-        // transport is stopped. A refusal keeps the assistant's ownership
-        // (its window and surface are still out there) and is reported here
-        // rather than hidden.
-        if super::assistant_window::dispose_window().is_err() {
-            s.rollback_incomplete = true;
+    // The assistant first, while the compositor that hosts its window is
+    // certainly still installed — and without stopping a transport: the boot
+    // attempt never starts one (see [`boot`]), so there is nothing of its own
+    // to stop and one that already existed must survive. `dispose_window`
+    // keeps the window and its state on a refused destroy.
+    if guard.assistant && super::assistant_window::dispose_window().is_err() {
+        // The assistant keeps its id because its window survived, so the
+        // compositor must stay too: freeing it would hand the session a
+        // surface that no longer exists. Nothing below runs — every other
+        // release would strand a live window the same way.
+        incomplete(s, "the assistant window survived its rollback");
+        return;
+    }
+    let mut stranded = false;
+    for (idx, win) in guard.windows.iter().enumerate() {
+        if *win == WinId::INVALID {
+            continue;
+        }
+        if !wm::destroy_window(*win) {
+            stranded = true;
+            continue;
+        }
+        // Reclaimed, so the field no longer names a live window.
+        match idx {
+            0 => s.bar = WinId::INVALID,
+            1 => s.term = WinId::INVALID,
+            _ => s.info = WinId::INVALID,
         }
     }
-    let mut incomplete = false;
-    for win in guard.windows.iter().rev() {
-        if *win != WinId::INVALID && !wm::destroy_window(*win) {
-            incomplete = true;
+    if stranded {
+        // A surviving window still owns its surface inside the compositor:
+        // same rule as the assistant above — the compositor stays.
+        incomplete(s, "a window survived its rollback");
+        return;
+    }
+    if guard.compositor == wm::Startup::New {
+        if let Err(_) = wm::dispose_owned() {
+            incomplete(s, "the compositor refused its disposal");
+            return;
         }
+    } else {
+        // `boot` refuses to adopt one at all, so this arm is unreachable
+        // from boot; a disposer that adopted nothing leaves the preexisting
+        // compositor to its owner.
     }
-    if guard.compositor == wm::Startup::New && wm::dispose_owned().is_err() {
-        incomplete = true;
-    }
-    if incomplete {
-        crate::kprintln!(
-            "[DESKTOP] rollback incomplete: a surface may still be held; not retrying cleanly"
-        );
-        // Terminal on purpose: a retry would adopt the still-live compositor,
-        // and MUST 1's refusal would then keep the desktop down for good
-        // anyway — saying it once, here, is the honest record.
-        s.rollback_incomplete = true;
-    }
-    s.bar = WinId::INVALID;
-    s.term = WinId::INVALID;
-    s.info = WinId::INVALID;
     s.win.reset();
+}
+
+/// Record that this attempt could not return everything it took: one honest
+/// line, and the session goes terminal — a retry would adopt the still-live
+/// compositor whose owner is unknown.
+fn incomplete(s: &mut Session, reason: &str) {
+    crate::kprintln!(
+        "[DESKTOP] rollback incomplete: {reason}; a surface may still be held; not retrying cleanly"
+    );
+    s.rollback_incomplete = true;
 }
 
 /// Creates the wallpaper, the top bar and both windows, focuses the terminal

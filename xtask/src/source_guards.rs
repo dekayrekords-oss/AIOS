@@ -3875,3 +3875,114 @@ fn boot_retries_a_failed_first_present_without_sleeping() {
         "running stays unset until a complete transfer"
     );
 }
+
+/// The battery `xtask` cannot run: it needs a guest, a GOP framebuffer and a
+/// desktop, so its teardown policy is checked in source here.
+const GUEST_TEST: &str = include_str!("../../kernel/src/desktop/guest_test.rs");
+
+/// The self-test battery installs a compositor on the GOP framebuffer and
+/// must release what it installed on every post-install path. It did not: the
+/// battery returned with its compositor installed, the session's `boot` then
+/// refused to adopt the preexisting one (first MUST), and a default boot never
+/// reached the desktop — a regression no host build and no CI run could see,
+/// because the battery only runs in a guest.
+///
+/// A textual presence check ("`dispose_owned` appears") cannot prove every
+/// path releases: one stray `return` between the checks and the release, or
+/// a skip arm that mutates instead of skipping, reintroduces the leak while
+/// every checked token stays present. So the guard pins the *shape*: the
+/// installer's answer is kept, a preexisting compositor is skipped rather
+/// than adopted, the release is one function that disposes the assistant
+/// window before the compositor that hosts it, and nothing between the
+/// checks and the release may return.
+#[test]
+fn the_battery_releases_its_compositor_on_every_path() {
+    battery_teardown_shape(GUEST_TEST);
+    // A guard that cannot fail proves nothing, so both negative cases run
+    // against copies of the real file with exactly one thing broken: an
+    // epilogue that is never called, and an early return that skips it. Each
+    // one has to trip the same checker the real source passes.
+    for (name, broken) in [
+        (
+            "the release epilogue is never called",
+            GUEST_TEST.replace("match release() {", "match cleanup_skipped() {"),
+        ),
+        (
+            "an early return skips the release",
+            GUEST_TEST.replace(
+                "    match release() {",
+                "    return (passed, failed, skipped);\n    match release() {",
+            ),
+        ),
+    ] {
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            battery_teardown_shape(&broken)
+        }))
+        .is_err();
+        assert!(
+            panicked,
+            "the teardown shape check did not fail for: {name}"
+        );
+    }
+}
+
+/// The shape [`the_battery_releases_its_compositor_on_every_path`] pins; it
+/// panics on any source that does not have it, which is what makes the
+/// negative cases above meaningful.
+fn battery_teardown_shape(source: &str) {
+    let run = fn_body(source, "run");
+    let install = run
+        .find("init_from_graphics()")
+        .expect("the battery installs the compositor");
+    // The installer's answer is kept, not dropped: only a compositor this
+    // battery installed is ever checked, so the pre-check arms (init refused,
+    // or a compositor somebody else installed) answer before any check runs.
+    let new = run
+        .find("wm::Startup::New")
+        .expect("run keeps the installer's answer");
+    let checks = run.find("for (name, check) in [").expect("the check loop");
+    assert!(
+        install < new && new < checks,
+        "only a compositor this battery installed reaches the checks"
+    );
+    let pre = &run[install..checks];
+    assert!(
+        pre.contains("leaving it to its owner"),
+        "a preexisting compositor is skipped, never adopted or freed"
+    );
+    // One release function, in ownership order: the assistant window lives
+    // inside the compositor, so it goes first.
+    let release = fn_body(source, "release");
+    let assistant = release
+        .find("assistant_window::dispose_window")
+        .expect("the release starts with the assistant window");
+    let compositor = release
+        .find("wm::dispose_owned")
+        .expect("the release disposes the compositor it installed");
+    assert!(
+        assistant < compositor,
+        "the assistant window is disposed before the compositor that hosts it"
+    );
+    assert!(
+        release.contains("llm_bridge_glue::stop"),
+        "the release stops the transport the battery started"
+    );
+    // The release is called once, after the checks and before the tally
+    // return, and nothing in between returns: every check verdict goes
+    // through the tally, so no path can skip the teardown.
+    let call = run[checks..]
+        .find("release()")
+        .expect("run calls the release epilogue")
+        + checks;
+    assert!(
+        !run[checks..call].contains("return "),
+        "a return between the checks and the release skips the teardown"
+    );
+    let tail = &run[call..];
+    // The tally is the body's final expression, not a `return`, so anything
+    // that returns after the release ran left the epilogue behind.
+    assert!(
+        !tail.contains("return "),
+        "no return between the release and the battery's tally"
+    );
+}
