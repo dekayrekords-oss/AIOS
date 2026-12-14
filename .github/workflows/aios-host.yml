@@ -1,5 +1,5 @@
 name: AIOS public host checks
-run-name: Input and console warning cleanup with framebuffer ring test and UEFI link
+run-name: Memory manager warning integration, boot and framebuffer regression tests
 'on':
   workflow_dispatch:
 permissions:
@@ -10,7 +10,7 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/warn-misc-2a791f5e'
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/mm-bc-2a0ba960'
     name: desktop-boot / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -18,18 +18,18 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        check: [host-tests, bridge-worker-kernel]
+        check: [host-tests, bridge-worker-kernel, physical-ranges, reservations]
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: '81b184192c5a46ddb1e5b26a06469029bf561317'
+      SOURCE_SHA: 'b574591ab38eeb2d0c879dbf51c239d2c37ecdf9'
       REVISION: desktop-boot
     steps:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '81b184192c5a46ddb1e5b26a06469029bf561317'
+          ref: 'b574591ab38eeb2d0c879dbf51c239d2c37ecdf9'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -51,6 +51,69 @@ jobs:
           rustc --edition=2021 --test .github/host/output_mirror.rs -o "$RUNNER_TEMP/mirror"
           "$RUNNER_TEMP/mirror" | tee "$RUNNER_TEMP/mirror.log"
           grep -Fx 'test framebuffer_output_keeps_order_across_overflow_and_wrap ... ok' "$RUNNER_TEMP/mirror.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Inject first-frame resource failures into the kernel boot transaction
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -C
+          export AIOS_BOOT_PATH="$RUNNER_TEMP/session-transaction.rs"
+          export AIOS_DISPOSE_PATH="$RUNNER_TEMP/dispose-window.rs"
+          sed -n '/^pub const READY_MARKER:/p; /^pub const FIRST_PRESENT_ATTEMPTS:/p; /^struct Attempt {/,/^}/p; /^fn rollback(/,/^}/p; /^pub fn boot(/,/^}/p' kernel/src/desktop/session.rs > "$AIOS_BOOT_PATH"
+          sed -n '/^pub fn dispose_window(/,/^}/p' kernel/src/desktop/assistant_window.rs > "$AIOS_DISPOSE_PATH"
+          grep -F 's.rollback_incomplete' "$AIOS_BOOT_PATH"
+          grep -F 'wm::destroy_window(' "$AIOS_DISPOSE_PATH"
+          rustc --edition=2021 --test .github/host/rollback.rs -o "$RUNNER_TEMP/rollback"
+          "$RUNNER_TEMP/rollback" --test-threads=1 | tee "$RUNNER_TEMP/rollback.log"
+          grep -Fx 'test first_frame_ownership_and_rollback_faults ... ok' "$RUNNER_TEMP/rollback.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Test the kernel transfer path on an in-memory display
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -C
+          export AIOS_TRANSFER_SOURCE="$RUNNER_TEMP/transfer.rs"
+          sed -n '/^pub fn init_from_graphics(/,/^}/p; /^pub fn present(/,/^}/p' kernel/src/desktop/compositor.rs > "$AIOS_TRANSFER_SOURCE"
+          grep -F 'wm::init_with_ownership(' "$AIOS_TRANSFER_SOURCE"
+          grep -F 'hw.blit_subrect(' "$AIOS_TRANSFER_SOURCE"
+          cat .github/host/first_present.rs > xtask/tests/first_present.rs
+          cargo test --locked --release -p xtask --test first_present -- --exact padded_first_frame_retry_and_client_damage --test-threads=1 | tee "$RUNNER_TEMP/first.log"
+          grep -Fx 'test padded_first_frame_retry_and_client_damage ... ok' "$RUNNER_TEMP/first.log" >> "$GITHUB_STEP_SUMMARY"
+          git diff --exit-code HEAD
+      - name: Test scheduling, decoding, desktop replies and bridge queues
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p aios-gguf --lib -- --test-threads=2 | tee "$RUNNER_TEMP/gguf.log"
+          cargo test --locked --release -p xtask --test boot_frame -- --test-threads=1 | tee "$RUNNER_TEMP/frame.log"
+          cargo test --locked --release -p xtask --bin xtask -- assistant_tests:: llm_bridge_tests:: llm_start_gate_tests:: desktop_tests:: sync_diag_tests:: bootcfg_tests:: graphics_tests:: fpu_model_tests:: shm_tests:: gpu_tests::pinned_quota_model gpu_tests::dmem_quota_model source_guards::boot_battery_ source_guards::m2_2_fpu_ source_guards::boot_retries_a_failed_first_present_without_sleeping source_guards::boot_r1_acpi_reclaim_never_enters_the_frame_pool source_guards::memory_db_lives_in_a_kernel_static_not_on_the_boot_stack source_guards::ebs_c1_pre_exit_capacity_and_reservations source_guards::the_body_matcher_survives_braces_inside_literals source_guards::ebs_c2_bitmap_allocated_before_exit_only source_guards::ebs_c4_cutover_copies_the_final_map_and_installs_once --test-threads=1 | tee "$RUNNER_TEMP/desktop.log"
+          cd "$RUNNER_TEMP"
+          for required in valid_current_mode_avoids_set largest_fitting_mode_uses_first_tie_and_new_buffer failed_set_rechecks_what_firmware_left_current invalid_stride_and_tiny_layout_are_rejected invalid_post_set_buffer_is_never_published owned_compositor_releases_back_and_client_buffers_once; do
+            grep -Fx "test $required ... ok" frame.log
+          done
+          for log in gguf.log desktop.log frame.log; do
+            grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          grep -F 'four_requests_run_and_the_fifth_waits ... ok' gguf.log
+          grep -F 'a_long_prefill_does_not_starve_a_decoder ... ok' gguf.log
+          grep -F 'interleaved_streams_land_in_their_own_message ... ok' desktop.log
+          grep -F 'unknown_late_and_out_of_order_events_are_counted_not_applied ... ok' desktop.log
+          grep -F 'many_requests_in_flight_interleave_by_id ... ok' desktop.log
+          grep -F 'failed_or_partial_present_retries_full_damage ... ok' desktop.log
+          grep -F 'lock_order_table_matches_published_hierarchy ... ok' desktop.log
+          grep -F 'a_transport_that_never_starts_fails_every_pending_prompt ... ok' desktop.log
+          grep -F 'the_third_consecutive_failure_gives_up_on_that_attempt ... ok' desktop.log
+          grep -F 'bootcfg_tests::' desktop.log
+          for required in source_guards::boot_retries_a_failed_first_present_without_sleeping source_guards::boot_r1_acpi_reclaim_never_enters_the_frame_pool source_guards::memory_db_lives_in_a_kernel_static_not_on_the_boot_stack source_guards::ebs_c1_pre_exit_capacity_and_reservations source_guards::the_body_matcher_survives_braces_inside_literals source_guards::ebs_c2_bitmap_allocated_before_exit_only source_guards::ebs_c4_cutover_copies_the_final_map_and_installs_once graphics_tests::test_partial_presentation_vs_full_redraw_oracle graphics_tests::test_complete_damage_transitions_matrix fpu_model_tests::save_area_sanitization_prevents_gpf_and_cross_thread_leaks shm_tests::hint_validation_enforces_alignment_bounds_and_overflow gpu_tests::pinned_quota_model gpu_tests::dmem_quota_model source_guards::boot_battery_returns_to_the_console source_guards::m2_2_fpu_context_isolation_and_parity_guards; do
+            grep -F "$required ... ok" desktop.log
+          done
+          if [[ "$REVISION" == desktop-boot ]]; then
+            grep -F 'chunks_are_numbered_by_published_text_not_by_token_position ... ok' gguf.log
+            grep -F 'a_special_token_decoded_to_nothing_keeps_chunk_indexes_contiguous ... ok' gguf.log
+            grep -F 'a_token_that_decodes_to_nothing_leaves_no_chunk_gap ... ok' desktop.log
+          fi
+          git -C "$GITHUB_WORKSPACE" diff --exit-code --stat HEAD
       - name: Build and embed the bridge and worker, then link the UEFI kernel
         if: matrix.check == 'bridge-worker-kernel'
         shell: bash
@@ -76,3 +139,54 @@ jobs:
           cmp "$bridge" kernel/embedded/llm_bridge
           git diff --exit-code HEAD -- . ':(exclude)kernel/embedded/llm_bridge' ':(exclude)kernel/embedded/m2_llm_worker'
           sha256sum "$bridge" "$worker" "$image" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Exercise unaligned firmware tables and truncated lengths in owned memory
+        if: matrix.check == 'physical-ranges'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -C
+          export AIOS_XSDT_PATH="$RUNNER_TEMP/xsdt_parser.rs"
+          awk '/^#\[repr\(C, packed\)\]/ && !header { header=1; emit=1 } /^fn parse_xsdt\(/ {emit=1} emit {print} /^}/ {emit=0}' kernel/src/acpi/mod.rs > "$AIOS_XSDT_PATH"
+          grep -F 'pub struct AcpiHeader {' "$AIOS_XSDT_PATH"
+          rustc --edition=2021 --test .github/host/xsdt.rs -o "$RUNNER_TEMP/xsdt"
+          "$RUNNER_TEMP/xsdt" | tee "$RUNNER_TEMP/xsdt.log"
+          grep -Fx 'test xsdt_rejects_short_headers_and_reads_only_complete_entries ... ok' "$RUNNER_TEMP/xsdt.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Exercise the kernel extent calculation at and past the extent limit
+        if: matrix.check == 'physical-ranges'
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=kernel/src/mm/pmm.rs
+          test "$(git rev-parse HEAD:$file)" = a1108fc0c6b21b7081766b923c0d57b533c1e31f
+          fixture="$RUNNER_TEMP/fixture.rs"
+          sed -n '/^pub const MAX_DESCRIPTORS:/p; /^pub fn descriptor_end(/,/^}/p' kernel/src/memory.rs > "$RUNNER_TEMP/descriptor_limit.rs"
+          cat .github/host/physical_ranges.rs > "$fixture"
+          echo 'impl MemoryDb {' >> "$fixture"
+          sed -n '/^    pub fn top_address(/,/^    }$/p' kernel/src/memory.rs >> "$fixture"
+          echo '}' >> "$fixture"
+          sed -n '/^pub const MAX_PHYS_RANGES:/,/^impl PhysRange {/p' kernel/src/mm/mod.rs >> "$fixture"
+          sed -n '/^impl PhysRange {/,/^}/p' kernel/src/mm/mod.rs | tail -n +2 >> "$fixture"
+          sed -n '/^fn insert_coalesced(/,/^}/p; /^fn capture_phys_ranges(/,/^}/p' "$file" >> "$fixture"
+          rustc --edition=2021 --test "$fixture" -o "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check" | tee "$RUNNER_TEMP/new.log"
+          grep -F 'test result: ok. 9 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/new.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Test actual pool accounting on synthetic memory
+        if: matrix.check == 'reservations'
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=kernel/src/mm/pmm.rs
+          fixture="$RUNNER_TEMP/reservations.rs"
+          {
+            cat .github/host/reservations.rs
+            sed -n '/^pub const USER_LINK_BASE_LOW:/p; /^pub const USER_IMAGE_BASE:/p; /^pub const USER_IMAGE_LIMIT:/p; /^pub const fn overlaps_user_window(/,/^}/p' kernel/src/mm/mod.rs
+            sed -n '/^\/\/\/ A physical 4 KiB frame/,/^fn rounded_reserve(/p' "$file"
+            sed -n '/^fn rounded_reserve(/,/^}/p' "$file" | tail -n +2
+            echo 'impl FrameAlloc {'
+            sed -n '/^    pub fn reserve_range(/,/^    }$/p; /^    fn page_of(/,/^    }$/p; /^    fn overlaps_reserved(/,/^    }$/p; /^    fn spans_regions(/,/^    }$/p; /^    fn mark_free(/,/^    }$/p; /^    fn is_free_range(/,/^    }$/p; /^    fn assert_not_reserved(/,/^    }$/p; /^    pub fn free_pages(/,/^    }$/p' "$file"
+            echo '}'
+            sed -n '/^impl FrameAllocator for FrameAlloc {/,/^}/p; /^\/\/\/ Why a reserving allocation was refused/,/^}/p; /^fn allocate_reserving(/,/^}/p' "$file"
+          } > "$fixture"
+          rustc --edition=2021 --test "$fixture" -o "$RUNNER_TEMP/reservations"
+          "$RUNNER_TEMP/reservations" | tee "$RUNNER_TEMP/alloc.log"
+          grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/alloc.log" >> "$GITHUB_STEP_SUMMARY"
