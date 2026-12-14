@@ -256,31 +256,6 @@ fn resources_line_at(r: &proc::ResourceCounts) -> alloc::string::String {
     resources_line_of(r)
 }
 
-/// Every thread that ever held an operation on `port` must have given it back,
-/// and the port must be reclaimable once nothing else holds it.
-///
-/// `expect_live` distinguishes the two phases: while an operation is genuinely
-/// in flight the port *must* still be live.
-fn assert_no_stranded_operation(port: u64, expect_live: bool, what: &str) -> bool {
-    let counts = ipc::port_counts_full(port);
-    let live = ipc::port_exists(port);
-    match (counts, expect_live) {
-        (None, false) => true,
-        (None, true) => {
-            crate::kprintln!("ipc_race: {what}: port {port} is gone but was expected live");
-            false
-        }
-        (Some(c), true) if c.2 > 0 => true,
-        (Some(c), _) => {
-            crate::kprintln!(
-                "ipc_race: {what}: port {port} counts={counts:?} live={live} \
-                 expected_live={expect_live}"
-            );
-            false
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 1. An operation held on one CPU blocks reclaim and reuse from another
 // ---------------------------------------------------------------------------
@@ -306,7 +281,7 @@ fn test_gate_blocks_reclaim_and_reuse_across_cpus() -> Outcome {
     // end is attributable to this scenario alone.
     let resources_before = proc::resource_counts();
     proc::gate_reset();
-    let (live0, _, _, reclaimed0) = ipc::port_stats();
+    let (_live0, _, _, reclaimed0) = ipc::port_stats();
 
     let port = ipc::port_create();
     if port == 0 {
@@ -418,7 +393,7 @@ fn test_gate_blocks_reclaim_and_reuse_across_cpus() -> Outcome {
     // Release the holder's handle by reaping it (done above via wait), then the
     // port should be reclaimable by its last reference.
     let _ = ipc::port_close(port);
-    let (live1, _, _, reclaimed1) = ipc::port_stats();
+    let (_live1, _, _, reclaimed1) = ipc::port_stats();
     let reclaimed_one = reclaimed1 > reclaimed0;
     let no_ops = ipc::port_counts_full(port).map(|c| c.2).unwrap_or(0) == 0;
 
@@ -512,7 +487,7 @@ fn test_terminate_releases_a_held_operation() -> Outcome {
     let ops_gone = ops_after_kill.map(|c| c.2 == 0).unwrap_or(true);
     // And now, with the holder reaped, the port must be reclaimable.
     let reclaimed_by_reap = !ipc::port_exists(port);
-    let (live1, _, _, reclaimed1) = ipc::port_stats();
+    let (_live1, _, _, reclaimed1) = ipc::port_stats();
     crate::kprintln!("ipc_race: {name}: {what}", what = stats_line());
 
     let ok = ops_gone
@@ -705,7 +680,7 @@ fn test_concurrent_final_release_across_cpus() -> Outcome {
     // Every process's handle is gone. Only the kernel's two remain, so release
     // them and the port must die exactly once.
     let _ = ipc::port_close(port);
-    let (live, _, _, reclaimed) = ipc::port_stats();
+    let (_live, _, _, reclaimed) = ipc::port_stats();
     crate::kprintln!(
         "ipc_race: {name}: all_dead={all_dead} reclaimed_delta={} {what}",
         reclaimed.saturating_sub(reclaimed0),
@@ -866,7 +841,7 @@ fn test_parked_receivers_closed_across_cpus() -> Outcome {
             exited += 1;
         }
     }
-    let (live, _, _, reclaimed) = ipc::port_stats();
+    let (_live, _, _, reclaimed) = ipc::port_stats();
     crate::kprintln!(
         "ipc_race: {name}: close={close:?} all_woke={all_woke} exited={exited}/{spawned} \
          reclaimed_delta={} {what}",
@@ -1301,7 +1276,7 @@ fn test_repeated_lifecycle_cycles_return_to_baseline() -> Outcome {
     const CYCLES: usize = 4;
     let (live0, _, created0, reclaimed0) = ipc::port_stats();
 
-    for cycle in 0..CYCLES {
+    for _cycle in 0..CYCLES {
         let port = match ipc::port_create() {
             p if p != 0 => p,
             _ => return Outcome::fail(name, "port_create refused mid-cycle"),

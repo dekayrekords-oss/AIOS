@@ -88,10 +88,6 @@ pub struct Sched {
     /// Number of runnable threads this CPU pulled from another CPU's runqueue
     /// because its own was empty (work-stealing counter, Stage 5).
     pub(crate) stealed: u64,
-    /// Number of times a deadline passed with a runnable thread left behind on
-    /// another CPU, which the workload treats as a (potential) starvation
-    /// event. Starvation is a policy judgement taken by `proc`, recorded here.
-    pub(crate) starvation_events: u64,
     /// Cumulative count of times each scheduler invariant's guard fired,
     /// indexed by [`Invariant`] as `u8`.
     pub(crate) invariant_hits: [u64; Invariant::COUNT],
@@ -149,7 +145,6 @@ impl Sched {
             priority_preemptions: 0,
             preempt_skips: 0,
             stealed: 0,
-            starvation_events: 0,
             invariant_hits: [0; Invariant::COUNT],
             cpu_id: usize::MAX,
             user_entries: 0,
@@ -208,12 +203,6 @@ pub(crate) fn current() -> &'static mut Sched {
     unsafe { &mut *SCHEDS[cpu].0.get() }
 }
 
-/// Immutable reference to the scheduler state of the *executing* CPU.
-pub(crate) fn current_shared() -> &'static Sched {
-    let cpu = percpu::current().cpu_id.min(percpu::MAX_CPUS - 1);
-    unsafe { &*SCHEDS[cpu].0.get() }
-}
-
 /// Read-only reference to CPU `cpu_id`'s scheduler state (reporting/tests).
 pub(crate) fn cpu_sched(cpu_id: usize) -> &'static Sched {
     let cpu = cpu_id.min(percpu::MAX_CPUS - 1);
@@ -233,14 +222,6 @@ pub(crate) fn cpu_sched(cpu_id: usize) -> &'static Sched {
 pub(crate) unsafe fn cpu_sched_mut(cpu_id: usize) -> &'static mut Sched {
     let cpu = cpu_id.min(percpu::MAX_CPUS - 1);
     &mut *SCHEDS[cpu].0.get()
-}
-
-/// Mutable reference to the executing CPU's scheduler state, aliasing-free.
-///
-/// Separate from [`current`] only in name: it exists so a cross-CPU helper that
-/// was handed a `cpu_id` and a local helper read the same way at the call site.
-pub(crate) fn sched_mut() -> &'static mut Sched {
-    current()
 }
 
 /// Stamp every slot with its `cpu_id`.
@@ -288,24 +269,16 @@ pub struct CpuExecStats {
     pub user_entries: u64,
     /// Times this CPU ran idle.
     pub idle_entries: u64,
-    /// Ticks spent idle.
-    pub idle_ticks: u64,
     /// Threads that migrated onto this CPU.
     pub migrations_in: u64,
     /// Threads that migrated off this CPU.
     pub migrations_out: u64,
-    /// Context switches performed here.
-    pub switches: u64,
-    /// Involuntary switches (timer preemption) performed here.
-    pub preemptions: u64,
     /// Threads stolen from another CPU's runqueue.
     pub steals: u64,
     /// Threads this CPU made runnable on another CPU.
     pub remote_wakeups: u64,
     /// Reschedule IPIs this CPU sent.
     pub resched_sent: u64,
-    /// Entries of threads whose previous run was elsewhere.
-    pub remote_entries: u64,
     /// Whether this CPU is currently running its own scheduler loop.
     pub scheduling: bool,
     /// Whether this CPU is online at all.
@@ -333,15 +306,11 @@ pub fn cpu_exec_stats(cpu_id: usize) -> CpuExecStats {
         cpu_id,
         user_entries: s.user_entries,
         idle_entries: s.idle_entries,
-        idle_ticks: s.idle_ticks,
         migrations_in: s.migrations_in,
         migrations_out: s.migrations_out,
-        switches: s.switches,
-        preemptions: s.preemptions,
         steals: s.stealed,
         remote_wakeups: s.remote_wakeups,
         resched_sent: s.resched_sent,
-        remote_entries: s.remote_entries,
         scheduling: cl.is_scheduling(),
         online: cl.is_online(),
         resched_taken: cl.reschedules_taken(),

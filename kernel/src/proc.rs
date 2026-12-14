@@ -174,7 +174,6 @@ pub struct Proc {
     /// different questions — what the process may touch, and what it owns.
     stack_run_base: u64,
     stack_run_pages: u64,
-    ctx: KernelCtx,
     /// This process's (single, in this phase) thread, 0 when none.
     thread: u16,
     address_space: Option<AddressSpace>,
@@ -261,18 +260,6 @@ fn proc_usage(p: &Proc) -> ResourceUsage {
         // charged for pinned or device memory.
         pinned_pages: 0,
         dmem_bytes: 0,
-    }
-}
-
-impl Proc {
-    fn name_str(&self) -> &str {
-        let end = self
-            .name
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(self.name.len());
-        // SAFETY: built from ASCII command input / registry names.
-        unsafe { core::str::from_utf8_unchecked(&self.name[..end]) }
     }
 }
 
@@ -498,10 +485,10 @@ struct Thread {
     blocked_on: u64,
     /// `Blocked` with a deadline: absolute tick this wait expires on. 0 means
     /// no deadline (block forever, until a send/close/cancel/kill). Checked by
-    /// [`expire_recv_deadlines`] under the same scheduler lock [`wake_object`]
+    /// [`expire_recv_deadlines`] under the same scheduler lock [`wake_object_locked`]
     /// uses, so a delivery and a timeout can never both resolve the same wait.
     recv_deadline: u64,
-    /// Times woken by [`wake_object`] (i.e. by a peer, not by a timeout).
+    /// Times woken by [`wake_object_locked`] (i.e. by a peer, not by a timeout).
     wakeups: u64,
 
     // ── pending IPC delivery ──
@@ -513,7 +500,7 @@ struct Thread {
     pending_len: usize,
     pending_msg: [u8; crate::ipc::MAX_MSG_SIZE],
     /// Sender pid of the message parked in `pending_msg`, stamped by the
-    /// kernel in [`wake_object`]; [`NO_SENDER`] when there is none.
+    /// kernel in [`wake_object_locked`]; [`NO_SENDER`] when there is none.
     pending_sender: u64,
     /// Sender pid of the message this thread most recently *received*
     /// (queued or rendezvous). Read back by `SYS_IPC_LAST_SENDER`. Only the
@@ -524,7 +511,7 @@ struct Thread {
     recv_buf: u64,
     recv_len: usize,
     /// A message arrived that does not fit `recv_len`, so the parked `recv` must
-    /// return an error instead of a length. See [`wake_object`].
+    /// return an error instead of a length. See [`wake_object_locked`].
     recv_rejected: bool,
     /// The port this thread holds an in-flight IPC *operation* reference on, or 0.
     ///
@@ -815,13 +802,17 @@ fn sched() -> &'static mut crate::scheduler::Sched {
 /// and the always-on lock-order check) as `ipc.ports` / `pmm.frames` / the
 /// shootdown model's `sched.shootdown` — instead of the bare owner-tracking
 /// `IrqSpinLock` it used to be.
-static SCHED_LOCK: crate::sync_diag::IrqDiagSpinLock<(), crate::lock_src::KernelLock> =
-    crate::sync_diag::IrqDiagSpinLock::new_named("sched.runq", ());
+static SCHED_LOCK: crate::sync_diag::IrqDiagSpinLock<
+    SchedLockPayload,
+    crate::lock_src::KernelLock,
+> = crate::sync_diag::IrqDiagSpinLock::new_named(
+    "sched.runq",
+    SchedLockPayload(core::marker::PhantomData),
+);
 
 /// Acquire the scheduler lock. The guard restores this CPU's interrupt flag on
 /// drop.
-fn lock_sched() -> crate::sync_diag::IrqDiagSpinLockGuard<'static, (), crate::lock_src::KernelLock>
-{
+fn lock_sched() -> SchedGuard {
     SCHED_LOCK.lock()
 }
 
@@ -836,13 +827,25 @@ fn lock_sched() -> crate::sync_diag::IrqDiagSpinLockGuard<'static, (), crate::lo
 ///
 /// `pub(crate)`, not `pub`: this is not an API, it is a deliberate widening of one
 /// lock's reach, and `source_guards.rs` pins the fact that the registry uses it.
-pub(crate) fn lock_sched_pub(
-) -> crate::sync_diag::IrqDiagSpinLockGuard<'static, (), crate::lock_src::KernelLock> {
+pub(crate) fn lock_sched_pub() -> SchedGuard {
     SCHED_LOCK.lock()
 }
 
+/// Payload of the scheduler lock, so that a `SchedGuard` can only come from
+/// `SCHED_LOCK`.
+///
+/// `SchedGuard` is the guard of an `IrqDiagSpinLock` carrying this payload. With
+/// a `()` payload, any other lock that happened to carry no data would hand out
+/// the same guard type; the field here is private, so this payload value can
+/// only be built in this file, and so can a lock that holds one.
+///
+/// The field is `PhantomData<()>` rather than `()`: nothing reads the scheduler
+/// lock's payload, and a tuple-struct field that is never read is dead code to
+/// the compiler. The type is zero-sized either way.
+pub(crate) struct SchedLockPayload(core::marker::PhantomData<()>);
+
 pub(crate) type SchedGuard =
-    crate::sync_diag::IrqDiagSpinLockGuard<'static, (), crate::lock_src::KernelLock>;
+    crate::sync_diag::IrqDiagSpinLockGuard<'static, SchedLockPayload, crate::lock_src::KernelLock>;
 
 /// Snapshot scheduler lock (`sched.runq`) acquisition and contention stats.
 pub fn sched_lock_stats() -> crate::sync_diag::LockStats {
@@ -1025,7 +1028,6 @@ pub fn init() {
                     stack_pages: 0,
                     stack_run_base: 0,
                     stack_run_pages: 0,
-                    ctx: KernelCtx::default(),
                     thread: 0,
                     address_space: None,
                     aspace_pins: 0,
@@ -1594,31 +1596,6 @@ pub fn resource_usage_of(pid: u16) -> Option<ResourceUsage> {
     }
     let p = &table(&mut sg)[pid as usize];
     p.present.then(|| proc_usage(p))
-}
-
-/// Whether `pid` may open another file within its per-process `max_open_files`
-/// and `max_handles` ceilings (`M2-1` / `M2-3` hook).
-pub fn open_file_quota_allows(pid: u16) -> bool {
-    if pid == 0 || pid as usize >= MAX_PROCS {
-        return true;
-    }
-    let mut sg = lock_sched();
-    let p = &table(&mut sg)[pid as usize];
-    if !p.present {
-        return false;
-    }
-    let usage = proc_usage(p);
-    shm_model::check_open_file_quota(p.quotas, usage).is_ok()
-        && shm_model::check_handle_quota(p.quotas, usage).is_ok()
-}
-
-/// Current open-file count tracked for `pid` (`M2-1` / `M2-3` hook).
-pub fn open_file_count_of(pid: u16) -> u16 {
-    if pid == 0 || pid as usize >= MAX_PROCS {
-        return 0;
-    }
-    let mut sg = lock_sched();
-    table(&mut sg)[pid as usize].open_files
 }
 
 /// Atomically check and reserve one per-process open-file slot before calling
@@ -2619,11 +2596,6 @@ fn runq_has_runnable_for(sg: &mut SchedGuard, cpu: usize) -> bool {
         .any(|other| other != cpu && cpu_schedules(other) && rq_runnable_count(sg, other, cpu) > 0)
 }
 
-/// True when the executing CPU has anything it could run. Lock must be held.
-fn runq_has_runnable(sg: &mut SchedGuard) -> bool {
-    runq_has_runnable_for(sg, this_cpu())
-}
-
 // ── Tick accounting ────────────────────────────────────────────────────────
 
 /// The timer tick counter of this CPU (200 µs per tick).
@@ -2649,26 +2621,6 @@ fn bill_ticks(sg: &mut SchedGuard, tid: u16) -> u64 {
     t.ticks = t.ticks.saturating_add(used);
     t.start_tick = now;
     used
-}
-
-/// True when the thread on this CPU has used up its slice.
-///
-/// This is the slice *query* and nothing more. It deliberately does not say
-/// whether the CPU may be taken: that is `sched_model::preemption_decision`,
-/// which applies this one last, after the guards that make a switch legal at
-/// all. Callers that want to switch must use that, not this — a bare query
-/// reads as permission and is not.
-///
-/// Kept because the shell and the test battery report on it, and because it is
-/// the one piece of the policy that is worth being able to ask on its own.
-pub fn sched_slice_expired() -> bool {
-    let mut sg = lock_sched();
-    let tid = sched().current;
-    if tid == IDLE_TID {
-        return false;
-    }
-    let t = &threads(&mut sg)[tid as usize];
-    t.present && sched_model::slice_expired(t.start_tick, tick_now())
 }
 
 // ── §3: involuntary preemption ─────────────────────────────────────────────
@@ -3232,46 +3184,7 @@ fn notify_target_cpu(sg: &mut SchedGuard, tid: u16) {
     }
 }
 
-/// Wake at most one thread blocked on `object` and hand it `data`.
-///
-/// Deterministic: the lowest-numbered blocked thread wins, so the same input
-/// always produces the same schedule. Returns false when nobody was waiting,
-/// which is the caller's signal to queue the message instead.
-///
-/// Acquires the scheduler lock. The woken thread may belong to another CPU's
-/// runqueue, in which case that CPU is told about it — a wake that lands on a
-/// queue nobody is looking at is a lost wakeup.
-///
-/// The queue-side callers (`ipc::port_send`, `ipc::port_close`) already hold
-/// that lock, which is why the work lives in the `_locked` forms below:
-/// `IrqSpinLock` is not reentrant, so a locked primitive that took it again
-/// would deadlock its own CPU.
-pub fn wake_object(object: u64, sender: u64, data: &[u8]) -> bool {
-    let mut sg = lock_sched();
-    wake_object_locked(&mut sg, object, sender, data)
-}
-
-/// Wake every receiver parked on `object` because the port went away.
-///
-/// The defined outcome for a close racing a blocked receive: the waiter is made
-/// runnable with no message, so [`deliver_pending`] resumes it with RAX = 0 —
-/// the same verdict a zero-length rendezvous gets, and what `userlib` reports as
-/// a closed-port receive rather than data.
-///
-/// Wakes **all** matching waiters, not just the first. A one-waiter-per-port
-/// model would leave the others stranded on an object that is being destroyed,
-/// and "destroyed" is precisely the state from which nothing will ever wake
-/// them again.
-///
-/// Takes the scheduler lock itself, so it must be called *without* it held. The
-/// in-tree close path uses [`Self::wake_object_port_closed_locked`]; this
-/// wrapper is the entry point for a caller starting from an unlocked context.
-pub fn wake_object_port_closed(object: u64) {
-    let mut sg = lock_sched();
-    wake_object_port_closed_locked(&mut sg, object);
-}
-
-/// [`Self::wake_object_port_closed`], for a caller that already holds the lock.
+/// The close path's wake form, for a caller that already holds the lock.
 ///
 /// The split exists so `port_close` can wake every waiter *and* reclaim the
 /// queue in one critical section. Doing it as two locked regions left a window
@@ -3319,7 +3232,7 @@ pub(crate) fn wake_object_port_closed_locked(sg: &mut SchedGuard, object: u64) {
     }
 }
 
-/// [`Self::wake_object`], for a caller that already holds the lock.
+/// The queue-side wake form, for a caller that already holds the lock.
 ///
 /// See [`Self::wake_object_port_closed_locked`] for why the locked form exists.
 /// The waiter release is the other half of the reason: a woken thread is no
@@ -3415,19 +3328,6 @@ pub(crate) fn wake_object_locked(
         return fits;
     }
     false
-}
-
-/// Number of threads currently asleep.
-fn sleeping_threads_locked(sg: &mut SchedGuard) -> usize {
-    threads(sg)
-        .iter()
-        .filter(|t| t.present && t.state == ThreadState::Sleeping)
-        .count()
-}
-
-pub fn sleeping_threads() -> usize {
-    let mut sg = lock_sched();
-    sleeping_threads_locked(&mut sg)
 }
 
 fn blocked_threads_locked(sg: &mut SchedGuard) -> usize {
@@ -3676,7 +3576,8 @@ pub fn sched_block_on(
             (None, false)
         } else {
             let front = crate::ipc::port_take_front_if_fits(object, len);
-            let too_large = front.is_none() && crate::ipc::port_has_messages_locked(object);
+            let too_large =
+                front.is_none() && crate::ipc::port_has_messages_locked(&mut sg, object);
             (front, too_large)
         };
         // Convert the caller's operation reference into a waiter reference. The
@@ -5225,33 +5126,6 @@ pub fn spawn_with_grants_affinity_and_class(
     )
 }
 
-/// Spawn a process with explicit [`ResourceQuotas`] (`M2-1`).
-pub fn spawn_with_quotas(
-    name: &str,
-    args: &[&str],
-    quotas: ResourceQuotas,
-) -> Result<u16, &'static str> {
-    spawn_with_grants_affinity(
-        name,
-        args,
-        &[],
-        None,
-        sched_model::SchedClass::Normal,
-        quotas,
-    )
-    .map(|(pid, _)| pid)
-}
-
-/// Spawn a process with explicit [`ResourceQuotas`] and [`SchedClass`] (`M2-1`).
-pub fn spawn_with_quotas_and_class(
-    name: &str,
-    args: &[&str],
-    quotas: ResourceQuotas,
-    class: sched_model::SchedClass,
-) -> Result<u16, &'static str> {
-    spawn_with_grants_affinity(name, args, &[], None, class, quotas).map(|(pid, _)| pid)
-}
-
 /// Spawn a process with startup handle grants, optional affinity, [`SchedClass`],
 /// and explicit [`ResourceQuotas`] (`M2-1`).
 pub fn spawn_with_grants_quotas_and_class(
@@ -5268,23 +5142,6 @@ pub fn spawn_with_grants_quotas_and_class(
         }
     }
     spawn_with_grants_affinity(name, args, grants, affinity, class, quotas)
-}
-
-/// Spawn a process with a specific [`SchedClass`] (`M1-2`).
-pub(crate) fn spawn_with_class(
-    name: &str,
-    args: &[&str],
-    class: sched_model::SchedClass,
-) -> Result<u16, &'static str> {
-    spawn_with_grants_affinity(
-        name,
-        args,
-        &[],
-        None,
-        class,
-        default_quotas_for_class(class),
-    )
-    .map(|(pid, _)| pid)
 }
 
 /// Spawn a process pinned to `cpu` with a specific [`SchedClass`] (`M1-2`).
@@ -5874,58 +5731,6 @@ pub fn set_affinity(pid: u16, mask: u32) -> bool {
     true
 }
 
-/// Update `pid`'s scheduling priority class (`M1-2`).
-///
-/// Re-queues if queued so placement honours [`rt_isolated_cpus`]; if currently
-/// resident on a CPU now disallowed for `class`, nudges that CPU off it.
-pub fn set_sched_class(pid: u16, class: sched_model::SchedClass) -> bool {
-    if pid as usize >= MAX_PROCS || pid == 0 {
-        return false;
-    }
-    let nudge_owner = {
-        let mut sg = lock_sched();
-        let tid = {
-            let p = &table(&mut sg)[pid as usize];
-            if !p.present {
-                return false;
-            }
-            p.thread
-        };
-        if tid == 0 || tid as usize >= MAX_THREADS {
-            return false;
-        }
-        let (was_resident, affinity) = {
-            let t = &mut threads(&mut sg)[tid as usize];
-            if !t.present || t.state.is_dead() {
-                return false;
-            }
-            t.sched_class = class;
-            (t.run_cpu, t.affinity)
-        };
-        if was_resident == NO_CPU && runq_take(&mut sg, tid) {
-            runq_push(&mut sg, tid);
-            notify_target_cpu(&mut sg, tid);
-        }
-        if was_resident != NO_CPU
-            && !sched_model::cpu_admits_class(
-                affinity,
-                was_resident as usize,
-                class,
-                rt_isolated_cpus(),
-            )
-        {
-            percpu::cpu_slot(was_resident as usize).request_reschedule();
-            Some(was_resident as usize)
-        } else {
-            None
-        }
-    };
-    if let Some(cpu) = nudge_owner {
-        crate::arch::x86_64::smp::reschedule(cpu);
-    }
-    true
-}
-
 /// Drive the scheduler until `pid`'s thread is dead, and return its exit code
 /// *without* releasing its resources.
 ///
@@ -6481,7 +6286,6 @@ pub struct SchedStats {
     /// [`sched_step_once`]).
     pub preempt_skips: u64,
     pub queued: usize,
-    pub sleeping: usize,
     pub blocked: usize,
     pub idle_ticks: u64,
     pub idle_scheduled: u64,
@@ -6511,7 +6315,6 @@ pub fn sched_stats() -> SchedStats {
         deferred_preemptions: s.deferred_preemptions,
         preempt_skips: s.preempt_skips,
         queued: runq_len(),
-        sleeping: sleeping_threads_locked(&mut sg),
         blocked: blocked_threads_locked(&mut sg),
         idle_ticks,
         idle_scheduled,
@@ -6768,7 +6571,7 @@ pub const RIGHT_OWNER: crate::ipc::Rights =
 
 /// Spawn `name` pre-granted exactly `rights` over `port`.
 ///
-/// The caller-side half of [`kernel_port_for`]. Every legitimate
+/// The caller-side half of the kernel-created-port helper. Every legitimate
 /// kernel-created-port test needs the same three steps: make a port, spawn a
 /// child, hand that child a handle. Writing them separately is how a test ends
 /// up asserting an IPC behaviour while quietly depending on the raw-id
@@ -6838,60 +6641,6 @@ pub fn lookup_port_handle(pid: u16, port: u64) -> Option<crate::ipc::Handle> {
     }
     p.handles
         .find_naming_kind(port, crate::ipc::ObjectKind::Port)
-}
-
-/// Create a port for kernel-internal use and grant `pid` exactly `rights` over it.
-///
-/// Used by tests and by kernel facilities that own an endpoint and need a user
-/// process to reach it. **This is the explicit access policy for kernel-created
-/// ports**: a port the kernel creates is not automatically reachable by anyone,
-/// and a caller that needs one asks for it by name here. The grant is real —
-/// it goes through the same reduction and generation rules as a user-to-user
-/// grant — so a kernel-created endpoint is not a back door around the boundary
-/// it exists to serve.
-///
-/// Returns the port id for the kernel side's own use.
-pub fn kernel_port_for(
-    pid: u16,
-    rights: crate::ipc::Rights,
-) -> Result<(u64, crate::ipc::Handle), &'static str> {
-    if pid as usize >= MAX_PROCS || pid == 0 {
-        return Err("invalid pid");
-    }
-    // One critical section, for the same reason as `create_port_handle`: the
-    // queue, the handle and the reference that links them must not be observable
-    // separately.
-    let mut sg = lock_sched();
-    let port = crate::ipc::ipc_state().create(16)?;
-    // The kernel is the owner, so it holds every right and reduces on grant.
-    let owner_rights = RIGHT_OWNER.union(crate::ipc::Rights::GRANT);
-    let procs = table(&mut sg);
-    let p = &mut procs[pid as usize];
-    if !p.present {
-        crate::ipc::ipc_state().force_reclaim(port).ok();
-        return Err("no such process");
-    }
-    let usage = proc_usage(p);
-    if let Err(e) = shm_model::check_handle_quota(p.quotas, usage) {
-        crate::ipc::ipc_state().force_reclaim(port).ok();
-        return Err(e.as_str());
-    }
-    let handle = p
-        .handles
-        .allocate_with_object(crate::ipc::ObjectKind::Port, port, owner_rights)
-        .ok_or("handle table full")?;
-    crate::ipc::ipc_state().add_ref(port)?;
-    if !rights.is_empty() {
-        // Install the reduced rights the caller was promised, in place. This
-        // is the kernel exercising the same reduction a user grant goes through
-        // rather than a private path.
-        let reduced = owner_rights & rights;
-        if reduced.is_empty() {
-            return Err("no rights granted");
-        }
-        p.handles.reduce_rights(handle, reduced)?;
-    }
-    Ok((port, handle))
 }
 
 /// Create a port and hand `pid` an owning handle to it.

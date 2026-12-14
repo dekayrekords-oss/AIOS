@@ -567,8 +567,8 @@ pub fn dispatch_syscall(frame: &SyscallFrame) -> u64 {
             deny(op, "sys.testsec");
             u64::MAX
         }
-        /// Park the caller for `a0` timer ticks. It is removed from the
-        /// runqueue and billed no CPU time until the deadline passes.
+        // Park the caller for `a0` timer ticks. It is removed from the
+        // runqueue and billed no CPU time until the deadline passes.
         SYS_SLEEP => {
             proc::sched_sleep(a0, frame);
         }
@@ -768,13 +768,13 @@ pub fn dispatch_syscall(frame: &SyscallFrame) -> u64 {
             // Packed identity (pid | generation << 32); NO_SENDER == u64::MAX.
             proc::last_sender()
         }
-        /// Publish one of my port handles into another process's table, reduced
-        /// to `a2`.
-        ///
-        /// The only sanctioned way one process acquires rights over another's
-        /// port — and the reason `sched_ipc_wake` (where the kernel creates the
-        /// port and two unrelated processes use it) must grant explicitly
-        /// rather than simply name a number.
+        // Publish one of my port handles into another process's table, reduced
+        // to `a2`.
+        //
+        // The only sanctioned way one process acquires rights over another's
+        // port — and the reason `sched_ipc_wake` (where the kernel creates the
+        // port and two unrelated processes use it) must grant explicitly
+        // rather than simply name a number.
         SYS_IPC_GRANT => {
             if !proc::current_has_cap(CAP_IPC) {
                 deny(op, "ipc.grant");
@@ -951,18 +951,6 @@ pub fn clock_ms_now() -> u64 {
 /// Global monotonic nanosecond floor for [`clock_ns_now`], ensuring small
 /// cross-CPU TSC skew can never produce negative time deltas.
 static CLOCK_NS_FLOOR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// Convert a raw TSC reading and calibrated frequency (`tsc_hz`) into
-/// nanoseconds using 128-bit arithmetic (`0` before calibration when
-/// `tsc_hz == 0`).
-#[inline]
-pub fn tsc_to_ns(tsc: u64, tsc_hz: u64) -> u64 {
-    if tsc_hz == 0 {
-        0
-    } else {
-        ((tsc as u128 * 1_000_000_000u128) / (tsc_hz.max(1) as u128)) as u64
-    }
-}
 
 /// Monotonic nanoseconds since boot from the calibrated TSC (0 before it is
 /// calibrated). The value `SYS_CLOCK_NS` returns.

@@ -16,7 +16,6 @@ impl Rights {
     pub const READ: Self = Self(1 << 0);
     pub const WRITE: Self = Self(1 << 1);
     pub const GRANT: Self = Self(1 << 3);
-    pub const IPC: Self = Self(1 << 2);
     pub const ALL: Self = Self(0xFFFF);
     pub const fn empty() -> Self {
         Self(0)
@@ -26,9 +25,6 @@ impl Rights {
     }
     pub const fn is_empty(self) -> bool {
         self.0 == 0
-    }
-    pub const fn bits(self) -> u16 {
-        self.0
     }
 
     /// The union of two rights sets.
@@ -279,8 +275,8 @@ impl HandleTable {
     /// Excess bits are rejected rather than silently masked: a caller that asks
     /// for WRITE on a READ-only name would otherwise get a working handle for
     /// something else entirely, and the mistake would surface as a policy hole
-    /// rather than an error. See [`Self::reduce_rights`] for the one operation
-    /// that *is* a mask.
+    /// rather than an error. There is no masking path: a duplicate keeps exactly
+    /// the requested subset or is refused.
     pub fn duplicate(&mut self, handle: Handle, rights: Rights) -> Result<Handle, &'static str> {
         let (kind, object_id) = {
             let entry = self.get(handle, Rights::empty())?;
@@ -353,31 +349,6 @@ impl HandleTable {
             .iter()
             .filter(|e| e.kind != ObjectKind::None)
             .count()
-    }
-
-    /// Narrow an existing entry's rights in place.
-    ///
-    /// Reduction only — rights can be taken away, never added. Used by the
-    /// kernel when it hands a process an endpoint with a deliberately limited
-    /// policy, so that path goes through the same reduction a user grant does
-    /// rather than a private one.
-    pub fn reduce_rights(&mut self, handle: Handle, to: Rights) -> Result<(), &'static str> {
-        let (idx, generation) = Self::decode(handle)?;
-        if idx >= self.entries.len() {
-            return Err("handle out of range");
-        }
-        let entry = &mut self.entries[idx];
-        if entry.kind == ObjectKind::None {
-            return Err("handle not allocated");
-        }
-        if entry.generation != generation {
-            return Err("stale handle");
-        }
-        entry.rights = entry.rights & to;
-        if entry.rights.is_empty() {
-            return Err("reduction would leave no rights");
-        }
-        Ok(())
     }
 
     /// The handle naming `object_id` with exactly `kind`.
@@ -561,7 +532,7 @@ impl MessageQueue {
 /// down. Every count query below reads the table; every count mutation goes
 /// through the table and then, if the table said the port died, drops the queue
 /// here.
-struct PortSlot {
+pub(crate) struct PortSlot {
     queue: Option<MessageQueue>,
 }
 
@@ -618,12 +589,6 @@ impl IpcState {
         self.apply(port_id, d)
     }
 
-    /// Record a thread parked on the port.
-    pub fn add_waiter(&mut self, port_id: u64) -> Result<(), &'static str> {
-        self.life.add_waiter(port_id)?;
-        self.require_queue(port_id)
-    }
-
     /// Record a waiter leaving. Returns `true` if that freed the port.
     pub fn release_waiter(&mut self, port_id: u64) -> bool {
         let d = self.life.release_waiter(port_id);
@@ -654,20 +619,6 @@ impl IpcState {
     pub fn op_becomes_waiter(&mut self, port_id: u64) -> Result<(), &'static str> {
         self.life.op_becomes_waiter(port_id)?;
         self.require_queue(port_id)
-    }
-
-    /// Drop the queue if nothing holds it. Callers hold the scheduler lock.
-    ///
-    /// **The single reclamation point.** Deliberately allocation-free and
-    /// syscall-free: it must not be able to block, because it runs on
-    /// `close_handle` and `reap`, where blocking would be a deadlock.
-    ///
-    /// The *decision* belongs to [`crate::ipc_lifetime`]; this is only the
-    /// destruction it authorises. It takes no decision of its own, so the
-    /// source guard pinning "reclaim needs no handles and no waiters" has one
-    /// place to look and cannot be satisfied by a second opinion.
-    pub fn maybe_reclaim(&mut self, port_id: u64) -> bool {
-        self.life.is_unreachable(port_id) && self.apply(port_id, crate::ipc_lifetime::Reclaim::Yes)
     }
 
     /// Force-destroy regardless of references. The caller has already woken
@@ -787,16 +738,6 @@ pub fn port_counts_full(port_id: u64) -> Option<(usize, usize, usize)> {
         .map(|c| (c.refs, c.waiters, c.ops))
 }
 
-/// Take a handle reference to an existing port. Callers hold the scheduler lock.
-pub(crate) fn port_add_ref(port_id: u64) -> Result<(), &'static str> {
-    ipc_state().add_ref(port_id)
-}
-
-/// Release a handle reference. Returns `true` if that reclaimed the port.
-pub(crate) fn port_release_ref(port_id: u64) -> bool {
-    ipc_state().release_ref(port_id)
-}
-
 /// Take a reference that belongs to no process's handle table.
 ///
 /// The manager-side pin [`crate::svcmgr`] needs to keep a service's target
@@ -807,8 +748,8 @@ pub(crate) fn port_release_ref(port_id: u64) -> bool {
 /// names something that no longer exists. A registration that holds a pin owns
 /// a name the incarnation cycle cannot take away.
 ///
-/// Unlike [`port_add_ref`] this acquires the scheduler lock, because its caller
-/// is control-plane code that does not already hold it.
+/// Unlike a plain reference acquire this takes the scheduler lock, because its
+/// caller is control-plane code that does not already hold it.
 pub fn port_pin(port_id: u64) -> Result<(), &'static str> {
     let _g = proc::lock_sched_pub();
     ipc_state().add_ref(port_id)
@@ -820,19 +761,9 @@ pub fn port_unpin(port_id: u64) -> bool {
     ipc_state().release_ref(port_id)
 }
 
-/// Record a receiver parking on the port.
-pub(crate) fn port_add_waiter(port_id: u64) -> Result<(), &'static str> {
-    ipc_state().add_waiter(port_id)
-}
-
 /// Record a receiver leaving. Returns `true` if that freed the port.
 pub(crate) fn port_release_waiter(port_id: u64) -> bool {
     ipc_state().release_waiter(port_id)
-}
-
-/// Begin an operation that has validated authority. Callers hold the lock.
-pub(crate) fn port_begin_op(port_id: u64) -> Result<(), &'static str> {
-    ipc_state().begin_op(port_id)
 }
 
 /// End an operation. Returns `true` if that reclaimed the port.
@@ -866,8 +797,14 @@ pub(crate) fn port_take_front_if_fits(port_id: u64, max_len: usize) -> Option<Me
     queue.pop()
 }
 
-/// [`Self::port_has_messages`] with the lock already held.
-pub(crate) fn port_has_messages_locked(port_id: u64) -> bool {
+/// True when `port_id` names a live port with at least one queued message,
+/// with the scheduler lock already held.
+///
+/// The guard parameter is that precondition in the type system, the way the
+/// `wake_*_locked` helpers take it: a caller with no guard cannot compile, so a
+/// sentence in a comment can no longer stand in for holding the lock. The read
+/// itself needs nothing from the guard beyond its existence.
+pub(crate) fn port_has_messages_locked(_: &mut crate::proc::SchedGuard, port_id: u64) -> bool {
     match ipc_state().slot(port_id).and_then(|s| s.queue.as_ref()) {
         Some(q) => !q.is_empty(),
         None => false,
@@ -1057,15 +994,6 @@ pub fn port_recv(port_id: u64) -> Option<Message> {
     let _g = proc::lock_sched_pub();
     let slot = ipc_state().slot_mut(port_id)?;
     slot.queue.as_mut()?.pop()
-}
-
-/// True when `port_id` names a live port with at least one queued message.
-///
-/// A closed or never-created port reads empty rather than erroring: this is a
-/// poll, and the caller that wants the distinction asks [`port_exists`].
-pub fn port_has_messages(port_id: u64) -> bool {
-    let _g = proc::lock_sched_pub();
-    port_has_messages_locked(port_id)
 }
 
 pub fn init() {

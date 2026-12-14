@@ -1054,6 +1054,7 @@ fn usage_lists_every_subcommand_the_dispatcher_accepts() {
 const SHARED_CHANNEL: &str = include_str!("../../kernel/src/mm/shared_channel.rs");
 const ADDRESS_SPACE: &str = include_str!("../../kernel/src/mm/address_space.rs");
 const IPC: &str = include_str!("../../kernel/src/ipc.rs");
+const PROC: &str = include_str!("../../kernel/src/proc.rs");
 const SYSCALL: &str = include_str!("../../kernel/src/syscall.rs");
 const SMP: &str = include_str!("../../kernel/src/arch/x86_64/smp.rs");
 
@@ -1480,7 +1481,8 @@ fn the_ipc_registry_is_guarded_by_the_scheduler_lock() {
         ("port_recv", fn_body(IPC, "port_recv")),
         ("port_exists", fn_body(IPC, "port_exists")),
         ("port_pending_count", fn_body(IPC, "port_pending_count")),
-        ("port_has_messages", fn_body(IPC, "port_has_messages")),
+        // `port_has_messages` was deleted as dead by the W-d warning batch; its
+        // only surviving form is `port_has_messages_locked`, checked below.
     ] {
         assert!(
             body.contains("lock_sched_pub()"),
@@ -1488,6 +1490,31 @@ fn the_ipc_registry_is_guarded_by_the_scheduler_lock() {
              the registry is shared mutable state and every entry point must hold it"
         );
     }
+    // The deleted `port_has_messages` wrapper took the lock itself. Its registry
+    // read survives only as `port_has_messages_locked`, which now takes the
+    // scheduler guard as a parameter: a caller without the guard does not
+    // compile, so the precondition is checked by the compiler and not by a
+    // sentence in a comment. This check only pins that the parameter is still
+    // there.
+    let signature = IPC
+        .split_once("fn port_has_messages_locked(")
+        .expect("port_has_messages_locked must exist")
+        .1;
+    let signature = &signature[..signature.find('{').expect("a body follows the signature")];
+    assert!(
+        signature.contains("&mut ") && signature.contains("SchedGuard"),
+        "port_has_messages_locked must take the scheduler guard by &mut reference: \
+         the lock-held precondition has to be a parameter, so a caller without \
+         the guard does not compile"
+    );
+
+    // The contract is still worth writing down for the next reader; the guard
+    // parameter is what enforces it.
+    assert!(
+        IPC.contains("with the scheduler lock already held."),
+        "port_has_messages_locked must keep its caller-holds-the-scheduler-lock \
+         contract next to the definition; the guard parameter is what enforces it"
+    );
     // `ipc_state()` hands out a `&'static mut`; its contract is "caller holds the
     // lock", so that must be written down where a caller will read it.
     assert!(
@@ -1495,6 +1522,24 @@ fn the_ipc_registry_is_guarded_by_the_scheduler_lock() {
         "ipc_state() returns a &mut to shared state; its lock precondition must be \\
          documented on the function, not only in a module comment"
     );
+}
+
+/// The W-d warning batch deleted several helpers; their doc links must not be
+/// left pointing at names that no longer resolve. Rustdoc cannot run under the
+/// static-only boundary, so the absence of the exact link spellings is pinned
+/// here instead of waiting for a documentation build.
+#[test]
+fn no_dangling_doc_links_to_deleted_ipc_helpers() {
+    for (file, source, dead_link) in [
+        ("ipc.rs", IPC, "[`Self::reduce_rights`]"),
+        ("proc.rs", PROC, "[`wake_object`]"),
+        ("ipc.rs", IPC, "[`port_has_messages`]"),
+    ] {
+        assert!(
+            !source.contains(dead_link),
+            "{file} still links to {dead_link}, a helper deleted by the W-d warning batch"
+        );
+    }
 }
 
 /// A wake must happen inside a single critical section that also covers the
@@ -1551,17 +1596,10 @@ fn a_wake_and_its_queue_access_share_one_critical_section() {
              reclaim the port in between"
         );
     }
-    // The locking wrappers must still exist and still take the lock themselves:
-    // they are the public entry points other modules use, and dropping their
-    // acquisition is how this guard would be satisfied vacuously.
-    for fname in ["wake_object", "wake_object_port_closed"] {
-        let body = fn_body(proc_src, fname);
-        assert!(
-            body.contains("lock_sched()"),
-            "proc::{fname} is the locking entry point and must take the scheduler \
-             lock itself; a caller may not hold it"
-        );
-    }
+    // The locking wake entry points (`wake_object`, `wake_object_port_closed`)
+    // are gone: the W-d warning batch deleted them as dead, so the negative
+    // assertions above no longer have a form to catch and this guard's value is
+    // the "_locked form is required, one critical section" half.
     // And `create_port_handle` must not route through `port_close` while it
     // holds that lock — the self-deadlock this batch found on the
     // `handle table full` path.
@@ -1582,9 +1620,10 @@ fn a_wake_and_its_queue_access_share_one_critical_section() {
 /// a failure — only as growth.
 #[test]
 fn handle_install_and_release_move_the_port_reference_count() {
-    // Creation, grant and the kernel-endpoint helper each install a handle.
+    // Creation and grant each install a handle. (`kernel_port_for` was deleted as
+    // dead by the W-d warning batch, so it no longer has a body to inspect.)
     let proc_src = include_str!("../../kernel/src/proc.rs");
-    for fname in ["create_port_handle", "grant_port_handle", "kernel_port_for"] {
+    for fname in ["create_port_handle", "grant_port_handle"] {
         let body = fn_body(proc_src, fname);
         assert!(
             body.contains("add_ref("),
@@ -1652,12 +1691,20 @@ fn reclamation_requires_no_handles_no_waiters_and_no_in_flight_operations() {
         );
     }
 
-    // And `ipc.rs` may not keep a second opinion of its own.
-    let maybe = fn_body(IPC, "maybe_reclaim");
+    // `ipc::maybe_reclaim` was deleted as dead by the W-d warning batch. What
+    // this guard protects is the single decision, not that wrapper: ipc.rs may
+    // only destroy a port through the lifetime table's own rule.
+    let ipc_force = fn_body(IPC, "force_reclaim");
     assert!(
-        maybe.contains("is_unreachable"),
-        "ipc::maybe_reclaim must ask the lifetime table rather than re-deriving the \
-         rule; a second copy of the condition is a second thing to get wrong"
+        ipc_force.contains("self.life.force_reclaim(port_id)"),
+        "ipc::IpcState::force_reclaim must ask the lifetime table rather than \
+         re-deriving the rule; a second copy of the condition is a second thing \
+         to get wrong"
+    );
+    assert!(
+        !IPC.contains("s.refs == 0 && s.waiters == 0 && s.ops == 0"),
+        "ipc.rs must not carry its own copy of the reclamation condition; the \
+         single rule lives in ipc_lifetime::is_unreachable"
     );
 
     // An explicit close must refuse while an operation is in flight, rather than
@@ -2700,11 +2747,35 @@ fn bus_sys_clock_ns_uses_userlib_clock_ns_and_kernel_u128_monotonic_floor() {
         syscall.contains("SYS_CLOCK_NS => clock_ns_now(),"),
         "syscall dispatch must route SYS_CLOCK_NS to clock_ns_now()"
     );
+    // Pin the whole *live* formula, not just a multiply and a `fetch_max`: the
+    // divisor and the zero-frequency branch used to be unchecked, so changing
+    // either left this guard green while the separate host-test copy below still
+    // passed. `assert_ordered` pins both their presence and their order.
     let kernel_clock = fn_body(&syscall, "clock_ns_now");
+    assert_ordered(
+        kernel_clock,
+        &[
+            "if hz == 0",
+            "as u128 * 1_000_000_000u128",
+            "/ (hz.max(1) as u128)",
+            "CLOCK_NS_FLOOR",
+            "fetch_max(raw, core::sync::atomic::Ordering::Relaxed)",
+            ".max(raw)",
+        ],
+    );
+    let zero_branch = kernel_clock
+        .split("if hz == 0 {")
+        .nth(1)
+        .and_then(|s| s.split("} else {").next())
+        .expect("clock_ns_now must keep its `if hz == 0` branch")
+        .trim();
+    assert_eq!(
+        zero_branch, "0",
+        "an uncalibrated TSC must return 0 in the live clock, not only in the host-test copy"
+    );
     assert!(
-        kernel_clock.contains("as u128 * 1_000_000_000u128")
-            && kernel_clock.contains("fetch_max("),
-        "clock_ns_now() must use u128 nanosecond scaling and an AtomicU64::fetch_max monotonic floor: {kernel_clock}"
+        syscall.contains("static CLOCK_NS_FLOOR: core::sync::atomic::AtomicU64"),
+        "the monotonic floor must be an AtomicU64 in the live kernel clock path"
     );
 }
 
@@ -2720,13 +2791,11 @@ fn tsc_to_ns_u128_scaling_and_monotonic_floor_resist_overflow_and_skew() {
         }
     }
 
-    // Verify our helper's body matches kernel/src/syscall.rs::tsc_to_ns.
-    let syscall = without_comments(include_str!("../../kernel/src/syscall.rs"));
-    let kernel_tsc_to_ns = fn_body(&syscall, "tsc_to_ns");
-    assert!(
-        kernel_tsc_to_ns.contains("(tsc as u128 * 1_000_000_000u128) / (tsc_hz.max(1) as u128)"),
-        "kernel tsc_to_ns body drifted from expected u128 formula: {kernel_tsc_to_ns}"
-    );
+    // The kernel-side twin of this helper, `syscall::tsc_to_ns`, was deleted as
+    // dead by the W-d warning batch (the clock path inlines the same formula in
+    // `clock_ns_now`, whose own guard above pins the u128 scaling), so there is
+    // no kernel body left to compare against. The local copy below still proves
+    // the formula itself: overflow-free u128 scaling and the monotonic floor.
 
     // Uncalibrated TSC must return 0 rather than dividing by zero or poisoning the floor.
     assert_eq!(tsc_to_ns(0, 0), 0);
