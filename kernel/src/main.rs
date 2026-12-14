@@ -183,6 +183,14 @@ fn firmware_stack_extent() -> (u64, u64) {
     (start, bytes)
 }
 
+/// Emit a fixed boot diagnostic without the formatted logger's stack buffer.
+#[inline(never)]
+fn raw_boot_message(msg: &[u8]) {
+    for &byte in msg {
+        arch::x86_64::serial::write_byte(byte);
+    }
+}
+
 #[inline(never)]
 /// Raw halt: a preformatted string, one raw byte at a time, and nothing else.
 ///
@@ -195,9 +203,7 @@ fn firmware_stack_extent() -> (u64, u64) {
 /// note records. COM1 is plain port I/O, so it is safe in both places, and the
 /// halt is deliberately silent beyond the string.
 fn halt_post_exit(msg: &[u8]) -> ! {
-    for &byte in msg {
-        arch::x86_64::serial::write_byte(byte);
-    }
+    raw_boot_message(msg);
     loop {}
 }
 
@@ -236,15 +242,10 @@ fn boot_main() -> Status {
     let captured = match memory::MemoryDb::capture(MemoryType::LOADER_DATA) {
         Ok(db) => db,
         Err(memory::CaptureError::ExceedsCapacity) => {
-            info!(
-                "Memory: ERROR map exceeds {} descriptors (GetMemoryMap margin {}); halting",
-                memory::MAX_DESCRIPTORS,
-                memory::MAP_BUFFER_EXTRA_ENTRIES
-            );
-            loop {}
+            halt_post_exit(b"Memory: ERROR map exceeds the kernel buffer; halting\n");
         }
-        Err(memory::CaptureError::Firmware(e)) => {
-            info!("Memory: ERROR capturing UEFI memory map: {e:?}");
+        Err(memory::CaptureError::Firmware(_)) => {
+            raw_boot_message(b"Memory: ERROR capturing UEFI memory map\n");
             // Packaged fallback: an empty DB keeps the capture total (every
             // descriptor refused, none silently dropped). It never reaches the
             // shell — the pool refuses it moments later and the boot halts.
@@ -257,8 +258,7 @@ fn boot_main() -> Status {
     // and `FrameAlloc::new` (inside `mm::init`, below) only consumes it. Same
     // fail-closed halt as the steps around it.
     let Some(bitmap) = mm::pmm::alloc_bitmap(&captured) else {
-        info!("Memory: ERROR frame bitmap allocation failed; halting");
-        loop {}
+        halt_post_exit(b"Memory: ERROR frame bitmap allocation failed; halting\n");
     };
     mm::pmm::install_bitmap(bitmap);
 

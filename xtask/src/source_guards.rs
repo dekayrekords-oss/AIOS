@@ -3677,10 +3677,17 @@ fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
     // formatted logger (its buffer died with the firmware stack).
     let halt = fn_body(&main, "halt_post_exit");
     assert!(
-        halt.contains("serial::write_byte")
+        halt.contains("raw_boot_message(msg)")
             && !halt.contains("info!")
             && !halt.contains("kprintln!"),
-        "the post-exit halt writes raw serial bytes only"
+        "the post-exit halt delegates to raw boot output without formatting"
+    );
+    let raw = fn_body(&main, "raw_boot_message");
+    assert!(
+        raw.contains("serial::write_byte")
+            && !raw.contains("info!")
+            && !raw.contains("kprintln!"),
+        "raw boot output writes serial bytes without the formatted logger"
     );
 
     // D2: the post-SetMode aperture is reserved through the record-only path,
