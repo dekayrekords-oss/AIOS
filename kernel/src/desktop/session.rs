@@ -71,10 +71,6 @@ pub const READY_MARKER: &str = "[DESKTOP:READY]";
 /// after that is the serial console.
 pub const FIRST_PRESENT_ATTEMPTS: u32 = 3;
 
-/// Columns in the terminal window's grid.
-pub use super::layout::TERM_COLS;
-/// Rows in the terminal window's grid.
-pub use super::layout::TERM_ROWS;
 /// Height of the top bar, in pixels.
 pub use super::look::BAR_H;
 /// Gap between the bar and the windows below it, and between two windows.

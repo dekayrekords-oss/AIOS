@@ -2914,7 +2914,6 @@ fn test_shm_reap_after_incomplete_unmap() -> Outcome {
 
 const BENCH_DATA_PAGES: u64 = 2;
 const RING_DATA_PAGES: u64 = 18;
-const BENCH_PUB_N: u64 = 200_000;
 const BENCH_READ_N: u64 = 200_000;
 const BENCH_WAKE_N: u64 = 100_064;
 const RING_SMALL_N: u64 = 50_000;

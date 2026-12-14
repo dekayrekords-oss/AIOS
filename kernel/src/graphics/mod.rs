@@ -8,7 +8,7 @@ pub mod surface;
 pub mod viewport;
 
 pub use demo::render_terminal_demo;
-pub use framebuffer::{FramebufferDescriptor, FramebufferError, PixelFormat};
+pub use framebuffer::{FramebufferDescriptor, PixelFormat};
 pub use surface::{Color, FramebufferSurface};
 
 use core::cell::UnsafeCell;

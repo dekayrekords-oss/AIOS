@@ -34,7 +34,6 @@ const EDU_DMA_CMD: u64 = 0x98;
 const DMA_CMD_START: u32 = 1;
 const DMA_CMD_DIR: u32 = 2;
 const DMA_CMD_IRQ: u32 = 4;
-const EDU_IRQ_STATUS: u64 = 0x24;
 const EDU_IRQ_ACK: u64 = 0x64;
 const EDU_DMA_BUFFER: u64 = 0x40000;
 const IOVA_SRC: u64 = 0x0400_0000;

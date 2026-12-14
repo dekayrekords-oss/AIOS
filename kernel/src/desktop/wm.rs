@@ -67,7 +67,6 @@
 //! there is no fallible allocation in this tree.
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -1702,8 +1701,6 @@ impl Compositor {
     /// (focus cycling, queueing), and returns the [`KeyRoute`] so the caller
     /// can invoke a [`KeyHandler`] after the borrow has ended.
     pub fn route_key(&mut self, ev: &KeyEvent) -> KeyRoute {
-        use aios_ps2kbd::Action;
-
         if is_focus_chord(ev) {
             let frames: Vec<WinId> = self
                 .windows

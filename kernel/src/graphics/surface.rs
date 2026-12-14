@@ -40,20 +40,10 @@ impl Color {
         g: 0,
         b: 255,
     };
-    pub const GRAY: Self = Self {
-        r: 128,
-        g: 128,
-        b: 128,
-    };
     pub const DARK_GRAY: Self = Self {
         r: 32,
         g: 32,
         b: 32,
-    };
-    pub const LIGHT_GRAY: Self = Self {
-        r: 192,
-        g: 192,
-        b: 192,
     };
 
     /// Create a color from RGB components.
@@ -110,36 +100,6 @@ impl<'a> FramebufferSurface<'a> {
     /// The caller must ensure that `buffer` is mapped and valid for at least `desc.size_bytes`.
     pub unsafe fn new(desc: &'a FramebufferDescriptor, buffer: *mut u8) -> Self {
         Self { desc, buffer }
-    }
-
-    /// Visible width in pixels.
-    pub fn width(&self) -> usize {
-        self.desc.width
-    }
-
-    /// Visible height in pixels.
-    pub fn height(&self) -> usize {
-        self.desc.height
-    }
-
-    /// Scanline stride in pixels.
-    pub fn stride(&self) -> usize {
-        self.desc.stride
-    }
-
-    /// Pixel format (RGB32 or BGR32).
-    pub fn format(&self) -> PixelFormat {
-        self.desc.format
-    }
-
-    /// Access the underlying validated descriptor.
-    pub fn descriptor(&self) -> &FramebufferDescriptor {
-        self.desc
-    }
-
-    /// Raw pointer to the start of the framebuffer memory.
-    pub fn raw_ptr(&self) -> *mut u8 {
-        self.buffer
     }
 
     /// Write a single pixel with strict bounds checking.
@@ -355,12 +315,6 @@ impl<'a> FramebufferSurface<'a> {
             dst_x,
             dst_y,
         )
-    }
-
-    /// Clear a specific rectangular region to `color`.
-    #[inline]
-    pub fn clear_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: Color) {
-        self.fill_rect(x, y, w, h, color);
     }
 
     /// Render a minimal diagnostic pattern to verify the mapping, resolution, and color format.

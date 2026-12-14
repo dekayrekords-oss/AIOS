@@ -135,8 +135,8 @@ fn relocate_bsp_stack(db: &memory::MemoryDb) -> ! {
     }
 }
 
-/// Set `rsp` to the low BSP kernel stack, stage the continuation's argument,
-/// then tail-jump into it so the new stack is used from here on (never returns).
+// Set `rsp` to the low BSP kernel stack, stage the continuation's argument,
+// then tail-jump into it so the new stack is used from here on (never returns).
 core::arch::global_asm!(
     ".global tail_jump_to_stack",
     "tail_jump_to_stack:",
