@@ -10,7 +10,7 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/desktop-highmap-d872f19'
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/desktop-extent-d7e9886'
     name: desktop-boot / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -23,15 +23,15 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: '259406d491416c6310e83ab63bbcf65ab042b89c'
+      SOURCE_SHA: 'ecc16248d6b753cb172d0b141c5621b3ebe73846'
       REVISION: desktop-boot
     steps:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '259406d491416c6310e83ab63bbcf65ab042b89c'
+          ref: 'ecc16248d6b753cb172d0b141c5621b3ebe73846'
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 1
       - name: Verify the source and compiler
         shell: bash
         run: |
@@ -97,32 +97,18 @@ jobs:
           cmp "$bridge" kernel/embedded/llm_bridge
           git diff --exit-code HEAD -- . ':(exclude)kernel/embedded/llm_bridge' ':(exclude)kernel/embedded/m2_llm_worker'
           sha256sum "$bridge" "$worker" "$image" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Exercise the kernel extent calculation before and after the fix
+      - name: Exercise the kernel extent calculation at and past the extent limit
         if: matrix.check == 'physical-ranges'
         shell: bash
         run: |
           set -euo pipefail
           file=kernel/src/mm/pmm.rs
-          test "$(git rev-parse HEAD~2:$file)" = 2415f4a358b41d569ea5ef91e609ad4300591838
-          test "$(git rev-parse HEAD:$file)" = 73201e74b63bfd9a04cb2e877089671a295e29b2
-          for version in HEAD~2 HEAD; do
-            fixture="$RUNNER_TEMP/fixture.rs"
-            cat .github/host/physical_ranges.rs > "$fixture"
-            sed -n '/^pub const MAX_PHYS_RANGES:/,/^impl PhysRange {/p' kernel/src/mm/mod.rs >> "$fixture"
-            sed -n '/^impl PhysRange {/,/^}/p' kernel/src/mm/mod.rs | tail -n +2 >> "$fixture"
-            git show "$version:$file" | sed -n '/^fn capture_phys_ranges(/,/^}/p' >> "$fixture"
-            test "$(grep -c '^fn capture_phys_ranges(' "$fixture")" = 1
-            rustc --edition=2021 --test "$fixture" -o "$RUNNER_TEMP/check"
-            if [[ "$version" == HEAD~2 ]]; then
-              rc=0
-              "$RUNNER_TEMP/check" --exact crossing_keeps_high_tail > "$RUNNER_TEMP/old.log" 2>&1 || rc=$?
-              test "$rc" = 101
-              grep -F 'allocator-owned tail is absent' "$RUNNER_TEMP/old.log"
-              grep -F 'left: [(0, 2147483648)]' "$RUNNER_TEMP/old.log"
-              grep -F 'right: [(0, 3221225472)]' "$RUNNER_TEMP/old.log"
-              echo 'Original missed 1 GiB of the crossing descriptor as expected.' >> "$GITHUB_STEP_SUMMARY"
-            else
-              "$RUNNER_TEMP/check" | tee "$RUNNER_TEMP/new.log"
-              grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/new.log" >> "$GITHUB_STEP_SUMMARY"
-            fi
-          done
+          test "$(git rev-parse HEAD:$file)" = 9e2b12b259f75fb5bc2ad7df6321f6e32bedfa16
+          fixture="$RUNNER_TEMP/fixture.rs"
+          cat .github/host/physical_ranges.rs > "$fixture"
+          sed -n '/^pub const MAX_PHYS_RANGES:/,/^impl PhysRange {/p' kernel/src/mm/mod.rs >> "$fixture"
+          sed -n '/^impl PhysRange {/,/^}/p' kernel/src/mm/mod.rs | tail -n +2 >> "$fixture"
+          sed -n '/^fn insert_coalesced(/,/^}/p; /^fn capture_phys_ranges(/,/^}/p' "$file" >> "$fixture"
+          rustc --edition=2021 --test "$fixture" -o "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check" | tee "$RUNNER_TEMP/new.log"
+          grep -F 'test result: ok. 7 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/new.log" >> "$GITHUB_STEP_SUMMARY"
