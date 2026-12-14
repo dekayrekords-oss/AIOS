@@ -206,7 +206,11 @@ impl FrameAlloc {
                 Self::page_of(region_start).saturating_add(region_pages as usize),
             );
             for bit in first..last {
-                if self.free[bit / 64] & (1u64 << (bit % 64)) != 0 {
+                if self
+                    .free
+                    .get(bit / 64)
+                    .is_some_and(|word| *word & (1u64 << (bit % 64)) != 0)
+                {
                     newly_reserved += 1;
                 }
             }
