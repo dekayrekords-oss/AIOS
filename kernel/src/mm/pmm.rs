@@ -67,6 +67,7 @@ pub struct FrameAlloc {
     regions: Vec<(u64, u64)>,
     free: &'static mut [u64],
     total: u64,
+    /// Pool pages unavailable to allocation, including permanent reservations.
     allocated: u64,
     bitmap_pages: u64,
     reserved: Vec<(u64, u64)>,
@@ -179,6 +180,9 @@ impl FrameAlloc {
     /// consults. Only pages whose index is inside this bitmap are cleared in
     /// `free`. A GOP aperture above the last usable page (for example
     /// `0x8000_0000` on a machine whose pool ends at 2 GiB) is record-only.
+    /// Newly reserved free pool pages count as allocated. Pages already
+    /// allocated (such as stack guards), duplicate reservations and holes
+    /// never consume headroom twice.
     pub fn reserve_range(&mut self, start: u64, pages: u64) {
         if pages == 0 {
             return;
@@ -194,7 +198,21 @@ impl FrameAlloc {
             return;
         }
         let in_bitmap = rounded.min((bits - start_page) as u64);
+        let end_page = start_page + in_bitmap as usize;
+        let mut newly_reserved = 0u64;
+        for &(region_start, region_pages) in &self.regions {
+            let first = start_page.max(Self::page_of(region_start));
+            let last = end_page.min(
+                Self::page_of(region_start).saturating_add(region_pages as usize),
+            );
+            for bit in first..last {
+                if self.free[bit / 64] & (1u64 << (bit % 64)) != 0 {
+                    newly_reserved += 1;
+                }
+            }
+        }
         self.mark_free(s, in_bitmap, false);
+        self.allocated += newly_reserved;
     }
 
     /// Reserve kernel-owned physical ranges. Called once during init.
@@ -336,7 +354,7 @@ impl FrameAlloc {
         None
     }
 
-    /// Number of currently unallocated pages in the physical frame pool.
+    /// Number of free pool pages, excluding permanent reservations.
     pub fn free_pages(&self) -> u64 {
         self.total.saturating_sub(self.allocated)
     }
@@ -476,6 +494,9 @@ impl FrameAllocator for FrameAlloc {
         }
         if !self.spans_regions(frame.start, pages) {
             return Err(FrameError::OutOfRange);
+        }
+        if self.overlaps_reserved(frame.start, pages) || overlaps_user_window(frame.start, pages) {
+            return Err(FrameError::Reserved);
         }
         if self.is_free_range(frame.start, pages) {
             return Err(FrameError::DoubleFree);
@@ -718,10 +739,9 @@ pub fn alloc_frame() -> Option<PhysFrame> {
 /// party that knows what `addr` was. `OutOfRange` means a page-table walk handed
 /// back an address the pool never owned; `DoubleFree` means two owners believed
 /// they held this frame. Different bugs, different next questions, and `pmm`
-/// cannot tell them apart from a frame number. Those two are the only classes
-/// `free` can return - it reaches no `Reserved` or `NotAllocated` path - and both
-/// are answered before the bitmap is touched, so a refusal leaves the pool
-/// exactly as it was found.
+/// cannot tell them apart from a frame number. `Reserved` means the range
+/// overlaps a permanent reservation or the user-image window. Every refusal
+/// precedes bitmap/accounting changes, leaving the pool as it was found.
 ///
 /// Report from the caller, not from inside a [`with`] closure: this drops
 /// `pmm.frames` on the way out, and printing under it is lock-ordering rule 3.
