@@ -20,8 +20,6 @@ use super::framing::{QueueLayout, RM_PAGE_SHIFT, RM_PAGE_SIZE};
 /// `message_queue_cpu.c` sizes the table as
 /// `RM_PAGE_ALIGN_UP(numPtes * sizeof(RmPhysAddr))`.
 pub const PTE_BYTES: usize = 8;
-/// `RM_PAGE_SHIFT` re-exported for callers that only need the shift.
-pub const PAGE_SHIFT: u32 = RM_PAGE_SHIFT;
 
 /// Why a page table could not be built or parsed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

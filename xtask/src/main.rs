@@ -42,10 +42,10 @@ mod stress;
 mod timeout;
 mod twoboot;
 
-// Host tests for the kernel's pure scheduler rules (runqueue discipline, slice
-// accounting, state transitions, preemption guards). `sched_model.rs` has no
-// `crate::` dependencies and no allocator, so it compiles into this host crate
-// and the tests cover the same arithmetic the kernel runs.
+// Host tests for the M2-3 streaming ABI helpers, compiled in from
+// `kernel/src/file_stream.rs` through `#[path]`. Only the tests use them
+// here, so the module is not built into the xtask binary.
+#[cfg(test)]
 mod file_stream_tests;
 #[cfg(test)]
 mod fpu_model_tests;
@@ -73,6 +73,10 @@ mod llm_start_gate_tests;
 // compiled in through `#[path]` and driven against a fake port.
 #[cfg(test)]
 mod bootcfg_tests;
+// Host tests for the kernel's pure scheduler rules (runqueue discipline, slice
+// accounting, state transitions, preemption guards). `sched_model.rs` has no
+// `crate::` dependencies and no allocator, so it compiles into this host crate
+// and the tests cover the same arithmetic the kernel runs.
 #[cfg(test)]
 mod sched_model_tests;
 #[cfg(test)]

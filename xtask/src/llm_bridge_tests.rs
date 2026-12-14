@@ -253,7 +253,6 @@ fn the_raw_half_behaves_like_the_single_owner_half() {
 
     let mut owned = region();
     let mut shared = region();
-    let owned_ptr: *mut BridgeRegion = &mut owned;
     let shared_ptr: *mut BridgeRegion = &mut shared;
 
     // SAFETY: both pointers are to live regions in this thread, and each call

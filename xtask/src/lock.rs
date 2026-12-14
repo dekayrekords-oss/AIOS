@@ -235,7 +235,6 @@ thread_local! {
 /// A held guest slot (or slots). Dropping releases them.
 pub struct GuestSlot {
     files: Vec<std::fs::File>,
-    count: usize,
     held: bool,
     previous: usize,
 }
@@ -260,7 +259,6 @@ impl GuestSlot {
         if already > 0 {
             return Ok(GuestSlot {
                 files: Vec::new(),
-                count,
                 held: false,
                 previous: already,
             });
@@ -315,7 +313,6 @@ impl GuestSlot {
                 });
                 return Ok(GuestSlot {
                     files,
-                    count,
                     held: true,
                     previous: 0,
                 });

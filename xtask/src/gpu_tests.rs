@@ -27,7 +27,7 @@ use gpu_amd::{
 };
 use gpu_ledger::{round_up, DeviceLedger, LedgerError, DMEM_UNIT_BYTES};
 use nv_framing::RpcHeader;
-use nv_msgq::{Msgq, MsgqError, MsgqMemory, Reg, TxHeader};
+use nv_msgq::{Msgq, MsgqMemory, Reg, TxHeader};
 use nv_nvidia::{
     events as nv_events, framing as nv_framing, identify as nv_identify, msgq as nv_msgq,
     pagetable as nv_pagetable, regwin as nv_regwin, rpcchain as nv_rpcchain, submit as nv_submit,
@@ -2966,7 +2966,7 @@ fn nv_os_error_log_decodes_the_fixed_err_string() {
     assert_eq!(os_error_log_string(&full, &log).expect("string").len(), 256);
 
     // An empty string is a NUL in the first byte.
-    let mut empty = vec![0u8; OS_ERROR_LOG_BYTES];
+    let empty = vec![0u8; OS_ERROR_LOG_BYTES];
     let log = decode_os_error_log(&empty).expect("272 bytes");
     assert_eq!(log.err_string_len, 0);
     assert_eq!(os_error_log_string(&empty, &log).expect("string"), b"");
@@ -4725,27 +4725,27 @@ impl FakeGsp {
         assert_eq!(hdr.function, function, "the fake GSP checks the function");
         assert_eq!(hdr.signature, nv_framing::RPC_SIGNATURE_VALID);
         let body = &request[nv_framing::RPC_HEADER_BYTES..];
-        let mut status = nv_rpcchain::NV_OK;
-
-        match function {
+        let status = match function {
             nv_rpcchain::RPC_GSP_RM_ALLOC => {
                 let mut params = nv_rpcchain::AllocParams::decode(body, 0).expect("alloc params");
-                status = self.rpc.alloc(&params);
+                let status = self.rpc.alloc(&params);
                 params.status = status;
                 params
                     .encode(&mut reply, nv_framing::RPC_HEADER_BYTES)
                     .expect("reply fits");
+                status
             }
             nv_rpcchain::RPC_FREE => {
                 let mut params = nv_rpcchain::FreeParams::decode(body, 0).expect("free params");
-                status = self.rpc.free(&params);
+                let status = self.rpc.free(&params);
                 params.status = status;
                 params
                     .encode(&mut reply, nv_framing::RPC_HEADER_BYTES)
                     .expect("reply fits");
+                status
             }
             other => panic!("the fake GSP does not implement function {other}"),
-        }
+        };
 
         // The reply header carries the sequence back and the status word.
         let reply_hdr = nv_framing::RpcHeader {

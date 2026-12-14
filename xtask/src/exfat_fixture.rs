@@ -8,10 +8,12 @@
 //! the public VFS API only, exactly like the FAT32 fixture does. The build is
 //! deterministic: same source bytes in, same image out, asserted as a test.
 //!
-//! The boot sector's reserved bytes 113..120 carry [`FIXTURE_MARKER`]
-//! (stamped by `aios_exfat::format::stamp_fixture_marker`, with both boot
-//! checksums recomputed), so the guest's `fsprobe` can tell this fixture
-//! apart from any other exFAT volume on LBA0 alone.
+//! The boot sector's reserved bytes 113..120 carry
+//! [`aios_exfat::format::FIXTURE_MARKER`] (stamped by
+//! `aios_exfat::format::stamp_fixture_marker`, with both boot checksums
+//! recomputed), so the guest's `fsprobe` can tell this fixture apart from any
+//! other exFAT volume on LBA0 alone. The kernel's copy of the marker is
+//! `kernel/src/storage/fsprobe.rs::EXFAT_FIXTURE_MARKER`.
 //!
 //! Layout: 512-byte sectors, 8 sectors/cluster (4 KiB clusters), 2048
 //! clusters (~8 MiB). Contents mirror the FAT32 fixture so the same gate
@@ -27,15 +29,12 @@
 //! Names are written uppercase to match what the FAT32 fixture's 8.3 names
 //! read back as, so the kernel gate's listing check is identical.
 
-use aios_exfat::format::{format, layout, stamp_fixture_marker, FIXTURE_MARKER};
+use aios_exfat::format::{format, layout, stamp_fixture_marker};
 use aios_exfat::ExFatFilesystem;
 use aios_storage_block::{BlockDevice, BlockInfo, MemoryBlock};
 use aios_vfs::{FileSystem, Handle, OpenFlags, Path};
 use std::sync::{Arc, Mutex};
 
-/// Marker the kernel matches to recognise the exFAT fixture on the real
-/// device. Mirrored in `kernel/src/storage/fsprobe.rs::EXFAT_FIXTURE_MARKER`.
-pub const EXFAT_FIXTURE_MAGIC: &[u8; 7] = FIXTURE_MARKER;
 /// Sector size of the fixture medium.
 pub const SECTOR_SIZE: u32 = 512;
 /// Bytes-per-sector shift (512 B sectors).
@@ -174,12 +173,6 @@ pub fn build_fixture() -> Vec<u8> {
     out
 }
 
-/// Volume geometry of the fixture, for tests that place expectations on the
-/// image layout.
-pub fn fixture_layout() -> aios_exfat::format::Layout {
-    layout(BPS_SHIFT, SPC_SHIFT, CLUSTER_COUNT)
-}
-
 /// A disposable, empty, *writable* exFAT image for `virtio_exfat_rw` (the
 /// writable-exFAT arm of the guest filesystem gate, STORAGE-4): a fresh
 /// formatted volume — same geometry as the read-only fixture, but no
@@ -194,6 +187,7 @@ pub fn build_empty_writable() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aios_exfat::format::FIXTURE_MARKER;
 
     fn open_image(bytes: &[u8]) -> ExFatFilesystem {
         ExFatFilesystem::open(Box::new(MemoryBlock::new(bytes.to_vec(), SECTOR_SIZE)))
@@ -225,8 +219,8 @@ mod tests {
     #[test]
     fn marker_is_on_lba0_main_and_backup_and_survives_mount() {
         let img = build_fixture();
-        assert_eq!(&img[113..120], EXFAT_FIXTURE_MAGIC);
-        assert_eq!(&img[12 * 512 + 113..12 * 512 + 120], EXFAT_FIXTURE_MAGIC);
+        assert_eq!(&img[113..120], FIXTURE_MARKER);
+        assert_eq!(&img[12 * 512 + 113..12 * 512 + 120], FIXTURE_MARKER);
         // The mount itself re-verifies both boot checksums, so a successful
         // open proves the stamped checksums are right.
         let _fs = open_image(&img);
