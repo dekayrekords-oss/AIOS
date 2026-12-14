@@ -29,11 +29,11 @@ const CHECKS: [&str; 3] = [
 /// and the one epilogue ([`release`]) returns all of that on every
 /// post-install path — including a failed check, whose bodies report their
 /// verdicts through the loop below instead of returning from here. A battery
-/// that left its compositor installed took the desktop with it: the
-/// session's boot then found an existing compositor and refused to adopt it
-/// (the first review finding), so a default boot never reached the desktop. A
-/// preexisting compositor belongs to whoever installed it, so the checks
-/// SKIP rather than touching or freeing another owner's state.
+/// that left its compositor installed took the desktop with it: the session's
+/// boot refuses to adopt a compositor it did not install, so a default boot
+/// never reached the desktop. A preexisting compositor belongs to whoever
+/// installed it, so the checks SKIP rather than touching or freeing another
+/// owner's state.
 pub fn run() -> (u32, u32, u32) {
     let mut passed = 0;
     let mut failed = 0;
@@ -143,17 +143,18 @@ pub fn run() -> (u32, u32, u32) {
 /// `Err` when a refusal leaves something installed, and the caller reports
 /// that instead of assuming a cleanup that did not happen.
 fn release() -> Result<(), &'static str> {
-    // The window and its state only — not `close`, which also stops the
-    // transport; the transport stop comes after, unconditionally, because a
-    // failed check can leave it running with the window already gone.
+    // The battery's own transport, stopped first and unconditionally: the
+    // checks start it, and at battery time no other transport can exist
+    // because the session has not booted yet — so the stop belongs on every
+    // path, before any of them can return.
+    crate::desktop::llm_bridge_glue::stop();
+    // The window and its state only — not `close`, whose transport stop this
+    // already did.
     if crate::desktop::assistant_window::win().is_some() {
         if let Err(reason) = crate::desktop::assistant_window::dispose_window() {
             return Err(reason);
         }
     }
-    // This battery's own transport: the checks start it, and at battery time
-    // no other transport can exist — the session has not booted yet.
-    crate::desktop::llm_bridge_glue::stop();
     if wm::dispose_owned().is_err() {
         return Err("the compositor refused its disposal");
     }

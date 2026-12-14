@@ -235,7 +235,7 @@ fn damage_term(s: &mut Session, dmg: Damage) {
 ///
 /// What one [`boot`] attempt owns, so a failure after ownership begins returns
 /// exactly what this attempt took and preserves everything that existed before
-/// it (Angela's first-present rollback design, item 2).
+/// it.
 struct Attempt {
     /// Whether this attempt installed the compositor.
     compositor: wm::Startup,
@@ -253,16 +253,20 @@ struct Attempt {
 /// The release order is ownership, deepest first: the assistant window, then
 /// this attempt's windows, then the compositor itself — and only when this
 /// attempt installed it. A compositor that existed before the attempt belongs
-/// to whoever installed it, and [`boot`] refuses to adopt one at all
-/// (the first review finding).
+/// to whoever installed it, and [`boot`] refuses to adopt one at all.
 ///
-/// A refusal stops the release rather than continuing past it: a window the
-/// manager refuses to destroy keeps its surface inside the compositor, so
-/// disposing that compositor would strand the id (the second
-/// review finding — the assistant's refusal used to be recorded and then the
-/// compositor was freed anyway). Everything a refused release left behind
-/// stays owned and recorded: the session fields keep naming the windows that
-/// are still alive, and only the reclaimed ones are invalidated.
+/// A refused assistant dispose stops the release outright: its window is
+/// still out there, so nothing below may free the compositor that hosts it —
+/// that refusal used to be recorded and then the compositor was freed anyway.
+/// A refused ordinary window does not stop the window loop: the rest of this
+/// attempt's windows are still reclaimed, and only the compositor is then
+/// kept, because a surviving window's surface is still inside it.
+///
+/// Either way the session fields end up naming exactly the windows that
+/// exist: an actually reclaimed one is invalidated, a surviving one keeps its
+/// id when the attempt already assigned it, and when the attempt failed
+/// before the fields were assigned the compositor is the only thing still
+/// holding a survivor.
 ///
 /// Any refusal also sets `rollback_incomplete`, which makes the session
 /// non-retryable: the alternative is a retry adopting a compositor whose
@@ -390,7 +394,7 @@ pub fn boot() -> bool {
 
     // A previous attempt that could not return everything it took leaves a
     // compositor whose owner is unknown; starting another one would adopt it
-    // (and MUST 1 below refuses that), so the desktop stays down.
+    // (which the check below refuses), so the desktop stays down.
     if s.rollback_incomplete {
         crate::kprintln!(
             "[DESKTOP] a previous rollback was incomplete; the desktop stays on the serial console"
@@ -401,9 +405,8 @@ pub fn boot() -> bool {
     // Ownership starts here, and a first session needs the exclusive one. A
     // compositor that already exists belongs to whoever installed it —
     // mutating another owner's theme, wallpaper, windows, focus or pointer,
-    // and rolling that back, is exactly what this transaction must not do
-    // (Angela's review, MUST 1) — so an adopted compositor is refused before
-    // anything is touched.
+    // and rolling that back, is exactly what this transaction must not do —
+    // so an adopted compositor is refused before anything is touched.
     let compositor = match compositor::init_from_graphics() {
         Ok(ownership @ wm::Startup::New) => ownership,
         Ok(wm::Startup::Existing) => {

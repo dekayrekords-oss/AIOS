@@ -443,4 +443,5 @@ fn first_frame_ownership_and_rollback_faults() {
             "a refused assistant destroy must leave its window live, not disposed under it");
     }
     assert!(wm::compositor_live(), "a refused assistant destroy must keep the compositor");
+    assert!(log().contains(&"transport_stop"), "a refused release must still stop the transport");
 }
