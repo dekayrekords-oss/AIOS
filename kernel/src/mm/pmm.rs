@@ -534,13 +534,16 @@ fn capture_phys_ranges(db: &MemoryDb) {
     // are `AcpiReclaim` and register 1.25 depends on the read not faulting —
     // while `FrameAlloc::new` excludes it from the pool via
     // `memory::is_acpi_reclaim` (no ExitBootServices, so the pages are not
-    // ours to reuse). The clamp at `mem_top` is what keeps this from sweeping
-    // the reserved blob above the top of RAM; it excludes no usable
+    // ours to reuse). A descriptor that starts below 2 GiB and ends above it
+    // contributes `[2 GiB, end)` only. The low window already covers its head,
+    // and discarding the descriptor would leave the high tail in the frame
+    // pool and out of this list. The clamp at `mem_top` is on the descriptor's
+    // start (and on the intersected start), not on `end`: it keeps a blob that
+    // begins above the top of RAM out of the map, and it excludes no usable
     // descriptor, because `top_address()` is the highest end among exactly
     // those (register 1.25).
     for d in entries.iter().filter(|d| {
-        d.phys_start >= Q35_LOW_RAM_END
-            && d.phys_start < mem_top
+        d.phys_start < mem_top
             && (memory::is_usable(d.ty) || memory::is_firmware_data(d.ty))
     }) {
         let Some(len) = d.page_count.checked_mul(PAGE_SIZE) else {
@@ -549,7 +552,8 @@ fn capture_phys_ranges(db: &MemoryDb) {
         let Some(end) = d.phys_start.checked_add(len) else {
             continue;
         };
-        if end <= d.phys_start {
+        let start = d.phys_start.max(Q35_LOW_RAM_END);
+        if start >= end || start >= mem_top {
             continue;
         }
         if n >= MAX_PHYS_RANGES {
@@ -558,14 +562,11 @@ fn capture_phys_ranges(db: &MemoryDb) {
             return;
         }
         let mut at = n;
-        while at > 1 && out[at - 1].start > d.phys_start {
+        while at > 1 && out[at - 1].start > start {
             out[at] = out[at - 1];
             at -= 1;
         }
-        out[at] = PhysRange {
-            start: d.phys_start,
-            end,
-        };
+        out[at] = PhysRange { start, end };
         n += 1;
     }
 
