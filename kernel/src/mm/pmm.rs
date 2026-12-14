@@ -727,14 +727,25 @@ fn capture_phys_ranges(db: &MemoryDb) -> bool {
     // ours to reuse). A descriptor that starts below 2 GiB and ends above it
     // contributes `[2 GiB, end)` only. The low window already covers its head,
     // and discarding the descriptor would leave the high tail in the frame
-    // pool and out of this list. The clamp at `mem_top` is on the descriptor's
-    // start (and on the intersected start), not on `end`: it keeps a blob that
-    // begins above the top of RAM out of the map, and it excludes no usable
-    // descriptor, because `top_address()` is the highest end among exactly
-    // those (register 1.25).
+    // pool and out of this list. The clamp at `mem_top` is *exempt* for
+    // firmware data: `top_address()` derives from usable types alone, so the
+    // usable top can sit below a RuntimeServicesData or ACPI_NVS allocation
+    // the RSDP and the tables live in, and clamping it out of the map
+    // brings back a fault this map exists to prevent — the raw ACPI
+    // readers fault on a page the identity map never covered. For usable
+    // descriptors the clamp stays and excludes nothing (`top_address()` is
+    // the highest end among exactly those, register 1.25); everything the
+    // clamp exists to keep out — the reserved and MMIO blob above the top of
+    // RAM — is neither usable nor firmware data, so the type test still
+    // excludes it. The clamp is on the descriptor's start (and on the
+    // intersected start), never on `end`.
     for &index in order.iter() {
         let d = &entries[usize::from(index)];
-        if d.phys_start >= mem_top || !(memory::is_usable(d.ty) || memory::is_firmware_data(d.ty)) {
+        if !(memory::is_usable(d.ty) || memory::is_firmware_data(d.ty)) {
+            continue;
+        }
+        let firmware = memory::is_firmware_data(d.ty);
+        if !firmware && d.phys_start >= mem_top {
             continue;
         }
         // The same shared checked validation the pool uses: a malformed
@@ -745,7 +756,10 @@ fn capture_phys_ranges(db: &MemoryDb) -> bool {
             return false;
         };
         let start = d.phys_start.max(Q35_LOW_RAM_END);
-        if start >= end || start >= mem_top {
+        if start >= end {
+            continue;
+        }
+        if !firmware && start >= mem_top {
             continue;
         }
         if !insert_coalesced(&mut out, &mut n, start, end) {

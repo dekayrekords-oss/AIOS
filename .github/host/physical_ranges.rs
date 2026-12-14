@@ -129,3 +129,63 @@ fn repeated_overlapping_entries_are_coalesced() {
         assert_eq!(capture(entries), vec![(0, LOW), (h, h+4*p)]);
     }
 }
+
+#[test]
+fn firmware_starts_at_usable_top() {
+    let top = 2 * LOW;
+    assert_eq!(capture(vec![entry(0, top, Kind::Ram),
+        entry(top, top + PAGE_SIZE, Kind::Firmware)]), vec![(0, top + PAGE_SIZE)]);
+}
+
+#[test]
+fn firmware_starts_above_usable_top() {
+    let high = 2 * LOW;
+    assert_eq!(capture(vec![entry(0, LOW, Kind::Ram),
+        entry(high, high + PAGE_SIZE, Kind::Firmware)]),
+        vec![(0, LOW), (high, high + PAGE_SIZE)]);
+}
+
+#[test]
+fn high_firmware_overflow_refuses_publication() {
+    let db = MemoryDb::new(vec![entry(0, LOW, Kind::Ram),
+        Entry { phys_start: u64::MAX - PAGE_SIZE + 1, page_count: 1, ty: Kind::Firmware }]);
+    assert!(!capture_phys_ranges(&db));
+    OUTPUT.with(|o| assert!(o.borrow().is_none()));
+}
+
+#[test]
+fn high_firmware_preserves_a_reserved_gap() {
+    let h = 2 * LOW;
+    let p = PAGE_SIZE;
+    assert_eq!(capture(vec![entry(0, LOW, Kind::Ram),
+        entry(h, h+p, Kind::Firmware), entry(h+p, h+2*p, Kind::Reserved),
+        entry(h+2*p, h+3*p, Kind::Firmware)]),
+        vec![(0, LOW), (h, h+p), (h+2*p, h+3*p)]);
+}
+
+#[test]
+fn adjacent_ram_and_firmware_coalesce() {
+    let h = 2 * LOW;
+    let p = PAGE_SIZE;
+    assert_eq!(capture(vec![entry(0, LOW, Kind::Ram), entry(h, h+p, Kind::Ram),
+        entry(h+p, h+2*p, Kind::Firmware), entry(h+2*p, h+3*p, Kind::Firmware)]),
+        vec![(0, LOW), (h, h+3*p)]);
+}
+
+#[test]
+fn high_firmware_all_input_permutations_match() {
+    let h = 2 * LOW;
+    let p = PAGE_SIZE;
+    let parts = [(0, LOW, Kind::Ram), (h, h+p, Kind::Firmware),
+        (h+p, h+2*p, Kind::Reserved), (h+2*p, h+3*p, Kind::Firmware)];
+    let mut checked = 0;
+    for a in 0..4 { for b in 0..4 { for c in 0..4 { for d in 0..4 {
+        if a == b || a == c || a == d || b == c || b == d || c == d { continue; }
+        let entries = [a,b,c,d].iter().map(|&i| {
+            let (start,end,ty) = parts[i]; entry(start,end,ty)
+        }).collect();
+        assert_eq!(capture(entries), vec![(0, LOW), (h, h+p), (h+2*p, h+3*p)]);
+        checked += 1;
+    }}}}
+    assert_eq!(checked, 24);
+}

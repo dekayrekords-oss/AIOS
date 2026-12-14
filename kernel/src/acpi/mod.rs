@@ -47,8 +47,17 @@ pub struct Rsdp {
 /// underflow the subtraction and describe an oversized slice.
 fn parse_xsdt(xsdt_phys: u64) -> Option<Vec<u64>> {
     let hdr_len = core::mem::size_of::<AcpiHeader>();
+    // The XSDT is firmware memory: refuse the walk unless the identity map
+    // covers it, first the header (the length comes from it) and then the
+    // whole declared table (every entry read below lands inside it).
+    if !crate::mm::identity_covers(xsdt_phys, hdr_len as u64) {
+        return None;
+    }
     let length = unsafe { core::ptr::read_unaligned((xsdt_phys + 4) as *const u32) } as usize;
     if length < hdr_len {
+        return None;
+    }
+    if !crate::mm::identity_covers(xsdt_phys, length as u64) {
         return None;
     }
     let mut entries = Vec::new();
@@ -63,6 +72,10 @@ fn parse_xsdt(xsdt_phys: u64) -> Option<Vec<u64>> {
 }
 
 /// Find the RSDP through the UEFI configuration table.
+///
+/// The UEFI crate reads the system table and configuration-table array here.
+/// Those root reads rely on their retained mappings and lifetime; they are
+/// not covered by the parsers' explicit checks on the returned RSDP pointer.
 pub fn find_rsdp() -> Option<u64> {
     let mut result: u64 = 0;
     let ptr = &mut result as *mut u64;
@@ -178,8 +191,22 @@ static mut MCFG_REGION: McfgRegion = McfgRegion {
     end_bus: 0,
 };
 
+/// Name a refused table span without reading from the uncovered address.
+fn table_identity_covers(table: &str, addr: u64, len: u64) -> bool {
+    if crate::mm::identity_covers(addr, len) {
+        return true;
+    }
+    crate::kprintln!(
+        "ACPI: {table} read refused: addr=0x{addr:x} len={len} (identity coverage)"
+    );
+    false
+}
+
 fn parse_mcfg_region() -> Option<McfgRegion> {
     let rsdp = find_rsdp()?;
+    if !table_identity_covers("MCFG RSDP", rsdp, core::mem::size_of::<Rsdp>() as u64) {
+        return None;
+    }
     let rsdp_ref = unsafe { &*(rsdp as *const Rsdp) };
     if rsdp_ref.xsdt_address == 0 {
         return None;
@@ -189,11 +216,17 @@ fn parse_mcfg_region() -> Option<McfgRegion> {
         if entry_addr == 0 {
             continue;
         }
+        if !table_identity_covers("MCFG candidate header", entry_addr, core::mem::size_of::<AcpiHeader>() as u64) {
+            continue;
+        }
         let hdr = unsafe { &*(entry_addr as *const AcpiHeader) };
         if &hdr.signature != b"MCFG" {
             continue;
         }
         let total_len = hdr.length as usize;
+        if !table_identity_covers("MCFG", entry_addr, total_len as u64) {
+            continue;
+        }
         let mut off = core::mem::size_of::<AcpiHeader>() + 8; // header + reserved
         while off + 16 <= total_len {
             let p = entry_addr as usize + off;
@@ -237,6 +270,9 @@ pub fn mcfg_region() -> Option<McfgRegion> {
 /// Parse the MADT to discover CPU and interrupt-controller topology.
 pub fn parse_madt() -> Option<MadtInfo> {
     let rsdp = find_rsdp()?;
+    if !crate::mm::identity_covers(rsdp, core::mem::size_of::<Rsdp>() as u64) {
+        return None;
+    }
     let rsdp_ref = unsafe { &*(rsdp as *const Rsdp) };
 
     // Validate signature.
@@ -256,6 +292,9 @@ pub fn parse_madt() -> Option<MadtInfo> {
         if entry_addr == 0 {
             continue;
         }
+        if !crate::mm::identity_covers(entry_addr, core::mem::size_of::<AcpiHeader>() as u64) {
+            continue;
+        }
         let hdr = unsafe { &*(entry_addr as *const AcpiHeader) };
         if &hdr.signature == b"APIC" {
             madt_addr = entry_addr;
@@ -269,8 +308,16 @@ pub fn parse_madt() -> Option<MadtInfo> {
     }
 
     let madt_hdr = unsafe { &*(madt_addr as *const AcpiHeader) };
-    let madt_data_start = madt_addr + core::mem::size_of::<AcpiHeader>() as u64;
-    let madt_data_len = madt_hdr.length as u64 - core::mem::size_of::<AcpiHeader>() as u64;
+    let madt_len = madt_hdr.length as u64;
+    let madt_hdr_len = core::mem::size_of::<AcpiHeader>() as u64;
+    if madt_len < madt_hdr_len {
+        return None;
+    }
+    if !crate::mm::identity_covers(madt_addr, madt_len) {
+        return None;
+    }
+    let madt_data_start = madt_addr + madt_hdr_len;
+    let madt_data_len = madt_len - madt_hdr_len;
 
     let table_data = unsafe {
         core::slice::from_raw_parts(madt_data_start as *const u8, madt_data_len as usize)
@@ -397,8 +444,13 @@ fn checksum_ok(bytes: &[u8]) -> bool {
 /// Copy `len` bytes of firmware memory into the kernel heap, refusing when the
 /// request is absurd or when the kernel's own map does not cover it.
 ///
-/// This is the only place the walk touches firmware memory. Before it,
-/// `report()` dereferenced a chain of firmware-supplied addresses while running
+/// This is the only place the report walk *copies* firmware memory; the table
+/// parsers check returned table spans before reading them in place. The UEFI
+/// system/configuration-table root in `find_rsdp` is a separate, ungated read.
+/// Table checks use an explicit `identity_covers` refusal
+/// (`parse_xsdt`, `parse_madt`, `parse_mcfg_region`, `parse_ivrs` and
+/// `parse_dmar`). Before it, `report()` dereferenced a chain of
+/// firmware-supplied addresses while running
 /// on the kernel's page tables: an unmapped one faulted the boot with a bare
 /// CR2 (register 1.25), and an over-long `length` field read past the end of a
 /// table into whatever followed it. Both now come back as `None`, and the
@@ -624,6 +676,9 @@ pub struct IvrsIvhd {
 /// Parse the IVRS (AMD I/O Virtualization Reporting Structure) table.
 pub fn parse_ivrs() -> Option<Vec<IvrsIvhd>> {
     let rsdp = find_rsdp()?;
+    if !table_identity_covers("IVRS RSDP", rsdp, core::mem::size_of::<Rsdp>() as u64) {
+        return None;
+    }
     let rsdp_ref = unsafe { &*(rsdp as *const Rsdp) };
     let xsdt_addr = rsdp_ref.xsdt_address;
     if xsdt_addr == 0 { return None; }
@@ -631,6 +686,9 @@ pub fn parse_ivrs() -> Option<Vec<IvrsIvhd>> {
     let mut ivrs_addr = 0;
     for &entry_addr in entries.iter() {
         if entry_addr == 0 { continue; }
+        if !table_identity_covers("IVRS candidate header", entry_addr, core::mem::size_of::<AcpiHeader>() as u64) {
+            continue;
+        }
         let hdr = unsafe { &*(entry_addr as *const AcpiHeader) };
         if &hdr.signature == b"IVRS" { ivrs_addr = entry_addr; break; }
     }
@@ -638,7 +696,12 @@ pub fn parse_ivrs() -> Option<Vec<IvrsIvhd>> {
     let table_hdr = unsafe { &*(ivrs_addr as *const AcpiHeader) };
     let header_len = core::mem::size_of::<AcpiHeader>();
     let table_len = table_hdr.length as usize;
-    if table_len < header_len { return None; }
+    if table_len < header_len {
+        return None;
+    }
+    if !table_identity_covers("IVRS", ivrs_addr, table_len as u64) {
+        return None;
+    }
     let table_data = unsafe { core::slice::from_raw_parts((ivrs_addr + header_len as u64) as *const u8, table_len - header_len) };
     if table_data.len() < 8 { return None; }
     let mut offset = 8usize;
@@ -676,6 +739,9 @@ pub fn parse_ivrs() -> Option<Vec<IvrsIvhd>> {
 /// Parse the DMAR (Intel VT-d) table and return the list of DRHD units.
 pub fn parse_dmar() -> Option<Vec<DmarDrhd>> {
     let rsdp = find_rsdp()?;
+    if !table_identity_covers("DMAR RSDP", rsdp, core::mem::size_of::<Rsdp>() as u64) {
+        return None;
+    }
     let rsdp_ref = unsafe { &*(rsdp as *const Rsdp) };
     let xsdt_addr = rsdp_ref.xsdt_address;
     if xsdt_addr == 0 {
@@ -685,6 +751,9 @@ pub fn parse_dmar() -> Option<Vec<DmarDrhd>> {
     let mut dmar_addr: u64 = 0;
     for &entry_addr in entries.iter() {
         if entry_addr == 0 {
+            continue;
+        }
+        if !table_identity_covers("DMAR candidate header", entry_addr, core::mem::size_of::<AcpiHeader>() as u64) {
             continue;
         }
         let hdr = unsafe { &*(entry_addr as *const AcpiHeader) };
@@ -701,6 +770,9 @@ pub fn parse_dmar() -> Option<Vec<DmarDrhd>> {
     let header_len = core::mem::size_of::<AcpiHeader>();
     let table_len = dmar_hdr.length as usize;
     if table_len < header_len {
+        return None;
+    }
+    if !table_identity_covers("DMAR", dmar_addr, table_len as u64) {
         return None;
     }
     let data_len = table_len - header_len;
