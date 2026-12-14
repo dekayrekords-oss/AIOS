@@ -28,6 +28,8 @@
 //! pure and host-testable (DESKTOP-7).
 //! `llm_bridge_glue` — the kernel that owns the shuttle region, spawns the
 //! helper and the worker, and turns chunks into panel events (DESKTOP-7).
+//! `llm_start_gate` — the pure start-attempt policy behind that glue, host-
+//! testable like `assistant` and `llm_bridge` (DESKTOP-7).
 
 pub mod assistant;
 pub mod assistant_window;
@@ -38,6 +40,7 @@ pub mod launcher;
 pub mod layout;
 pub mod llm_bridge;
 pub mod llm_bridge_glue;
+pub mod llm_start_gate;
 pub mod look;
 pub mod session;
 pub mod sysinfo;

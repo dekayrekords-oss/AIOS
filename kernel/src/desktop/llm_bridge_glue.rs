@@ -51,6 +51,7 @@ use super::llm_bridge::{
     self, BridgeHeader, BridgeRegion, STATUS_ABORTED, STATUS_DONE, STATUS_ERROR,
     STATUS_PROMPT_TOO_LONG, STATUS_RUNNING, TEXT_CAP,
 };
+use super::llm_start_gate::{MAX_START_ATTEMPTS, StartGate};
 
 /// Pages a topic payload region needs: one header page plus sixteen 256-byte
 /// slots is exactly two pages, which is what `Config::required_bytes` asks for
@@ -85,10 +86,9 @@ const RESPAWN_GAP_NS: u64 = 250_000_000;
 /// spinning a worker forever.
 const MAX_IDLE_SPAWNS: u32 = 8;
 
-/// How many times the transport may fail to come up before it gives up for
-/// this window. A prompt typed after that stays pending in the panel, which is
-/// the honest state: the panel never invents a reply.
-const MAX_START_ATTEMPTS: u32 = 3;
+/// Why a prompt is failed once the transport has given up. The window shows it
+/// in place of the reply, the same way a worker failure is shown.
+pub const START_FAILED_REASON: &str = "the assistant transport could not start";
 
 /// Requests the glue remembers as outstanding, so a worker that dies can fail
 /// them. One shuttle ring's worth plus the window's own backlog.
@@ -137,9 +137,8 @@ struct Glue {
     projector_done: bool,
     helper_pid: u16,
     worker_pid: u16,
-    started: bool,
-    start_attempts: u32,
-    start_failed: bool,
+    /// The start-attempt policy: up, worth another try, or given up.
+    start: StartGate,
     submitted: u64,
     completed: u64,
     received: u32,
@@ -179,9 +178,7 @@ impl Glue {
             projector_done: false,
             helper_pid: 0,
             worker_pid: 0,
-            started: false,
-            start_attempts: 0,
-            start_failed: false,
+            start: StartGate::new(),
             submitted: 0,
             completed: 0,
             received: 0,
@@ -234,7 +231,8 @@ const RW: Rights = Rights::READ.union(Rights::WRITE);
 /// **Idempotent**: a call while it is up changes nothing and returns `true`, so
 /// a window's open path can call it every time without leaking a region or a
 /// helper. `false` means it could not come up — the caller carries on without a
-/// transport and a prompt then stays pending, which the panel shows honestly.
+/// transport; once every attempt is spent [`gave_up`](gave_up) turns true and
+/// the window replaces the unanswered prompt's ellipsis with an error line.
 ///
 /// This is what makes a launcher that closes and reopens the assistant work:
 /// [`stop`](stop) takes the transport down, and the next open brings it back.
@@ -245,21 +243,34 @@ pub fn start_transport() -> bool {
 
 /// The one start path: already up, given up, or worth one more attempt.
 fn ensure_started(g: &mut Glue) -> bool {
-    if g.started {
+    if g.start.is_started() {
         return true;
     }
-    if g.start_failed {
+    if !g.start.begin() {
         return false;
     }
-    if g.start_attempts >= MAX_START_ATTEMPTS {
-        g.start_failed = true;
+    let up = start(g);
+    g.start.finish(up);
+    if !up && g.start.gave_up() {
+        // Set on the failed attempt itself, not on the next call: the window
+        // only sees `gave_up()` once, and a prompt typed meanwhile must not
+        // wait an extra tick for its error line.
         crate::kprintln!(
             "[DESKTOP] assistant transport: giving up after {MAX_START_ATTEMPTS} attempts"
         );
-        return false;
     }
-    g.start_attempts += 1;
-    start(g)
+    up
+}
+
+/// Whether the transport has spent every start attempt and given up for this
+/// window. [`stop`](stop) resets it, so closing and reopening the assistant
+/// tries again.
+///
+/// The window uses this to replace a queued prompt's `ai> ...` with a visible
+/// `err>` line: nothing will ever answer that prompt, and leaving the ellipsis
+/// on screen is the one state the panel should not present as progress.
+pub fn gave_up() -> bool {
+    glue().start.gave_up()
 }
 
 /// Queue `prompt` for the helper under `req_id`, the id the panel allocated.
@@ -301,7 +312,7 @@ pub fn submit(prompt: &str, req_id: u64) -> bool {
 /// a failure that was armed earlier.
 pub fn service<F: FnMut(LlmEvent<'_>)>(apply: &mut F) {
     let g = glue();
-    if !g.started {
+    if !g.start.is_started() {
         return;
     }
     // One volatile snapshot of the header per tick: every decision below reads
@@ -374,7 +385,7 @@ fn settle_failure<F: FnMut(LlmEvent<'_>)>(g: &mut Glue, apply: &mut F) {
 pub fn stats() -> BridgeStats {
     let g = glue();
     BridgeStats {
-        started: g.started,
+        started: g.start.is_started(),
         submitted: g.submitted,
         completed: g.completed,
         received: g.received,
@@ -393,7 +404,7 @@ pub fn stats() -> BridgeStats {
 /// call when the transport never started.
 pub fn stop() {
     let g = glue();
-    if g.started {
+    if g.start.is_started() {
         // SAFETY: see `submit`; the helper reads `stop` every loop, and this
         // store has to be volatile to be guaranteed to reach it.
         unsafe { llm_bridge::raw::set_stop(g.region, true) };
@@ -511,7 +522,6 @@ fn start(g: &mut Glue) -> bool {
     g.regions = ids;
     g.projector_pid = projector;
     g.helper_pid = helper;
-    g.started = true;
     crate::kprintln!(
         "[DESKTOP] assistant transport up: helper={} projector={} bridge={}B",
         helper,

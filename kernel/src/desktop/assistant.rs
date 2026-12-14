@@ -351,6 +351,29 @@ impl Assistant {
         }
     }
 
+    /// Fail every reply still streaming with `reason`, in one step. Returns
+    /// how many replies were failed.
+    ///
+    /// [`on_event`](Self::on_event) is per request because the transport
+    /// normally knows which request died. This is the batch form the window
+    /// uses when the transport never came up at all: no request was accepted,
+    /// so there is no id to blame, and every unanswered prompt has to stop
+    /// showing an ellipsis that will never resolve. A reply that already
+    /// finished is untouched.
+    pub fn fail_streaming(&mut self, reason: &str) -> usize {
+        let mut failed = 0;
+        for message in self.messages.iter_mut() {
+            if !message.streaming {
+                continue;
+            }
+            message.role = Role::Error;
+            message.streaming = false;
+            message.text = cut(reason, MAX_MESSAGE_BYTES);
+            failed += 1;
+        }
+        failed
+    }
+
     /// Feed one byte from the keyboard. `Some(prompt)` means Enter was pressed
     /// and the line is ready to send; the input line is cleared and the message
     /// is already in the transcript.

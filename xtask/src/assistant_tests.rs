@@ -222,6 +222,42 @@ fn error_and_abort_replace_the_pending_reply() {
 }
 
 #[test]
+fn a_transport_that_never_starts_fails_every_pending_prompt() {
+    // The window calls this once the transport has spent every start attempt:
+    // no request was ever accepted, so every streaming reply must become a
+    // visible error rather than an ellipsis that never resolves.
+    let mut a = panel();
+    let x = a.submit("first question");
+    let y = a.submit("second question");
+    assert!(a.on_event(chunk(y, 0, "partial")));
+    assert_eq!(a.pending(), 2);
+
+    let reason = "the assistant transport could not start";
+    assert_eq!(a.fail_streaming(reason), 2);
+    assert_eq!(a.pending(), 0);
+    for id in [x, y] {
+        let m = reply(&a, id);
+        assert_eq!(m.role, Role::Error);
+        assert_eq!(m.text, reason);
+        assert!(!m.streaming, "a failed reply is no longer in flight");
+    }
+
+    // Late events for failed requests are counted, never appended.
+    assert!(!a.on_event(LlmEvent::Done { req_id: x, tokens: 1 }));
+    assert!(!a.on_event(chunk(y, 1, "tail")));
+    assert_eq!(a.reply_text(x), Some(reason));
+
+    // A reply that finished before the give-up is left alone.
+    let done = a.submit("answered");
+    assert!(a.on_event(LlmEvent::Done {
+        req_id: done,
+        tokens: 1
+    }));
+    assert_eq!(a.fail_streaming("late give-up"), 0);
+    assert_eq!(reply(&a, done).role, Role::Assistant);
+}
+
+#[test]
 fn input_line_edits_and_submits() {
     let mut a = panel();
     for b in b"hi" {

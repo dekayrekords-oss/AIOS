@@ -7,9 +7,20 @@
 //!
 //! The transport is [`super::llm_bridge_glue`]. A prompt the bridge has not
 //! accepted yet is kept in `pending` and retried on the next tick, so a message
-//! typed while the transport is still coming up is not lost, and a transport
-//! that never comes up leaves the message pending — which is the honest state:
-//! the panel never invents a reply.
+//! typed while the transport is still coming up is not lost. If the transport
+//! spends every start attempt without coming up, the queued prompts are failed
+//! with a visible `err>` line: a prompt nothing can answer must not sit under
+//! an ellipsis for ever.
+//!
+//! Attempts are counted per prompt, not per tick: [`service`] calls `submit`
+//! once per pending prompt, so several prompts typed while the transport is
+//! down can spend several start attempts in one pass. That is the documented
+//! policy — three consecutive starts may fail before the window gives up, and a
+//! start that succeeds on any of them, including the third, delivers the prompt
+//! — but it gives a transient dependency one service pass, not three ticks, to
+//! become ready. A time-based retry interval would be a separate product
+//! decision; the [`super::llm_start_gate`] host tests pin the counted-attempt
+//! semantics the loop relies on.
 //!
 //! Desktop thread only, like the rest of `wm`.
 
@@ -224,6 +235,16 @@ pub fn service() {
         } else {
             i += 1;
         }
+    }
+    // The transport has spent every start attempt, so nothing queued here can
+    // ever be answered. Fail those replies now rather than leaving `ai> ...`
+    // on screen for ever; the panel shows the reason exactly as it shows a
+    // worker failure. A prompt typed after this point is failed on the same
+    // tick, because the retry above refuses it and `gave_up` is still true.
+    if super::llm_bridge_glue::gave_up() && !s.pending.is_empty() {
+        s.panel
+            .fail_streaming(super::llm_bridge_glue::START_FAILED_REASON);
+        s.pending.clear();
     }
     // Transport in: routed by `req_id`, so any number of replies can interleave.
     let panel = &mut s.panel;

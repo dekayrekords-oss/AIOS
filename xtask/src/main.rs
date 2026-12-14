@@ -65,6 +65,10 @@ mod desktop_tests;
 mod assistant_tests;
 #[cfg(test)]
 mod llm_bridge_tests;
+// Host tests for the assistant transport's pure start-attempt policy
+// (`kernel/src/desktop/llm_start_gate.rs`).
+#[cfg(test)]
+mod llm_start_gate_tests;
 // The boot mode a machine asks for (DESKTOP-boot): the kernel's fw_cfg reader
 // compiled in through `#[path]` and driven against a fake port.
 #[cfg(test)]
