@@ -117,17 +117,35 @@ fn compact_waits_skips_overruns_and_recovery() {
 
 #[test]
 fn compact_varied_stream_reconstructs_the_original_grid() {
-    let mut rows = Vec::new();
-    let mut due = P;
-    for i in 0..12000 {
-        let waits = if i % 173 == 11 { 3 } else { 0 };
-        due += waits * P;
-        let wake = due + (i * 7919) % (P * 3);
-        let end = wake + (i * 811) % 60000;
-        let flags = match i % 37 { 1 => VETO, 2 => STALE, _ => 0 };
-        rows.push([due, wake, end, waits, flags]);
-        due = Release::at(due, wake).unwrap().next_ns;
-    }
+    let series = |serialize: bool| {
+        let mut previous_end = 0;
+        let mut rows = Vec::new();
+        let mut due = P;
+        for i in 0..12000 {
+            let waits = if i % 173 == 11 { 3 } else { 0 };
+            due += waits * P;
+            let proposed = due + (i * 7919) % (P * 3);
+            let wake = if serialize { proposed.max(previous_end) } else { proposed };
+            let end = wake + (i * 811) % 60000;
+            let flags = match i % 37 { 1 => VETO, 2 => STALE, _ => 0 };
+            rows.push([due, wake, end, waits, flags]);
+            previous_end = end;
+            due = Release::at(due, wake).unwrap().next_ns;
+        }
+        rows
+    };
+    // Preserve the original sawtooth wrap as a refusal case. Its proposed
+    // wake sometimes precedes the previous publication, even on a fixed grid.
+    let overlapping = series(false);
+    assert!(overlapping.windows(2).any(|w| w[1][1] < w[0][2]));
+    let invalid = capture(&overlapping, 0);
+    let mut scratch = vec![0; invalid.len() + 256];
+    assert_eq!(encode_from(&invalid[..], &mut scratch), Err("overlapping updates"));
+
+    let rows = series(true);
+    assert!(rows.windows(2).all(|w| w[1][1] >= w[0][2]));
+    assert!(rows.iter().any(|r| r[1] - r[0] >= P));
+    assert!(rows.iter().any(|r| r[3] != 0));
     let text = capture(&rows, 0);
     let bytes = round_trip(&text);
     assert_eq!(compact::inspect(&bytes).unwrap().count, rows.len() as u64);
