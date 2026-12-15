@@ -15,7 +15,7 @@ const BAD: &str = "invalid compact record";
 
 // The inner numeric digest belongs to Edge1. This second FNV-1a covers the
 // exact packed bytes, including every original line-ending flag.
-fn binding(bytes: &[u8]) -> u64 {
+pub(crate) fn binding(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
     })

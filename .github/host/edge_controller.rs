@@ -34,13 +34,16 @@ fn wait_until(due: u64) -> u64 {
 }
 
 #[derive(Default)]
-struct LatestPublisher(Vec<(Vec<u8>, u64)>);
-type RingPublisher = LatestPublisher;
+struct LatestPublisher<'a>(Vec<(Vec<u8>, u64)>, Option<&'a mut dyn FnMut(&[u8])>);
+type RingPublisher<'a> = LatestPublisher<'a>;
 
-impl LatestPublisher {
+impl LatestPublisher<'_> {
     fn publish(&mut self, raw: &[u8], stamp: u64, id: u64) -> Result<u64, ()> {
         assert_eq!(stamp, clock_ns());
         self.0.push((raw.to_vec(), id));
+        if let Some(tap) = self.1.as_mut() {
+            tap(raw);
+        }
         Ok(self.0.len() as u64)
     }
 }
@@ -79,10 +82,17 @@ struct Outcome {
 // Withhold responses for 'absent' consecutive releases at the indicated
 // plant tick, or from then onward if the worker never comes back.
 fn exercise(at: u64, absent: u32) -> Outcome {
+    exercise_with_tap(at, absent, None)
+}
+
+fn exercise_with_tap(
+    at: u64, absent: u32, tap: Option<&mut dyn FnMut(&[u8])>,
+) -> Outcome {
     NOW.with(|now| now.set(BASE));
     let mut state = LatestPublisher::default();
     let mut commands = LatestPublisher::default();
     let mut ring = RingPublisher::default();
+    ring.1 = tap;
     let advisor = LatestSubscriber::default();
     let mut attempts = [0; TICK_DONE as usize];
     let result = run_rt_loop(
@@ -213,6 +223,9 @@ fn timeout(at: u64, delay: u32, published: usize) -> String {
               unanswered=4001 error=7 complete=no");
     prefix
 }
+
+#[path = "edge_observer.rs"]
+mod observations;
 
 mod boundary {
     use super::*;

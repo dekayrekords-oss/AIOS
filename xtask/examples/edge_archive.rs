@@ -14,6 +14,16 @@ pub mod analysis;
 pub mod archive;
 #[path = "edge_replay/compact.rs"]
 pub mod compact;
+#[path = "edge_replay/observer.rs"]
+pub mod observer;
+
+#[cfg(not(target_os = "none"))]
+#[path = "edge_replay/observer_host.rs"]
+mod observer_host;
+
+#[cfg(test)]
+#[path = "edge_replay/observer_tests.rs"]
+mod observer_tests;
 
 #[cfg(not(target_os = "none"))]
 fn main() {
@@ -148,7 +158,9 @@ mod host {
                 Some("--compact") => compact_round_trip(false),
                 Some("--pack") => compact_round_trip(true),
                 Some("--unpack") => unpack(),
-                _ => Err("expected no arguments, --compact, --pack or --unpack".into()),
+                Some("--observe") => crate::observer_host::run(),
+                Some("--check-observations") => crate::observer_host::check(),
+                _ => Err("expected no arguments, --compact, --pack, --unpack, --observe or --check-observations".into()),
             };
         }
         let mut input = Vec::new();

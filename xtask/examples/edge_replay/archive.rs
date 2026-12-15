@@ -2,6 +2,7 @@
 //! The caller must be the only writer to this namespace. There is no O_EXCL in
 //! the VFS API. Never use this with a second writer or an untrusted directory.
 use crate::analysis::{fields, Replay, Report};
+use crate::observer;
 use crate::trace::Digest;
 use aios_vfs::{FileSystem, FileType, Handle, OpenFlags, Path, VfsError};
 use alloc::format;
@@ -30,10 +31,10 @@ impl From<VfsError> for Error {
 
 type Result<T> = core::result::Result<T, Error>;
 
-pub struct Capture {
+pub struct Capture<T = Report> {
     pub slot: u32,
     pub len: usize,
-    pub report: Report,
+    pub report: T,
 }
 
 pub struct Recovered {
@@ -41,12 +42,13 @@ pub struct Recovered {
     pub staged: u32,
 }
 
-// The two stores have different names and limits but use the same verified
+// The stores have different names and limits but use the same verified
 // write, close, flush, readback, publication and recovery rules.
 #[derive(Clone, Copy)]
 enum Store {
     Text,
     Compact,
+    Watch,
 }
 
 impl Store {
@@ -54,13 +56,38 @@ impl Store {
         match self {
             Self::Text => MAX_BYTES,
             Self::Compact => crate::compact::LIMIT,
+            Self::Watch => observer::LIMIT,
         }
     }
 
-    fn check(self, bytes: &[u8]) -> Result<Report> {
+    fn check(self, bytes: &[u8]) -> Result<Verified> {
         match self {
-            Self::Text => verify(bytes),
-            Self::Compact => crate::compact::inspect(bytes).map_err(Error::Invalid),
+            Self::Text => verify(bytes).map(Verified::Edge),
+            Self::Compact => crate::compact::inspect(bytes).map(Verified::Edge).map_err(Error::Invalid),
+            Self::Watch => observer::inspect(bytes).map(Verified::Watch).map_err(Error::Invalid),
+        }
+    }
+}
+
+enum Verified {
+    Edge(Report),
+    Watch(observer::Summary),
+}
+
+impl Verified {
+    fn checksum(&self) -> u64 {
+        match self {
+            Self::Edge(r) => r.checksum,
+            Self::Watch(r) => r.checksum,
+        }
+    }
+}
+
+impl Capture<Verified> {
+    fn edge(self) -> Result<Capture> {
+        match self.report {
+            Verified::Edge(report) => Ok(Capture { slot: self.slot, len: self.len, report }),
+            _ => Err(Error::Invalid("wrong capture type")),
         }
     }
 }
@@ -73,6 +100,7 @@ fn path(store: Store, slot: u32, staged: bool) -> Result<Path> {
     let prefix = match store {
         Store::Text => 'E',
         Store::Compact => 'P',
+        Store::Watch => 'W',
     };
     Ok(Path::parse(&format!("/{prefix}{slot:07}.{ext}"))?)
 }
@@ -180,7 +208,7 @@ fn load(
     slot: u32,
     staged: bool,
     buf: &mut [u8],
-) -> Result<Capture> {
+) -> Result<Capture<Verified>> {
     let p = path(store, slot, staged)?;
     let stat = fs.stat(&p)?;
     if stat.file_type != FileType::File
@@ -200,7 +228,7 @@ fn load(
         Ok(())
     })?;
     let report = store.check(body)?;
-    if header != envelope(slot, len, report.checksum) {
+    if header != envelope(slot, len, report.checksum()) {
         return Err(Error::Invalid("wrong slot, size or checksum"));
     }
     Ok(Capture { slot, len, report })
@@ -208,14 +236,14 @@ fn load(
 
 /// Scratch bytes are valid only on success and only up to the returned length.
 pub fn read_slot(fs: &mut dyn FileSystem, slot: u32, buf: &mut [u8]) -> Result<Capture> {
-    load(Store::Text, fs, slot, false, buf)
+    load(Store::Text, fs, slot, false, buf)?.edge()
 }
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn read_compact_slot(
     fs: &mut dyn FileSystem, slot: u32, buf: &mut [u8],
 ) -> Result<Capture> {
-    load(Store::Compact, fs, slot, false, buf)
+    load(Store::Compact, fs, slot, false, buf)?.edge()
 }
 
 /// Never silently fall back from a damaged published file to an older one.
@@ -230,7 +258,7 @@ pub fn recover_compact(fs: &mut dyn FileSystem, buf: &mut [u8]) -> Result<Recove
 
 fn recover_from(store: Store, fs: &mut dyn FileSystem, buf: &mut [u8]) -> Result<Recovered> {
     let ix = scan(store, fs)?;
-    let capture = load(store, fs, ix.latest.ok_or(Error::NoCapture)?, false, buf)?;
+    let capture = load(store, fs, ix.latest.ok_or(Error::NoCapture)?, false, buf)?.edge()?;
     Ok(Recovered { capture, staged: ix.staged })
 }
 
@@ -249,6 +277,26 @@ pub fn append_compact(
     append_to(Store::Compact, fs, bytes, scratch)
 }
 
+/// Observe a single bounded session per W namespace. Each committed segment
+/// must continue the previous verified cursor, including the controller state.
+pub fn append_observation(
+    fs: &mut dyn FileSystem, bytes: &[u8], scratch: &mut [u8],
+) -> Result<u32> {
+    append_to(Store::Watch, fs, bytes, scratch)
+}
+
+pub fn read_observation(
+    fs: &mut dyn FileSystem, slot: u32, buf: &mut [u8], expected: observer::Cursor,
+) -> Result<Capture<observer::Summary>> {
+    let stored = load(Store::Watch, fs, slot, false, buf)?;
+    match stored.report {
+        Verified::Watch(report) if report.start == expected => {
+            Ok(Capture { slot, len: stored.len, report })
+        }
+        _ => Err(Error::Invalid("unexpected observation cursor")),
+    }
+}
+
 fn append_to(
     store: Store,
     fs: &mut dyn FileSystem,
@@ -263,13 +311,22 @@ fn append_to(
     if ix.next == CAPACITY {
         return Err(Error::Full);
     }
+    let mut expected = observer::Cursor::START;
     if let Some(latest) = ix.latest {
-        load(store, fs, latest, false, scratch)?;
+        let previous = load(store, fs, latest, false, scratch)?;
+        if let Verified::Watch(summary) = previous.report {
+            expected = summary.end;
+        }
+    }
+    if let Verified::Watch(summary) = &report {
+        if summary.start != expected {
+            return Err(Error::Invalid("discontinuous observation segment"));
+        }
     }
     let slot = ix.next;
     let stage = path(store, slot, true)?;
     let published = path(store, slot, false)?;
-    let header = envelope(slot, bytes.len(), report.checksum);
+    let header = envelope(slot, bytes.len(), report.checksum());
     opened(fs, &stage, OpenFlags::CREATE, |fs, h| {
         write_all(fs, h, &header)?;
         write_all(fs, h, bytes)
