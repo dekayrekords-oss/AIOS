@@ -85,12 +85,16 @@ pub fn guest_checks() {
 
 /// Discard keys that arrived during the suite, then show the framebuffer console.
 ///
-/// With the desktop session up, the shell's console is a window and the
-/// full-screen console is not started: it would paint over the desktop. The
-/// output mirror is armed either way — it is what the terminal window drains.
+/// The full-screen console starts only when nothing else owns the screen: the
+/// desktop session's console is its terminal window, and a compositor an
+/// earlier boot stage installed and could not release is still drawing there
+/// — painting the fallback console over it would corrupt a live owner. Every
+/// `fb::` entry point no-ops until `begin` runs, so the shell stays on serial
+/// without a second console. The output mirror is armed either way — it is
+/// what the terminal window drains.
 pub fn arm_shell() {
     i8042::arm_shell();
-    if !crate::desktop::session::is_running() {
+    if !crate::desktop::session::is_running() && crate::desktop::session::fb_takeover_allowed() {
         fb::begin();
     }
     mirror::arm();

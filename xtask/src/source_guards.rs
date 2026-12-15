@@ -4063,3 +4063,81 @@ fn battery_teardown_shape(source: &str) {
         "no return between the release and the battery's tally"
     );
 }
+
+/// The desktop fallback console must never paint over a compositor this
+/// session did not install, or could not release. `input::arm_shell` starts
+/// the full-screen console only when the session is not running AND the
+/// session's own record says the screen is free, and that record is produced
+/// in three places. `.github/host/rollback.rs` host-tests the record's
+/// transitions against fakes; this pins the two kernel paths that fixture
+/// cannot compile — the consumer, and the predicate the boot asks.
+#[test]
+fn the_framebuffer_fallback_respects_compositor_ownership() {
+    // Consumer: exactly one console start, gated by the session's answer.
+    let input = without_comments(include_str!("../../kernel/src/input/mod.rs"));
+    assert_eq!(
+        input.matches("fb::begin()").count(),
+        1,
+        "one console start: the retained-owner case is decided at that one site"
+    );
+    let arm = fn_body(&input, "arm_shell");
+    assert_ordered(
+        arm,
+        &[
+            "if !crate::desktop::session::is_running()",
+            "&& crate::desktop::session::fb_takeover_allowed()",
+            "fb::begin();",
+        ],
+    );
+    // The gate is a question to the session, never an inference the input
+    // layer makes itself from the window manager's readiness.
+    assert!(
+        !arm.contains("wm::is_ready"),
+        "ownership is the session's explicit record, not an is_ready inference"
+    );
+
+    // Producer: the pre-attempt owner is recorded before anything can refuse,
+    // and the install's own answer overrides a stale snapshot: an Existing
+    // compositor and a refused install both keep the fallback serial, because
+    // either can mean someone else owns the screen.
+    let session = without_comments(include_str!("../../kernel/src/desktop/session.rs"));
+    let boot = fn_body(&session, "boot");
+    assert_ordered(boot, &["s.fb_takeover = !wm::compositor_installed();"]);
+    let recorded = boot
+        .find("s.fb_takeover = !wm::compositor_installed();")
+        .expect("the pre-attempt owner is recorded");
+    let first_refusal = boot.find("return false").expect("boot can refuse");
+    assert!(
+        recorded < first_refusal,
+        "the owner is recorded before any refusal can return"
+    );
+    assert_ordered(
+        boot,
+        &["Ok(wm::Startup::Existing)", "s.fb_takeover = false;"],
+    );
+    // Each override sits inside its own arm's block, so one arm's assignment
+    // can never stand in for the other's.
+    let existing = headed_block(boot, "Ok(wm::Startup::Existing) =>").0;
+    assert!(
+        existing.contains("s.fb_takeover = false;"),
+        "an adopted compositor keeps the screen serial in its own arm"
+    );
+    let refused = headed_block(boot, "Err(reason) =>").0;
+    assert!(
+        refused.contains("s.fb_takeover = false;"),
+        "a refused install keeps the screen serial in its own arm"
+    );
+    assert_ordered(boot, &["Err(reason)", "s.fb_takeover = false;"]);
+    // A rollback that could not release keeps the screen; a clean one hands it
+    // back. Both transitions are explicit statements, not inferred states.
+    let incomplete = fn_body(&session, "incomplete");
+    assert_ordered(
+        incomplete,
+        &["s.rollback_incomplete = true;", "s.fb_takeover = false;"],
+    );
+    let rollback = fn_body(&session, "rollback");
+    assert_ordered(rollback, &["s.win.reset();", "s.fb_takeover = true;"]);
+    // The query the input layer asks reads that record and nothing else.
+    let query = fn_body(&session, "fb_takeover_allowed");
+    assert!(query.contains("session().fb_takeover"));
+}

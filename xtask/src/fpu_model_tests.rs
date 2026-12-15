@@ -13,8 +13,8 @@ use fpu_model::{
     CpuidSimdRaw, FpuSaveArea, SimdPolicy, CPU_FEAT_AVX, CPU_FEAT_AVX2, CPU_FEAT_AVX_SAVED,
     CPU_FEAT_F16C, CPU_FEAT_SSE2, CPU_FEAT_SSE4_1, CPU_FEAT_SSSE3, CPU_FEAT_XSAVE, CR0_EM, CR0_MP,
     CR0_NE, CR0_TS, CR4_OSFXSR, CR4_OSXMMEXCPT, CR4_OSXSAVE, FCW_DEFAULT, FXSAVE_BYTES,
-    MXCSR_DEFAULT, MXCSR_FALLBACK_MASK, SAVE_AREA_BYTES, XCOMP_BV_OFFSET, XCR0_AVX, XCR0_SSE,
-    XCR0_X87, XSTATE_BV_OFFSET,
+    MXCSR_DEFAULT, MXCSR_FALLBACK_MASK, MXCSR_MASK_OFFSET, SAVE_AREA_BYTES, XCOMP_BV_OFFSET,
+    XCR0_AVX, XCR0_SSE, XCR0_X87, XSTATE_BV_OFFSET,
 };
 
 #[test]
@@ -141,6 +141,12 @@ fn save_area_sanitization_prevents_gpf_and_cross_thread_leaks() {
     );
     assert_eq!(area.mxcsr(), MXCSR_DEFAULT);
 
+    // The hardware-reported mask is adjacent to MXCSR but must not be
+    // overwritten when sanitizing the control/status register itself.
+    assert_eq!(MXCSR_MASK_OFFSET, 28, "architectural FXSAVE mask offset");
+    let reported_mask = 0x0000_FFFFu32.to_le_bytes();
+    area.bytes[MXCSR_MASK_OFFSET..MXCSR_MASK_OFFSET + 4].copy_from_slice(&reported_mask);
+
     // Simulate adversarial / stale bits after a save: reserved MXCSR bits,
     // unknown XSTATE_BV bits (AVX-512), non-zero XCOMP_BV compacted bit.
     area.bytes[24..28].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
@@ -150,6 +156,11 @@ fn save_area_sanitization_prevents_gpf_and_cross_thread_leaks() {
 
     area.sanitize_after_save(0x7, 0, true);
     assert_eq!(area.mxcsr(), MXCSR_FALLBACK_MASK);
+    assert_eq!(
+        &area.bytes[MXCSR_MASK_OFFSET..MXCSR_MASK_OFFSET + 4],
+        &reported_mask,
+        "sanitization preserves the hardware mask field"
+    );
     assert_eq!(area.xstate_bv(), 0x7);
     assert_eq!(area.xcomp_bv(), 0);
     assert!(area.validate_for_restore(0x7, effective_mxcsr_mask(0), true));
@@ -160,4 +171,25 @@ fn save_area_sanitization_prevents_gpf_and_cross_thread_leaks() {
     area.init_clean();
     assert_eq!(area.mxcsr(), MXCSR_DEFAULT);
     assert!(area.validate_for_restore(0x7, MXCSR_FALLBACK_MASK, true));
+}
+
+#[test]
+fn nonzero_hardware_mask_restricts_mxcsr() {
+    for use_xsave in [false, true] {
+        let mut area = FpuSaveArea::clean();
+        // The supplied policy mask is restrictive and differs from both the
+        // fallback and the saved metadata. Only some permitted bits are set.
+        let hardware_mask = 0x0000_0F80;
+        area.bytes[fpu_model::MXCSR_OFFSET..fpu_model::MXCSR_OFFSET + 4]
+            .copy_from_slice(&0x0000_B5A5u32.to_le_bytes());
+        area.bytes[MXCSR_MASK_OFFSET..MXCSR_MASK_OFFSET + 4]
+            .copy_from_slice(&0x0000_FFFFu32.to_le_bytes());
+        assert!(!area.validate_for_restore(0x7, hardware_mask, use_xsave));
+
+        area.sanitize_after_save(0x7, hardware_mask, use_xsave);
+
+        assert_eq!(area.mxcsr(), 0x0000_0580);
+        assert_eq!(area.mxcsr() & !hardware_mask, 0);
+        assert!(area.validate_for_restore(0x7, hardware_mask, use_xsave));
+    }
 }

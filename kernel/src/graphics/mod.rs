@@ -42,14 +42,15 @@ pub fn init_boot_graphics() {
         Ok(got) => {
             let desc = got.desc;
             info!(
-                "[GRAPHICS] GOP acquired ({}): {}x{} stride={} fmt={} phys=0x{:x} size={} KiB",
+                "[GRAPHICS] GOP acquired ({}): {}x{} stride={} fmt={} phys=0x{:x} size={} KiB size_pages={}",
                 got.reason,
                 desc.width,
                 desc.height,
                 desc.stride,
                 desc.format.name(),
                 desc.phys_addr,
-                desc.size_bytes / 1024
+                desc.size_bytes / 1024,
+                desc.page_count()
             );
             unsafe {
                 *FRAMEBUFFER.inner.get() = Some(desc);

@@ -308,7 +308,7 @@ impl<'a> FramebufferSurface<'a> {
         dst_x: usize,
         dst_y: usize,
     ) -> usize {
-        self.blit_subrect(
+        self.blit_rows(
             src,
             src_stride,
             SubRect::new(0, 0, src_w, src_h),

@@ -223,9 +223,9 @@ fn error_and_abort_replace_the_pending_reply() {
 
 #[test]
 fn a_transport_that_never_starts_fails_every_pending_prompt() {
-    // The window calls this once the transport has spent every start attempt:
-    // no request was ever accepted, so every streaming reply must become a
-    // visible error rather than an ellipsis that never resolves.
+    // The window owns these unaccepted IDs once startup attempts run out.
+    // Fail each queued ID through the same per-request operation it uses;
+    // accepted IDs remain the transport's responsibility.
     let mut a = panel();
     let x = a.submit("first question");
     let y = a.submit("second question");
@@ -233,7 +233,9 @@ fn a_transport_that_never_starts_fails_every_pending_prompt() {
     assert_eq!(a.pending(), 2);
 
     let reason = "the assistant transport could not start";
-    assert_eq!(a.fail_streaming(reason), 2);
+    for id in [x, y] {
+        assert!(a.fail_request(id, reason));
+    }
     assert_eq!(a.pending(), 0);
     for id in [x, y] {
         let m = reply(&a, id);
@@ -253,7 +255,9 @@ fn a_transport_that_never_starts_fails_every_pending_prompt() {
         req_id: done,
         tokens: 1
     }));
-    assert_eq!(a.fail_streaming("late give-up"), 0);
+    for id in [x, y, done] {
+        assert!(!a.fail_request(id, "late give-up"));
+    }
     assert_eq!(reply(&a, done).role, Role::Assistant);
 }
 

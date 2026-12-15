@@ -164,6 +164,13 @@ pub mod wm {
     }
     pub fn is_live(id: WinId) -> bool { machine(|m| m.live.contains(&id.0)) }
     pub fn compositor_live() -> bool { machine(|m| m.compositor_live) }
+    /// The exact ownership predicate the production `wm` maintains from inside
+    /// its borrow-protected transitions. It records no event, because the
+    /// boot path asks it before anything else can refuse: a pre-existing
+    /// compositor owns the screen even when the boot never reaches it.
+    pub fn compositor_installed() -> bool {
+        machine(|m| m.compositor_live)
+    }
 }
 pub mod compositor {
     use super::*;
@@ -196,6 +203,30 @@ pub mod llm_bridge_glue {
         !refused
     }
     pub fn stop() { record("transport_stop"); }
+}
+
+/// The framebuffer console, reduced to what these tests can observe: `begin`
+/// is the one call that starts it, and every later entry point is a no-op
+/// until it runs (see the production `input::fb`). A fallback that must stay
+/// serial never reaches it, so the console writes nothing.
+pub mod input {
+    pub fn begin() {
+        super::record("fb_begin");
+    }
+    /// The production `input::arm_shell` rule: the full-screen console starts
+    /// only when the session is not running AND its record says the screen has
+    /// no owner. `xtask`'s source guard pins the kernel branch to this shape;
+    /// this fixture cannot compile the kernel's `input::fb` at all.
+    pub fn arm_shell(running: bool, takeover_allowed: bool) -> &'static str {
+        if running {
+            "desktop"
+        } else if takeover_allowed {
+            begin();
+            "fb"
+        } else {
+            "serial"
+        }
+    }
 }
 
 // The real battery's `const CHECKS`, `pub fn run` and (on the fixed source)
@@ -277,12 +308,23 @@ mod desktop {
     #[derive(Default)]
     struct Session {
         running: bool, rollback_incomplete: bool, bar: WinId, term: WinId, info: WinId,
-        look: Model, win: Model, last_refresh: u64, last_data: (),
+        look: Model, win: Model, last_refresh: u64, last_data: (), fb_takeover: bool,
     }
     static SESSION: Slot<Option<Session>> = Slot(UnsafeCell::new(None));
     fn session() -> &'static mut Session { unsafe { (*SESSION.0.get()).as_mut().unwrap() } }
-    pub fn reset() { unsafe { *SESSION.0.get() = Some(Session::default()); } }
+    pub fn reset() {
+        // `fb_takeover` defaults to true because a machine with no owner yet
+        // may take the framebuffer over; `Default` alone would say false.
+        unsafe {
+            *SESSION.0.get() = Some(Session {
+                fb_takeover: true,
+                ..Session::default()
+            });
+        }
+    }
     pub fn running() -> bool { session().running }
+    /// The record the production `session::fb_takeover_allowed` reads back.
+    pub fn fb_takeover_allowed() -> bool { session().fb_takeover }
     pub fn check_failed(expected_incomplete: bool) {
         let s = session();
         assert!(!s.running);
@@ -304,6 +346,73 @@ mod desktop {
     fn paint_info(_: &Session, _: &()) {}
     fn now_tsc() -> u64 { 1 }
     include!(env!("AIOS_BOOT_PATH"));
+
+    // Exercise the two actual accessors against the same session that boot updated.
+    pub mod session {
+        fn session() -> &'static mut super::Session { super::session() }
+        include!(env!("AIOS_FB_STATE_PATH"));
+    }
+}
+
+// The runner extracts the kernel's arm_shell verbatim. Only the I/O endpoints
+// here are stand-ins. Record every call, including duplicate console starts.
+mod shell_wiring {
+    mod i8042 { pub fn arm_shell() { crate::record("kbd"); } }
+    mod fb { pub fn begin() { crate::record("framebuffer"); } }
+    mod mirror { pub fn arm() { crate::record("mirror"); } }
+    include!(env!("AIOS_ARM_PATH"));
+}
+
+#[test]
+fn kernel_shell_route_follows_display_ownership() {
+    fn check(expected: &[&str]) {
+        let before = log().len();
+        shell_wiring::arm_shell();
+        assert_eq!(&log()[before..], expected);
+    }
+    let no_fallback = &["kbd", "mirror"];
+    let fallback = &["kbd", "framebuffer", "mirror"];
+
+    // A foreign owner can predate even the layout and heap checks.
+    for fault in 0..3 {
+        reset();
+        machine(|m| {
+            m.owner = Owner::Foreign;
+            m.compositor_live = true;
+            m.no_layout = fault == 1;
+            m.low_heap = fault == 2;
+        });
+        assert!(!desktop::boot());
+        assert!(wm::compositor_live());
+        check(no_fallback);
+    }
+    // Refuse each ordinary window, the assistant and compositor disposal.
+    for fault in 1..=5 {
+        reset();
+        machine(|m| match fault {
+            1..=3 => m.fail_window = fault,
+            4 => m.refuse_once = Some(4),
+            _ => m.fail_dispose = true,
+        });
+        assert!(!desktop::boot());
+        desktop::check_failed(true);
+        assert!(wm::compositor_live());
+        check(no_fallback);
+        assert!(!desktop::boot());
+        check(no_fallback);
+    }
+
+    // Clean rollback permits a fallback. The successful retry must not add one.
+    reset();
+    machine(|m| m.fail_create = 2);
+    assert!(!desktop::boot());
+    desktop::check_failed(false);
+    assert!(!wm::compositor_live());
+    check(fallback);
+    machine(|m| { m.fail_create = 0; m.transfer_on = 1; });
+    assert!(desktop::boot());
+    assert!(desktop::running());
+    check(no_fallback);
 }
 
 fn reset() {
@@ -575,4 +684,218 @@ fn first_frame_ownership_and_rollback_faults() {
     }
     assert!(wm::compositor_live(), "a refused assistant destroy must keep the compositor");
     assert!(log().contains(&"transport_stop"), "a refused release must still stop the transport");
+}
+
+/// The fallback console never paints over a compositor this session did not
+/// install. A foreign owner is one an earlier boot stage left behind — the
+/// self-test battery whose release refused — and the boot path's first record
+/// must already say the screen is taken, even for a refusal below ownership.
+#[test]
+fn a_foreign_compositor_keeps_the_fallback_on_serial() {
+    // Refused at the ownership phase, the case the boot log names.
+    reset();
+    machine(|m| {
+        m.owner = Owner::Foreign;
+        m.compositor_live = true;
+    });
+    assert!(!desktop::boot());
+    assert_eq!(
+        log(),
+        ["init"],
+        "an adopted compositor is refused before any mutation"
+    );
+    assert!(
+        !desktop::fb_takeover_allowed(),
+        "a foreign owner takes the screen"
+    );
+
+    // Refused below ownership too: a screen too small for the layout, or a
+    // heap that cannot hold the desktop, must not start the framebuffer
+    // console over a compositor that is still live.
+    for fault in 1..=2 {
+        reset();
+        machine(|m| {
+            m.owner = Owner::Foreign;
+            m.compositor_live = true;
+            if fault == 1 {
+                m.no_layout = true;
+            } else {
+                m.low_heap = true;
+            }
+        });
+        assert!(!desktop::boot());
+        assert!(
+            !desktop::fb_takeover_allowed(),
+            "pre-ownership fault {fault} over a live foreign compositor must stay serial"
+        );
+    }
+
+    // Nothing of the owner's was touched, and the fallback would start no
+    // console: the framebuffer console's only observable effect here is its
+    // `begin`, which never happens.
+    assert!(!log().contains(&"dispose"));
+    assert_eq!(
+        input::arm_shell(desktop::running(), desktop::fb_takeover_allowed()),
+        "serial"
+    );
+    assert!(
+        !log().contains(&"fb_begin"),
+        "no framebuffer write on a foreign owner's screen"
+    );
+}
+
+/// Every rollback that could not return what it took keeps the fallback on
+/// serial: the retained compositor, window or assistant still owns pixels, so
+/// the framebuffer console must not start over them.
+#[test]
+fn an_incomplete_rollback_keeps_the_fallback_on_serial() {
+    // The assistant destroy refused: the assistant window and the compositor
+    // that hosts it both survive.
+    reset();
+    machine(|m| {
+        m.refuse_once = Some(4);
+    });
+    assert!(!desktop::boot());
+    desktop::check_failed(true);
+    assert!(
+        !desktop::fb_takeover_allowed(),
+        "a surviving assistant keeps the screen"
+    );
+    assert!(wm::compositor_live());
+    assert_eq!(
+        input::arm_shell(desktop::running(), desktop::fb_takeover_allowed()),
+        "serial"
+    );
+    assert!(
+        !log().contains(&"fb_begin"),
+        "no framebuffer write over a retained window"
+    );
+
+    // A window destroy refused: the survivor's surface is still inside the
+    // compositor, so the compositor stays too.
+    for fault in 1..=3 {
+        reset();
+        machine(|m| {
+            m.fail_window = fault;
+        });
+        assert!(!desktop::boot());
+        desktop::check_failed(true);
+        assert!(
+            !desktop::fb_takeover_allowed(),
+            "a surviving window (fault {fault}) keeps the screen"
+        );
+        assert!(wm::compositor_live());
+    }
+
+    // The compositor disposal itself refused.
+    reset();
+    machine(|m| {
+        m.fail_dispose = true;
+    });
+    assert!(!desktop::boot());
+    desktop::check_failed(true);
+    assert!(
+        !desktop::fb_takeover_allowed(),
+        "a refused disposal keeps the screen"
+    );
+    assert!(wm::compositor_live());
+    assert_eq!(
+        input::arm_shell(desktop::running(), desktop::fb_takeover_allowed()),
+        "serial"
+    );
+    assert!(
+        !log().contains(&"fb_begin"),
+        "no framebuffer write over a retained compositor"
+    );
+}
+
+/// A clean release hands the screen back, so the framebuffer console may take
+/// it: the pre-ownership refusals with no owner ever installed (a refused
+/// install excepted — it cannot prove nobody owns the screen), a construction
+/// refusal rolled back completely, and an exhausted first present.
+#[test]
+fn a_clean_release_allows_the_framebuffer_fallback() {
+    // Pre-ownership refusals, one fault per iteration.
+    for fault in 0..4 {
+        reset();
+        machine(|m| match fault {
+            0 => m.no_gop = true,
+            1 => m.no_layout = true,
+            2 => m.low_heap = true,
+            _ => m.fail_init = true,
+        });
+        assert!(
+            !desktop::boot(),
+            "pre-ownership fault {fault} unexpectedly booted"
+        );
+        desktop::check_failed(false);
+        // A refused install is the exception: it cannot prove that nobody owns
+        // the screen — the same refusal covers "a compositor for another
+        // screen is installed" — so it stays serial, exactly as its diagnostic
+        // says. The other three had no owner and hand the screen over.
+        if fault == 3 {
+            assert!(
+                !desktop::fb_takeover_allowed(),
+                "a refused install leaves ownership unanswerable: serial only"
+            );
+            assert_eq!(
+                input::arm_shell(desktop::running(), desktop::fb_takeover_allowed()),
+                "serial"
+            );
+        } else {
+            assert!(
+                desktop::fb_takeover_allowed(),
+                "no owner ever existed: fault {fault} may hand the screen to the console"
+            );
+            assert_eq!(
+                input::arm_shell(desktop::running(), desktop::fb_takeover_allowed()),
+                "fb"
+            );
+        }
+        assert!(
+            log().iter().filter(|e| **e == "fb_begin").count() <= 1,
+            "the fallback starts the console at most once per fault"
+        );
+    }
+
+    // A construction refusal rolled back completely, then a retry that commits:
+    // the frame is a desktop window, not the fallback console.
+    reset();
+    machine(|m| {
+        m.fail_create = 2;
+    });
+    assert!(!desktop::boot());
+    desktop::check_failed(false);
+    assert!(
+        !wm::compositor_live(),
+        "the clean rollback disposed the attempt's compositor"
+    );
+    assert!(
+        desktop::fb_takeover_allowed(),
+        "a clean rollback hands the screen back"
+    );
+    assert_eq!(
+        input::arm_shell(false, desktop::fb_takeover_allowed()),
+        "fb"
+    );
+    machine(|m| {
+        m.fail_create = 0;
+        m.transfer_on = 1;
+    });
+    assert!(desktop::boot());
+    assert!(desktop::running());
+    // The console writes are counted across this boundary rather than assumed
+    // empty: the fallback already started the console once above, and a
+    // running session must add none of its own.
+    let writes_before = log().iter().filter(|e| **e == "fb_begin").count();
+    assert_eq!(
+        input::arm_shell(desktop::running(), desktop::fb_takeover_allowed()),
+        "desktop",
+        "a running session never starts the fallback console"
+    );
+    assert_eq!(
+        log().iter().filter(|e| **e == "fb_begin").count(),
+        writes_before,
+        "the desktop owns the console, not the fallback"
+    );
 }

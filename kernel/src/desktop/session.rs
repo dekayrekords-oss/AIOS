@@ -96,6 +96,12 @@ struct Session {
     /// Terminal: a later attempt would adopt a compositor whose owner is
     /// unknown, so the desktop stays down and the serial console carries on.
     rollback_incomplete: bool,
+    /// Whether the framebuffer may be taken over once this session is not
+    /// running: the shell's fallback console starts only when no compositor
+    /// owns the screen. Recorded explicitly by the boot and rollback paths,
+    /// never inferred from [`is_running`] or `wm::is_ready` (which also
+    /// answers false while another entry holds the compositor borrow).
+    fb_takeover: bool,
 }
 
 struct SessionCell(UnsafeCell<Session>);
@@ -117,6 +123,7 @@ static SESSION: SessionCell = SessionCell(UnsafeCell::new(Session {
     last_data: BarData::UNAVAILABLE,
     last_cursor: (0, 0),
     rollback_incomplete: false,
+    fb_takeover: true,
 }));
 
 fn session() -> &'static mut Session {
@@ -325,6 +332,9 @@ fn rollback(s: &mut Session, guard: &Attempt) {
         // compositor to its owner.
     }
     s.win.reset();
+    // Every release succeeded and the attempt's compositor is gone, so nobody
+    // owns the screen: the fallback console may take it.
+    s.fb_takeover = true;
 }
 
 /// Record that this attempt could not return everything it took: one honest
@@ -335,6 +345,9 @@ fn incomplete(s: &mut Session, reason: &str) {
         "[DESKTOP] rollback incomplete: {reason}; a surface may still be held; not retrying cleanly"
     );
     s.rollback_incomplete = true;
+    // Something this attempt took is still out there, and it owns pixels on
+    // the screen: the fallback console must not paint over it.
+    s.fb_takeover = false;
 }
 
 /// Creates the wallpaper, the top bar and both windows, focuses the terminal
@@ -358,6 +371,16 @@ pub fn boot() -> bool {
     if s.running {
         return true;
     }
+    // Who owned the framebuffer before this attempt, learned first so that
+    // even a refusal below never leaves a stale answer behind: a compositor
+    // an earlier boot stage installed (the self-test battery, whose release
+    // can refuse) still owns the screen, and the fallback console must stay
+    // on serial rather than paint over it. The exact predicate matters —
+    // `wm::is_ready` is also false while another entry holds the borrow, so
+    // it cannot answer this. This is the fast path only: the install's own
+    // answer below is what settles ownership when the snapshot is stale (an
+    // install that began after this probe finishes before it can be adopted).
+    s.fb_takeover = !wm::compositor_installed();
     // Everything below is decided from the framebuffer descriptor *before* the
     // compositor allocates anything: a refusal has to leave the heap as it
     // found it, and the back buffer is the largest thing the desktop takes.
@@ -411,6 +434,10 @@ pub fn boot() -> bool {
         Ok(ownership @ wm::Startup::New) => ownership,
         Ok(wm::Startup::Existing) => {
             crate::kprintln!("[DESKTOP] a compositor already exists; leaving it to its owner");
+            // The answer is ownership, whatever the snapshot above saw: a
+            // compositor exists and this attempt did not install it, so the
+            // fallback console must not paint over it.
+            s.fb_takeover = false;
             return false;
         }
         Err(reason) => {
@@ -418,6 +445,15 @@ pub fn boot() -> bool {
             // cannot serve the back buffer is a memory failure, and the boot
             // log has to say so instead of blaming the screen.
             crate::kprintln!("[DESKTOP] {reason}; serial console only");
+            // A refused install leaves the ownership question unanswerable —
+            // the refusal covers both "no GOP framebuffer" (nothing to own)
+            // and "a compositor for another screen is installed" (someone
+            // owns it) — so the fallback stays serial, which is what this
+            // path's own diagnostic already says. Boot is the only installer
+            // that can run before the shell's fallback choice (the current
+            // init callers are boot and the self-test battery, and the
+            // battery has finished by the time the shell starts).
+            s.fb_takeover = false;
             return false;
         }
     };
@@ -525,6 +561,19 @@ pub fn boot() -> bool {
 /// Whether [`boot`] succeeded.
 pub fn is_running() -> bool {
     session().running
+}
+
+/// Whether the framebuffer console may take the screen after a boot attempt
+/// that did not start the desktop.
+///
+/// `false` while a compositor this session did not install — or could not
+/// release — still owns the screen: the full-screen console would paint over
+/// a live owner's pixels, so the fallback stays on the serial console. This
+/// is the explicit record the boot and rollback paths maintain, never an
+/// inference from [`is_running`] or `wm::is_ready` (which also answers false
+/// while another entry holds the compositor borrow).
+pub fn fb_takeover_allowed() -> bool {
+    session().fb_takeover
 }
 
 /// Scheduler steps one desktop tick may take. Each step runs one thread to its

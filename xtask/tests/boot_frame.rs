@@ -186,7 +186,16 @@ fn owned_compositor_releases_back_and_client_buffers_once() {
     static P:Pixels=Pixels(AtomicUsize::new(0));
     let screen=wm::ScreenInfo::new(1024,768,aios_text_render::PixelFormat::GOP_BGR);
     for _ in 0..2 {
+        assert!(!wm::compositor_installed());
         assert!(matches!(wm::init_with_ownership(screen,&P),Ok(wm::Startup::New)));
+        assert!(wm::compositor_installed());
+        wm::with_back_buffer(|_, _| {
+            // A second borrow is refused. The compositor still owns the screen.
+            assert!(!wm::is_ready());
+            assert!(wm::compositor_installed());
+            assert!(matches!(wm::dispose_owned(), Err(wm::WmError::Busy)));
+            assert!(wm::compositor_installed());
+        }).unwrap();
         let initial=P.0.load(Ordering::Relaxed);
         assert!(initial>0);
         wm::create_window("first",wm::Rect::new(8,8,200,140)).unwrap();
@@ -196,6 +205,7 @@ fn owned_compositor_releases_back_and_client_buffers_once() {
         assert!(matches!(wm::init_with_ownership(screen,&P),Ok(wm::Startup::Existing)));
         assert_eq!(full,P.0.load(Ordering::Relaxed));
         wm::dispose_owned().unwrap();
+        assert!(!wm::compositor_installed());
         assert!(!wm::is_ready());
         assert!(matches!(wm::dispose_owned(),Err(wm::WmError::NotInitialised)));
         assert_eq!(0,P.0.load(Ordering::Relaxed));

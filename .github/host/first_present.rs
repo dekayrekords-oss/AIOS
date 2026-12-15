@@ -113,6 +113,15 @@ fn assert_surface_drawing_helpers_keep_format_and_stride_padding() {
     assert_eq!(surface.blit_rows(&source, 2, SubRect::new(0, 1, 2, 1), 0, 0), 2);
     assert_eq!(surface.get_pixel(0, 1), Some(Color::CYAN));
     assert_eq!(surface.get_pixel(1, 1), Some(Color::MAGENTA));
+    assert_eq!(surface.blit_rect(&source, 2, 2, 2, 2, 2), 4);
+    for (x, y, color) in [
+        (2, 2, Color::BLACK),
+        (3, 2, Color::WHITE),
+        (2, 3, Color::CYAN),
+        (3, 3, Color::MAGENTA),
+    ] {
+        assert_eq!(surface.get_pixel(x, y), Some(color));
+    }
     drop(surface);
     for row in 0..H {
         assert!(pixels[row*S+W..(row+1)*S].iter().all(|pixel| *pixel == GUARD));

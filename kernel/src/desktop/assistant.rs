@@ -172,11 +172,11 @@ impl Assistant {
     /// A panel `cols` x `rows` cells. Refuses nothing: a degenerate size
     /// simply renders nothing.
     pub fn new(cols: usize, rows: usize) -> Self {
-        Self {
-            cols,
-            rows,
-            grid: alloc::vec![Cell::default(); cols * rows],
-            scratch: alloc::vec![Cell::default(); cols * rows],
+        let mut panel = Self {
+            cols: 0,
+            rows: 0,
+            grid: Vec::new(),
+            scratch: Vec::new(),
             messages: Vec::new(),
             next_req_id: 1,
             input: String::new(),
@@ -184,7 +184,9 @@ impl Assistant {
             dropped_events: 0,
             reordered_chunks: 0,
             ever_rendered: false,
-        }
+        };
+        panel.resize(cols, rows);
+        panel
     }
 
     /// Grid size.
@@ -344,29 +346,6 @@ impl Assistant {
         }
     }
 
-    /// Fail every reply still streaming with `reason`, in one step. Returns
-    /// how many replies were failed.
-    ///
-    /// [`on_event`](Self::on_event) is per request because the transport
-    /// normally knows which request died. This is the batch form the window
-    /// uses when the transport never came up at all: no request was accepted,
-    /// so there is no id to blame, and every unanswered prompt has to stop
-    /// showing an ellipsis that will never resolve. A reply that already
-    /// finished is untouched.
-    pub fn fail_streaming(&mut self, reason: &str) -> usize {
-        let mut failed = 0;
-        for message in self.messages.iter_mut() {
-            if !message.streaming {
-                continue;
-            }
-            message.role = Role::Error;
-            message.streaming = false;
-            message.text = cut(reason, MAX_MESSAGE_BYTES);
-            failed += 1;
-        }
-        failed
-    }
-
     /// Fail one request's still-streaming reply with `reason`. Returns whether
     /// anything was failed.
     ///
@@ -513,7 +492,7 @@ impl Assistant {
             }
             // One column narrower than the grid, so the scrollbar in the last
             // column never overwrites a character.
-            for chunk in wrap(body, self.cols.saturating_sub(marker.len() + 1).max(1)) {
+            for chunk in wrap_text(body, self.cols.saturating_sub(marker.len() + 1).max(1)) {
                 let mut line = String::from(if first { marker } else { "    " });
                 line.push_str(&chunk);
                 lines.push(line);
@@ -591,7 +570,7 @@ impl Assistant {
         }
         let input_row = rows.saturating_sub(1);
         let mut line = String::from("> ");
-        line.push_str(&self.input);
+        line.push_str(self.input());
         put_text(&mut next, cols, input_row, &line, 15, 0);
         let cursor_col = line.chars().count().min(cols.saturating_sub(1));
         if cursor_col < cols {
@@ -728,7 +707,6 @@ fn append_bounded(into: &mut String, text: &str, max: usize, truncated: &mut boo
     *truncated = true;
 }
 
-/// Hard-wrap `text` into lines of at most `width` chars.
 /// Hard-wrap `text` into lines of at most `width` chars, preferring a break
 /// at a space.
 ///
@@ -736,10 +714,6 @@ fn append_bounded(into: &mut String, text: &str, max: usize, truncated: &mut boo
 /// edge, so the panel never overflows its column; a word that would cross the
 /// edge is moved down whole, so "request" is never shown as "r / equest".
 pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    wrap(text, width)
-}
-
-fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut out = Vec::new();
     if width == 0 {
         return out;

@@ -1934,6 +1934,14 @@ static BORROWED: AtomicBool = AtomicBool::new(false);
 /// How many times [`with`] or [`init`] refused a re-entrant entry.
 static REENTRANCY_REFUSALS: AtomicU32 = AtomicU32::new(0);
 
+/// Set for the whole life of an installed compositor, from inside the
+/// borrow-protected transitions. [`is_ready`] cannot answer an ownership
+/// question: it is false both for "nothing installed" and for "a borrow is
+/// live", and a caller deciding who owns the screen must not conflate the
+/// two. This flag is maintained exactly where the compositor enters and
+/// leaves the global, so a live borrow cannot hide an installed one.
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+
 /// How many re-entrant entries have been refused. Zero in a correct program.
 /// `compose_and_present` holds this borrow across the blit; the blit does not
 /// re-enter `wm`. Every other path releases the borrow before calling out.
@@ -2002,6 +2010,7 @@ pub fn init_with_ownership(
         None => match Compositor::new_with(screen, alloc) {
             Ok(compositor) => {
                 *slot = Some(compositor);
+                INSTALLED.store(true, Ordering::Release);
                 Ok(Startup::New)
             }
             Err(e) => Err(e),
@@ -2037,6 +2046,7 @@ pub fn dispose_owned() -> Result<(), WmError> {
     let result = match slot.take() {
         Some(compositor) => {
             compositor.dispose();
+            INSTALLED.store(false, Ordering::Release);
             Ok(())
         }
         None => Err(WmError::NotInitialised),
@@ -2048,6 +2058,14 @@ pub fn dispose_owned() -> Result<(), WmError> {
 /// Whether [`init`] has succeeded.
 pub fn is_ready() -> bool {
     with(|_| true).unwrap_or(false)
+}
+
+/// Whether a compositor is installed right now, exactly — including while
+/// another entry holds the borrow. The ownership question ("does somebody
+/// already own the screen?") cannot be answered by [`is_ready`], which also
+/// answers false for a live borrow; see [`INSTALLED`].
+pub fn compositor_installed() -> bool {
+    INSTALLED.load(Ordering::Acquire)
 }
 
 /// The screen the compositor was initialised for.
