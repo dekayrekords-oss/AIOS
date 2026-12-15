@@ -48,7 +48,7 @@ pub struct Recovered {
 enum Store {
     Text,
     Compact,
-    Watch,
+    Watch(observer::Cursor),
 }
 
 impl Store {
@@ -56,7 +56,7 @@ impl Store {
         match self {
             Self::Text => MAX_BYTES,
             Self::Compact => crate::compact::LIMIT,
-            Self::Watch => observer::LIMIT,
+            Self::Watch(_) => observer::LIMIT,
         }
     }
 
@@ -64,7 +64,7 @@ impl Store {
         match self {
             Self::Text => verify(bytes).map(Verified::Edge),
             Self::Compact => crate::compact::inspect(bytes).map(Verified::Edge).map_err(Error::Invalid),
-            Self::Watch => observer::inspect(bytes).map(Verified::Watch).map_err(Error::Invalid),
+            Self::Watch(_) => observer::inspect(bytes).map(Verified::Watch).map_err(Error::Invalid),
         }
     }
 }
@@ -100,7 +100,7 @@ fn path(store: Store, slot: u32, staged: bool) -> Result<Path> {
     let prefix = match store {
         Store::Text => 'E',
         Store::Compact => 'P',
-        Store::Watch => 'W',
+        Store::Watch(_) => 'W',
     };
     Ok(Path::parse(&format!("/{prefix}{slot:07}.{ext}"))?)
 }
@@ -282,13 +282,24 @@ pub fn append_compact(
 pub fn append_observation(
     fs: &mut dyn FileSystem, bytes: &[u8], scratch: &mut [u8],
 ) -> Result<u32> {
-    append_to(Store::Watch, fs, bytes, scratch)
+    append_window(fs, bytes, scratch, observer::Cursor::START)
+}
+
+/// On a fresh volume the caller must supply the verified ending cursor of
+/// the prior window. All subsequent segments use this volume's prior file.
+pub fn append_window(
+    fs: &mut dyn FileSystem, bytes: &[u8], scratch: &mut [u8], anchor: observer::Cursor,
+) -> Result<u32> {
+    if anchor.observed() % observer::WINDOW != 0 {
+        return Err(Error::Invalid("unaligned observation window"));
+    }
+    append_to(Store::Watch(anchor), fs, bytes, scratch)
 }
 
 pub fn read_observation(
     fs: &mut dyn FileSystem, slot: u32, buf: &mut [u8], expected: observer::Cursor,
 ) -> Result<Capture<observer::Summary>> {
-    let stored = load(Store::Watch, fs, slot, false, buf)?;
+    let stored = load(Store::Watch(expected), fs, slot, false, buf)?;
     match stored.report {
         Verified::Watch(report) if report.start == expected => {
             Ok(Capture { slot, len: stored.len, report })
@@ -311,14 +322,20 @@ fn append_to(
     if ix.next == CAPACITY {
         return Err(Error::Full);
     }
-    let mut expected = observer::Cursor::START;
+    let mut expected = match store {
+        Store::Watch(anchor) => anchor,
+        _ => observer::Cursor::START,
+    };
     if let Some(latest) = ix.latest {
         let previous = load(store, fs, latest, false, scratch)?;
         if let Verified::Watch(summary) = previous.report {
             expected = summary.end;
         }
     }
-    if let Verified::Watch(summary) = &report {
+    if let (Store::Watch(anchor), Verified::Watch(summary)) = (store, &report) {
+        if summary.start.observed() / observer::WINDOW != anchor.observed() / observer::WINDOW {
+            return Err(Error::Invalid("wrong observation window"));
+        }
         if summary.start != expected {
             return Err(Error::Invalid("discontinuous observation segment"));
         }

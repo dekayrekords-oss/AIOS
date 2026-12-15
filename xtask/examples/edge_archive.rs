@@ -151,6 +151,17 @@ mod host {
     pub fn run() -> Result<(), String> {
         let mut args = std::env::args_os().skip(1);
         if let Some(arg) = args.next() {
+            if let Some(mode @ ("--observe" | "--check-observations")) = arg.to_str() {
+                let count = crate::observer_host::windows(args.next())?;
+                if args.next().is_some() {
+                    return Err("too many arguments".into());
+                }
+                return if mode == "--observe" {
+                    crate::observer_host::run(count)
+                } else {
+                    crate::observer_host::check(count)
+                };
+            }
             if args.next().is_some() {
                 return Err("too many arguments".into());
             }
@@ -158,8 +169,6 @@ mod host {
                 Some("--compact") => compact_round_trip(false),
                 Some("--pack") => compact_round_trip(true),
                 Some("--unpack") => unpack(),
-                Some("--observe") => crate::observer_host::run(),
-                Some("--check-observations") => crate::observer_host::check(),
                 _ => Err("expected no arguments, --compact, --pack, --unpack, --observe or --check-observations".into()),
             };
         }

@@ -28,6 +28,7 @@ fn clock_ns() -> u64 {
 }
 
 fn wait_until(due: u64) -> u64 {
+    observations::pace(due);
     assert_eq!(due, clock_ns() + 1_000_000);
     NOW.with(|now| now.set(due));
     due
@@ -226,6 +227,11 @@ fn timeout(at: u64, delay: u32, published: usize) -> String {
 
 #[path = "edge_observer.rs"]
 mod observations;
+
+#[test]
+fn independent_observer_spans_four_seconds() {
+    observations::paced_timeout();
+}
 
 mod boundary {
     use super::*;

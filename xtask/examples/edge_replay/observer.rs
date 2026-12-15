@@ -8,6 +8,10 @@ use core::fmt::Write;
 
 pub const SAMPLES: u64 = 256;
 pub const SEGMENTS: usize = 8;
+pub const WINDOW: u64 = SAMPLES * SEGMENTS as u64;
+pub const MAX_WINDOWS: usize = 300;
+pub const DEFAULT_WINDOWS: usize = 4;
+const MAX_SAMPLES: u64 = WINDOW * MAX_WINDOWS as u64;
 pub const LIMIT: usize = 32 * 1024;
 const MAX_M1: u64 = 16;
 
@@ -72,7 +76,7 @@ impl Cursor {
     fn from_header(line: &[u8]) -> Check<Self> {
         let [seq, due, outputs, last, state] = fields::<5>(line, b"watch1 start ")?;
         let c = Self { seq, due, outputs, last, state };
-        if seq >= SAMPLES * SEGMENTS as u64 || seq % SAMPLES != 0
+        if seq >= MAX_SAMPLES || seq % SAMPLES != 0
             || due % PERIOD_NS != 0 || due / PERIOD_NS <= seq
             || outputs > MAX_M1 || (outputs == 0) != (last == 0)
             || !matches!(state, 0 | 1 | 2 | 7) || (state == 7 && outputs == MAX_M1)
@@ -101,7 +105,7 @@ pub struct Segment {
 
 impl Segment {
     pub fn begin(start: Cursor) -> Check<Self> {
-        if start.seq >= SAMPLES * SEGMENTS as u64 || start.seq % SAMPLES != 0 {
+        if start.seq >= MAX_SAMPLES || start.seq % SAMPLES != 0 {
             return Err("observation window exhausted");
         }
         let mut bytes = String::with_capacity(LIMIT);
@@ -205,10 +209,17 @@ pub fn inspect(bytes: &[u8]) -> Check<Summary> {
 }
 
 pub fn verify_stream(bytes: &[u8]) -> Check<Cursor> {
+    verify_window(bytes, Cursor::START)
+}
+
+/// Verify one entire volume in the context of the preceding volume.
+pub fn verify_window(bytes: &[u8], mut cursor: Cursor) -> Check<Cursor> {
+    if cursor.observed() % WINDOW != 0 {
+        return Err("unaligned observation window");
+    }
     if bytes.len() > LIMIT * SEGMENTS {
         return Err("oversized observation stream");
     }
-    let mut cursor = Cursor::START;
     let mut rest = bytes;
     for _ in 0..SEGMENTS {
         let mut len = 0;

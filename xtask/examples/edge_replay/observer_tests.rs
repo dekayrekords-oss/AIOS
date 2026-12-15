@@ -102,7 +102,10 @@ fn require_every_segment_in_order_and_same_controller_history() {
         start = info.end;
         frames.push(bytes);
     }
-    assert!(Segment::begin(start).is_err());
+    // A full volume can now anchor a new one. The single-volume verifier
+    // must still reject an extra segment, even when individually valid.
+    let (extra, _) = complete(start, &[]);
+    assert!(verify_stream((frames.concat() + &extra).as_bytes()).is_err());
     assert_eq!(verify_stream(frames.concat().as_bytes()), Ok(start));
     assert!(verify_stream(frames[..7].concat().as_bytes()).is_err());
     frames.swap(0, 1);
