@@ -271,11 +271,17 @@ struct Progress {
 }
 
 fn recorder(rx: Receiver<Frame>, progress: mpsc::Sender<Progress>) -> Vec<Vec<u8>> {
+    recorder_files(rx, progress, END / SEGMENT)
+}
+
+fn recorder_files(
+    rx: Receiver<Frame>, progress: mpsc::Sender<Progress>, files: u64,
+) -> Vec<Vec<u8>> {
     let mut disk = host::Volume::packed();
     let mut encoded = vec![0; 64 * 1024];
     let mut scratch = vec![0; encoded.len()];
     let mut originals = Vec::new();
-    for slot in 0..END / SEGMENT {
+    for slot in 0..files {
         let text = receive(&rx, slot * SEGMENT).unwrap();
         let len = host::encode_from(&text[..], &mut encoded).unwrap();
         {
@@ -470,6 +476,9 @@ fn exercise(mode: &'static str) {
               fallback={stale} files={} generation={generation} full={full} offline={offline} \
               stall_ms={stall_ms} after={}", checksums.len(), END - BACK);
 }
+
+#[path = "continuous.rs"]
+mod continuous;
 
 mod proof {
     use super::*;
