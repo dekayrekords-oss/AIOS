@@ -1,9 +1,6 @@
 //! Host unit tests for Stage 1 user shared memory rules (`kernel/src/mm/shm_model.rs`).
 
-#[path = "../../kernel/src/mm/shm_model.rs"]
-mod shm_model;
-
-use shm_model::{
+use crate::shm_model::{
     choose_auto_vaddr, parse_prot, required_rights_bits, rights_allow_prot, validate_create,
     validate_hint_vaddr, MAX_SHM_PAGES, PAGE_SIZE, SHM_FLAGS_MASK, SHM_HUGE, SHM_PINNED,
     USER_SHM_BASE, USER_SHM_LIMIT, USER_SHM_MIN_HINT,

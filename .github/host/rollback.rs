@@ -82,11 +82,11 @@ const CHECK_NAMES: [&str; 3] = [
 ];
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-struct WinId(u32);
+pub struct WinId(u32);
 impl WinId { const INVALID: Self = Self(0); }
 // `desc.width`/`desc.height` are `usize` in the real guest_test.rs signatures.
-struct Screen { width: usize, height: usize }
-enum WindowKind { Panel }
+pub struct Screen { width: usize, height: usize }
+pub enum WindowKind { Panel }
 mod graphics {
     pub fn descriptor() -> Option<super::Screen> {
         if super::machine(|m| m.no_gop) { return None; }

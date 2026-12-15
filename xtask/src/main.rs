@@ -160,6 +160,10 @@ mod vt_lock_tests;
 
 // Host tests for Stage 1 user shared memory rules (`kernel/src/mm/shm_model.rs`).
 #[cfg(test)]
+#[path = "../../kernel/src/mm/shm_model.rs"]
+mod shm_model;
+
+#[cfg(test)]
 mod shm_tests;
 
 // Host tests for the GPU-6 device ledger and pinned/device quotas.

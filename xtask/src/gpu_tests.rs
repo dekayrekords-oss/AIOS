@@ -16,9 +16,6 @@ mod gpu_amd;
 #[path = "../../kernel/src/gpu/nvidia/mod.rs"]
 mod nv_nvidia;
 
-#[path = "../../kernel/src/mm/shm_model.rs"]
-mod shm_model;
-
 use gpu_amd::{
     classify, decode_gc_version_reg, gc_version, gc_version_reg_to_target, identify,
     is_supported_gc, is_supported_gc_reg, parse_gc_version, AmdKind, GcVersionReg, IdentifyError,
@@ -33,7 +30,7 @@ use nv_nvidia::{
     pagetable as nv_pagetable, regwin as nv_regwin, rpcchain as nv_rpcchain, submit as nv_submit,
     wpr as nv_wpr,
 };
-use shm_model::{
+use crate::shm_model::{
     check_dmem_alloc_quota, check_pinned_alloc_quota, round_dmem_bytes, QuotaError, ResourceQuotas,
     ResourceUsage, MAX_DMEM_BYTES, MAX_PINNED_PAGES,
 };
