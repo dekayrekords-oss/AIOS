@@ -252,9 +252,58 @@ pub const M1_MIN_VETOES: u64 = 1;
 pub const M1_MIN_STALE_FALLBACKS: u64 = 1;
 pub const M1_MIN_AI_INFERENCES: u64 = 10;
 
+/// Version 2 records measure wake lateness against the original 1 kHz grid.
+/// The response includes publication. The 5 ms work limit remains functional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct M1Timing {
+    pub period_ns: u64,
+    pub waits: u64,
+    pub skipped: u64,
+    pub late: u64,
+    pub response_ns: u64,
+}
+
+const M1_MIN_RELEASES: u64 = 10_000;
+const M1_PERIOD_NS: u64 = 1_000_000;
+
+/// Legacy summaries are still usable for functional checks. Refuse partial
+/// timing extensions, conflicting aliases and repeated counters in either form.
+fn m1_timing(rest: &str) -> Result<Option<M1Timing>, ()> {
+    let mut fields = std::collections::BTreeMap::new();
+    for token in rest.split_whitespace() {
+        let (key, value) = token.split_once('=').ok_or(())?;
+        let key = match key {
+            "min_jitter_ns" => "min",
+            "p50_jitter_ns" => "p50",
+            "p99_jitter_ns" => "p99",
+            "max_jitter_ns" => "max",
+            other => other,
+        };
+        if key.is_empty() || value.is_empty() || fields.insert(key, value).is_some() {
+            return Err(());
+        }
+    }
+    let keys = ["v", "period_ns", "waits", "skipped", "late", "response_ns"];
+    if keys.iter().all(|key| !fields.contains_key(*key)) {
+        return Ok(None);
+    }
+    let number = |key: &str| fields.get(key).ok_or(())?.parse::<u64>().map_err(|_| ());
+    if number("v")? != 2 {
+        return Err(());
+    }
+    Ok(Some(M1Timing {
+        period_ns: number("period_ns")?,
+        waits: number("waits")?,
+        skipped: number("skipped")?,
+        late: number("late")?,
+        response_ns: number("response_ns")?,
+    }))
+}
+
 /// Parsed telemetry summary emitted by `user/m1_rt_ctrl`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct M1RtStats {
+    pub timing: Option<M1Timing>,
     pub ticks: u64,
     pub min_jitter_ns: u64,
     pub p50_jitter_ns: u64,
@@ -270,6 +319,7 @@ pub struct M1RtStats {
 /// `m1: jitter_ns` summary line).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct M1GateMetrics {
+    pub timing: Option<M1Timing>,
     pub test_name: String,
     pub ticks: Option<u64>,
     pub min_jitter_ns: Option<u64>,
@@ -288,6 +338,7 @@ impl M1GateMetrics {
     pub fn from_parts(test_name: impl Into<String>, rt: M1RtStats, ai_inferences: u64) -> Self {
         Self {
             test_name: test_name.into(),
+            timing: rt.timing,
             ticks: Some(rt.ticks),
             min_jitter_ns: Some(rt.min_jitter_ns),
             p50_jitter_ns: rt.p50_jitter_ns,
@@ -352,6 +403,36 @@ impl M1GateMetrics {
                 self.test_name, self.max_jitter_ns
             ));
         }
+        let ticks = self.ticks.unwrap_or(0);
+        if ticks < M1_MIN_RELEASES {
+            return Err(format!(
+                "{}: {ticks} outputs, need at least {M1_MIN_RELEASES} for hardware timing",
+                self.test_name
+            ));
+        }
+        let t = self.timing.ok_or_else(|| {
+            format!("{}: missing fixed-period v2 timing evidence", self.test_name)
+        })?;
+        if t.period_ns != M1_PERIOD_NS || t.waits != 0 || t.skipped != 0 || t.late != 0 {
+            return Err(format!(
+                "{}: incomplete 1 kHz coverage (period_ns={}, waits={}, skipped={}, late={})",
+                self.test_name, t.period_ns, t.waits, t.skipped, t.late
+            ));
+        }
+        if self.min_jitter_ns.is_none_or(|min| min > self.p50_jitter_ns)
+            || self.p50_jitter_ns > self.p99_jitter_ns
+            || self.p99_jitter_ns > self.max_jitter_ns
+            || self.max_jitter_ns >= M1_PERIOD_NS
+            || self.max_jitter_ns > t.response_ns
+            || t.response_ns > M1_PERIOD_NS
+            || self.vetoes > ticks
+            || self.stale_fallbacks > ticks - self.vetoes
+        {
+            return Err(format!(
+                "{}: inconsistent timing or response beyond the 1 ms deadline",
+                self.test_name
+            ));
+        }
         Ok(())
     }
 }
@@ -392,6 +473,7 @@ pub fn parse_m1_rt_stats(line: &str) -> Option<M1RtStats> {
     }
 
     Some(M1RtStats {
+        timing: m1_timing(rest).ok()?,
         ticks: ticks?,
         min_jitter_ns: min_jitter_ns?,
         p50_jitter_ns: p50_jitter_ns?,
@@ -458,6 +540,7 @@ pub fn parse_m1_combined_summary(line: &str) -> Option<M1GateMetrics> {
     }
 
     Some(M1GateMetrics {
+        timing: m1_timing(rest).ok()?,
         test_name,
         ticks,
         min_jitter_ns: min,
@@ -1538,7 +1621,66 @@ Hardware discovery complete.
         assert!(metrics.check_thresholds().is_ok());
         assert!(metrics
             .check_hw_thresholds(M1_HW_MAX_P99_NS, M1_HW_MAX_JITTER_NS)
-            .is_ok());
+            .unwrap_err()
+            .contains("10000"));
+    }
+
+    #[test]
+    fn m1_timing_requires_full_coverage_in_both_record_formats() {
+        let full = "ticks=10000 min_jitter_ns=1 p50_jitter_ns=2500 p99_jitter_ns=200000 max_jitter_ns=500000 misses=0 vetoes=4 stale_fallbacks=4 torn=0 v=2 period_ns=1000000 waits=0 skipped=0 late=0 response_ns=1000000";
+        let check = |fields: &str, valid: bool| {
+            let rt = parse_m1_rt_stats(&format!("m1: rt_ctrl {fields}")).unwrap();
+            let paired = M1GateMetrics::from_parts("control", rt, 10);
+            let together = parse_m1_combined_summary(&format!(
+                "m1: jitter_ns test=control {fields} ai_inferences=10"
+            )).unwrap();
+            assert_eq!(paired, together);
+            assert!(paired.check_thresholds().is_ok());
+            assert_eq!(
+                paired.check_hw_thresholds(M1_HW_MAX_P99_NS, M1_HW_MAX_JITTER_NS).is_ok(),
+                valid, "{fields}"
+            );
+        };
+        check(full, true);
+        check(full.split(" v=").next().unwrap(), false);
+        for (from, to) in [
+            ("ticks=10000", "ticks=9999"),
+            ("ticks=10000", "ticks=16"),
+            ("period_ns=1000000", "period_ns=1000001"),
+            ("waits=0", "waits=1"),
+            ("skipped=0", "skipped=1"),
+            ("late=0", "late=1"),
+            ("response_ns=1000000", "response_ns=1000001"),
+            ("response_ns=1000000", "response_ns=499999"),
+            ("max_jitter_ns=500000", "max_jitter_ns=500001"),
+            ("p99_jitter_ns=200000", "p99_jitter_ns=200001"),
+            ("p99_jitter_ns=200000", "p99_jitter_ns=2499"),
+            ("min_jitter_ns=1", "min_jitter_ns=2501"),
+            ("vetoes=4", "vetoes=18446744073709551615"),
+            ("stale_fallbacks=4", "stale_fallbacks=9997"),
+        ] {
+            check(&full.replace(from, to), false);
+        }
+    }
+
+    #[test]
+    fn m1_timing_rejects_incomplete_and_ambiguous_summaries() {
+        let core = "ticks=10000 min_jitter_ns=1 p50_jitter_ns=2 p99_jitter_ns=3 max_jitter_ns=4 misses=0 vetoes=1 stale_fallbacks=1 torn=0";
+        let extension = "v=2 period_ns=1000000 waits=0 skipped=0 late=0 response_ns=5";
+        for bad in [
+            extension.replace("v=2", "v=1"),
+            extension.replace("period_ns=1000000", ""),
+            extension.replace("response_ns=5", "response_ns=18446744073709551616"),
+            format!("{extension} ticks=10001"),
+            format!("{extension} p99=2"),
+            format!("{extension} skipped=1"),
+            format!("{extension} late"),
+        ] {
+            assert!(parse_m1_rt_stats(&format!("m1: rt_ctrl {core} {bad}")).is_none());
+            assert!(parse_m1_combined_summary(&format!(
+                "m1: jitter_ns {core} {bad} ai_inferences=10"
+            )).is_none());
+        }
     }
 
     #[test]

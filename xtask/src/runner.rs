@@ -1364,20 +1364,36 @@ impl M1StagedStats {
         None
     }
 
-    fn observe_line(&mut self, line: &str) -> bool {
-        if let Some(m) = protocol::parse_m1_combined_summary(line) {
-            self.combined = Some(m);
-            return true;
+    fn pending(&self) -> bool {
+        self.rt.is_some() || self.ai_inferences.is_some() || self.combined.is_some()
+    }
+
+    /// A second or damaged record must not let a later good summary hide it.
+    fn observe_line(&mut self, line: &str, errors: &mut Vec<String>) -> bool {
+        let Some((_, body)) = line.split_once("m1: ") else {
+            return false;
+        };
+        let body = body.trim();
+        if matches!(body, "rt_ctrl mode=standalone" | "rt_ctrl mode=coexist") {
+            return false;
         }
-        if let Some(rt) = protocol::parse_m1_rt_stats(line) {
-            self.rt = Some(rt);
-            return true;
+        let valid = if body.starts_with("jitter_ns ") {
+            !self.pending() && protocol::parse_m1_combined_summary(line)
+                .is_some_and(|m| self.combined.replace(m).is_none())
+        } else if body.starts_with("rt_ctrl ") {
+            self.combined.is_none() && self.rt.is_none() && protocol::parse_m1_rt_stats(line)
+                .is_some_and(|rt| self.rt.replace(rt).is_none())
+        } else if body.starts_with("ai_inferences=") {
+            self.combined.is_none() && self.ai_inferences.is_none()
+                && body.split_whitespace().count() == 1 && protocol::parse_m1_ai_inferences(line)
+                    .is_some_and(|n| self.ai_inferences.replace(n).is_none())
+        } else {
+            return false;
+        };
+        if !valid {
+            errors.push("malformed, mixed or duplicate M1 telemetry".to_string());
         }
-        if let Some(ai) = protocol::parse_m1_ai_inferences(line) {
-            self.ai_inferences = Some(ai);
-            return true;
-        }
-        false
+        valid
     }
 }
 
@@ -1471,6 +1487,10 @@ pub fn parse_serial_log_text(contents: &str, filter: Option<&str>) -> TestReport
 
         // Individual test markers.
         if let Some(marker) = protocol::parse_test_marker(&line) {
+            if standalone_m1.pending() {
+                report.m1_gate_violations.push("M1 telemetry crossed a test boundary".to_string());
+                standalone_m1.clear();
+            }
             match marker {
                 TestMarker::Begin { name } => {
                     if !seen_names.insert(name.clone()) {
@@ -1626,8 +1646,10 @@ pub fn parse_serial_log_text(contents: &str, filter: Option<&str>) -> TestReport
         // M1 telemetry lines: collect inside tracked `m1.*` gate tests, or
         // outside any test window for standalone bare-metal serial captures.
         if open_m1_test.is_some() {
-            window_m1.observe_line(&line);
-        } else if open_any_test.is_none() && standalone_m1.observe_line(&line) {
+            window_m1.observe_line(&line, &mut report.m1_gate_violations);
+        } else if open_any_test.is_none()
+            && standalone_m1.observe_line(&line, &mut report.m1_gate_violations)
+        {
             if let Some(metrics) = standalone_m1.take_metrics("m1.bare_metal") {
                 if let Err(violation) = metrics.check_thresholds() {
                     report.m1_gate_violations.push(violation);
@@ -1660,6 +1682,10 @@ pub fn parse_serial_log_text(contents: &str, filter: Option<&str>) -> TestReport
                 continue;
             }
         }
+    }
+
+    if standalone_m1.pending() {
+        report.m1_gate_violations.push("incomplete standalone M1 telemetry".to_string());
     }
 
     // Tests that began but never finished are treated as timeouts (incomplete).
@@ -1969,6 +1995,30 @@ Type 'help' at the aios> prompt. Boot shell ready.
         assert_eq!(report.reported_passed, 2);
         assert_eq!(report.reported_failed, 0);
         assert!(report.validate().is_ok());
+    }
+
+    #[test]
+    fn m1_timing_damaged_or_duplicate_evidence_cannot_be_overwritten() {
+        let name = "m1.rt_control_under_ai_load";
+        let rt = "m1: rt_ctrl ticks=10000 min_jitter_ns=0 p50_jitter_ns=1 p99_jitter_ns=2 max_jitter_ns=3 misses=0 vetoes=4 stale_fallbacks=4 torn=0 v=2 period_ns=1000000 waits=0 skipped=0 late=0 response_ns=42";
+        let ai = "m1: ai_inferences=16";
+        let log = |extra: &str| format!(
+            "Boot shell ready.\n[TEST:BEGIN] {name}\nm1: rt_ctrl mode=coexist\n{extra}\n{rt}\n{ai}\n[TEST:PASS] {name}\n[TEST:SUITE_COMPLETE] passed=1 failed=0 skipped=0\n"
+        );
+        let report = parse_serial_log_text(&log(""), None);
+        report.validate().unwrap();
+        assert_eq!(report.m1_metrics.len(), 1);
+        let m = &report.m1_metrics[0];
+        m.check_hw_thresholds(protocol::M1_HW_MAX_P99_NS, protocol::M1_HW_MAX_JITTER_NS)
+            .unwrap();
+        for bad in [rt, ai, "m1: rt_ctrl ticks=3 v=2", "m1: ai_inferences=9 bad",
+                    "m1: jitter_ns p50=1 p99=2 max=2 misses=0 vetoes=4 stale_fallbacks=4 ai_inferences=10 torn=0"] {
+            check(&log(bad), false, Some("duplicate M1 telemetry"));
+        }
+        let mixed = format!("{rt}\n{PASS_LOG}{ai}\n");
+        let report = parse_serial_log_text(&mixed, None);
+        assert!(report.m1_metrics.is_empty());
+        assert!(!report.m1_gate_violations.is_empty());
     }
 
     #[test]

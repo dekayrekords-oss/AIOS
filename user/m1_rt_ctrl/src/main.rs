@@ -8,8 +8,8 @@
 //! - Reads `ai/advisor/target` (`Kind::Latest`, `max_age_ns = 100_000_000`) lock-free.
 //! - On `Sample::Fresh`, computes nominal tracking velocity `v_cmd` and clamps it
 //!   with the closed-form 1D barrier `v_safe = min(v_cmd, alpha * (d_obs - d_min))`.
-//! - On `Sample::Stale`, commands deterministic safe hold (`v_safe = 0`,
-//!   `stale_fallback = 1`).
+//! - Exercises stale advice in a scripted phase of the 16-step fixture.
+//!   The short fixture cannot establish sustained timing or hardware safety.
 //! - Publishes `PlantState` (`robot/plant/state`, Kind 1), `ControlCmd`
 //!   (`robot/ctrl/cmd`, Kind 1), and `M1TelemetryRecord`
 //!   (`robot/ctrl/telemetry`, Kind 2 16-slot ring).
@@ -36,22 +36,17 @@ use m1_infer::{
 };
 use userlib::{out, sleep_ticks, write, SHM_PROT_READ, SHM_PROT_RW};
 
-const RT_PERIOD_NS: u64 = 1_000_000;
+mod timing;
+use timing::{Release, Totals, PERIOD_NS as RT_PERIOD_NS};
 const PLANT_DT_MS: i64 = 2;
 const STALL_HOLD_CYCLES_PER_TICK: u32 = 4;
 const MAX_WAIT_CYCLES_PER_TICK: u32 = 4_000;
 
-/// Wait for the next 1 ms periodic RT control release using the global
-/// monotonic nanosecond clock (`clock_ns()`).
-///
-/// Looping on `clock_ns() >= *next_target_ns` around `sleep_ticks(1)` ensures
-/// true 1 ms periodic pacing even when per-CPU LAPIC tick skew causes
-/// `expire_sleepers` on another core to wake `sleep_ticks` early.
-fn wait_next_period(next_target_ns: &mut u64) -> u64 {
+/// Recheck after early wakes. The caller advances the absolute schedule.
+fn wait_until(target_ns: u64) -> u64 {
     loop {
         let now = clock_ns();
-        if now >= *next_target_ns {
-            *next_target_ns = now.saturating_add(RT_PERIOD_NS);
+        if now >= target_ns {
             return now;
         }
         sleep_ticks(1);
@@ -87,6 +82,7 @@ fn parse_u64(s: &str) -> Option<u64> {
 
 #[derive(Clone, Copy)]
 struct LoopStats {
+    timing: Totals,
     ticks: u64,
     misses: u64,
     vetoes: u64,
@@ -139,7 +135,7 @@ fn push_u64(buf: &mut [u8], pos: &mut usize, mut val: u64) {
     push_bytes(buf, pos, &digits[i..]);
 }
 
-fn print_stats(stats: &LoopStats) {
+fn print_stats(stats: &LoopStats) -> bool {
     // Format into a single stack buffer and emit in one `SYS_WRITE` call so the
     // stat line is atomic under the kernel serial lock on SMP runs.
     let mut buf = [0u8; 256];
@@ -162,8 +158,22 @@ fn print_stats(stats: &LoopStats) {
     push_u64(&mut buf, &mut pos, stats.stale_fallbacks);
     push_bytes(&mut buf, &mut pos, b" torn=");
     push_u64(&mut buf, &mut pos, stats.torn);
-    push_bytes(&mut buf, &mut pos, b"\n");
-    let _ = write(1, &buf[..pos]);
+    push_bytes(&mut buf, &mut pos, b" v=2 period_ns=");
+    push_u64(&mut buf, &mut pos, RT_PERIOD_NS);
+    push_bytes(&mut buf, &mut pos, b" waits=");
+    push_u64(&mut buf, &mut pos, stats.timing.waits);
+    push_bytes(&mut buf, &mut pos, b" skipped=");
+    push_u64(&mut buf, &mut pos, stats.timing.skipped);
+    push_bytes(&mut buf, &mut pos, b" late=");
+    push_u64(&mut buf, &mut pos, stats.timing.late_outputs);
+    push_bytes(&mut buf, &mut pos, b" response_ns=");
+    push_u64(&mut buf, &mut pos, stats.timing.max_response_ns);
+    // A truncated serial record must never look like a complete summary.
+    if pos == buf.len() {
+        return false;
+    }
+    buf[pos] = b'\n';
+    write(1, &buf[..=pos]) == (pos + 1) as i64
 }
 
 fn publish_plant(publisher: &mut LatestPublisher, plant: &PlantState) -> Result<(), isize> {
@@ -269,10 +279,13 @@ where
     let mut wait_cycles = 0u32;
     let mut stale_cycles = 0u32;
     let mut advisor_buf = [0u8; AdvisorTarget::BYTES];
-    let mut next_target_ns = clock_ns().saturating_add(RT_PERIOD_NS);
+    let mut next_target_ns = clock_ns().checked_add(RT_PERIOD_NS).ok_or(17isize)?;
+    let mut timing = Totals::default();
 
     while plant_tick < TICK_DONE {
-        let wakeup_ns = wait_next_period(&mut next_target_ns);
+        let wakeup_ns = wait_until(next_target_ns);
+        let release = Release::at(next_target_ns, wakeup_ns).ok_or(17isize)?;
+        next_target_ns = release.next_ns;
         feed_standalone(plant_tick, &plant, wakeup_ns)?;
 
         let sample = advisor_sub
@@ -321,6 +334,7 @@ where
         };
 
         let Some((v_safe, vetoed, stale_fallback, trace_id)) = commit_decision else {
+            timing.record(release, None).ok_or(17isize)?;
             if wait_cycles > MAX_WAIT_CYCLES_PER_TICK {
                 return Err(7);
             }
@@ -338,9 +352,7 @@ where
         );
         publish_plant(plant_pub, &next_plant)?;
 
-        let publish_ns = clock_ns();
-        let jitter_ns = publish_ns.saturating_sub(wakeup_ns);
-        let missed = jitter_ns > DEFAULT_DEADLINE_NS;
+        let jitter_ns = release.wake_lateness_ns();
 
         let cmd = ControlCmd {
             tick: plant_tick,
@@ -350,7 +362,12 @@ where
             _pad: [0u8; 6],
             loop_jitter_ns: jitter_ns,
         };
-        publish_cmd(cmd_pub, &cmd, publish_ns, trace_id)?;
+        publish_cmd(cmd_pub, &cmd, clock_ns(), trace_id)?;
+        let publish_ns = clock_ns();
+        timing.record(release, Some(publish_ns)).ok_or(17isize)?;
+        // Preserve the functional work-time limit. The hardware gate separately
+        // requires one completed output per slot and bounded release lateness.
+        let missed = publish_ns - wakeup_ns > DEFAULT_DEADLINE_NS;
 
         let mut flags = 0u32;
         if vetoed {
@@ -385,6 +402,7 @@ where
     let (min_jitter_ns, p50_jitter_ns, p99_jitter_ns, max_jitter_ns) =
         summarize_jitter(&mut jitter_samples);
     Ok(LoopStats {
+        timing,
         ticks: TICK_DONE,
         misses,
         vetoes,
@@ -551,10 +569,11 @@ fn standalone_self() -> isize {
     // Give `m1_ai_worker` a 10 ms quiet window after observing `plant.tick = 16`
     // to finish its 3-syscall `m1: ai_inferences=<N>\n` print before we emit our
     // single-syscall `m1: rt_ctrl ...` line.
-    let mut quiet_until_ns = clock_ns().saturating_add(10 * RT_PERIOD_NS);
-    let _ = wait_next_period(&mut quiet_until_ns);
+    let _ = wait_until(clock_ns().saturating_add(10 * RT_PERIOD_NS));
 
-    print_stats(&stats);
+    if !print_stats(&stats) {
+        return 16;
+    }
     if stats.misses != 0 || stats.vetoes != 4 || stats.stale_fallbacks != 4 || stats.torn != 0 {
         return 15;
     }
@@ -830,10 +849,11 @@ fn coexist_granted(argc: isize, argv: *const *const u8) -> isize {
     // Give `m1_ai_worker` a 10 ms quiet window after observing `plant.tick = 16`
     // to finish its 3-syscall `m1: ai_inferences=<N>\n` print before we emit our
     // single-syscall `m1: rt_ctrl ...` line.
-    let mut quiet_until_ns = clock_ns().saturating_add(10 * RT_PERIOD_NS);
-    let _ = wait_next_period(&mut quiet_until_ns);
+    let _ = wait_until(clock_ns().saturating_add(10 * RT_PERIOD_NS));
 
-    print_stats(&stats);
+    if !print_stats(&stats) {
+        return 16;
+    }
     if stats.misses != 0 || stats.vetoes != 4 || stats.stale_fallbacks != 4 || stats.torn != 0 {
         return 15;
     }
