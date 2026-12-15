@@ -32,3 +32,21 @@ The explicit `trace` argument to the existing standalone M1 fixture selects a po
 - The reported wake p99 is nearest rank, rounded up to the next whole microsecond. Values beyond the histogram range are labeled over 1000 µs. Only wakes with publications are measured. A capture with missing outputs cannot be used to show continuous timing compliance.
 
 The analyzer holds a fixed 96-bin plot, histogram, 16 recent rows and latest interruption. Neither the analyzer nor the encoder needs the standard library. The CLI adds buffered host I/O and formats text, CSV and a static report. Its readback tests do not establish crash durability, performance on a particular PC or hardware timing acceptance.
+
+## AIOS filesystem round trip
+
+The sibling `edge_archive` example takes one Edge1 capture on standard input. It exercises the actual AIOS VFS and exFAT driver on a freshly allocated memory block, closes the file, checks the staged bytes, publishes a new name and reads it back. It drops the filesystem, creates a separate memory block from its sector contents, reopens exFAT, revalidates the newest committed capture, then returns its exact bytes on standard output. The buffer and all filesystem state are discarded on exit. This host example never takes a device or path argument.
+
+```sh
+cargo build --locked --release -p xtask --example edge_archive
+target/release/examples/edge_archive < example.edge1 > recovered.edge1
+cmp example.edge1 recovered.edge1
+./edge-replay --html < recovered.edge1 > recovered.html
+```
+
+The reusable `archive` module takes an exclusively owned AIOS filesystem. It uses slots 0 through 15 and a maximum of 1 MiB per segment. Supply separate scratch space for the larger of the incoming and last committed segments. Split longer recordings into independently complete Edge1 captures before archival. The 600,000-slot replay intentionally exceeds this small-segment bound.
+
+- The reserved namespace is `/E0000000.TMP` through `/E0000015.TMP` and their `.LOG` names. The caller must guarantee a single writer and a filesystem supporting rename. The VFS has no exclusive-create flag.
+- A 32-byte header binds each segment to its slot, size and numeric trace checksum. The application never overwrites old files. Each visible stage consumes a slot even if publication fails. At capacity, retain the old volume and provide a new one.
+- Recovery reports leftover stages alongside the highest published slot. A damaged published capture fails recovery. An explicit older-slot read is available. A publication error can occur after the rename is visible. Reopen and inspect before retrying. Never retry a failed close.
+- A successful in-memory reopen proves the recorded bytes suffice for that reader. It does not qualify physical media, sudden power loss, reliable flush support or a booted background service.
