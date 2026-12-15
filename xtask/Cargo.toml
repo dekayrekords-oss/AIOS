@@ -30,3 +30,8 @@ aios-vfs = { path = "../storage/vfs" }
 aios-gguf = { path = "../sdk/m2_gguf" }
 aios-ps2kbd = { path = "../drivers/ps2kbd" }
 aios-text-render = { path = "../desktop/text" }
+
+# Linux host fault tests use the existing M1 worker math and telemetry codec.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+aios-bus = { path = "../sdk/bus" }
+m1_infer = { path = "../sdk/m1_infer" }

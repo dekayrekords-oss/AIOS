@@ -76,3 +76,13 @@ All integers are little endian. An eight-byte ASCII magic is followed by one byt
 Each row starts with a 48-bit word. In ordinary rows bits 0–19 encode nanoseconds from due to wake, 20–42 nanoseconds from wake to publication, and 43–45 the original Edge1 flags. Bit 46 indicates CRLF. With zero waits the original due time equals the next expected release on the same grid, including any periods skipped during the preceding wake.
 
 Bit 47 marks a wide row. In that case bits 0–45 must be zero, followed after the word by five unsigned 64-bit values for due, wake, publication, waits and flags. A wide record is invalid if an ordinary one suffices. The four original end fields follow the last row. A final unsigned 64-bit FNV-1a over every preceding packed byte binds the exact representation. Both checksums detect accidental corruption and provide no authentication. No compressor, OS service or model is required to reconstruct the event history.
+
+## Recorder isolation on a Linux host
+
+The Linux test harness starts only its own inference fixture in another process. It runs the M1 int8 network and the small, generated GGUF transformer. The healthy control supplies a response for each 64 ms window of simulated input. In separate cases the child waits between token evaluations, panics there, or exits during an incomplete reply. Only the test coordinator can release the wait or start a replacement. The archive thread has no model or child handle.
+
+The telemetry source stays alive by design. It sends M1 wire records with a synthetic 1 ms release grid and flags an unavailable answer as stale. Only advice may be dropped on a full queue. Before any recovery, six 1,024-output segments must commit and reopen from in-memory exFAT sectors. The first segment spans the fault. The last 1,024 observations require healthy replies again. The tests independently check the grid, all flags, per-segment checksums and exact restored text, then read all seven files again. A stopped, gapped or duplicate telemetry source must fail the segment.
+
+On the hosted Linux test lane the command is `cargo test --locked --release -p xtask --example edge_archive -- resilience::proof:: --test-threads=1 --show-output`. The ignored child entry point is selected explicitly by the parent. A child failure is accepted only at the specified boundary with its expected exit and no complete reply.
+
+This measures the supplied-data recording path under worker failure. The opt-in scripted controller still exports after its loop finishes and can exhaust its own wait budget. These results cannot establish continuous controller publication, a deadline guarantee, a boot result or physical storage durability.

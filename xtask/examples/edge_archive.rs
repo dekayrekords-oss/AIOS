@@ -185,3 +185,7 @@ mod tests;
 #[cfg(test)]
 #[path = "edge_replay/compact_tests.rs"]
 mod compact_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "edge_replay/resilience.rs"]
+mod resilience;

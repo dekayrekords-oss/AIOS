@@ -1100,6 +1100,7 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "aios-bus",
  "aios-exfat",
  "aios-fatfs",
  "aios-gguf",
@@ -1109,6 +1110,7 @@ dependencies = [
  "aios-vfs",
  "fatfs",
  "libc",
+ "m1_infer",
  "serde",
  "tempfile",
  "toml",

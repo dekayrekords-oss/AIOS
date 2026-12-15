@@ -211,6 +211,13 @@ pub fn read_slot(fs: &mut dyn FileSystem, slot: u32, buf: &mut [u8]) -> Result<C
     load(Store::Text, fs, slot, false, buf)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn read_compact_slot(
+    fs: &mut dyn FileSystem, slot: u32, buf: &mut [u8],
+) -> Result<Capture> {
+    load(Store::Compact, fs, slot, false, buf)
+}
+
 /// Never silently fall back from a damaged published file to an older one.
 pub fn recover(fs: &mut dyn FileSystem, buf: &mut [u8]) -> Result<Recovered> {
     recover_from(Store::Text, fs, buf)
