@@ -38,6 +38,7 @@ fn padded_first_frame_retry_and_client_damage() {
     const H: usize = 768;
     const S: usize = W + 9;
     const GUARD: u32 = 0xdead_beef;
+    assert_surface_drawing_helpers_keep_format_and_stride_padding();
     assert!(transfer::init_from_graphics().is_err());
     for (gop, expected) in [(PixelFormat::Bgr, Format::GOP_BGR), (PixelFormat::Rgb, Format::GOP_RGB)] {
         let mut pixels = vec![GUARD; S * H + 31];
@@ -81,6 +82,43 @@ fn padded_first_frame_retry_and_client_damage() {
         DISPLAY.with(|d| d.take());
     }
 }
+
+fn assert_surface_drawing_helpers_keep_format_and_stride_padding() {
+    use framebuffer::{FramebufferDescriptor, PixelFormat as FbFormat};
+    use surface::{Color, FramebufferSurface, SubRect};
+    const W: usize = 100;
+    const H: usize = 100;
+    const S: usize = W + 4;
+    const GUARD: u32 = 0xdead_beef;
+    let mut pixels = vec![GUARD; S * H];
+    let desc = FramebufferDescriptor::new(
+        W, H, S, FbFormat::Bgr, pixels.as_mut_ptr() as u64, pixels.len() * 4,
+    );
+    desc.validate().unwrap();
+    // SAFETY: the aligned u32 allocation covers the validated descriptor for this borrow.
+    let mut surface = unsafe { FramebufferSurface::new(&desc, pixels.as_mut_ptr().cast()) };
+    surface.draw_diagnostic_pattern();
+    assert_eq!(surface.get_pixel(0, 0), Some(Color::WHITE));
+    assert_eq!(surface.get_pixel(W, 0), None);
+    surface.put_pixel(0, 0, Color::RED);
+    surface.put_pixel(W, 0, Color::BLUE);
+    assert_eq!(surface.get_pixel(0, 0), Some(Color::RED));
+
+    let source = [
+        Color::BLACK.to_pixel_val(FbFormat::Bgr),
+        Color::WHITE.to_pixel_val(FbFormat::Bgr),
+        Color::CYAN.to_pixel_val(FbFormat::Bgr),
+        Color::MAGENTA.to_pixel_val(FbFormat::Bgr),
+    ];
+    assert_eq!(surface.blit_rows(&source, 2, SubRect::new(0, 1, 2, 1), 0, 0), 2);
+    assert_eq!(surface.get_pixel(0, 1), Some(Color::CYAN));
+    assert_eq!(surface.get_pixel(1, 1), Some(Color::MAGENTA));
+    drop(surface);
+    for row in 0..H {
+        assert!(pixels[row*S+W..(row+1)*S].iter().all(|pixel| *pixel == GUARD));
+    }
+}
+
 mod transfer {
     use super::{graphics, surface::SubRect, framebuffer::PixelFormat as GopFormat, wm};
     use aios_text_render::PixelFormat as CrateFormat;

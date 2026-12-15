@@ -502,10 +502,12 @@ fn a_full_tracker_holds_prompts_and_the_backlog_still_fails_its_drop() {
 #[test]
 fn the_window_backlog_fails_every_drop_at_both_entry_points() {
     // The model above proves what the queue policy must do; this pins the
-    // kernel glue to the same shape, because the window file cannot compile
-    // here. Reverting either production call site to a bare removal — or
+    // kernel glue to the same shape, including service's shared host fixture.
+    // Reverting either production call site to a bare removal — or
     // wiring the eviction to the wrong id — fails this test.
     let window = include_str!("../../kernel/src/desktop/assistant_window.rs");
+    let window_service = include_str!("../../kernel/src/desktop/assistant_window_service.rs");
+    assert!(window.contains("include!(\"assistant_window_service.rs\")"));
 
     // The mirrored constants are the production ones.
     assert_eq!(WINDOW_MAX_PENDING, 8);
@@ -521,7 +523,8 @@ fn the_window_backlog_fails_every_drop_at_both_entry_points() {
     // own branch* — a call parked after the branch, or a bare removal, is a
     // queue that forgets a prompt.
     for entry in ["service", "say"] {
-        let body = fn_body(window, entry);
+        let source = if entry == "service" { window_service } else { window };
+        let body = fn_body(source, entry);
         let cap = body
             .find("s.pending.len() >= MAX_PENDING")
             .unwrap_or_else(|| panic!("{entry} checks the backlog cap"));
@@ -584,10 +587,15 @@ fn the_window_backlog_fails_every_drop_at_both_entry_points() {
 
     // The remaining removals are the documented ones, not evictions: a submit
     // the bridge accepted leaves the queue, and the give-up clear empties it.
-    let service = fn_body(window, "service");
+    let service = fn_body(window_service, "service");
     assert!(service.contains("llm_bridge_glue::submit(&s.pending[i].text, s.pending[i].req_id)"));
     assert!(service.contains("s.pending.remove(i)"));
     assert!(service.contains("s.pending.clear()"));
+    let drain = service.find("llm_bridge_glue::service").expect("drains accepted IDs");
+    let failure = service.find("llm_bridge_glue::failure_reason").expect("reads the current reason");
+    assert!(drain < failure, "buffered replies precede queue failure");
+    assert!(service.contains("s.panel.fail_request(pending.req_id, reason)"));
+    assert!(!service.contains("fail_streaming"), "the queue must not settle accepted IDs");
 
     // Panel half: the failure this wiring depends on marks the reply Error,
     // stops the streaming and bounds the text, without touching the anomaly
@@ -677,9 +685,66 @@ fn the_desktop_launch_refusal_logs_the_real_reason() {
         !main_source.contains("session refused this screen"),
         "the boot must not blame the screen for every refusal"
     );
-    // The summary comment is honest about what the paths above it log: the
-    // block between the boot call and its line says the silent rollbacks log
-    // nothing, and the overclaiming sentence is gone.
+
+    // G5: the refusals that used to roll back silently now log their cause
+    // first — the screen query, and each of the three windows the session
+    // creates — so reverting any of those lines, or resealing an arm as
+    // `Err(_)`, fails this guard.
+    for (name, anchor, cause) in [
+        ("the screen query", "wm::screen() else", "screen query"),
+        ("the top bar window", "layout::BAR_TITLE", "top bar window"),
+        (
+            "the terminal window",
+            "layout::TERM_TITLE",
+            "terminal window",
+        ),
+        (
+            "the system-info window",
+            "layout::INFO_TITLE",
+            "system-info window",
+        ),
+    ] {
+        let at = boot
+            .find(anchor)
+            .unwrap_or_else(|| panic!("{name} is on the boot path"));
+        let logged = at
+            + boot[at..]
+                .find("crate::kprintln!")
+                .unwrap_or_else(|| panic!("{name} logs the refusal it found"));
+        let rolled = at
+            + boot[at..]
+                .find("rollback(s, &guard)")
+                .unwrap_or_else(|| panic!("{name} rolls back on refusal"));
+        assert!(
+            logged < rolled,
+            "{name}: the cause is logged before the rollback"
+        );
+        assert!(
+            literal_after(boot, logged).contains(cause),
+            "{name}: the log names the cause"
+        );
+    }
+    // The refused windows carry the window manager's own error, so the cause
+    // is the machine's answer rather than a generic sentence.
+    for anchor in [
+        "layout::BAR_TITLE",
+        "layout::TERM_TITLE",
+        "layout::INFO_TITLE",
+    ] {
+        let at = boot.find(anchor).expect("a window the session creates");
+        let logged = at
+            + boot[at..]
+                .find("crate::kprintln!")
+                .expect("the refusal is logged");
+        assert!(
+            literal_after(boot, logged).contains("{e:?}"),
+            "a refused window logs the window manager's own error"
+        );
+    }
+
+    // The summary comment is honest about what the paths above it log: with
+    // G5 every refusal that has a cause names it, and the silent-rollback
+    // caveat is gone.
     let boot_call = main_source
         .find("!desktop::session::boot()")
         .expect("the boot asks the session to start");
@@ -688,13 +753,22 @@ fn the_desktop_launch_refusal_logs_the_real_reason() {
         .expect("the neutral summary is in place");
     let comment = &main_source[boot_call..desktop_line];
     assert!(
-        comment.contains("rolls back without its own line"),
-        "the comment must say the silent rollback paths log nothing"
+        comment.contains("logs its own cause"),
+        "the comment must say every refusal path logs its cause"
     );
     assert!(
-        !comment.contains("Every refusal path logged its own reason"),
-        "the comment must not claim every refusal logs a cause"
+        !comment.contains("rolls back without its own line"),
+        "the silent-rollback caveat is obsolete: every refusal now logs"
     );
+}
+
+/// The first string literal at or after `at` in `source`, quotes included, so a
+/// guard can read what a log invocation actually prints.
+fn literal_after<'a>(source: &'a str, at: usize) -> &'a str {
+    let rest = &source[at..];
+    let open = rest.find('"').expect("a string follows");
+    let close = open + 1 + rest[open + 1..].find('"').expect("the string ends");
+    &rest[open..=close]
 }
 
 /// The body of `fn <name>` in `source`, brace-matched from its signature.

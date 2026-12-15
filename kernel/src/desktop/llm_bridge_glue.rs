@@ -297,6 +297,25 @@ pub fn gave_up() -> bool {
     g.start.gave_up() || g.helper_failed || g.clock_failed || g.projector_wait.expired()
 }
 
+/// Why a prompt still owned by the window cannot be accepted now.
+/// Read after [`service`], which drains buffered replies and observes recovery.
+/// Accepted IDs are settled by the transport, not by the window's queue.
+pub fn failure_reason() -> Option<&'static str> {
+    if !gave_up() {
+        return None;
+    }
+    let g = glue();
+    Some(if g.helper_failed {
+        recovery::HELPER_EXITED_REASON
+    } else if g.clock_failed {
+        CLOCK_UNAVAILABLE_REASON
+    } else if g.projector_wait.expired() {
+        recovery::PROJECTOR_STALLED_REASON
+    } else {
+        START_FAILED_REASON
+    })
+}
+
 /// Queue `prompt` for the helper under `req_id`, the id the panel allocated.
 ///
 /// Returns `false` when the request was not queued — the transport could not

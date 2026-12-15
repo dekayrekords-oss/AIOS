@@ -75,14 +75,18 @@ pub mod boot {
 fn mode(w:usize, h:usize, addr:usize) -> Mode {
     Mode(ModeInfo(w,h,w,PixelFormat::Bgr), addr, w*h*4)
 }
-fn run_device(device:GraphicsOutput, sets:usize) ->
-    Result<framebuffer::FramebufferDescriptor,framebuffer::FramebufferError> {
+fn run_acquired(device:GraphicsOutput, sets:usize) ->
+    Result<acquire::AcquiredGop,framebuffer::FramebufferError> {
     DEVICE.with(|g|g.replace(Some(device)));
     SETS.with(|s|s.set(0));
     READS.with(|r|r.set(0));
-    let result=acquire::acquire_gop().map(|g|g.desc);
+    let result=acquire::acquire_gop();
     SETS.with(|s|assert_eq!(s.get(),sets));
     result
+}
+fn run_device(device:GraphicsOutput, sets:usize) ->
+    Result<framebuffer::FramebufferDescriptor,framebuffer::FramebufferError> {
+    run_acquired(device,sets).map(|g|g.desc)
 }
 fn run(current:Mode, choices:Vec<Mode>, refuse:bool, sets:usize) ->
     Result<framebuffer::FramebufferDescriptor,framebuffer::FramebufferError> {
@@ -95,8 +99,16 @@ fn valid_current_mode_avoids_set() {
     let mut current=mode(1024,768,4096);
     current.0.2=1040;
     current.2=1040*768*4;
-    let desc=run(current,vec![mode(1280,800,8192)],false,0).unwrap();
+    let acquired=run_acquired(GraphicsOutput{
+        current,choices:vec![mode(1280,800,8192)],refuse:false,
+        after_set:std::cell::RefCell::new(vec![]),
+    },0).unwrap();
+    assert_eq!(acquired.reason,"current mode fits");
+    let desc=acquired.desc;
     assert_eq!((desc.phys_addr,desc.stride,desc.size_bytes),(4096,1040,1040*768*4));
+    assert_eq!(desc.format.name(),"BGR32");
+    assert_eq!(framebuffer::PixelFormat::Rgb.name(),"RGB32");
+    assert_eq!(desc.page_count(),780);
 }
 #[test]
 fn largest_fitting_mode_uses_first_tie_and_new_buffer() {

@@ -429,6 +429,11 @@ pub fn boot() -> bool {
         assistant: false,
     };
     let Some(screen) = wm::screen() else {
+        // The screen query returns None for either a missing compositor or
+        // a live borrow. Log the failed operation before giving up ownership.
+        crate::kprintln!(
+            "[DESKTOP] the screen query was refused after the compositor started; rolling back"
+        );
         rollback(s, &guard);
         return false;
     };
@@ -437,7 +442,9 @@ pub fn boot() -> bool {
 
     let bar = match wm::create_window_with(layout::BAR_TITLE, rect(layout.bar), WindowKind::Panel) {
         Ok(id) => id,
-        Err(_) => {
+        Err(e) => {
+            // Preserve the specific window manager error before rollback.
+            crate::kprintln!("[DESKTOP] the top bar window was refused: {e:?}; rolling back");
             rollback(s, &guard);
             return false;
         }
@@ -445,7 +452,8 @@ pub fn boot() -> bool {
     guard.windows[0] = bar;
     let term = match wm::create_window(layout::TERM_TITLE, rect(layout.terminal)) {
         Ok(id) => id,
-        Err(_) => {
+        Err(e) => {
+            crate::kprintln!("[DESKTOP] the terminal window was refused: {e:?}; rolling back");
             rollback(s, &guard);
             return false;
         }
@@ -453,7 +461,8 @@ pub fn boot() -> bool {
     guard.windows[1] = term;
     let info_win = match wm::create_window(layout::INFO_TITLE, rect(layout.info)) {
         Ok(id) => id,
-        Err(_) => {
+        Err(e) => {
+            crate::kprintln!("[DESKTOP] the system-info window was refused: {e:?}; rolling back");
             rollback(s, &guard);
             return false;
         }

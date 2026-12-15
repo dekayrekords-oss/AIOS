@@ -445,10 +445,11 @@ extern "C" fn boot_tail(passed: *const core::ffi::c_void) -> Status {
     // small for the layout leaves the serial console exactly as it was; only
     // the last two say so, because a machine with no framebuffer is normal.
     if !desktop::session::boot() && graphics::descriptor().is_some() {
-        // The refusals that name a cause log it above — the compositor's, the
-        // layout's, the heap's; a screen-query or window-construction failure
-        // rolls back without its own line — so this summary names no cause it
-        // does not know.
+        // Every refusal path above logs its own cause — the compositor's, the
+        // layout's, the heap's, the screen query's, a refused window's, a
+        // first frame that never presented; only a machine with no framebuffer
+        // is silent by design. This line is the summary, so it names no cause
+        // it does not know.
         crate::kprintln!("[DESKTOP] no desktop session this boot; serial console only");
     }
 

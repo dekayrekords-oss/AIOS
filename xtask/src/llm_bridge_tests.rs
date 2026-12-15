@@ -805,3 +805,153 @@ fn unavailable_clock_fails_accepted_requests_even_with_projector_done() {
         assert_eq!(llm_bridge_glue::stats().completed, 2);
     }
 }
+
+// Compile the production window service body against the real panel and glue.
+// Only key polling and painting are inert; transport OS services use the same
+// serialized fake clock/children/allocation fixture as the other recovery tests.
+mod window_service {
+    use core::cell::UnsafeCell;
+    use super::assistant::{Assistant, LlmEvent, Role};
+    use super::{chunk, llm_bridge_glue, llm_bridge_test_support as os, TransportFixture, STATUS_DONE};
+
+    const MAX_PENDING: usize = 8;
+    struct Pending {
+        text: String,
+        req_id: u64,
+    }
+    struct State {
+        win: u16,
+        panel: Assistant,
+        pending: Vec<Pending>,
+    }
+    struct StateCell(UnsafeCell<Option<State>>);
+    // The containing test holds TRANSPORT_TEST_LOCK for this state's lifetime.
+    unsafe impl Sync for StateCell {}
+    static STATE: StateCell = StateCell(UnsafeCell::new(None));
+
+    fn state() -> Option<&'static mut State> {
+        // SAFETY: only the serialized window fixture accesses this state.
+        unsafe { (*STATE.0.get()).as_mut() }
+    }
+    mod wm {
+        pub fn poll_key(_win: u16) -> Option<aios_ps2kbd::KeyEvent> { None }
+    }
+    fn render(_s: &mut State, _win: u16) {}
+    fn drop_oldest(_s: &mut State) {
+        panic!("this fixture supplies no keys; backlog eviction has its own coverage");
+    }
+
+    include!("../../kernel/src/desktop/assistant_window_service.rs");
+
+    struct WindowFixture;
+    impl WindowFixture {
+        fn open() -> Self {
+            // SAFETY: TransportFixture owns the lock and no state borrow exists.
+            unsafe {
+                assert!((*STATE.0.get()).is_none());
+                *STATE.0.get() = Some(State {
+                    win: 1,
+                    panel: Assistant::new(40, 10),
+                    pending: Vec::new(),
+                });
+            }
+            Self
+        }
+    }
+    impl Drop for WindowFixture {
+        fn drop(&mut self) {
+            // SAFETY: still under the transport lock; service has returned.
+            unsafe { *STATE.0.get() = None; }
+        }
+    }
+    fn queue(prompt: &str) -> u64 {
+        let s = state().unwrap();
+        let req_id = s.panel.submit(prompt);
+        s.pending.push(Pending { text: prompt.into(), req_id });
+        req_id
+    }
+    fn assert_reply(id: u64, role: Role, text: &str, chunks: u32) {
+        let s = state().unwrap();
+        let reply = s.panel.messages().iter()
+            .find(|m| m.req_id == id && m.role != Role::User).unwrap();
+        assert_eq!(reply.role, role);
+        assert_eq!(reply.text, text);
+        assert!(!reply.streaming, "Done or Error settled this reply");
+        assert_eq!(reply.next_chunk, chunks, "each chunk was delivered once");
+        assert_eq!(s.panel.dropped_events(), 0, "no duplicate or refused event");
+        assert_eq!(s.panel.reordered_chunks(), 0);
+    }
+
+    #[test]
+    fn buffered_success_survives_clock_loss_before_window_service() {
+        let _transport = TransportFixture::open();
+        let _window = WindowFixture::open();
+        os::set_time(1_000_000_000);
+        os::exit("world_projector", 0);
+        let first = queue("accepted before clock loss");
+        service();
+        assert_eq!(state().unwrap().pending.len(), 0);
+        assert_eq!(llm_bridge_glue::stats().submitted, 1);
+        assert_eq!(llm_bridge_glue::stats().completed, 0);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+
+        // A complete successful response is on the real bridge ring before
+        // the next pass. The second prompt is still owned by the window.
+        os::reply(&chunk(first, 0, STATUS_DONE, "buffered answer"));
+        let second = queue("not submitted before clock loss");
+        assert!(second > first);
+        assert_eq!(state().unwrap().pending.len(), 1);
+        assert_eq!(llm_bridge_glue::stats().submitted, 1);
+        os::set_clock_available(false);
+        service();
+        assert_reply(first, Role::Assistant, "buffered answer", 1);
+        assert_reply(second, Role::Error, llm_bridge_glue::CLOCK_UNAVAILABLE_REASON, 0);
+        assert_eq!(state().unwrap().pending.len(), 0);
+        assert_eq!(state().unwrap().panel.pending(), 0);
+        assert_eq!(llm_bridge_glue::stats().submitted, 1);
+        assert_eq!(llm_bridge_glue::stats().received, 1);
+        assert_eq!(llm_bridge_glue::stats().completed, 1);
+        assert_eq!(llm_bridge_glue::failure_reason(), Some(llm_bridge_glue::CLOCK_UNAVAILABLE_REASON));
+
+        // Repeated service and a duplicate terminal response cannot count or
+        // deliver Done a second time, or overwrite the successful transcript.
+        os::reply(&chunk(first, 0, STATUS_DONE, "duplicate"));
+        service();
+        assert_reply(first, Role::Assistant, "buffered answer", 1);
+        assert_reply(second, Role::Error, llm_bridge_glue::CLOCK_UNAVAILABLE_REASON, 0);
+        assert_eq!(llm_bridge_glue::stats().received, 1);
+        assert_eq!(llm_bridge_glue::stats().completed, 1);
+
+        // Restored calibration accepts a new ID without reopening. The failed
+        // unsubmitted ID never enters the transport's completion accounting.
+        os::set_clock_available(true);
+        os::set_time(2_000_000_000);
+        let third = queue("after recovery");
+        assert!(third > second);
+        service();
+        assert_eq!(llm_bridge_glue::failure_reason(), None);
+        assert_eq!(state().unwrap().pending.len(), 0);
+        assert_eq!(state().unwrap().panel.pending(), 1);
+        assert_eq!(llm_bridge_glue::stats().submitted, 2);
+        os::reply(&chunk(third, 0, STATUS_DONE, "recovered answer"));
+        service();
+        assert_reply(first, Role::Assistant, "buffered answer", 1);
+        assert_reply(second, Role::Error, llm_bridge_glue::CLOCK_UNAVAILABLE_REASON, 0);
+        assert_reply(third, Role::Assistant, "recovered answer", 1);
+        assert_eq!(state().unwrap().panel.pending(), 0);
+        assert_eq!(state().unwrap().pending.len(), 0);
+        assert_eq!(llm_bridge_glue::stats().received, 2);
+        assert_eq!(llm_bridge_glue::stats().completed, 2);
+
+        llm_bridge_glue::stop();
+        assert_eq!(os::live_regions(), 0);
+        let events = os::events();
+        let last_wait = events.iter().rposition(|e| e.starts_with("wait:")).unwrap();
+        let first_free = events.iter().position(|e| e.starts_with("release:")).unwrap();
+        assert!(last_wait < first_free, "children leave before region release");
+        assert!(!llm_bridge_glue::stats().started);
+        assert_eq!(llm_bridge_glue::stats().submitted, 0);
+        assert_eq!(llm_bridge_glue::stats().completed, 0);
+        assert_eq!(llm_bridge_glue::failure_reason(), None);
+    }
+}
