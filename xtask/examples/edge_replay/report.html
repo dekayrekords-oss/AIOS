@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>AIOS · Controller timing · @SOURCE@</title>
+<style>
+:root{color-scheme:light;--paper:#f3f5f7;--ink:#14233a;--muted:#526275;--line:#d6dee5;--mint:#a6edcf;--blue:#197d91;--amber:#bd4e1c}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.5 system-ui,-apple-system,sans-serif;font-variant-numeric:tabular-nums}
+main,header>div,footer{width:min(1060px,92%);margin:auto}header{background:#11253b;color:white}
+header>div{display:flex;justify-content:space-between;align-items:center;padding:18px 0;gap:14px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:12px;font-weight:750;letter-spacing:.08em}
+.brand svg{width:34px;height:24px;color:var(--mint)}header small{color:#b3c5d3;font-size:13px;letter-spacing:.02em;font-weight:450}
+.kind{font-size:13px;background:#243d53;padding:5px 13px;border-radius:24px;color:var(--mint);font-weight:600}
+.intro,.split,.legend,.axis,footer{display:flex;justify-content:space-between;gap:14px;align-items:center;flex-wrap:wrap}
+.intro{padding:29px 0 22px}.intro p{margin:5px 0 0;color:var(--muted)}
+h1,h2,p{margin:0}h1{font-size:clamp(28px,4vw,39px);line-height:1.14;letter-spacing:-.04em}h2{font-size:19px;letter-spacing:-.02em}
+.eyebrow{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);font-weight:650}
+.metrics,.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.metrics>div,section{background:white;border-radius:15px;border:1px solid var(--line)}
+.metrics>div{padding:16px 20px;display:flex;flex-direction:column;justify-content:space-between}.metrics>div:first-child{background:#142a40;color:white;border-color:#142a40}
+.metrics>div:first-child .eyebrow,.metrics>div:first-child small{color:#c6d9e7}
+strong{font-size:clamp(27px,3.2vw,36px);font-weight:650;letter-spacing:-.03em;overflow-wrap:anywhere;line-height:1.45}
+small,.axis,.legend,footer{font-size:13px;color:var(--muted)}
+section{margin-top:16px;padding:22px 24px}.legend{justify-content:flex-start;column-gap:16px;row-gap:4px}
+.legend span{display:inline-flex;align-items:center;gap:6px}.legend i{display:inline-block;height:9px;width:9px;border-radius:2px;background:var(--blue)}
+.legend span:nth-child(2) i{background:var(--amber)}.legend span:last-child i{border-top:2px dashed #657281;border-radius:0;background:none;width:16px;height:0}
+.plot{width:100%;display:block;margin:4px 0 0;overflow:visible}.bar{fill:var(--blue)}.issue{fill:var(--amber)}.limit{stroke:#657281;stroke-width:1.4;stroke-dasharray:5 5;fill:none}
+.axis{margin-top:0;font-size:12px}.stats{border-top:1px solid var(--line);padding-top:16px;margin-top:18px}.stats div{display:flex;flex-direction:column}
+.stats b{font-size:20px;letter-spacing:-.025em;overflow-wrap:anywhere}.narrative{max-width:82ch;margin:12px 0 16px;color:#33475b}
+.scroll{overflow:auto}table{width:100%;white-space:nowrap;border-collapse:collapse;font-size:14px;text-align:right}
+th,td{padding:11px 12px;border-bottom:1px solid #e4e9ed}th:first-child,td:last-child,th:last-child{text-align:left}
+th:first-child{padding-left:0}thead th{color:var(--muted);font-size:12px;font-weight:600}tbody th{font-weight:600}tbody tr:last-child>*{border-bottom:0}
+.key{margin-top:16px;font-size:13px;line-height:1.65;color:var(--muted)}.key b{color:var(--ink)}
+footer{padding:18px 0 32px}code{font-size:12px}footer span{max-width:72ch}
+@media(max-width:710px){.metrics,.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.metrics>div,section{padding:16px}.intro{padding:22px 0 16px}.split{gap:8px}.stats b{font-size:18px}.brand small{display:none}.axis span:nth-child(2){display:none}footer{gap:4px}.eyebrow{font-size:11px}}
+@media print{body{background:white}header,section,.metrics>div{print-color-adjust:exact}section{break-inside:avoid}main,header>div,footer{width:97%}.plot{max-height:190px}.intro{padding:12px 0}section{padding:12px 16px}}
+</style>
+</head>
+<body>
+<header><div>
+<div class="brand"><svg aria-hidden="true" viewBox="0 0 38 24"><path d="M1 19H8L14 4L20 20L25 10L29 15H37" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linejoin="round"/></svg>AIOS <small>/ &nbsp;Offline telemetry</small></div>
+<div class="kind">@SOURCE@</div>
+</div></header>
+<main>
+<div class="intro">
+<div><h1>Controller timing</h1><p>@SLOTS@ scheduled periods · 1 ms each · @INCIDENTS@ interruptions</p></div>
+<span class="eyebrow">Simulation only · No hardware verdict</span>
+</div>
+<div class="metrics">
+<div><span class="eyebrow">Published</span><strong>@OUTPUTS@</strong><small>completed outputs</small></div>
+<div><span class="eyebrow">Skipped</span><strong>@SKIP@</strong><small>periods lost to late wakes</small></div>
+<div><span class="eyebrow">Waiting</span><strong>@WAIT@</strong><small>wakes without output</small></div>
+<div><span class="eyebrow">Late</span><strong>@LATE@</strong><small>outputs past their slot</small></div>
+</div>
+<section aria-labelledby="latency">
+<div class="split"><h2 id="latency">Time from scheduled release to publication</h2>
+<div class="legend"><span><i></i>Peak response</span><span><i></i>Interruption</span><span><i></i>1 ms period</span></div></div>
+<svg class="plot" viewBox="0 0 870 194" role="img" aria-label="Maximum response of @MAXRESPONSE@ microseconds. Each bar shows the largest response in a group of consecutive outputs. The dashed line marks one millisecond.">
+<path d="M0 186H870" stroke="#d6dee5"/>
+@BARS@
+</svg>
+<div class="axis"><span>#0</span><span>Consecutive outputs grouped by index</span><span>#@END@</span></div>
+<div class="stats">
+<div><small>Wake delay · p99</small><b>@P99@ µs</b></div>
+<div><small>Worst wake delay</small><b>@MAXWAKE@ µs</b></div>
+<div><small>Longest work time</small><b>@MAXWORK@ µs</b></div>
+<div><small>Worst response</small><b>@MAXRESPONSE@ µs</b></div>
+</div>
+</section>
+<section aria-labelledby="incident">
+<div class="split"><h2 id="incident">Last interruption</h2><small>@VETO@ vetoes · @STALE@ stale fallbacks · @MISSES@ work overruns</small></div>
+<p class="narrative">@STORY@</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Outputs around the last interruption">
+<table aria-label="Output context"><thead><tr><th>Event</th><th>Output</th><th>Wake µs</th><th>Response µs</th><th>Skipped</th><th>Waiting</th><th>Late</th><th>Flags</th></tr></thead><tbody>
+@ROWS@
+</tbody></table>
+</div>
+<p class="key"><b>How to read this.</b> Skips and waits account for periods without output. A late publication still counts as an output. A veto alone does not interrupt timing. Consecutive affected outputs form one interruption. The separate work limit is 5 ms. Times round up to whole microseconds. Wake statistics include published outputs only.</p>
+</section>
+</main>
+<footer><span>Offline capture · Sequence, totals and checksum verified. The source label is self-reported.</span><code>FNV-1a &nbsp; @CHECKSUM@</code></footer>
+</body>
+</html>

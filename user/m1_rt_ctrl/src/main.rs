@@ -15,6 +15,7 @@
 //!   (`robot/ctrl/telemetry`, Kind 2 16-slot ring).
 //! - Prints parseable exit statistics (`misses`, `min_jitter_ns`, `p50_jitter_ns`,
 //!   `p99_jitter_ns`, `max_jitter_ns`, `vetoes`, `stale_fallbacks`, `torn`).
+//! - The opt-in trace mode exports only scripted telemetry after the timed loop.
 
 use aios_bus::m1::{
     apply_cbf_supervisor, step_plant_1d, topic_config, AdvisorTarget, ControlCmd,
@@ -37,10 +38,18 @@ use m1_infer::{
 use userlib::{out, sleep_ticks, write, SHM_PROT_READ, SHM_PROT_RW};
 
 mod timing;
+mod trace;
 use timing::{Release, Totals, PERIOD_NS as RT_PERIOD_NS};
 const PLANT_DT_MS: i64 = 2;
 const STALL_HOLD_CYCLES_PER_TICK: u32 = 4;
 const MAX_WAIT_CYCLES_PER_TICK: u32 = 4_000;
+
+const _: () = {
+    assert!(TELEM_FLAG_VETOED as u64 == trace::VETO);
+    assert!(TELEM_FLAG_STALE_FALLBACK as u64 == trace::STALE);
+    assert!(TELEM_FLAG_DEADLINE_MISS as u64 == trace::WORK_MISS);
+    assert!(DEFAULT_DEADLINE_NS == trace::WORK_LIMIT_NS);
+};
 
 /// Recheck after early wakes. The caller advances the absolute schedule.
 fn wait_until(target_ns: u64) -> u64 {
@@ -83,6 +92,8 @@ fn parse_u64(s: &str) -> Option<u64> {
 #[derive(Clone, Copy)]
 struct LoopStats {
     timing: Totals,
+    first_due_ns: u64,
+    waits_by_tick: [u32; TICK_DONE as usize],
     ticks: u64,
     misses: u64,
     vetoes: u64,
@@ -280,6 +291,8 @@ where
     let mut stale_cycles = 0u32;
     let mut advisor_buf = [0u8; AdvisorTarget::BYTES];
     let mut next_target_ns = clock_ns().checked_add(RT_PERIOD_NS).ok_or(17isize)?;
+    let first_due_ns = next_target_ns;
+    let mut waits_by_tick = [0u32; TICK_DONE as usize];
     let mut timing = Totals::default();
 
     while plant_tick < TICK_DONE {
@@ -340,6 +353,7 @@ where
             }
             continue;
         };
+        waits_by_tick[plant_tick as usize] = wait_cycles;
         wait_cycles = 0;
         stale_cycles = 0;
 
@@ -403,6 +417,8 @@ where
         summarize_jitter(&mut jitter_samples);
     Ok(LoopStats {
         timing,
+        first_due_ns,
+        waits_by_tick,
         ticks: TICK_DONE,
         misses,
         vetoes,
@@ -418,7 +434,7 @@ where
 /// Standalone self-test mode: creates all 4 M1 topics, feeds scripted
 /// normal -> unsafe -> stale -> resume advisor inputs, verifies CBF clamping,
 /// stale safe-hold, and all 16 Kind 2 telemetry ring records.
-fn standalone_self() -> isize {
+fn standalone_self(capture: bool) -> isize {
     let plant_cfg = match topic_config(TOPIC_PLANT_STATE) {
         Some(cfg) => cfg,
         None => return 3,
@@ -506,7 +522,9 @@ fn standalone_self() -> isize {
         Err(c) => return c,
     };
 
-    out("m1: rt_ctrl mode=standalone\n");
+    if !capture {
+        out("m1: rt_ctrl mode=standalone\n");
+    }
     let stats = match run_rt_loop(
         &mut plant_pub,
         &advisor_sub,
@@ -562,8 +580,21 @@ fn standalone_self() -> isize {
     };
 
     // Verify all 16 telemetry records from the Kind 2 ring.
-    if let Err(c) = verify_telemetry_ring(&telem_data_map, &telem_tail_map) {
+    let failed = stats.misses != 0
+        || stats.vetoes != 4
+        || stats.stale_fallbacks != 4
+        || stats.torn != 0;
+    if let Err(c) = verify_telemetry_ring(
+        &telem_data_map,
+        &telem_tail_map,
+        capture.then_some(&stats),
+    ) {
         return c;
+    }
+    if capture {
+        // Keep the functional exit code even when a complete diagnostic
+        // trace describes an overrun. A trace does not certify success.
+        return if failed { 15 } else { 0 };
     }
 
     // Give `m1_ai_worker` a 10 ms quiet window after observing `plant.tick = 16`
@@ -574,13 +605,17 @@ fn standalone_self() -> isize {
     if !print_stats(&stats) {
         return 16;
     }
-    if stats.misses != 0 || stats.vetoes != 4 || stats.stale_fallbacks != 4 || stats.torn != 0 {
+    if failed {
         return 15;
     }
     0
 }
 
-fn verify_telemetry_ring(telem_data_map: &Mapping, telem_tail_map: &Mapping) -> Result<(), isize> {
+fn verify_telemetry_ring(
+    telem_data_map: &Mapping,
+    telem_tail_map: &Mapping,
+    capture: Option<&LoopStats>,
+) -> Result<(), isize> {
     let telem_data_region = unsafe {
         Region::attach(
             telem_data_map.base(),
@@ -596,6 +631,15 @@ fn verify_telemetry_ring(telem_data_map: &Mapping, telem_tail_map: &Mapping) -> 
     let telem_sub =
         unsafe { RingSubscriber::new(telem_data_region, telem_tail_region).map_err(|_| 10isize)? };
     let mut raw_telem = [0u8; M1TelemetryRecord::BYTES];
+    let mut export = match capture {
+        Some(stats) => {
+            let sink = |bytes: &[u8]| write(1, bytes) == bytes.len() as i64;
+            let writer = trace::Export::begin(sink, trace::SCRIPTED, stats.first_due_ns, stats.ticks)
+                .ok_or(16isize)?;
+            Some((writer, stats))
+        }
+        None => None,
+    };
     for expected_tick in 0..TICK_DONE {
         match telem_sub.read(&mut raw_telem) {
             Ok(RingRead::Sample(info)) => {
@@ -606,9 +650,24 @@ fn verify_telemetry_ring(telem_data_map: &Mapping, telem_tail_map: &Mapping) -> 
                 if rec.tick != expected_tick || rec.publish_ns < rec.wakeup_ns {
                     return Err(13);
                 }
+                if let Some((writer, stats)) = &mut export {
+                    let due = rec.wakeup_ns.checked_sub(rec.jitter_ns).ok_or(13isize)?;
+                    writer
+                        .tick(
+                            due,
+                            rec.wakeup_ns,
+                            rec.publish_ns,
+                            u64::from(stats.waits_by_tick[expected_tick as usize]),
+                            u64::from(rec.flags),
+                        )
+                        .ok_or(16isize)?;
+                }
             }
             _ => return Err(14),
         }
+    }
+    if let Some((writer, stats)) = export {
+        writer.finish(stats.timing).ok_or(16isize)?;
     }
     Ok(())
 }
@@ -842,7 +901,7 @@ fn coexist_granted(argc: isize, argv: *const *const u8) -> isize {
         Err(c) => return c,
     };
 
-    if let Err(c) = verify_telemetry_ring(&telem_data_map, &telem_tail_map) {
+    if let Err(c) = verify_telemetry_ring(&telem_data_map, &telem_tail_map, None) {
         return c;
     }
 
@@ -863,14 +922,15 @@ fn coexist_granted(argc: isize, argv: *const *const u8) -> isize {
 #[no_mangle]
 pub extern "C" fn prog_main(argc: isize, argv: *const *const u8) -> isize {
     if argc < 2 || argv.is_null() {
-        return standalone_self();
+        return standalone_self(false);
     }
     let mode = unsafe { arg_str(argv, 1) };
     match mode {
-        "standalone" => standalone_self(),
+        "standalone" => standalone_self(false),
+        "trace" if argc == 2 => standalone_self(true),
         "init" => init_granted(argc, argv),
         "coexist" if argc >= 4 => coexist_granted(argc, argv),
-        "coexist" => standalone_self(),
+        "coexist" => standalone_self(false),
         _ => 2,
     }
 }
