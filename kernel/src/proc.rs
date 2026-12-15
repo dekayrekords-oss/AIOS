@@ -46,7 +46,7 @@
 //! a syscall frame without changing the switcher.
 //!
 //! On top of the frame a switch needs CR3 (never in any frame) and the
-//! [`KernelCtx`] of the scheduler loop. Everything else — GS base,
+//! [`KernelCtx`](crate::arch::KernelCtx) of the scheduler loop. Everything else — GS base,
 //! `CpuLocal::in_syscall`, `CpuLocal::user_rsp` — is per-CPU state and is
 //! re-established by the entry/exit paths, not copied.
 //!
@@ -107,7 +107,6 @@
 //!   holds is the frame that would be resumed.
 
 use crate::arch;
-use crate::arch::KernelCtx;
 use crate::elf;
 use crate::embedded;
 use crate::lock_src::KernelLock;
