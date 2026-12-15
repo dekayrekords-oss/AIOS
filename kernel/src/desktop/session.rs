@@ -413,7 +413,13 @@ pub fn boot() -> bool {
             crate::kprintln!("[DESKTOP] a compositor already exists; leaving it to its owner");
             return false;
         }
-        Err(_) => return false,
+        Err(reason) => {
+            // The compositor's own reason, not a guess: a frame allocator that
+            // cannot serve the back buffer is a memory failure, and the boot
+            // log has to say so instead of blaming the screen.
+            crate::kprintln!("[DESKTOP] {reason}; serial console only");
+            return false;
+        }
     };
     // The guard exists from the moment this attempt owns the compositor, so
     // every later failure — including a refused screen query — rolls back.

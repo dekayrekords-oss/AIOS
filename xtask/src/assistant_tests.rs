@@ -258,6 +258,469 @@ fn a_transport_that_never_starts_fails_every_pending_prompt() {
 }
 
 #[test]
+fn a_prompt_the_window_drops_fails_instead_of_streaming_for_ever() {
+    // The window keeps one ring's worth of backlog; a prompt past that is
+    // dropped and its transcript entry is failed on the same pass, so the
+    // panel can never show an ellipsis nothing will answer.
+    let mut a = panel();
+    let kept = a.submit("kept");
+    let dropped = a.submit("dropped");
+    assert_eq!(a.pending(), 2);
+
+    let reason = "not sent: the assistant's prompt backlog was full";
+    assert!(a.fail_request(dropped, reason));
+    let m = reply(&a, dropped);
+    assert_eq!(m.role, Role::Error);
+    assert_eq!(m.text, reason);
+    assert!(!m.streaming, "the dropped prompt stops waiting");
+    assert_eq!(a.pending(), 1, "the kept prompt still waits");
+    assert_eq!(a.dropped_events(), 0, "a deliberate drop is not an anomaly");
+
+    // Idempotent, and an unknown id changes nothing.
+    assert!(!a.fail_request(dropped, reason));
+    assert!(!a.fail_request(9_999, reason));
+    assert_eq!(a.reply_text(dropped), Some(reason));
+
+    // A reply that already finished is left alone.
+    assert!(a.on_event(LlmEvent::Done { req_id: kept, tokens: 1 }));
+    assert!(!a.fail_request(kept, "late"));
+    assert_eq!(reply(&a, kept).role, Role::Assistant);
+}
+
+// ------------------------------------------------------------------------
+// The window backlog, at the boundary this host crate can compile.
+//
+// `assistant_window.rs` is kernel glue: it reaches `crate::mm::heap`,
+// `kprintln` and the kernel window manager, so it cannot be `#[path]`-included
+// here the way the pure panel is. The three tests below therefore drive the
+// **real panel** through the exact entry points the window uses, over a queue
+// modelled on the window's own loop, and
+// `the_window_backlog_fails_every_drop_at_both_entry_points` reads the kernel
+// source as text and pins it to that same shape — so reverting either
+// production call site to a bare removal that forgets the prompt fails a test.
+// ------------------------------------------------------------------------
+
+/// The window's queued-prompt cap (`MAX_PENDING`), mirrored for the model.
+const WINDOW_MAX_PENDING: usize = 8;
+/// The reason a dropped prompt shows, mirrored from the window's constant.
+const DROP_REASON: &str = "not sent: the assistant's prompt backlog was full";
+
+/// One window `service` pass over one prompt: the bridge either accepts it —
+/// the prompt leaves the queue and can be answered — or refuses it, and a
+/// queue already at its cap first drops, and fails, its oldest prompt. Mirrors
+/// the submit loop plus the capacity eviction; returns the id the pass failed.
+fn queue_prompt(
+    a: &mut Assistant,
+    queue: &mut Vec<u64>,
+    req_id: u64,
+    accepted: bool,
+) -> Option<u64> {
+    let mut failed = None;
+    if queue.len() >= WINDOW_MAX_PENDING {
+        let dropped = queue.remove(0);
+        if a.fail_request(dropped, DROP_REASON) {
+            failed = Some(dropped);
+        }
+    }
+    if !accepted {
+        queue.push(req_id);
+    }
+    failed
+}
+
+/// The transport's outstanding-request capacity, read from the glue that
+/// enforces it, so the model below cannot drift from the number the
+/// pre-publication backpressure actually uses.
+fn outstanding_capacity() -> usize {
+    let glue = include_str!("../../kernel/src/desktop/llm_bridge_glue.rs");
+    let anchor = "const OUTSTANDING_CAP: usize = ";
+    let at = glue
+        .find(anchor)
+        .expect("the glue pins its tracker capacity");
+    glue[at + anchor.len()..]
+        .split(';')
+        .next()
+        .expect("the constant ends")
+        .trim()
+        .parse()
+        .expect("the capacity is a plain integer")
+}
+
+/// The `{ ... }` block that follows `anchor` in `source`, brace-matched, so a
+/// caller can require a token to sit *inside* a branch rather than after it.
+fn block_after<'a>(source: &'a str, anchor: &str) -> &'a str {
+    let at = source
+        .find(anchor)
+        .unwrap_or_else(|| panic!("{anchor} exists"));
+    let open = at + source[at..].find('{').expect("a block follows");
+    let mut depth = 0;
+    for (offset, &byte) in source.as_bytes()[open..].iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[open..=open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated block");
+}
+
+#[test]
+fn the_typed_entry_point_fails_the_prompt_the_full_backlog_drops() {
+    // Nine prompts typed while the transport refuses them all: the queue fills
+    // to the window's cap and the ninth evicts the oldest, which is failed in
+    // the transcript instead of streaming an ellipsis nothing can answer.
+    let mut a = panel();
+    let mut queue: Vec<u64> = Vec::new();
+    let mut dropped_ids = Vec::new();
+    for n in 0..(WINDOW_MAX_PENDING + 1) {
+        for byte in format!("prompt {n}").bytes() {
+            a.input_byte(byte);
+        }
+        let req_id = a
+            .input_byte(b'\n')
+            .map(|_| a.last_req_id().expect("the submit allocated an id"))
+            .expect("Enter on a non-empty line submits");
+        if let Some(dropped) = queue_prompt(&mut a, &mut queue, req_id, false) {
+            dropped_ids.push(dropped);
+        }
+    }
+    assert_eq!(queue.len(), WINDOW_MAX_PENDING, "the cap holds");
+    assert_eq!(dropped_ids.len(), 1, "one prompt, the oldest, was dropped");
+
+    let dropped = dropped_ids[0];
+    assert_eq!(
+        dropped,
+        queue_nth_user_id(&a, 0),
+        "the oldest prompt is the one dropped"
+    );
+    let m = reply(&a, dropped);
+    assert_eq!(m.role, Role::Error);
+    assert_eq!(m.text, DROP_REASON);
+    assert!(!m.streaming, "the dropped prompt stops waiting");
+    for &id in &queue {
+        let m = reply(&a, id);
+        assert_eq!(m.role, Role::Assistant, "the queued prompts are untouched");
+        assert!(m.streaming, "a queued prompt still waits for its answer");
+    }
+    assert_eq!(a.pending(), WINDOW_MAX_PENDING);
+
+    // The transport comes up: every queued prompt is answered and the only
+    // loss is the one prompt that visibly failed.
+    for (index, &id) in queue.iter().enumerate() {
+        assert!(a.on_event(chunk(id, 0, &format!("answer {index}"))));
+        assert!(a.on_event(LlmEvent::Done {
+            req_id: id,
+            tokens: 1
+        }));
+    }
+    assert_eq!(a.pending(), 0, "no ellipsis is left on screen");
+    assert_eq!(a.reply_text(dropped), Some(DROP_REASON));
+}
+
+#[test]
+fn the_programmatic_entry_point_fails_the_prompt_the_full_backlog_drops() {
+    // `say` submits as if typed, so it inherits the same queue and the same
+    // fail-on-drop: the ninth unaccepted prompt fails the oldest, and every
+    // queued prompt is left answerable.
+    let mut a = panel();
+    let mut queue: Vec<u64> = Vec::new();
+    let mut dropped_ids = Vec::new();
+    for n in 0..(WINDOW_MAX_PENDING + 1) {
+        let req_id = a.submit(&format!("prompt {n}"));
+        if let Some(dropped) = queue_prompt(&mut a, &mut queue, req_id, false) {
+            dropped_ids.push(dropped);
+        }
+    }
+    assert_eq!(queue.len(), WINDOW_MAX_PENDING, "the cap holds");
+    assert_eq!(dropped_ids.len(), 1, "one prompt, the oldest, was dropped");
+
+    let dropped = dropped_ids[0];
+    assert_eq!(
+        dropped,
+        queue_nth_user_id(&a, 0),
+        "the oldest prompt is the one dropped"
+    );
+    let m = reply(&a, dropped);
+    assert_eq!(m.role, Role::Error);
+    assert_eq!(m.text, DROP_REASON);
+    for &id in &queue {
+        let m = reply(&a, id);
+        assert_eq!(m.role, Role::Assistant, "the queued prompts are untouched");
+        assert!(m.streaming, "a queued prompt still waits for its answer");
+    }
+    assert_eq!(a.pending(), WINDOW_MAX_PENDING);
+    assert_eq!(a.dropped_events(), 0, "a deliberate drop is not an anomaly");
+}
+
+#[test]
+fn a_full_tracker_holds_prompts_and_the_backlog_still_fails_its_drop() {
+    // The glue's own backpressure refuses a submit while its outstanding-id
+    // tracker is full (the capacity is read from the glue, not restated), so
+    // unsubmitted prompts accumulate in the window queue; the window's cap is
+    // then what binds, and the prompt it drops still fails visibly. Once
+    // tracker space frees, every queued prompt is answered.
+    let tracker_cap = outstanding_capacity();
+    let mut a = panel();
+    let mut queue: Vec<u64> = Vec::new();
+    let mut tracker: Vec<u64> = (1000..1000 + tracker_cap as u64).collect(); // starts full
+    let mut dropped_ids = Vec::new();
+    for n in 0..(WINDOW_MAX_PENDING + 1) {
+        let req_id = a.submit(&format!("prompt {n}"));
+        let accepted = tracker.len() < tracker_cap;
+        if accepted {
+            tracker.push(req_id);
+        }
+        if let Some(dropped) = queue_prompt(&mut a, &mut queue, req_id, accepted) {
+            dropped_ids.push(dropped);
+        }
+    }
+    assert_eq!(tracker.len(), tracker_cap, "the tracker stayed full");
+    assert_eq!(dropped_ids.len(), 1, "the window cap dropped one prompt");
+
+    let dropped = dropped_ids[0];
+    assert_eq!(reply(&a, dropped).role, Role::Error);
+    assert_eq!(a.reply_text(dropped), Some(DROP_REASON));
+
+    // The tracked requests complete, the tracker frees, and a later pass is
+    // accepted by the bridge: exactly the queued prompts get answers.
+    tracker.clear();
+    for id in core::mem::take(&mut queue) {
+        assert!(a.on_event(chunk(id, 0, "answer")));
+        assert!(a.on_event(LlmEvent::Done {
+            req_id: id,
+            tokens: 1
+        }));
+    }
+    assert_eq!(a.pending(), 0, "the drop failed, the rest are answered");
+}
+
+#[test]
+fn the_window_backlog_fails_every_drop_at_both_entry_points() {
+    // The model above proves what the queue policy must do; this pins the
+    // kernel glue to the same shape, because the window file cannot compile
+    // here. Reverting either production call site to a bare removal — or
+    // wiring the eviction to the wrong id — fails this test.
+    let window = include_str!("../../kernel/src/desktop/assistant_window.rs");
+
+    // The mirrored constants are the production ones.
+    assert_eq!(WINDOW_MAX_PENDING, 8);
+    assert!(window.contains(&format!("const MAX_PENDING: usize = {WINDOW_MAX_PENDING}")));
+    assert!(window.contains(&format!("const DROP_REASON: &str = \"{DROP_REASON}\"")));
+
+    // The eviction helper drops the oldest and fails that entry's own id.
+    let drop = fn_body(window, "drop_oldest");
+    assert!(drop.contains("s.pending.remove(0)"));
+    assert!(drop.contains("s.panel.fail_request(dropped.req_id, DROP_REASON)"));
+
+    // Both entry points: the cap check routes through the helper *inside its
+    // own branch* — a call parked after the branch, or a bare removal, is a
+    // queue that forgets a prompt.
+    for entry in ["service", "say"] {
+        let body = fn_body(window, entry);
+        let cap = body
+            .find("s.pending.len() >= MAX_PENDING")
+            .unwrap_or_else(|| panic!("{entry} checks the backlog cap"));
+        let branch = block_after(&body[cap..], "s.pending.len() >= MAX_PENDING");
+        assert!(
+            branch.contains("drop_oldest(s)"),
+            "{entry}: the drop-and-fail runs inside the cap check's own branch"
+        );
+        assert!(
+            !branch.contains("s.pending.remove(0)"),
+            "{entry}: a bare eviction inside the branch forgets the prompt"
+        );
+        assert!(
+            !body.contains("s.pending.remove(0)"),
+            "{entry}: a bare eviction anywhere in the entry point forgets the prompt"
+        );
+    }
+
+    // The failure names the entry the removal took: the identifier bound by
+    // `remove(0)` is the identifier `fail_request` passes, so a helper that
+    // removes one entry and fails an unrelated id is caught.
+    let drop = fn_body(window, "drop_oldest");
+    let removal = drop
+        .find("s.pending.remove(0)")
+        .expect("the helper removes the oldest entry");
+    let binding_at = drop[..removal]
+        .rfind("let ")
+        .expect("the removal binds the entry it took");
+    assert!(
+        binding_at < removal,
+        "the binding precedes the removal it feeds"
+    );
+    let binding = &drop[binding_at + 4..];
+    let equals = binding.find(" =").expect("the binding has a name");
+    let name = &binding[..equals];
+    assert!(
+        drop.contains(&format!("fail_request({name}.req_id, DROP_REASON)")),
+        "the fail must name the entry the removal took, not an unrelated id"
+    );
+
+    // The tracker backpressure this file models is the glue's: the capacity the
+    // model reads, and the refuse-before-publish order that enforces it.
+    let glue = include_str!("../../kernel/src/desktop/llm_bridge_glue.rs");
+    assert_eq!(
+        outstanding_capacity(),
+        16,
+        "the tracker this models is the glue's own capacity"
+    );
+    let submit = fn_body(glue, "submit");
+    let full = submit
+        .find("outstanding_len >= OUTSTANDING_CAP")
+        .expect("the glue refuses when its tracker is full");
+    let publish = submit
+        .find("llm_bridge::raw::submit")
+        .expect("then it publishes");
+    assert!(
+        full < publish,
+        "a full tracker refuses before publication, not after"
+    );
+
+    // The remaining removals are the documented ones, not evictions: a submit
+    // the bridge accepted leaves the queue, and the give-up clear empties it.
+    let service = fn_body(window, "service");
+    assert!(service.contains("llm_bridge_glue::submit(&s.pending[i].text, s.pending[i].req_id)"));
+    assert!(service.contains("s.pending.remove(i)"));
+    assert!(service.contains("s.pending.clear()"));
+
+    // Panel half: the failure this wiring depends on marks the reply Error,
+    // stops the streaming and bounds the text, without touching the anomaly
+    // counter a deliberate drop must not move.
+    let fail = fn_body(
+        include_str!("../../kernel/src/desktop/assistant.rs"),
+        "fail_request",
+    );
+    assert!(fail.contains("Role::Error"));
+    assert!(fail.contains("streaming = false"));
+    assert!(fail.contains("cut(reason, MAX_MESSAGE_BYTES)"));
+    assert!(!fail.contains("dropped_events"));
+}
+
+/// The id of the `index`-th prompt still in the transcript's user lines, so a
+/// test can say which prompt is "the oldest" without duplicating the queue.
+fn queue_nth_user_id(a: &Assistant, index: usize) -> u64 {
+    a.messages()
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .nth(index)
+        .expect("that prompt was submitted")
+        .req_id
+}
+
+#[test]
+fn the_desktop_launch_refusal_logs_the_real_reason() {
+    // The launch audit's G2: the compositor's own refusal reason must reach the
+    // boot log, so a frame allocator that cannot serve the back buffer is no
+    // longer reported as the screen the firmware chose. `compositor.rs`,
+    // `session.rs` and `main.rs` are kernel glue — they reach the frame
+    // allocator, the logger and the boot sequence — so this pins the wiring as
+    // text, the way the glue guard above does.
+    let compositor = include_str!("../../kernel/src/desktop/compositor.rs");
+    let init = fn_body(compositor, "init_from_graphics");
+    assert!(
+        init.contains("map_err"),
+        "the compositor's own error must map to a reason"
+    );
+    // The association, not just the tokens: the arm that catches OutOfMemory
+    // is the arm whose message names the back buffer.
+    let oom = init
+        .find("wm::WmError::OutOfMemory =>")
+        .unwrap_or_else(|| panic!("the back-buffer refusal has its own arm"));
+    let back = init[oom..]
+        .find("back buffer")
+        .expect("the OutOfMemory arm names the back buffer");
+    let arm_end = init[oom..].find(',').expect("the arm ends at its comma");
+    assert!(
+        back < arm_end,
+        "the back-buffer message is the OutOfMemory arm's own message"
+    );
+
+    let session = include_str!("../../kernel/src/desktop/session.rs");
+    let boot = fn_body(session, "boot");
+    let cap = boot
+        .find("init_from_graphics()")
+        .expect("the session asks the compositor to start");
+    let reason = boot
+        .find("Err(reason)")
+        .unwrap_or_else(|| panic!("the refusal reason must be carried, not discarded"));
+    let logged = reason
+        + boot[reason..]
+            .find("crate::kprintln!")
+            .expect("the refusal is logged");
+    assert!(
+        cap < reason && reason < logged,
+        "the compositor's refusal reason is logged, not swallowed"
+    );
+    // The log prints the reason it was given: the invocation's own format
+    // string interpolates `reason`, so a fixed string beside the carried one
+    // is not enough.
+    let after = &boot[logged..];
+    let quote = after.find('"').expect("the log takes a format string");
+    let literal_end = quote
+        + 1
+        + after[quote + 1..]
+            .find('"')
+            .expect("the format string ends");
+    assert!(
+        after[quote..literal_end].contains("{reason}"),
+        "the log must interpolate the reason it was given"
+    );
+
+    let main_source = include_str!("../../kernel/src/main.rs");
+    assert!(
+        !main_source.contains("session refused this screen"),
+        "the boot must not blame the screen for every refusal"
+    );
+    // The summary comment is honest about what the paths above it log: the
+    // block between the boot call and its line says the silent rollbacks log
+    // nothing, and the overclaiming sentence is gone.
+    let boot_call = main_source
+        .find("!desktop::session::boot()")
+        .expect("the boot asks the session to start");
+    let desktop_line = main_source
+        .find("no desktop session this boot")
+        .expect("the neutral summary is in place");
+    let comment = &main_source[boot_call..desktop_line];
+    assert!(
+        comment.contains("rolls back without its own line"),
+        "the comment must say the silent rollback paths log nothing"
+    );
+    assert!(
+        !comment.contains("Every refusal path logged its own reason"),
+        "the comment must not claim every refusal logs a cause"
+    );
+}
+
+/// The body of `fn <name>` in `source`, brace-matched from its signature.
+fn fn_body<'a>(source: &'a str, name: &str) -> &'a str {
+    let signature = format!("fn {name}");
+    let start = source
+        .find(&signature)
+        .unwrap_or_else(|| panic!("{name} exists"));
+    let open = start + source[start..].find('{').expect("function body");
+    let mut depth = 0;
+    for (offset, &byte) in source.as_bytes()[open..].iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[open..=open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated function");
+}
+
+#[test]
 fn input_line_edits_and_submits() {
     let mut a = panel();
     for b in b"hi" {

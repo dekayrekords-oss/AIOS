@@ -14,6 +14,7 @@ pub const AMD_VENDOR: u16 = 0x1002;
 pub const RAPHAEL_DEVICE: u16 = 0x164e;
 
 /// Revision byte meow reports for its Raphael (`/sys/bus/pci/devices/.../revision`).
+#[cfg(test)]
 pub const RAPHAEL_REV_C1: u8 = 0xc1;
 
 /// PCI base class / sub-class of the Raphael: `0300` VGA compatible controller.
@@ -45,6 +46,7 @@ pub const GC_10_3_6: u32 = gc_version(10, 3, 6);
 pub const GC_10_3_7: u32 = gc_version(10, 3, 7);
 
 /// Split a `gfx_target_version` back into `(major, minor, revision)`.
+#[cfg(test)]
 pub const fn parse_gc_version(gfx_target_version: u32) -> (u32, u32, u32) {
     let major = gfx_target_version / 10_000;
     let minor = (gfx_target_version / 100) % 100;
@@ -192,6 +194,7 @@ pub const fn gc_version_reg_to_target(reg: GcVersionReg) -> u32 {
 }
 
 /// True when a `mmGC_VERSION` word names a supported GC family.
+#[cfg(test)]
 pub const fn is_supported_gc_reg(raw: u32) -> bool {
     is_supported_gc(gc_version_reg_to_target(decode_gc_version_reg(raw)))
 }

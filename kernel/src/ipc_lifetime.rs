@@ -174,6 +174,7 @@ impl LifetimeTable {
     /// Exists for tests that must distinguish a validated id from a recycled
     /// one. Both are "live"; only the stamp says whether they are the same
     /// object.
+    #[cfg(test)]
     pub fn stamp_of(&self, port_id: u64) -> Option<u64> {
         Self::index_of(port_id)
             .and_then(|i| self.slots.get(i))
@@ -241,6 +242,7 @@ impl LifetimeTable {
     }
 
     /// Record a thread parked on the port.
+    #[cfg(test)]
     pub fn add_waiter(&mut self, port_id: u64) -> Result<(), &'static str> {
         let s = self.slot_mut(port_id).ok_or("port not found")?;
         s.waiters = s.waiters.saturating_add(1);
@@ -364,11 +366,13 @@ impl LifetimeTable {
     }
 
     /// Operations begun and not yet ended, across the whole table.
+    #[cfg(test)]
     pub fn ops_outstanding(&self) -> usize {
         self.ops_outstanding
     }
 
     /// Every live port's counters, for a whole-machine invariant check.
+    #[cfg(test)]
     pub fn live_slots(&self) -> impl Iterator<Item = (u64, Slot)> + '_ {
         self.slots
             .iter()

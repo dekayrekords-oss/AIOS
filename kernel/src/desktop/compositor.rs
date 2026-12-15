@@ -86,7 +86,16 @@ pub fn init_from_graphics() -> Result<wm::Startup, &'static str> {
         ScreenInfo::new(desc.width, desc.height, format),
         &PMM_PIXELS,
     )
-    .map_err(|_| "compositor refused this screen (size or format)")
+    .map_err(|e| match e {
+        // The back buffer and every client surface come from the frame
+        // allocator, so a refusal here is the machine's memory, not the
+        // screen the firmware chose: saying "size or format" would send the
+        // next reader hunting a mode problem that does not exist.
+        wm::WmError::OutOfMemory => "compositor could not allocate the back buffer",
+        wm::WmError::ScreenTooLarge => "compositor refused this screen (size)",
+        wm::WmError::AlreadyInitialised => "a compositor for another screen is installed",
+        _ => "compositor refused to start",
+    })
 }
 
 /// Recomposite the damaged regions and blit them to the framebuffer.

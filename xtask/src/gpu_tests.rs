@@ -10,10 +10,9 @@ mod gpu_ledger;
 #[path = "../../kernel/src/gpu/amd_identify.rs"]
 mod gpu_amd;
 
-/// The whole `kernel/src/gpu/nvidia/` tree through one `#[path]`, so
-/// `super::framing` inside `pagetable.rs` and `events.rs` resolves the same way
-/// it will once the kernel wires the tree in.
-#[path = "../../kernel/src/gpu/nvidia/mod.rs"]
+/// The original NVIDIA module tree plus host contract checks. Including the
+/// tree preserves sibling paths and all stand-in inline tests.
+#[path = "gpu_tests_nv.rs"]
 mod nv_nvidia;
 
 use gpu_amd::{

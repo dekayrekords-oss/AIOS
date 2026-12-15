@@ -39,12 +39,20 @@
 //!
 //! Desktop thread only, like the rest of `wm`.
 
+#[path = "llm_bridge_recovery.rs"]
+mod recovery;
+
 use core::cell::UnsafeCell;
 
-use crate::ipc::{ObjectKind, Rights};
-use crate::mm::shared_channel::{self, RegionId};
-use crate::mm::shm_model;
-use crate::proc::{self, HandleGrant};
+#[cfg(not(test))]
+use crate as env;
+#[cfg(test)]
+use super::llm_bridge_test_support as env;
+
+use env::ipc::{ObjectKind, Rights};
+use env::mm::shared_channel::{self, RegionId};
+use env::mm::shm_model;
+use env::proc::{self, HandleGrant};
 
 use super::assistant::LlmEvent;
 use super::llm_bridge::{
@@ -89,6 +97,9 @@ const MAX_IDLE_SPAWNS: u32 = 8;
 /// Why a prompt is failed once the transport has given up. The window shows it
 /// in place of the reply, the same way a worker failure is shown.
 pub const START_FAILED_REASON: &str = "the assistant transport could not start";
+
+/// No calibrated time source means neither startup nor worker deadlines work.
+pub const CLOCK_UNAVAILABLE_REASON: &str = "the assistant monotonic clock is unavailable";
 
 /// Requests the glue remembers as outstanding, so a worker that dies can fail
 /// them. One shuttle ring's worth plus the window's own backlog.
@@ -135,7 +146,11 @@ struct Glue {
     projector_pid: u16,
     /// The context topics are initialised, so a worker may be spawned.
     projector_done: bool,
+    projector_wait: recovery::ProjectorWait,
     helper_pid: u16,
+    /// A reaped helper cannot deliver replies. Keep its regions until stop.
+    helper_failed: bool,
+    clock_failed: bool,
     worker_pid: u16,
     /// The start-attempt policy: up, worth another try, or given up.
     start: StartGate,
@@ -176,7 +191,10 @@ impl Glue {
             regions: [0; REGIONS],
             projector_pid: 0,
             projector_done: false,
+            projector_wait: recovery::ProjectorWait::new(),
             helper_pid: 0,
+            helper_failed: false,
+            clock_failed: false,
             worker_pid: 0,
             start: StartGate::new(),
             submitted: 0,
@@ -243,6 +261,10 @@ pub fn start_transport() -> bool {
 
 /// The one start path: already up, given up, or worth one more attempt.
 fn ensure_started(g: &mut Glue) -> bool {
+    g.clock_failed = !clock_available();
+    if g.helper_failed || g.clock_failed || g.projector_wait.expired() {
+        return false;
+    }
     if g.start.is_started() {
         return true;
     }
@@ -255,22 +277,24 @@ fn ensure_started(g: &mut Glue) -> bool {
         // Set on the failed attempt itself, not on the next call: the window
         // only sees `gave_up()` once, and a prompt typed meanwhile must not
         // wait an extra tick for its error line.
-        crate::kprintln!(
+        env::kprintln!(
             "[DESKTOP] assistant transport: giving up after {MAX_START_ATTEMPTS} attempts"
         );
     }
     up
 }
 
-/// Whether the transport has spent every start attempt and given up for this
-/// window. [`stop`](stop) resets it, so closing and reopening the assistant
-/// tries again.
+/// Whether startup or helper exit is terminal, the clock is unavailable,
+/// or projector wait has expired.
+/// A late projector completion clears its timeout during service. Closing and
+/// reopening resets every failure and starts a fresh transport.
 ///
 /// The window uses this to replace a queued prompt's `ai> ...` with a visible
 /// `err>` line: nothing will ever answer that prompt, and leaving the ellipsis
 /// on screen is the one state the panel should not present as progress.
 pub fn gave_up() -> bool {
-    glue().start.gave_up()
+    let g = glue();
+    g.start.gave_up() || g.helper_failed || g.clock_failed || g.projector_wait.expired()
 }
 
 /// Queue `prompt` for the helper under `req_id`, the id the panel allocated.
@@ -283,6 +307,12 @@ pub fn submit(prompt: &str, req_id: u64) -> bool {
     if !ensure_started(g) {
         return false;
     }
+    // Every accepted request must remain tracked until it completes or fails.
+    // Refuse before publishing rather than evicting an unanswered request.
+    if g.outstanding_len >= OUTSTANDING_CAP {
+        g.refusals = g.refusals.saturating_add(1);
+        return false;
+    }
     // SAFETY: `region` is the pointer `start` initialised and nothing releases
     // it while `started` is true. The region is shared with the helper, so the
     // access goes through the raw, volatile half of the protocol.
@@ -290,12 +320,6 @@ pub fn submit(prompt: &str, req_id: u64) -> bool {
     match queued {
         Ok(()) => {
             g.submitted = g.submitted.saturating_add(1);
-            if g.outstanding_len == OUTSTANDING_CAP {
-                // The oldest leaves the bookkeeping only; the shuttle still
-                // holds it and a reply for it is still applied.
-                g.outstanding.copy_within(1..OUTSTANDING_CAP, 0);
-                g.outstanding_len -= 1;
-            }
             g.outstanding[g.outstanding_len] = req_id;
             g.outstanding_len += 1;
             true
@@ -325,6 +349,44 @@ pub fn service<F: FnMut(LlmEvent<'_>)>(apply: &mut F) {
 
     let worker_exit = reap_children(g);
     drain(g, apply);
+    // Preserve terminal replies already in the shuttle. Nothing else can arrive
+    // from a reaped helper, so fail the remaining requests on this same tick.
+    if let Some(failed) = recovery::fail_if_dead(
+        g.helper_failed,
+        &mut g.outstanding,
+        &mut g.outstanding_len,
+        |req_id, reason| apply(LlmEvent::Error { req_id, reason }),
+    ) {
+        g.completed = g.completed.saturating_add(failed as u64);
+        g.fail_armed = false;
+        g.spawns_since_progress = 0;
+        return;
+    }
+    // clock_ns_now returns zero when calibration failed, which is different
+    // from a valid calibrated sample of zero. Refuse to wait without a clock,
+    // even if the projector finished: worker respawn deadlines need it too.
+    g.clock_failed = !clock_available();
+    if g.clock_failed {
+        fail_outstanding(g, apply, CLOCK_UNAVAILABLE_REASON);
+        g.projector_wait = recovery::ProjectorWait::new();
+        g.fail_armed = false;
+        return;
+    }
+    // Measure only accepted-request waiting, independently of service rate.
+    // Reaping above observes late completion before this timer can fail IDs;
+    // expiry retains ownership and clears automatically once completion arrives.
+    if let Some(failed) = g.projector_wait.service(
+        env::syscall::clock_ns_now(),
+        g.projector_done,
+        &mut g.outstanding,
+        &mut g.outstanding_len,
+        |req_id, reason| apply(LlmEvent::Error { req_id, reason }),
+    ) {
+        g.completed = g.completed.saturating_add(failed as u64);
+        g.fail_armed = false;
+        g.spawns_since_progress = 0;
+        return;
+    }
     // A worker that exited badly without delivering anything has probably
     // answered nothing — but the reply may still be in the helper's hold buffer
     // or on the bus ring, and failing now would make the panel drop the real
@@ -339,6 +401,12 @@ pub fn service<F: FnMut(LlmEvent<'_>)>(apply: &mut F) {
         arm_failure(g, "no worker could answer this request");
     }
     settle_failure(g, apply);
+}
+
+/// A zero TSC frequency is an explicit failed/unavailable calibration, not a
+/// usable zero timestamp. Check the same source used by clock_ns_now.
+fn clock_available() -> bool {
+    env::arch::x86_64::apic::tsc_hz() != 0
 }
 
 /// Arm a failure without firing it: the helper may still be holding a chunk for
@@ -427,8 +495,8 @@ pub fn stop() {
 /// helper. Every failure releases what it created and returns `false`.
 fn start(g: &mut Glue) -> bool {
     for binary in ["world_projector", "llm_bridge", "m2_llm_worker"] {
-        if crate::embedded::find(binary).is_none() {
-            crate::kprintln!(
+        if env::embedded::find(binary).is_none() {
+            env::kprintln!(
                 "[DESKTOP] assistant transport: {binary} is not embedded in this build"
             );
             return false;
@@ -451,14 +519,14 @@ fn start(g: &mut Glue) -> bool {
             Ok(id) => *slot = id,
             Err(e) => {
                 release(&ids);
-                crate::kprintln!("[DESKTOP] assistant transport: region refused: {e}");
+                env::kprintln!("[DESKTOP] assistant transport: region refused: {e}");
                 return false;
             }
         }
     }
     let Some(base) = shared_channel::phys_base(ids[BRIDGE]) else {
         release(&ids);
-        crate::kprintln!("[DESKTOP] assistant transport: the bridge region has no mapping");
+        env::kprintln!("[DESKTOP] assistant transport: the bridge region has no mapping");
         return false;
     };
     let region = base as *mut BridgeRegion;
@@ -479,7 +547,7 @@ fn start(g: &mut Glue) -> bool {
             Ok((pid, _)) => pid,
             Err(e) => {
                 release(&ids);
-                crate::kprintln!("[DESKTOP] assistant transport: projector refused: {e}");
+                env::kprintln!("[DESKTOP] assistant transport: projector refused: {e}");
                 return false;
             }
         };
@@ -513,7 +581,7 @@ fn start(g: &mut Glue) -> bool {
             let _ = proc::terminate(projector, 0);
             let _ = proc::wait(projector);
             release(&ids);
-            crate::kprintln!("[DESKTOP] assistant transport: helper refused: {e}");
+            env::kprintln!("[DESKTOP] assistant transport: helper refused: {e}");
             return false;
         }
     };
@@ -522,7 +590,7 @@ fn start(g: &mut Glue) -> bool {
     g.regions = ids;
     g.projector_pid = projector;
     g.helper_pid = helper;
-    crate::kprintln!(
+    env::kprintln!(
         "[DESKTOP] assistant transport up: helper={} projector={} bridge={}B",
         helper,
         projector,
@@ -543,6 +611,7 @@ fn release(ids: &[RegionId; REGIONS]) {
 /// `proc::wait`: it returns `None` and touches nothing while the process is
 /// still running.
 fn reap_children(g: &mut Glue) -> Option<i64> {
+    recovery::reap_helper(&mut g.helper_pid, &mut g.helper_failed, proc::reap);
     if g.projector_pid != 0 && proc::reap(g.projector_pid).is_some() {
         g.projector_pid = 0;
         g.projector_done = true;
@@ -558,16 +627,17 @@ fn reap_children(g: &mut Glue) -> Option<i64> {
     None
 }
 
-/// Drop a finished request from the outstanding list.
-fn forget(g: &mut Glue, req_id: u64) {
+/// Remove a finished request exactly once; false means a stale/unknown reply.
+fn forget(g: &mut Glue, req_id: u64) -> bool {
     for index in 0..g.outstanding_len {
         if g.outstanding[index] == req_id {
             g.outstanding
                 .copy_within(index + 1..g.outstanding_len, index);
             g.outstanding_len -= 1;
-            return;
+            return true;
         }
     }
+    false
 }
 
 /// Tell the panel every request that will never be answered, so a message the
@@ -597,6 +667,19 @@ fn drain<F: FnMut(LlmEvent<'_>)>(g: &mut Glue, apply: &mut F) -> u32 {
         };
         budget -= 1;
         took = took.saturating_add(1);
+        // A timed-out request can still be on the bus. Remove each terminal
+        // ID once, before emitting its event or changing completion/progress
+        // counters; stale replies must not hide fresh outstanding work.
+        if matches!(
+            response.status,
+            STATUS_DONE | STATUS_ERROR | STATUS_ABORTED | STATUS_PROMPT_TOO_LONG
+        ) {
+            if !forget(g, response.req_id) {
+                continue;
+            }
+        } else if !g.outstanding[..g.outstanding_len].contains(&response.req_id) {
+            continue;
+        }
         g.received = g.received.saturating_add(1);
         g.spawns_since_progress = 0;
         // A real chunk means the armed failure is no longer certain.
@@ -624,7 +707,6 @@ fn drain<F: FnMut(LlmEvent<'_>)>(g: &mut Glue, apply: &mut F) -> u32 {
                     tokens: response.tokens,
                 });
                 g.completed = g.completed.saturating_add(1);
-                forget(g, response.req_id);
             }
             STATUS_ERROR => {
                 let reason = if body.is_empty() {
@@ -637,14 +719,12 @@ fn drain<F: FnMut(LlmEvent<'_>)>(g: &mut Glue, apply: &mut F) -> u32 {
                     reason,
                 });
                 g.completed = g.completed.saturating_add(1);
-                forget(g, response.req_id);
             }
             STATUS_ABORTED => {
                 let _ = apply(LlmEvent::Aborted {
                     req_id: response.req_id,
                 });
                 g.completed = g.completed.saturating_add(1);
-                forget(g, response.req_id);
             }
             STATUS_PROMPT_TOO_LONG => {
                 // A refusal with a reason, not a transport failure: show the
@@ -661,7 +741,6 @@ fn drain<F: FnMut(LlmEvent<'_>)>(g: &mut Glue, apply: &mut F) -> u32 {
                     reason,
                 });
                 g.completed = g.completed.saturating_add(1);
-                forget(g, response.req_id);
             }
             _ => {
                 // A status this build does not know is counted, not guessed at.
@@ -679,11 +758,11 @@ fn drain<F: FnMut(LlmEvent<'_>)>(g: &mut Glue, apply: &mut F) -> u32 {
 /// the second — which is what `helper_alive != 0` proves, since the helper
 /// bumps that counter only after its publisher is open.
 ///
-/// Returns `true` when the transport has given up: nothing has come back for
-/// `MAX_IDLE_SPAWNS` spawns, so the caller arms the failure. It does not spawn
-/// while a failure is already armed — those requests are about to be failed.
+/// Returns `true` when worker retries are exhausted, so the caller arms the
+/// failure. A reaped helper is terminal even before its first heartbeat;
+/// `service` fails its requests directly, and no new worker is spawned.
 fn supervise(g: &mut Glue, header: &BridgeHeader) -> bool {
-    if g.fail_armed {
+    if g.helper_failed || g.clock_failed || g.projector_wait.expired() || g.fail_armed {
         return false;
     }
     if g.worker_pid != 0 || !g.projector_done {
@@ -698,7 +777,7 @@ fn supervise(g: &mut Glue, header: &BridgeHeader) -> bool {
     if g.spawns_since_progress >= MAX_IDLE_SPAWNS {
         return true;
     }
-    let now = crate::syscall::clock_ns_now();
+    let now = env::syscall::clock_ns_now();
     if now.saturating_sub(g.last_spawn_ns) < RESPAWN_GAP_NS {
         return false;
     }
@@ -731,7 +810,7 @@ fn supervise(g: &mut Glue, header: &BridgeHeader) -> bool {
             g.worker_spawns = g.worker_spawns.saturating_add(1);
         }
         Err(e) => {
-            crate::kprintln!("[DESKTOP] assistant worker refused: {e}");
+            env::kprintln!("[DESKTOP] assistant worker refused: {e}");
         }
     }
     false

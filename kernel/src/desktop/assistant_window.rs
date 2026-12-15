@@ -58,8 +58,14 @@ fn session_cell() -> usize {
 
 /// Prompts kept while the transport has not accepted them. The shuttle's own
 /// request ring holds eight, so this is one ring's worth of backlog; past it
-/// the oldest is dropped, and its transcript entry simply never gets a reply.
+/// the oldest is dropped, and its transcript entry is failed with
+/// [`DROP_REASON`] on the same pass — a prompt nothing will ever deliver must
+/// not sit under an ellipsis for ever.
 const MAX_PENDING: usize = 8;
+
+/// Why a prompt the window had to drop from its backlog shows `err>` instead
+/// of an ellipsis nothing can answer.
+const DROP_REASON: &str = "not sent: the assistant's prompt backlog was full";
 
 /// Title of the assistant window.
 pub const TITLE: &str = "Assistant";
@@ -104,6 +110,18 @@ const SLACK: usize = 256 * 1024;
 fn state() -> Option<&'static mut State> {
     // SAFETY: see StateCell; the only writer is the desktop thread.
     unsafe { (*STATE.0.get()).as_mut() }
+}
+
+/// Drop the oldest queued prompt and fail its transcript entry on the same
+/// pass. The entry is already in the transcript by the time the prompt waits
+/// here, so leaving it streaming would put an ellipsis on screen that nothing
+/// can ever answer ([`MAX_PENDING`]).
+fn drop_oldest(s: &mut State) {
+    if s.pending.is_empty() {
+        return;
+    }
+    let dropped = s.pending.remove(0);
+    let _ = s.panel.fail_request(dropped.req_id, DROP_REASON);
 }
 
 /// Open the assistant window with its outer frame at `rect`, paint it once,
@@ -342,7 +360,7 @@ pub fn service() {
                 if let Some(prompt) = s.panel.input_byte(byte) {
                     let req_id = s.panel.last_req_id().unwrap_or(0);
                     if s.pending.len() >= MAX_PENDING {
-                        s.pending.remove(0);
+                        drop_oldest(s);
                     }
                     s.pending.push(Pending {
                         text: prompt,
@@ -386,7 +404,7 @@ pub fn say(prompt: &str) -> Option<u64> {
     let s = state()?;
     let req_id = s.panel.submit(prompt);
     if s.pending.len() >= MAX_PENDING {
-        s.pending.remove(0);
+        drop_oldest(s);
     }
     s.pending.push(Pending {
         text: String::from(prompt),

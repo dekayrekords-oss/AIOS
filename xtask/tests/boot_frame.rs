@@ -35,10 +35,19 @@ pub mod proto {
             }
             pub struct GraphicsOutput {
                 pub current: Mode, pub choices: Vec<Mode>, pub refuse: bool,
+                /// Scripted `current_mode_info` answers after `set_mode`, popped from the end.
+                pub after_set: std::cell::RefCell<Vec<ModeInfo>>,
             }
             impl GraphicsOutput {
                 pub fn modes(&self) -> impl Iterator<Item=Mode> + '_ { self.choices.iter().cloned() }
-                pub fn current_mode_info(&self) -> ModeInfo { self.current.0 }
+                pub fn current_mode_info(&self) -> ModeInfo {
+                    super::super::super::READS.with(|n| n.set(n.get()+1));
+                    let after_set = super::super::super::SETS.with(|n| n.get() != 0);
+                    if after_set {
+                        if let Some(info) = self.after_set.borrow_mut().pop() { return info; }
+                    }
+                    self.current.0
+                }
                 pub fn set_mode(&mut self, m:&Mode) -> Result<(),()> {
                     super::super::super::SETS.with(|n| n.set(n.get()+1));
                     self.current=m.clone();
@@ -55,6 +64,7 @@ pub mod proto {
 thread_local! {
     static DEVICE: RefCell<Option<GraphicsOutput>> = const { RefCell::new(None) };
     static SETS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    static READS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
 }
 pub mod boot {
     pub fn get_handle_for_protocol<T>() -> Result<(),()> { Ok(()) }
@@ -65,13 +75,20 @@ pub mod boot {
 fn mode(w:usize, h:usize, addr:usize) -> Mode {
     Mode(ModeInfo(w,h,w,PixelFormat::Bgr), addr, w*h*4)
 }
-fn run(current:Mode, choices:Vec<Mode>, refuse:bool, sets:usize) ->
+fn run_device(device:GraphicsOutput, sets:usize) ->
     Result<framebuffer::FramebufferDescriptor,framebuffer::FramebufferError> {
-    DEVICE.with(|g|g.replace(Some(GraphicsOutput{current,choices,refuse})));
+    DEVICE.with(|g|g.replace(Some(device)));
     SETS.with(|s|s.set(0));
+    READS.with(|r|r.set(0));
     let result=acquire::acquire_gop().map(|g|g.desc);
     SETS.with(|s|assert_eq!(s.get(),sets));
     result
+}
+fn run(current:Mode, choices:Vec<Mode>, refuse:bool, sets:usize) ->
+    Result<framebuffer::FramebufferDescriptor,framebuffer::FramebufferError> {
+    run_device(GraphicsOutput{
+        current,choices,refuse,after_set:std::cell::RefCell::new(vec![]),
+    },sets)
 }
 #[test]
 fn valid_current_mode_avoids_set() {
@@ -96,6 +113,32 @@ fn largest_fitting_mode_uses_first_tie_and_new_buffer() {
 fn failed_set_rechecks_what_firmware_left_current() {
     let desc=run(mode(1,1,4096),vec![mode(1280,800,0x9000)],true,1).unwrap();
     assert_eq!(desc.phys_addr,0x9000);
+}
+#[test]
+fn failed_set_with_unusable_current_is_refused() {
+    let mut initial=mode(1280,800,4096);
+    initial.0.3=PixelFormat::BltOnly;
+    let mut left=mode(1280,800,0x9000);
+    left.0.3=PixelFormat::BltOnly;
+    let result=run_device(GraphicsOutput{
+        current:initial,choices:vec![mode(1280,800,0x9000)],refuse:true,
+        after_set:std::cell::RefCell::new(vec![left.0]),
+    },1);
+    assert!(matches!(result,Err(framebuffer::FramebufferError::UnsupportedFormat)));
+}
+#[test]
+fn post_set_bad_read_rechecks_current_once() {
+    let chosen=mode(1280,800,0x9000);
+    let mut bad=chosen.clone();
+    bad.0.2-=1;
+    let good=chosen.0;
+    let desc=run_device(GraphicsOutput{
+        current:mode(1,1,4096),choices:vec![chosen],refuse:false,
+        // The stack answers the post-set read with bad stride, then the fallback with a keeper.
+        after_set:std::cell::RefCell::new(vec![good,bad.0]),
+    },1).unwrap();
+    assert_eq!((desc.phys_addr,desc.width,desc.height,desc.stride),(0x9000,1280,800,1280));
+    READS.with(|r|assert_eq!(r.get(),3,"initial read + post-set read + exactly one recheck"));
 }
 #[test]
 fn invalid_stride_and_tiny_layout_are_rejected() {

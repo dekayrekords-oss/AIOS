@@ -367,6 +367,29 @@ impl Assistant {
         failed
     }
 
+    /// Fail one request's still-streaming reply with `reason`. Returns whether
+    /// anything was failed.
+    ///
+    /// The per-request form for a failure the panel learns about from its own
+    /// window rather than from the transport: the window drops the oldest
+    /// queued prompt when its backlog is full, and that prompt's transcript
+    /// entry has to stop streaming on the same pass. Nothing is counted in
+    /// [`dropped_events`](Self::dropped_events), because a deliberate local
+    /// drop is not a transport anomaly. `false` — and nothing changed — when
+    /// the id is unknown or its reply already finished.
+    pub fn fail_request(&mut self, req_id: u64, reason: &str) -> bool {
+        let Some(idx) = self.reply_index(req_id) else {
+            return false;
+        };
+        if !self.messages[idx].streaming {
+            return false;
+        }
+        self.messages[idx].role = Role::Error;
+        self.messages[idx].streaming = false;
+        self.messages[idx].text = cut(reason, MAX_MESSAGE_BYTES);
+        true
+    }
+
     /// Feed one byte from the keyboard. `Some(prompt)` means Enter was pressed
     /// and the line is ready to send; the input line is cleared and the message
     /// is already in the transcript.

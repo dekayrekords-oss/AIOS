@@ -35,8 +35,11 @@ struct Machine {
     // Foreign = an unrelated owner. Both latter are Startup::Existing to boot.
     owner: Owner,
     no_gop: bool,
+    no_layout: bool,
+    low_heap: bool,
     no_screen: bool,
     fail_init: bool,
+    fail_transport: bool,
     fail_check: u32,
     body_count: u32,
     refuse_once: Option<u32>,
@@ -96,7 +99,9 @@ mod graphics {
 mod mm { pub mod heap {
     pub fn size_bytes() -> usize { 8 << 20 }
     pub fn peak_used_bytes() -> usize { 0 }
-    pub fn used_bytes() -> usize { 0 }
+    pub fn used_bytes() -> usize {
+        if super::super::machine(|m| m.low_heap) { size_bytes() } else { 0 }
+    }
 } }
 mod layout {
     pub const BAR_TITLE: &str = "bar";
@@ -104,6 +109,7 @@ mod layout {
     pub const INFO_TITLE: &str = "info";
     pub struct Layout { pub bar: (), pub terminal: (), pub info: (), pub cell: u32 }
     pub fn compute(_:usize,_:usize) -> Option<Layout> {
+        if super::machine(|m| m.no_layout) { return None; }
         Some(Layout { bar: (), terminal: (), info: (), cell: 8 })
     }
 }
@@ -184,6 +190,11 @@ pub mod compositor {
 }
 pub mod llm_bridge_glue {
     use super::*;
+    pub fn start_transport() -> bool {
+        let refused = machine(|m| m.fail_transport);
+        record(if refused { "transport_refused" } else { "transport" });
+        !refused
+    }
     pub fn stop() { record("transport_stop"); }
 }
 
@@ -242,7 +253,11 @@ pub mod assistant_window {
         Some(win)
     }
     pub fn created_by_last_open() -> bool { true }
-    pub fn start_transport() { record("transport"); }
+    pub fn start_transport() {
+        // Match the real window: no assistant state means no bridge start, and
+        // a refused bridge start does not undo an already committed desktop.
+        if state().is_some() { super::llm_bridge_glue::start_transport(); }
+    }
     include!(env!("AIOS_DISPOSE_PATH"));
 }
 mod desktop {
@@ -297,6 +312,122 @@ fn reset() {
     assistant_window::reset();
 }
 fn log() -> Vec<&'static str> { machine(|m| m.log.clone()) }
+
+#[test]
+fn pre_ownership_refusals_leave_no_trace() {
+    for fault in 0..4 {
+        reset();
+        machine(|m| match fault {
+            0 => m.no_gop = true,
+            1 => m.no_layout = true,
+            2 => m.low_heap = true,
+            _ => m.fail_init = true,
+        });
+        assert!(!desktop::boot(), "pre-ownership fault {fault} unexpectedly booted");
+        desktop::check_failed(false);
+        assert!(!wm::compositor_live());
+        assert!(machine(|m| m.live.is_empty()));
+        assert!(!assistant_window::retained());
+        let events = log();
+        if fault == 3 {
+            assert_eq!(events, ["init"], "init refusal is the only owned call");
+        } else {
+            assert!(events.is_empty(), "fault {fault} mutated or released state: {events:?}");
+        }
+    }
+}
+
+#[test]
+fn post_install_construction_refusals_release_and_allow_retry() {
+    // Fault 0 removes the screen after a new compositor. Faults 1..=3 refuse
+    // the bar, terminal and info window respectively.
+    for fault in 0..=3 {
+        reset();
+        machine(|m| {
+            if fault == 0 { m.no_screen = true; } else { m.fail_create = fault; }
+        });
+        assert!(!desktop::boot(), "construction fault {fault} unexpectedly booted");
+        desktop::check_failed(false);
+        assert_eq!(machine(|m| m.creations), if fault == 0 { 0 } else { fault });
+        assert!(!wm::compositor_live(), "fault {fault} retained the compositor");
+        assert!(machine(|m| m.live.is_empty()), "fault {fault} retained a window");
+        assert!(!assistant_window::retained());
+        let events = log();
+        assert_eq!(events.iter().filter(|event| **event == "dispose").count(), 1);
+        assert!(!events.contains(&"ready"));
+        assert!(!events.contains(&"transport"));
+
+        machine(|m| {
+            m.no_screen = false;
+            m.fail_create = 0;
+            m.transfer_on = 1;
+        });
+        assert!(desktop::boot(), "clean rollback after fault {fault} blocked retry");
+        assert!(desktop::running());
+        assert!(log().contains(&"ready"));
+        assert!(log().contains(&"transport"));
+    }
+}
+
+#[test]
+fn first_present_retry_and_exhaustion_commit_or_roll_back() {
+    reset();
+    machine(|m| { m.transfer_on = 3; });
+    assert!(desktop::boot(), "the last allowed first-present try must commit");
+    assert!(desktop::running());
+    assert_eq!(machine(|m| m.presents), 3);
+    let events = log();
+    assert_eq!(events.iter().filter(|event| **event == "ready").count(), 1);
+    assert_eq!(events.iter().filter(|event| **event == "transport").count(), 1);
+    let ready = events.iter().position(|event| *event == "ready").unwrap();
+    let transport = events.iter().position(|event| *event == "transport").unwrap();
+    assert!(ready < transport, "READY must precede bridge start: {events:?}");
+
+    reset();
+    assert!(!desktop::boot(), "three zero transfers must refuse the boot");
+    desktop::check_failed(false);
+    assert_eq!(machine(|m| m.presents), 3);
+    assert!(!wm::compositor_live());
+    assert!(machine(|m| m.live.is_empty()));
+    assert!(!assistant_window::retained());
+    let events = log();
+    assert_eq!(events.iter().filter(|event| **event == "dispose").count(), 1);
+    assert!(!events.contains(&"ready"));
+    assert!(!events.contains(&"transport"));
+
+    machine(|m| { m.presents = 0; m.transfer_on = 1; });
+    assert!(desktop::boot(), "exhaustion with clean rollback must allow retry");
+    assert!(desktop::running());
+    assert!(log().contains(&"ready"));
+    assert!(log().contains(&"transport"));
+}
+
+#[test]
+fn assistant_and_bridge_start_refusals_do_not_block_desktop() {
+    // The fourth creation is the assistant. Its refusal is non-fatal, and the
+    // real start_transport has no state through which to start a bridge.
+    reset();
+    machine(|m| { m.fail_create = 4; m.transfer_on = 1; });
+    assert!(desktop::boot());
+    assert!(desktop::running());
+    assert_eq!(machine(|m| m.creations), 4);
+    assert_eq!(machine(|m| m.live.len()), 3);
+    assert!(!assistant_window::retained());
+    assert!(log().contains(&"ready"));
+    assert!(!log().contains(&"transport"));
+    assert!(!log().contains(&"transport_refused"));
+
+    // With an assistant present, a refused bridge start is likewise not a
+    // framebuffer/session failure: READY stays committed and the window lives.
+    reset();
+    machine(|m| { m.fail_transport = true; m.transfer_on = 1; });
+    assert!(desktop::boot());
+    assert!(desktop::running());
+    assert!(assistant_window::retained());
+    assert!(log().contains(&"ready"));
+    assert!(log().contains(&"transport_refused"));
+    assert!(!log().contains(&"transport"));
+}
 
 /// Blocker 1: the real battery must return what it created, so that a boot
 /// which still refuses every existing compositor can reach the first frame.

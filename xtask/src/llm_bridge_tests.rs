@@ -362,3 +362,446 @@ fn the_raw_half_owns_its_counters_and_the_stop_flag() {
         ));
     }
 }
+
+
+// The production exit/reply policy, with a fake non-blocking process reaper.
+#[path = "../../kernel/src/desktop/llm_bridge_recovery.rs"]
+mod recovery;
+
+fn assert_helper_exit_fails_requests(heartbeat: u32, published: usize, exit_code: i64) {
+    let mut r = region();
+    let mut ids = [101, 202, 303];
+    let mut len = ids.len();
+    for req_id in ids {
+        submit(&mut r, req_id, "pending prompt", 32, 0).unwrap();
+    }
+    for _ in 0..published {
+        take_request(&mut r).expect("helper takes a queued request");
+        r.header.requests_published += 1;
+    }
+    r.header.helper_alive = heartbeat;
+    assert_eq!(status(&r).requests_queued as usize, ids.len() - published);
+    assert_eq!(status(&r).requests_published as usize, published);
+
+    let mut pid = 19;
+    let mut failed = false;
+    let mut reaped = Vec::new();
+    recovery::reap_helper(&mut pid, &mut failed, |child| {
+        reaped.push(child);
+        Some(exit_code)
+    });
+    assert_eq!(reaped, vec![19]);
+    assert_eq!(pid, 0);
+    assert!(failed);
+
+    let mut errors = Vec::new();
+    assert_eq!(
+        recovery::fail_if_dead(failed, &mut ids, &mut len, |req_id, reason| {
+            errors.push((req_id, reason));
+        }),
+        Some(3)
+    );
+    assert_eq!(len, 0);
+    assert_eq!(
+        errors,
+        vec![
+            (101, recovery::HELPER_EXITED_REASON),
+            (202, recovery::HELPER_EXITED_REASON),
+            (303, recovery::HELPER_EXITED_REASON),
+        ]
+    );
+}
+
+#[test]
+fn helper_exit_before_first_heartbeat_fails_all_outstanding() {
+    // A successful spawn followed by a clean exit is still transport death.
+    assert_helper_exit_fails_requests(0, 0, 0);
+}
+
+#[test]
+fn helper_exit_after_heartbeat_fails_queued_and_published_requests() {
+    // Two requests left the shuttle; the third is still queued. A stale
+    // heartbeat cannot exempt any of them from the confirmed-exit error.
+    assert_helper_exit_fails_requests(42, 2, -17);
+}
+
+#[test]
+fn helper_running_without_heartbeat_does_not_fail_requests() {
+    let mut pid = 19;
+    let mut failed = false;
+    let mut calls = 0;
+    recovery::reap_helper(&mut pid, &mut failed, |child| {
+        assert_eq!(child, 19);
+        calls += 1;
+        None
+    });
+    let mut ids = [101, 202];
+    let mut len = ids.len();
+    assert_eq!(
+        recovery::fail_if_dead(failed, &mut ids, &mut len, |_, _| {
+            panic!("a running helper must keep its requests")
+        }),
+        None
+    );
+    assert_eq!(calls, 1);
+    assert_eq!(pid, 19);
+    assert!(!failed);
+    assert_eq!(len, 2);
+    assert_eq!(ids, [101, 202]);
+}
+
+#[test]
+fn helper_exit_is_latched_and_request_errors_are_not_repeated() {
+    let mut pid = 19;
+    let mut failed = false;
+    recovery::reap_helper(&mut pid, &mut failed, |_| Some(0));
+    let mut ids = [101];
+    let mut len = 1;
+    let mut errors = Vec::new();
+    assert_eq!(
+        recovery::fail_if_dead(failed, &mut ids, &mut len, |id, _| errors.push(id)),
+        Some(1)
+    );
+    recovery::reap_helper(&mut pid, &mut failed, |_| {
+        panic!("a reaped PID must not be polled or reused")
+    });
+    assert!(failed);
+    assert_eq!(
+        recovery::fail_if_dead(failed, &mut ids, &mut len, |id, _| errors.push(id)),
+        Some(0)
+    );
+    assert_eq!(errors, vec![101]);
+}
+
+fn glue_body<'a>(source: &'a str, name: &str) -> &'a str {
+    let signature = format!("fn {name}");
+    let start = source.find(&signature).expect("glue function exists");
+    let open = start + source[start..].find('{').expect("function body");
+    let mut depth = 0;
+    for (offset, &byte) in source.as_bytes()[open..].iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[open..=open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated glue function");
+}
+
+#[test]
+fn glue_helper_recovery_precedes_heartbeat_gate_and_preserves_cleanup() {
+    // This pins the kernel-only wiring as well as the shared behavioral tests:
+    // removing the helper poll or leaving it behind the old zero-heartbeat
+    // return must fail even if the pure recovery helpers still pass.
+    let source = include_str!("../../kernel/src/desktop/llm_bridge_glue.rs");
+    assert!(glue_body(source, "reap_children").contains(
+        "recovery::reap_helper(&mut g.helper_pid, &mut g.helper_failed, proc::reap)"
+    ));
+    let service = glue_body(source, "service");
+    let reap = service.find("reap_children(g)").unwrap();
+    let drain = service.find("drain(g, apply)").unwrap();
+    let fail = service.find("recovery::fail_if_dead(").unwrap();
+    let supervise = service.find("supervise(g, &header)").unwrap();
+    assert!(reap < drain && drain < fail && fail < supervise);
+    assert!(service.contains("LlmEvent::Error { req_id, reason }"));
+    let supervise = glue_body(source, "supervise");
+    assert!(supervise.find("g.helper_failed").unwrap()
+        < supervise.find("header.helper_alive").unwrap());
+    assert!(glue_body(source, "gave_up").contains("g.start.gave_up() || g.helper_failed"));
+    let ensure = glue_body(source, "ensure_started");
+    assert!(ensure.find("g.helper_failed").unwrap()
+        < ensure.find("g.start.is_started()").unwrap());
+    let submit = glue_body(source, "submit");
+    assert!(submit.find("g.outstanding_len >= OUTSTANDING_CAP").unwrap()
+        < submit.find("llm_bridge::raw::submit").unwrap());
+    assert!(!submit.contains("copy_within"));
+    // A terminal transport still owns its allocations until the window closes.
+    let stop = glue_body(source, "stop");
+    assert!(stop.contains("g.start.is_started()"));
+    assert!(stop.contains("shared_channel::release_handle_ref"));
+    assert!(stop.contains("*g = Glue::new()"));
+}
+
+// Compile the actual transport control flow with fake OS services. Tests using
+// its desktop-thread global are serialized; no process, hardware or clock runs.
+#[path = "llm_bridge_test_support.rs"]
+mod llm_bridge_test_support;
+#[path = "../../kernel/src/desktop/llm_start_gate.rs"]
+mod llm_start_gate;
+use crate::assistant_tests::assistant;
+#[path = "../../kernel/src/desktop/llm_bridge_glue.rs"]
+mod llm_bridge_glue;
+
+static TRANSPORT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+struct TransportFixture(std::sync::MutexGuard<'static, ()>);
+impl TransportFixture {
+    fn open() -> Self {
+        let lock = TRANSPORT_TEST_LOCK.lock().unwrap();
+        llm_bridge_glue::stop();
+        llm_bridge_test_support::reset();
+        assert!(llm_bridge_glue::start_transport());
+        llm_bridge_test_support::heartbeat();
+        Self(lock)
+    }
+}
+impl Drop for TransportFixture {
+    fn drop(&mut self) {
+        llm_bridge_glue::stop();
+    }
+}
+
+fn service_panel(panel: &mut assistant::Assistant) {
+    llm_bridge_glue::service(&mut |event| { panel.on_event(event); });
+}
+
+#[test]
+fn projector_deadline_uses_elapsed_time_with_slow_healthy_startup() {
+    let _fixture = TransportFixture::open();
+    let mut panel = assistant::Assistant::new(40, 10);
+    let id = panel.submit("hello");
+    assert!(llm_bridge_glue::submit("hello", id));
+    service_panel(&mut panel); // Arms at zero; zero is a valid clock sample.
+    // Many fast passes do not exhaust an elapsed-time budget.
+    for _ in 0..5000 { service_panel(&mut panel); }
+    assert_eq!(panel.pending(), 1);
+    llm_bridge_test_support::set_time(recovery::PROJECTOR_WAIT_NS - 1);
+    service_panel(&mut panel);
+    assert_eq!(panel.pending(), 1);
+    llm_bridge_test_support::exit("world_projector", 0);
+    // Completion and deadline observed together: completion wins.
+    llm_bridge_test_support::set_time(recovery::PROJECTOR_WAIT_NS);
+    service_panel(&mut panel);
+    assert!(!llm_bridge_glue::gave_up());
+    assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+    llm_bridge_test_support::reply(&chunk(id, 0, STATUS_DONE, "ready"));
+    service_panel(&mut panel);
+    assert_eq!(panel.pending(), 0);
+    assert_eq!(panel.reply_text(id), Some("ready"));
+}
+
+#[test]
+fn projector_deadline_arms_only_for_outstanding_requests() {
+    let _fixture = TransportFixture::open();
+    let mut panel = assistant::Assistant::new(40, 10);
+    service_panel(&mut panel);
+    llm_bridge_test_support::set_time(10 * recovery::PROJECTOR_WAIT_NS);
+    service_panel(&mut panel);
+    assert!(!llm_bridge_glue::gave_up());
+    let id = panel.submit("first after idle");
+    assert!(llm_bridge_glue::submit("first after idle", id));
+    service_panel(&mut panel);
+    llm_bridge_test_support::set_time(11 * recovery::PROJECTOR_WAIT_NS - 1);
+    service_panel(&mut panel);
+    assert_eq!(panel.pending(), 1);
+    assert!(!llm_bridge_glue::gave_up());
+    llm_bridge_test_support::set_time(11 * recovery::PROJECTOR_WAIT_NS);
+    service_panel(&mut panel);
+    assert_eq!(panel.pending(), 0);
+    assert_eq!(panel.reply_text(id), Some(recovery::PROJECTOR_STALLED_REASON));
+}
+
+#[test]
+fn projector_timeout_recovers_after_late_completion_without_reopen() {
+    let _fixture = TransportFixture::open();
+    let mut panel = assistant::Assistant::new(40, 10);
+    let id = panel.submit("old");
+    assert!(llm_bridge_glue::submit("old", id));
+    service_panel(&mut panel);
+    llm_bridge_test_support::set_time(recovery::PROJECTOR_WAIT_NS);
+    service_panel(&mut panel);
+    assert!(llm_bridge_glue::gave_up());
+    assert_eq!(panel.reply_text(id), Some(recovery::PROJECTOR_STALLED_REASON));
+    assert!(!llm_bridge_glue::submit("not ready", 99));
+    llm_bridge_test_support::exit("world_projector", 0);
+    service_panel(&mut panel);
+    assert!(!llm_bridge_glue::gave_up());
+    let fresh = panel.submit("new");
+    assert!(llm_bridge_glue::submit("new", fresh));
+    service_panel(&mut panel);
+    assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+    llm_bridge_test_support::reply(&chunk(fresh, 0, STATUS_DONE, "recovered"));
+    service_panel(&mut panel);
+    assert_eq!(panel.pending(), 0);
+    assert_eq!(panel.reply_text(fresh), Some("recovered"));
+    assert_eq!(panel.reply_text(id), Some(recovery::PROJECTOR_STALLED_REASON));
+}
+
+#[test]
+fn simultaneous_helper_death_and_projector_deadline_fail_each_request_once() {
+    let _fixture = TransportFixture::open();
+    let mut panel = assistant::Assistant::new(40, 10);
+    let id = panel.submit("racing failures");
+    assert!(llm_bridge_glue::submit("racing failures", id));
+    service_panel(&mut panel);
+    llm_bridge_test_support::exit("llm_bridge", -1);
+    llm_bridge_test_support::set_time(recovery::PROJECTOR_WAIT_NS);
+    service_panel(&mut panel);
+    assert_eq!(panel.reply_text(id), Some(recovery::HELPER_EXITED_REASON));
+    assert_eq!(llm_bridge_glue::stats().completed, 1);
+    service_panel(&mut panel);
+    assert_eq!(panel.dropped_events(), 0);
+    assert_eq!(llm_bridge_glue::stats().completed, 1);
+    assert_eq!(llm_bridge_glue::stats().worker_spawns, 0);
+    // A late projector completion cannot revive a dead helper.
+    llm_bridge_test_support::exit("world_projector", 0);
+    service_panel(&mut panel);
+    assert!(llm_bridge_glue::gave_up());
+}
+
+#[test]
+fn buffered_completion_precedes_projector_deadline_and_disarms_empty_backlog() {
+    let _fixture = TransportFixture::open();
+    let mut panel = assistant::Assistant::new(40, 10);
+    let id = panel.submit("buffered");
+    assert!(llm_bridge_glue::submit("buffered", id));
+    service_panel(&mut panel);
+    llm_bridge_test_support::reply(&chunk(id, 0, STATUS_DONE, "already done"));
+    llm_bridge_test_support::set_time(recovery::PROJECTOR_WAIT_NS);
+    service_panel(&mut panel);
+    assert_eq!(panel.reply_text(id), Some("already done"));
+    assert!(!llm_bridge_glue::gave_up());
+    llm_bridge_test_support::set_time(2 * recovery::PROJECTOR_WAIT_NS);
+    let fresh = panel.submit("fresh budget");
+    assert!(llm_bridge_glue::submit("fresh budget", fresh));
+    service_panel(&mut panel);
+    assert!(!llm_bridge_glue::gave_up());
+    assert_eq!(panel.pending(), 1);
+}
+
+#[test]
+fn projector_timeout_close_reopen_uses_production_cleanup_and_resets_deadline() {
+    let _fixture = TransportFixture::open();
+    let mut panel = assistant::Assistant::new(40, 10);
+    let id = panel.submit("timeout then close");
+    assert!(llm_bridge_glue::submit("timeout then close", id));
+    service_panel(&mut panel);
+    llm_bridge_test_support::set_time(recovery::PROJECTOR_WAIT_NS);
+    service_panel(&mut panel);
+    assert!(llm_bridge_glue::gave_up());
+    assert_eq!(llm_bridge_test_support::live_regions(), 8);
+    llm_bridge_glue::stop();
+    assert_eq!(llm_bridge_test_support::live_regions(), 0);
+    let events = llm_bridge_test_support::events();
+    let last_wait = events.iter().rposition(|e| e.starts_with("wait:")).unwrap();
+    let first_free = events.iter().position(|e| e.starts_with("release:")).unwrap();
+    assert!(last_wait < first_free);
+    assert!(!llm_bridge_glue::gave_up());
+    assert!(llm_bridge_glue::start_transport());
+    llm_bridge_test_support::heartbeat();
+    let fresh = panel.submit("after reopen");
+    assert!(llm_bridge_glue::submit("after reopen", fresh));
+    service_panel(&mut panel);
+    assert_eq!(panel.pending(), 1);
+    assert!(!llm_bridge_glue::gave_up());
+    llm_bridge_test_support::exit("world_projector", 0);
+    service_panel(&mut panel);
+    llm_bridge_test_support::reply(&chunk(fresh, 0, STATUS_DONE, "new transport"));
+    service_panel(&mut panel);
+    assert_eq!(panel.pending(), 0);
+    assert_eq!(panel.reply_text(fresh), Some("new transport"));
+}
+
+#[test]
+fn stale_terminal_after_projector_timeout_does_not_suppress_worker_replacement() {
+    for terminal in [STATUS_DONE, llm_bridge::STATUS_ERROR,
+        llm_bridge::STATUS_ABORTED, llm_bridge::STATUS_PROMPT_TOO_LONG] {
+        let _fixture = TransportFixture::open();
+        let mut panel = assistant::Assistant::new(40, 10);
+        let old = panel.submit("old");
+        assert!(llm_bridge_glue::submit("old", old));
+        service_panel(&mut panel);
+        llm_bridge_test_support::set_time(recovery::PROJECTOR_WAIT_NS);
+        service_panel(&mut panel);
+        assert_eq!(llm_bridge_glue::stats().completed, 1);
+        llm_bridge_test_support::exit("world_projector", 0);
+        service_panel(&mut panel);
+        let fresh = panel.submit("fresh");
+        assert!(llm_bridge_glue::submit("fresh", fresh));
+        service_panel(&mut panel);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+        // Timed-out work remains on the bus and can reply after recovery.
+        // Neither a stale chunk nor any stale terminal status is new progress.
+        llm_bridge_test_support::reply(&chunk(old, 0, STATUS_RUNNING, "late chunk"));
+        llm_bridge_test_support::reply(&chunk(old, 1, terminal, "late terminal"));
+        service_panel(&mut panel);
+        assert_eq!(llm_bridge_glue::stats().completed, 1);
+        assert_eq!(llm_bridge_glue::stats().received, 0);
+        assert_eq!(panel.pending(), 1);
+        assert_eq!(panel.dropped_events(), 0);
+        assert_eq!(panel.reply_text(old), Some(recovery::PROJECTOR_STALLED_REASON));
+        llm_bridge_test_support::exit("m2_llm_worker", 0);
+        llm_bridge_test_support::set_time(recovery::PROJECTOR_WAIT_NS + 1_000_000_000);
+        service_panel(&mut panel);
+        assert_eq!(llm_bridge_glue::stats().worker_exits, 1);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 2);
+        assert_eq!(panel.pending(), 1);
+        llm_bridge_test_support::reply(&chunk(fresh, 0, STATUS_DONE, "replacement answered"));
+        service_panel(&mut panel);
+        assert_eq!(panel.pending(), 0);
+        assert_eq!(llm_bridge_glue::stats().completed, 2);
+        assert_eq!(panel.reply_text(fresh), Some("replacement answered"));
+    }
+}
+
+#[test]
+fn uncalibrated_clock_refuses_transport_before_allocating() {
+    let lock = TRANSPORT_TEST_LOCK.lock().unwrap();
+    llm_bridge_glue::stop();
+    llm_bridge_test_support::reset();
+    let _fixture = TransportFixture(lock);
+    llm_bridge_test_support::set_clock_available(false);
+    assert_eq!(llm_bridge_test_support::syscall::clock_ns_now(), 0);
+    assert!(!llm_bridge_glue::start_transport());
+    assert!(!llm_bridge_glue::submit("cannot wait", 101));
+    assert!(llm_bridge_glue::gave_up());
+    assert_eq!(llm_bridge_test_support::live_regions(), 0);
+    assert!(!llm_bridge_glue::stats().started);
+}
+
+#[test]
+fn unavailable_clock_fails_accepted_requests_even_with_projector_done() {
+    for projector_done in [false, true] {
+        let _fixture = TransportFixture::open();
+        let mut panel = assistant::Assistant::new(40, 10);
+        let id = panel.submit("accepted before clock loss");
+        assert!(llm_bridge_glue::submit("accepted before clock loss", id));
+        service_panel(&mut panel);
+        if projector_done { llm_bridge_test_support::exit("world_projector", 0); }
+        llm_bridge_test_support::set_clock_available(false);
+        service_panel(&mut panel);
+        assert_eq!(panel.pending(), 0);
+        assert_eq!(panel.reply_text(id), Some(llm_bridge_glue::CLOCK_UNAVAILABLE_REASON));
+        assert_eq!(llm_bridge_glue::stats().completed, 1);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 0);
+        assert!(llm_bridge_glue::gave_up());
+        service_panel(&mut panel);
+        assert_eq!(llm_bridge_glue::stats().completed, 1);
+        assert_eq!(panel.dropped_events(), 0);
+        // A working clock restores service and any new backlog's full budget;
+        // old failures remain final even if the projector is still running.
+        llm_bridge_test_support::set_clock_available(true);
+        llm_bridge_test_support::set_time(2 * recovery::PROJECTOR_WAIT_NS);
+        service_panel(&mut panel);
+        assert!(!llm_bridge_glue::gave_up());
+        let fresh = panel.submit("clock restored");
+        assert!(llm_bridge_glue::submit("clock restored", fresh));
+        service_panel(&mut panel);
+        assert_eq!(panel.pending(), 1);
+        assert!(!llm_bridge_glue::gave_up());
+        if !projector_done {
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 0);
+            llm_bridge_test_support::exit("world_projector", 0);
+            service_panel(&mut panel);
+        }
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+        llm_bridge_test_support::reply(&chunk(fresh, 0, STATUS_DONE, "clock works"));
+        service_panel(&mut panel);
+        assert_eq!(panel.pending(), 0);
+        assert_eq!(llm_bridge_glue::stats().completed, 2);
+    }
+}
