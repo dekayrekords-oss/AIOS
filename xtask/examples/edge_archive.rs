@@ -1,4 +1,4 @@
-//! Offline example for the AIOS VFS. stdin and stdout contain Edge1 text only.
+//! Offline AIOS VFS example. Edge1 text or explicit compact binary I/O.
 //! The exFAT volume is created in memory. No file, mount or device argument.
 #![cfg_attr(target_os = "none", no_std)]
 #![forbid(unsafe_code)]
@@ -12,6 +12,8 @@ pub mod trace;
 pub mod analysis;
 #[path = "edge_replay/archive.rs"]
 pub mod archive;
+#[path = "edge_replay/compact.rs"]
+pub mod compact;
 
 #[cfg(not(target_os = "none"))]
 fn main() {
@@ -23,10 +25,10 @@ fn main() {
 
 #[cfg(not(target_os = "none"))]
 mod host {
-    use super::archive;
+    use super::{analysis::Check, archive, compact, trace::LINE_CAP};
     use aios_exfat::ExFatFilesystem;
     use aios_storage_block::{BlockDevice, BlockError, BlockInfo, MemoryBlock, SyncError};
-    use std::io::{self, Read, Write};
+    use std::io::{self, BufRead, BufWriter, Read, Write};
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone)]
@@ -56,6 +58,12 @@ mod host {
             Self(Arc::new(Mutex::new(dev)))
         }
 
+        pub fn packed() -> Self {
+            // 1152 four-KiB clusters, enough for one full four-MiB log and metadata.
+            let dev = aios_exfat::format::format(9, 3, 1152, 0x5041_434b);
+            Self(Arc::new(Mutex::new(dev)))
+        }
+
         pub fn open(&self) -> Result<ExFatFilesystem, String> {
             ExFatFilesystem::open(Box::new(self.clone())).map_err(|e| format!("open: {e:?}"))
         }
@@ -69,9 +77,79 @@ mod host {
         }
     }
 
+    pub fn encode_from(mut reader: impl BufRead, dst: &mut [u8]) -> Check<usize> {
+        let mut line = Vec::with_capacity(LINE_CAP + 1);
+        compact::encode(|buf| {
+            line.clear();
+            let len = (&mut reader).take(LINE_CAP as u64 + 1)
+                .read_until(b'\n', &mut line).map_err(|_| "input read failed")?;
+            buf.get_mut(..len).ok_or("oversized line")?.copy_from_slice(&line);
+            Ok(len)
+        }, dst)
+    }
+
+    pub fn restore_to(bytes: &[u8], mut output: impl Write) -> Check<()> {
+        compact::restore(bytes, |tag, values, crlf| {
+            output.write_all(tag.as_bytes()).map_err(|_| "output failed")?;
+            for value in values {
+                write!(output, " {value}").map_err(|_| "output failed")?;
+            }
+            output.write_all(if crlf { b"\r\n" } else { b"\n" }).map_err(|_| "output failed")
+        })?;
+        output.flush().map_err(|_| "flush failed")
+    }
+
+    fn compact_round_trip(binary: bool) -> Result<(), String> {
+        let mut packed = vec![0; compact::LIMIT];
+        let len = encode_from(io::stdin().lock(), &mut packed)?;
+        let mut buf = vec![0; len];
+        let volume = Volume::packed();
+        let slot = {
+            let mut fs = volume.open()?;
+            archive::append_compact(&mut fs, &packed[..len], &mut buf)
+                .map_err(|e| format!("compact stage: {e:?}"))?
+        };
+        buf.fill(0);
+        let fresh = volume.reopen()?;
+        let mut fs = fresh.open()?;
+        let recovered = archive::recover_compact(&mut fs, &mut buf)
+            .map_err(|e| format!("compact reopen: {e:?}"))?;
+        let capture = recovered.capture;
+        if capture.slot != slot || recovered.staged != 0
+            || capture.len != len || buf != packed[..len]
+        {
+            return Err("reopened compact file differs".into());
+        }
+        let mut out = BufWriter::new(io::stdout().lock());
+        if binary {
+            out.write_all(&buf).and_then(|_| out.flush()).map_err(|e| e.to_string())?;
+        } else {
+            restore_to(&buf, out)?;
+        }
+        eprintln!("EDGE_PACKED slot={slot} outputs={} bytes={len} checksum={:016x}",
+            capture.report.count, capture.report.checksum);
+        Ok(())
+    }
+
+    fn unpack() -> Result<(), String> {
+        let mut bytes = Vec::with_capacity(compact::LIMIT + 1);
+        io::stdin().lock().take(compact::LIMIT as u64 + 1).read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        restore_to(&bytes, BufWriter::new(io::stdout().lock())).map_err(String::from)
+    }
+
     pub fn run() -> Result<(), String> {
-        if std::env::args_os().len() != 1 {
-            return Err("expected one capture on stdin, no arguments".into());
+        let mut args = std::env::args_os().skip(1);
+        if let Some(arg) = args.next() {
+            if args.next().is_some() {
+                return Err("too many arguments".into());
+            }
+            return match arg.to_str() {
+                Some("--compact") => compact_round_trip(false),
+                Some("--pack") => compact_round_trip(true),
+                Some("--unpack") => unpack(),
+                _ => Err("expected no arguments, --compact, --pack or --unpack".into()),
+            };
         }
         let mut input = Vec::new();
         io::stdin().lock().take(archive::MAX_BYTES as u64 + 1).read_to_end(&mut input)
@@ -103,3 +181,7 @@ mod host {
 #[cfg(test)]
 #[path = "edge_replay/archive_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "edge_replay/compact_tests.rs"]
+mod compact_tests;

@@ -41,12 +41,40 @@ pub struct Recovered {
     pub staged: u32,
 }
 
-fn path(slot: u32, staged: bool) -> Result<Path> {
+// The two stores have different names and limits but use the same verified
+// write, close, flush, readback, publication and recovery rules.
+#[derive(Clone, Copy)]
+enum Store {
+    Text,
+    Compact,
+}
+
+impl Store {
+    fn limit(self) -> usize {
+        match self {
+            Self::Text => MAX_BYTES,
+            Self::Compact => crate::compact::LIMIT,
+        }
+    }
+
+    fn check(self, bytes: &[u8]) -> Result<Report> {
+        match self {
+            Self::Text => verify(bytes),
+            Self::Compact => crate::compact::inspect(bytes).map_err(Error::Invalid),
+        }
+    }
+}
+
+fn path(store: Store, slot: u32, staged: bool) -> Result<Path> {
     if slot >= CAPACITY {
         return Err(Error::Invalid("slot out of range"));
     }
     let ext = if staged { "TMP" } else { "LOG" };
-    Ok(Path::parse(&format!("/E{slot:07}.{ext}"))?)
+    let prefix = match store {
+        Store::Text => 'E',
+        Store::Compact => 'P',
+    };
+    Ok(Path::parse(&format!("/{prefix}{slot:07}.{ext}"))?)
 }
 
 fn verify(bytes: &[u8]) -> Result<Report> {
@@ -96,14 +124,14 @@ struct Index {
     staged: u32,
 }
 
-fn scan(fs: &mut dyn FileSystem) -> Result<Index> {
+fn scan(store: Store, fs: &mut dyn FileSystem) -> Result<Index> {
     let mut ix = Index::default();
     for slot in 0..CAPACITY {
-        if exists(fs, &path(slot, true)?)? {
+        if exists(fs, &path(store, slot, true)?)? {
             ix.staged += 1;
             ix.next = slot + 1;
         }
-        if exists(fs, &path(slot, false)?)? {
+        if exists(fs, &path(store, slot, false)?)? {
             ix.latest = Some(slot);
             ix.next = slot + 1;
         }
@@ -146,11 +174,17 @@ fn write_all(fs: &mut dyn FileSystem, h: Handle, mut bytes: &[u8]) -> Result<()>
     Ok(())
 }
 
-fn load(fs: &mut dyn FileSystem, slot: u32, staged: bool, buf: &mut [u8]) -> Result<Capture> {
-    let p = path(slot, staged)?;
+fn load(
+    store: Store,
+    fs: &mut dyn FileSystem,
+    slot: u32,
+    staged: bool,
+    buf: &mut [u8],
+) -> Result<Capture> {
+    let p = path(store, slot, staged)?;
     let stat = fs.stat(&p)?;
     if stat.file_type != FileType::File
-        || stat.len <= HEADER as u64 || stat.len > (HEADER + MAX_BYTES) as u64
+        || stat.len <= HEADER as u64 || stat.len > (HEADER + store.limit()) as u64
     {
         return Err(Error::Invalid("stored size or type"));
     }
@@ -165,7 +199,7 @@ fn load(fs: &mut dyn FileSystem, slot: u32, staged: bool, buf: &mut [u8]) -> Res
         }
         Ok(())
     })?;
-    let report = verify(body)?;
+    let report = store.check(body)?;
     if header != envelope(slot, len, report.checksum) {
         return Err(Error::Invalid("wrong slot, size or checksum"));
     }
@@ -174,40 +208,67 @@ fn load(fs: &mut dyn FileSystem, slot: u32, staged: bool, buf: &mut [u8]) -> Res
 
 /// Scratch bytes are valid only on success and only up to the returned length.
 pub fn read_slot(fs: &mut dyn FileSystem, slot: u32, buf: &mut [u8]) -> Result<Capture> {
-    load(fs, slot, false, buf)
+    load(Store::Text, fs, slot, false, buf)
 }
 
 /// Never silently fall back from a damaged published file to an older one.
 pub fn recover(fs: &mut dyn FileSystem, buf: &mut [u8]) -> Result<Recovered> {
-    let ix = scan(fs)?;
-    let capture = read_slot(fs, ix.latest.ok_or(Error::NoCapture)?, buf)?;
+    recover_from(Store::Text, fs, buf)
+}
+
+/// Return the most recent verified packed record in the independent P namespace.
+pub fn recover_compact(fs: &mut dyn FileSystem, buf: &mut [u8]) -> Result<Recovered> {
+    recover_from(Store::Compact, fs, buf)
+}
+
+fn recover_from(store: Store, fs: &mut dyn FileSystem, buf: &mut [u8]) -> Result<Recovered> {
+    let ix = scan(store, fs)?;
+    let capture = load(store, fs, ix.latest.ok_or(Error::NoCapture)?, false, buf)?;
     Ok(Recovered { capture, staged: ix.staged })
 }
 
 /// Verify the original, its staged copy, then the published name. Nothing
 /// overwrites existing captures. A failed stage consumes its slot if visible.
 pub fn append(fs: &mut dyn FileSystem, bytes: &[u8], scratch: &mut [u8]) -> Result<u32> {
-    let report = verify(bytes)?;
+    append_to(Store::Text, fs, bytes, scratch)
+}
+
+/// Only complete, independently verified EDGEPK01 records qualify.
+pub fn append_compact(
+    fs: &mut dyn FileSystem,
+    bytes: &[u8],
+    scratch: &mut [u8],
+) -> Result<u32> {
+    append_to(Store::Compact, fs, bytes, scratch)
+}
+
+fn append_to(
+    store: Store,
+    fs: &mut dyn FileSystem,
+    bytes: &[u8],
+    scratch: &mut [u8],
+) -> Result<u32> {
+    let report = store.check(bytes)?;
     if scratch.len() < bytes.len() {
         return Err(Error::BufferTooSmall);
     }
-    let ix = scan(fs)?;
+    let ix = scan(store, fs)?;
     if ix.next == CAPACITY {
         return Err(Error::Full);
     }
     if let Some(latest) = ix.latest {
-        read_slot(fs, latest, scratch)?;
+        load(store, fs, latest, false, scratch)?;
     }
     let slot = ix.next;
-    let stage = path(slot, true)?;
-    let published = path(slot, false)?;
+    let stage = path(store, slot, true)?;
+    let published = path(store, slot, false)?;
     let header = envelope(slot, bytes.len(), report.checksum);
     opened(fs, &stage, OpenFlags::CREATE, |fs, h| {
         write_all(fs, h, &header)?;
         write_all(fs, h, bytes)
     })?;
     fs.flush_cache()?;
-    let staged = load(fs, slot, true, scratch)?;
+    let staged = load(store, fs, slot, true, scratch)?;
     if &scratch[..staged.len] != bytes || exists(fs, &published)? {
         return Err(Error::Invalid("stage or destination changed"));
     }
@@ -216,7 +277,8 @@ pub fn append(fs: &mut dyn FileSystem, bytes: &[u8], scratch: &mut [u8]) -> Resu
     let uncertain = |_| Error::PublicationUnknown(slot);
     fs.rename(&stage, &published).map_err(uncertain)?;
     fs.flush_cache().map_err(uncertain)?;
-    let stored = read_slot(fs, slot, scratch).map_err(|_| Error::PublicationUnknown(slot))?;
+    let stored = load(store, fs, slot, false, scratch)
+        .map_err(|_| Error::PublicationUnknown(slot))?;
     if &scratch[..stored.len] != bytes {
         return Err(Error::PublicationUnknown(slot));
     }

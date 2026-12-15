@@ -44,9 +44,35 @@ cmp example.edge1 recovered.edge1
 ./edge-replay --html < recovered.edge1 > recovered.html
 ```
 
-The reusable `archive` module takes an exclusively owned AIOS filesystem. It uses slots 0 through 15 and a maximum of 1 MiB per segment. Supply separate scratch space for the larger of the incoming and last committed segments. Split longer recordings into independently complete Edge1 captures before archival. The 600,000-slot replay intentionally exceeds this small-segment bound.
+The reusable `archive` module takes an exclusively owned AIOS filesystem. Its default text mode uses slots 0 through 15 and a maximum of 1 MiB per segment. Supply separate scratch space for the larger of the incoming and last committed segments. Split longer recordings into independently complete Edge1 captures before text archival. The 600,000-slot replay intentionally exceeds this small-segment bound.
 
 - The reserved namespace is `/E0000000.TMP` through `/E0000015.TMP` and their `.LOG` names. The caller must guarantee a single writer and a filesystem supporting rename. The VFS has no exclusive-create flag.
 - A 32-byte header binds each segment to its slot, size and numeric trace checksum. The application never overwrites old files. Each visible stage consumes a slot even if publication fails. At capacity, retain the old volume and provide a new one.
 - Recovery reports leftover stages alongside the highest published slot. A damaged published capture fails recovery. An explicit older-slot read is available. A publication error can occur after the rename is visible. Reopen and inspect before retrying. Never retry a failed close.
 - A successful in-memory reopen proves the recorded bytes suffice for that reader. It does not qualify physical media, sudden power loss, reliable flush support or a booted background service.
+
+## Compact captures
+
+Use this optional format to retain a longer stream and recover it in a separate process. Both modes that write to the in-memory volume follow the same stage, verification, publication and reopen procedure as the original text example. By default the text example retains its 1 MiB limit and rejects the long demonstration. Choose unused output filenames. On any error discard the command's output, including a partial write.
+
+```sh
+./edge-replay --demo-long > long.edge1
+target/release/examples/edge_archive --pack < long.edge1 > long.pack
+target/release/examples/edge_archive --unpack < long.pack > restored.edge1
+cmp long.edge1 restored.edge1
+./edge-replay --html < restored.edge1 > history.html
+```
+
+- `--pack` reads a line at a time, validates the full sequence and emits the packed payload after reopening the in-memory volume. The external file contains no VFS slot envelope. Save that file to retain it after exit.
+- `--unpack` validates an entire packed payload before emitting Edge1 text. This path needs no exFAT instance. It preserves each LF or CRLF terminator. Both forms carry the original numeric checksum.
+- `--compact` combines storage and restoration in one process, returning the original text. It is useful for a direct round trip.
+- Compact segments use a separate set of 16 names from `/P0000000.TMP` to `/P0000015.TMP` and their `.LOG` equivalents. The same exclusive-writer rule applies. Their payload limit is 4 MiB per segment. The host fixture creates space for one maximum-size segment. Reserve space for directory entries and unfinished stages. The payload bound excludes the volume, readback buffers and host process. The codec has no allocator or device dependency.
+- Size depends on the data. A segment costs 81 bytes plus six bytes per ordinary output and 46 bytes per wide output. Every wait, wake delay at or above 1,048,576 ns, or work interval at or above 8,388,608 ns requires a wide output. A capture that exceeds the byte or record limit is rejected in full. Split at complete capture boundaries.
+
+### EDGEPK01 layout
+
+All integers are little endian. An eight-byte ASCII magic is followed by one byte with CRLF flags for the header and footer in bits 0 and 1. Other bits are zero. The four original start fields are unsigned 64-bit integers. The count fixes the number of rows. The ID follows from the zero-based row index.
+
+Each row starts with a 48-bit word. In ordinary rows bits 0–19 encode nanoseconds from due to wake, 20–42 nanoseconds from wake to publication, and 43–45 the original Edge1 flags. Bit 46 indicates CRLF. With zero waits the original due time equals the next expected release on the same grid, including any periods skipped during the preceding wake.
+
+Bit 47 marks a wide row. In that case bits 0–45 must be zero, followed after the word by five unsigned 64-bit values for due, wake, publication, waits and flags. A wide record is invalid if an ordinary one suffices. The four original end fields follow the last row. A final unsigned 64-bit FNV-1a over every preceding packed byte binds the exact representation. Both checksums detect accidental corruption and provide no authentication. No compressor, OS service or model is required to reconstruct the event history.
