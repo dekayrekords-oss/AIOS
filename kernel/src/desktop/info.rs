@@ -1,8 +1,8 @@
 //! DESKTOP-3 data provider: what the system-info window and the top-bar clock
 //! display.
 //!
-//! The **visuals** are Creed's (DESKTOP-3); the **numbers** are
-//! phyllis-mx83iizu's. This file is the contract between them: the session
+//! The **visuals** are the drawing code's (DESKTOP-3); the **numbers** are
+//! this provider's. This file is the contract between them: the session
 //! calls [`read`] once per refresh and formats whatever comes back, so a
 //! provider change never touches the drawing code and vice versa.
 //!

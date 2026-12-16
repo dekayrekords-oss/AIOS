@@ -1984,7 +1984,7 @@ pub fn init_with(screen: ScreenInfo, alloc: &'static dyn PixelAllocator) -> Resu
 /// The session's boot attempt needs this: only an attempt that *installed* the
 /// compositor may dispose it on a later failure. Tearing down a compositor
 /// that existed before the attempt would destroy state this attempt never
-/// owned (Angela's first-present rollback design, item 1).
+/// owned (first-present rollback design, item 1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Startup {
     /// This call installed the compositor.
@@ -2021,7 +2021,7 @@ pub fn init_with_ownership(
 }
 
 /// Dispose the installed compositor and every surface it owns (EBS-era
-/// DESKTOP rollback, Angela's design item 4).
+/// DESKTOP rollback, design item 4).
 ///
 /// Takes the compositor out of the global under the same `BORROWED`
 /// exclusion every other entry point uses, then returns each window's client

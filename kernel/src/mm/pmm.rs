@@ -169,7 +169,7 @@ fn bitmap_words(regions: &[(u64, u64)]) -> Option<usize> {
 ///
 /// `allocate_pool` is a boot service, so plan C2 allocates the bitmap before
 /// ExitBootServices and [`FrameAlloc::new`] only consumes it afterwards — the
-/// C4 gate Stanley pinned (post-exit `FrameAlloc::new` must never call
+/// C4 gate (post-exit `FrameAlloc::new` must never call
 /// `allocate_pool`). Written once on the BSP in `boot_main`, read once by
 /// `FrameAlloc::new`; both run before any AP starts, so no lock is needed.
 struct BitmapSlot(UnsafeCell<Option<&'static mut [u64]>>);
@@ -196,7 +196,7 @@ fn take_bitmap() -> Option<&'static mut [u64]> {
 }
 
 /// Allocate the frame bitmap with boot services, before ExitBootServices
-/// (plan C2 step 2 / Stanley's C4 gate).
+/// (plan C2 step 2 / the C4 gate).
 ///
 /// The slice length is derived from this sizing snapshot. [`FrameAlloc::new`]
 /// uses the same [`build_regions`] computation on the final snapshot and
@@ -227,7 +227,7 @@ impl FrameAlloc {
         let regions = build_regions(db)?;
         let Some(free) = take_bitmap() else {
             // The pre-exit step did not run: refuse the pool rather than
-            // reaching for a boot service (Stanley's C4 gate).
+            // reaching for a boot service (the C4 gate).
             info!("mm: frame bitmap was not allocated pre-exit; refusing pool");
             return None;
         };

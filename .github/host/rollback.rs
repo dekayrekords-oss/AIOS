@@ -349,6 +349,7 @@ mod desktop {
 
     // Exercise the two actual accessors against the same session that boot updated.
     pub mod session {
+        use super::wm;
         fn session() -> &'static mut super::Session { super::session() }
         include!(env!("AIOS_FB_STATE_PATH"));
     }
@@ -361,6 +362,44 @@ mod shell_wiring {
     mod fb { pub fn begin() { crate::record("framebuffer"); } }
     mod mirror { pub fn arm() { crate::record("mirror"); } }
     include!(env!("AIOS_ARM_PATH"));
+}
+
+// The console's stop, at the absolute path the extracted reconcile names. The
+// visibility mirrors the kernel's: `fb` is a private module of `input`, so the
+// only reachable way to stop the console is the wrapper — a privacy error in
+// the kernel cannot hide behind a fixture that made the module public.
+mod input {
+    mod fb {
+        pub fn stop() {
+            crate::record("fb_stop");
+        }
+    }
+    pub(crate) fn stop_console() {
+        fb::stop();
+    }
+}
+
+// The runner extracts the shell's display gate and its post-selftest reconcile
+// verbatim. The paint closure records its call; the session and wm answers are
+// the real extracted/fake ones above. The extracted functions keep the kernel's
+// private visibility, so the two entry points below are the public face.
+mod display_gate {
+    fn paint() {
+        crate::record("paint");
+    }
+    include!(env!("AIOS_DIAG_PATH"));
+
+    /// Run the real gate for `name`; true when the paint ran.
+    pub fn draws(name: &str) -> bool {
+        let before = crate::log().len();
+        gated_display_command(name, paint);
+        crate::log()[before..].contains(&"paint")
+    }
+
+    /// Run the real post-selftest reconcile with the pre-selftest snapshot.
+    pub fn reconcile(installed_before: bool) {
+        reconcile_display_after_selftest(installed_before);
+    }
 }
 
 #[test]
@@ -682,8 +721,14 @@ fn first_frame_ownership_and_rollback_faults() {
         assert!(wm::is_live(id),
             "a refused assistant destroy must leave its window live, not disposed under it");
     }
-    assert!(wm::compositor_live(), "a refused assistant destroy must keep the compositor");
-    assert!(log().contains(&"transport_stop"), "a refused release must still stop the transport");
+    assert!(
+        wm::compositor_live(),
+        "a refused assistant destroy must keep the compositor"
+    );
+    assert!(
+        log().contains(&"transport_stop"),
+        "a refused release must still stop the transport"
+    );
 }
 
 /// The fallback console never paints over a compositor this session did not
@@ -897,5 +942,169 @@ fn a_clean_release_allows_the_framebuffer_fallback() {
         log().iter().filter(|e| **e == "fb_begin").count(),
         writes_before,
         "the desktop owns the console, not the fallback"
+    );
+}
+
+/// The real gate refuses every live owner — a foreign compositor the boot never
+/// reached, a compositor an incomplete rollback retained, and a committed
+/// desktop whose record still says the screen is free — and opens only when
+/// nobody owns the screen.
+#[test]
+fn the_display_gate_refuses_every_owner_and_allows_a_free_screen() {
+    // A foreign compositor, even at a refusal below the ownership phase.
+    for fault in 0..3 {
+        reset();
+        machine(|m| {
+            m.owner = Owner::Foreign;
+            m.compositor_live = true;
+            if fault == 1 {
+                m.no_layout = true;
+            } else if fault == 2 {
+                m.low_heap = true;
+            }
+        });
+        assert!(!desktop::boot());
+        assert!(
+            !display_gate::draws("diag"),
+            "a foreign compositor keeps the gate shut"
+        );
+        assert!(!display_gate::draws("demo"));
+    }
+
+    // Every incomplete-rollback refusal leaves a live compositor installed.
+    reset();
+    machine(|m| {
+        m.refuse_once = Some(4);
+    });
+    assert!(!desktop::boot());
+    desktop::check_failed(true);
+    assert!(
+        !display_gate::draws("diag"),
+        "a retained assistant keeps the gate shut"
+    );
+    for fault in 1..=3 {
+        reset();
+        machine(|m| {
+            m.fail_window = fault;
+        });
+        assert!(!desktop::boot());
+        assert!(
+            !display_gate::draws("diag"),
+            "a surviving window keeps the gate shut"
+        );
+    }
+    reset();
+    machine(|m| {
+        m.fail_dispose = true;
+    });
+    assert!(!desktop::boot());
+    assert!(
+        !display_gate::draws("diag"),
+        "a refused disposal keeps the gate shut"
+    );
+
+    // A committed desktop: the boot record is still true, the screen is not
+    // free — this is the live-owner case a boot-time record alone misses.
+    reset();
+    machine(|m| {
+        m.transfer_on = 1;
+    });
+    assert!(desktop::boot());
+    assert!(desktop::running());
+    assert!(
+        desktop::fb_takeover_allowed(),
+        "a committed boot keeps its record"
+    );
+    assert!(
+        !display_gate::draws("diag"),
+        "a running desktop owns the screen"
+    );
+
+    // Nobody owns the screen: a clean refusal on an unowned machine.
+    reset();
+    machine(|m| {
+        m.fail_create = 2;
+    });
+    assert!(!desktop::boot());
+    desktop::check_failed(false);
+    assert!(!wm::compositor_live());
+    assert!(display_gate::draws("diag"), "a free screen opens the gate");
+    assert!(display_gate::draws("demo"));
+}
+
+/// The battery's refused release leaves a compositor installed: the reconcile
+/// stops the console the earlier fallback started, and the gate stays shut for
+/// as long as that compositor lives. A clean release changes nothing.
+#[test]
+fn a_refused_battery_release_stops_the_console_and_keeps_the_gate_shut() {
+    reset();
+    machine(|m| {
+        m.refuse_once = Some(2);
+        m.transfer_on = 1;
+    });
+    guest_test::run();
+    assert!(
+        wm::compositor_live(),
+        "the refused release left the compositor installed"
+    );
+    // The gate is already shut on current ownership, without any record help.
+    assert!(
+        !display_gate::draws("diag"),
+        "an installed compositor shuts the gate"
+    );
+    display_gate::reconcile(false);
+    assert!(
+        log().contains(&"fb_stop"),
+        "the console stopped painting over it"
+    );
+    assert!(
+        !log().contains(&"paint"),
+        "nothing drew after the console stopped"
+    );
+
+    // A clean release: the console stays as it was and the gate answers the
+    // screen's own state.
+    reset();
+    machine(|m| {
+        m.transfer_on = 1;
+    });
+    guest_test::run();
+    assert!(
+        !wm::compositor_live(),
+        "a clean release disposed the compositor"
+    );
+    display_gate::reconcile(false);
+    assert!(
+        !log().contains(&"fb_stop"),
+        "a clean release leaves the console alone"
+    );
+    assert!(display_gate::draws("diag"), "a free screen opens the gate");
+
+    // A committed desktop: the battery it runs skips its bodies on the
+    // compositor that is already installed and releases nothing of it, so the
+    // reconcile must not report the battery for a compositor that was there
+    // before it started.
+    reset();
+    machine(|m| {
+        m.transfer_on = 1;
+    });
+    assert!(desktop::boot());
+    assert!(desktop::running());
+    assert!(wm::compositor_live(), "the desktop owns the compositor");
+    guest_test::run();
+    assert!(
+        wm::compositor_live(),
+        "the battery released nothing of the desktop's compositor"
+    );
+    let before = log().len();
+    display_gate::reconcile(true);
+    assert_eq!(
+        log()[before..].iter().filter(|e| **e == "fb_stop").count(),
+        0,
+        "a compositor installed before the battery ran is not the battery's to report"
+    );
+    assert!(
+        !log().contains(&"paint"),
+        "a running desktop still owns the screen: nothing painted"
     );
 }

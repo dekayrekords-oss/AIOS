@@ -54,3 +54,18 @@ fn headroom_uses_only_available_frames() {
     assert_eq!(frame.start, 63 * PAGE_SIZE);
     assert_eq!(fa.free_pages(), 7);
 }
+
+#[test]
+fn bitmap_reservation_is_charged_once_and_skipped() {
+    let mut fa = pool();
+    let pages = fa.bitmap_pages;
+    assert_eq!(pages, (core::mem::size_of_val(&*fa.free) as u64).div_ceil(PAGE_SIZE));
+    let first = 60 * PAGE_SIZE;
+    let before = fa.free_pages();
+    fa.reserve_range(first, pages);
+    fa.reserve_range(first, pages);
+    assert_eq!(fa.free_pages(), before - pages);
+    let allocated = fa.allocate(1).unwrap();
+    assert_eq!(allocated.start, first + pages * PAGE_SIZE);
+    assert_eq!(fa.free_pages(), before - pages - 1);
+}

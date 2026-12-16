@@ -16,7 +16,7 @@
 //! `termwin` — the shell's text grid as a window's content (DESKTOP-3).
 //! `topbar`, `sysinfo` — the bar's and the info window's content (DESKTOP-3).
 //! `info` — the data-provider contract behind the clock and the numbers
-//! (provider: phyllis-mx83iizu; consumer: `session`).
+//! (provider: `info::read`; consumer: `session`).
 //! `session` — the wiring: boot, the three windows, and the shell hosted in
 //! the terminal window (DESKTOP-3).
 //! `assistant` — the chat panel of the assistant window: transcript, input

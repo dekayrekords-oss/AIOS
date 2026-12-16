@@ -14,7 +14,7 @@ mod bus_test;
 mod cpu;
 // GPU-7 AMD Raphael iGPU identify + register-window layout (pure rules, also
 // host-tested through `xtask/src/gpu_tests.rs` via `#[path]`). Kept as a
-// sibling of `gpu/amd/` (creed-mx5029sp's steps 3+5) rather than inside it, so
+// sibling of `gpu/amd/` (steps 3+5) rather than inside it, so
 // the two trees never resolve to the same module name.
 #[path = "gpu/amd_identify.rs"]
 mod gpu_amd_identify;

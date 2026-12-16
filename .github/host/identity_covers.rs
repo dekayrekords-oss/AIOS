@@ -8,6 +8,13 @@ mod unpublished {
     #[test]
     fn nothing_published_is_refused() {
         assert!(!identity_covers(0x1000, 1));
+        // The same reader sees the first publication. A rejected second
+        // publisher must not replace the table or disturb existing coverage.
+        assert!(set_phys_ranges(&[PhysRange { start: 0x1000, end: 0x2000 }]));
+        assert!(identity_covers(0x1000, 1));
+        assert!(!set_phys_ranges(&[PhysRange { start: 0x3000, end: 0x4000 }]));
+        assert!(identity_covers(0x1000, 0x1000));
+        assert!(!identity_covers(0x3000, 1));
     }
 }
 

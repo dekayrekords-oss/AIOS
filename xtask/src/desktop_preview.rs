@@ -829,7 +829,7 @@ mod launcher_tests {
         assert_eq!(below, below_open, "no other row may change");
     }
 
-    /// Dwight's MUST: a byte the menu swallows must not read as an idle
+    /// MUST: a byte the menu swallows must not read as an idle
     /// keyboard. The shell's line editor takes a serial byte when its keyboard
     /// poll returns nothing, so a consumed key that came back as `None` would
     /// let one pending COM1 byte into the line for every key the menu ate.

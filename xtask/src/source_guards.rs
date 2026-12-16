@@ -3625,7 +3625,7 @@ fn ebs_c1_pre_exit_capacity_and_reservations() {
 
 /// EBS commit 2: the bitmap allocation is a boot service, so it runs before
 /// ExitBootServices and `FrameAlloc::new` only consumes the slice. This is
-/// the C4 gate Stanley pinned (post-exit `FrameAlloc::new` must never call
+/// the C4 gate (post-exit `FrameAlloc::new` must never call
 /// `allocate_pool`), and it is also what keeps C1's no-LoadedImage
 /// `vmm::init` from regressing while this commit lands.
 #[test]
@@ -3663,7 +3663,7 @@ fn ebs_c2_bitmap_allocated_before_exit_only() {
     let new = fn_body(&pmm, "new");
     assert!(
         !new.contains("allocate_pool"),
-        "FrameAlloc::new must not call a boot service (Stanley's C4 gate)"
+        "FrameAlloc::new must not call a boot service (the C4 gate)"
     );
     assert!(
         new.contains("take_bitmap"),
@@ -3781,7 +3781,7 @@ fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
             "mm::vmm::init(top)",
         ],
     );
-    // Stanley's gates survive the cutover.
+    // The C1 and C4 gates survive the cutover.
     let init = fn_body(&vmm, "init");
     assert!(
         !init.contains("capture_kernel_image"),
@@ -4140,4 +4140,130 @@ fn the_framebuffer_fallback_respects_compositor_ownership() {
     // The query the input layer asks reads that record and nothing else.
     let query = fn_body(&session, "fb_takeover_allowed");
     assert!(query.contains("session().fb_takeover"));
+}
+
+/// The shell's painting commands ask the screen's **current** owner, not the
+/// boot-time record alone: the record stays true across a successful desktop
+/// start and across a battery that left a compositor installed, while both own
+/// the screen. The behavioral coverage lives in `.github/host/rollback.rs`
+/// (`display_gate` drives the extracted gate and reconcile); this pins the
+/// kernel wiring those tests execute.
+#[test]
+fn the_shell_display_gate_asks_current_ownership() {
+    // The live query exists and consults every owner, in an order where the
+    // compositor's exact answer is not skipped by a cheaper one.
+    let session = without_comments(include_str!("../../kernel/src/desktop/session.rs"));
+    let available = fn_body(&session, "display_available");
+    assert_ordered(
+        available,
+        &[
+            "!session().running",
+            "!wm::compositor_installed()",
+            "session().fb_takeover",
+        ],
+    );
+
+    // The shell's gate asks that query, and both painting commands go through
+    // it: one call site each, inside a gated arm.
+    let shell = without_comments(include_str!("../../kernel/src/shell.rs"));
+    let gated = fn_body(&shell, "gated_display_command");
+    assert!(gated.contains("session::display_available()"));
+    for painter in ["render_diagnostic_pattern()", "render_terminal_demo()"] {
+        assert_eq!(
+            shell.matches(painter).count(),
+            1,
+            "{painter} must have exactly one call site"
+        );
+        let at = shell.find(painter).expect(painter);
+        let line_start = shell[..at].rfind('\n').map(|start| start + 1).unwrap_or(0);
+        assert!(
+            shell[line_start..at].contains("gated_display_command"),
+            "{painter} must run through the gate"
+        );
+    }
+    for (command, next) in [
+        ("\"diag\" =>", "\"demo\" =>"),
+        ("\"demo\" =>", "\"gfx\" | \"gfxstat\" =>"),
+    ] {
+        let at = shell.find(command).expect("a shell command arm");
+        let end = shell.find(next).expect("the next command arm");
+        assert!(
+            shell[at..end].contains("gated_display_command"),
+            "{command} must paint through the gate"
+        );
+    }
+
+    // The battery reconcile stops the console while a compositor the battery
+    // left behind is installed — and only then: the snapshot taken before the
+    // battery keeps a pre-existing owner (a committed desktop, whose compositor
+    // the battery skips and never releases) out of the report.
+    let reconcile = fn_body(&shell, "reconcile_display_after_selftest");
+    assert_ordered(
+        reconcile,
+        &[
+            "compositor_installed() && !installed_before",
+            "crate::input::stop_console();",
+            "crate::kprintln!",
+        ],
+    );
+    // The stop is that branch's own first statement: a nested never-taken `if`
+    // around it cannot satisfy this — the stop must precede any nested block.
+    // `headed_block` returns the block's contents (inside the braces), so the
+    // first nested `{` after the branch's own is a nested block, not the branch.
+    let branch = headed_block(reconcile, "compositor_installed() && !installed_before").0;
+    let stop_at = branch
+        .find("stop_console();")
+        .expect("the stop is in the branch");
+    let nested_at = branch.find('{');
+    assert!(
+        nested_at.map_or(true, |at| stop_at < at),
+        "the stop sits directly inside the branch, not in a nested block"
+    );
+    // The console module stays private and is stopped through one
+    // crate-visible wrapper, so a shell that reached into it directly would be
+    // a privacy error the kernel — and the fixture's mirrored visibility —
+    // both catch.
+    let input = without_comments(include_str!("../../kernel/src/input/mod.rs"));
+    assert!(
+        !input.contains("pub mod fb"),
+        "the console module stays private to input"
+    );
+    let wrapper = fn_body(&input, "stop_console");
+    assert!(
+        wrapper.contains("fb::stop();"),
+        "the wrapper stops the console"
+    );
+    assert!(
+        !shell.contains("input::fb::stop"),
+        "the shell stops the console through the wrapper, not the private module"
+    );
+    let fb = without_comments(include_str!("../../kernel/src/input/fb.rs"));
+    let stop = fn_body(&fb, "stop");
+    assert!(
+        stop.contains("c.on = false"),
+        "stop must turn the console off so later entry points no-op"
+    );
+    // The selftest arm snapshots ownership, runs the battery, and reconciles
+    // unconditionally: a reconcile parked inside a never-taken branch, or a
+    // missing snapshot, cannot pass.
+    let selftest_arm = headed_block(&shell, "\"selftest\" =>").0;
+    assert_ordered(
+        selftest_arm,
+        &[
+            "let installed_before = crate::desktop::wm::compositor_installed();",
+            "selftest();",
+            "reconcile_display_after_selftest(installed_before);",
+        ],
+    );
+    let snapshot_at = selftest_arm
+        .find("installed_before =")
+        .expect("the snapshot is taken");
+    let reconcile_at = selftest_arm
+        .find("reconcile_display_after_selftest(installed_before);")
+        .expect("the reconcile runs after the battery");
+    let between = &selftest_arm[snapshot_at..reconcile_at];
+    assert!(
+        !between.contains("if "),
+        "the reconcile is an unconditional statement after the battery, not a branch"
+    );
 }

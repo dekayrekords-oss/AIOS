@@ -226,6 +226,16 @@ pub fn begin() {
     );
 }
 
+/// Stop the framebuffer console: every entry point above no-ops until
+/// [`begin`] runs again. For a screen another owner took over — the console
+/// must not keep painting over a compositor this boot did not install.
+pub fn stop() {
+    let c = cons();
+    c.on = false;
+    c.vp = None;
+    c.bordered = false;
+}
+
 pub fn prompt() {
     let c = cons();
     if !c.on {

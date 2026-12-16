@@ -576,6 +576,20 @@ pub fn fb_takeover_allowed() -> bool {
     session().fb_takeover
 }
 
+/// Whether the framebuffer may be drawn on **right now**.
+///
+/// [`fb_takeover_allowed`] is the boot-time record, and ownership can move
+/// after the boot: a successful desktop start leaves the record true while its
+/// own compositor and windows own the screen, and a compositor an outside
+/// stage installed (the shell's `selftest` run of the self-test battery) can
+/// still be out there after a refused release. So the live question refuses
+/// while the session is running or **any** compositor is installed —
+/// `wm::compositor_installed` answers exactly, including while another entry
+/// holds the compositor borrow — and only then consults the boot record.
+pub fn display_available() -> bool {
+    !session().running && !wm::compositor_installed() && session().fb_takeover
+}
+
 /// Scheduler steps one desktop tick may take. Each step runs one thread to its
 /// next voluntary stop, so a burst of runnable processes cannot hold the
 /// session loop.

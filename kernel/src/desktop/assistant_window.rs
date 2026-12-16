@@ -222,7 +222,7 @@ fn open_without_transport(rect: Rect) -> Option<WinId> {
 /// panel has no keys, no pending prompts and no replies: the render is the
 /// whole first paint, and skipping `service` keeps a deferred boot from
 /// touching a bridge that already exists — `service` reaps and supervises
-/// workers and drains replies (Angela's review, SHOULD).
+/// workers and drains replies.
 fn render(s: &mut State, win: WinId) {
     let Some(client) = wm::window_client_rect(win) else {
         return;
@@ -250,7 +250,7 @@ fn render(s: &mut State, win: WinId) {
 /// The window, its state and its first paint are exactly `open`'s — the
 /// initial composite is unchanged — but the bridge transport is **not**
 /// started. Boot defers the start until the first present has committed
-/// (Angela's first-present rollback design, item 3), so a failed attempt
+/// (first-present rollback design, item 3), so a failed attempt
 /// never creates — and never has to stop — the helper and projector
 /// processes. The runtime path (the launcher reopening the window) keeps
 /// using [`open`], which starts the transport as before.
@@ -302,7 +302,7 @@ pub fn start_transport() {
 /// `Err` when the window manager refuses the destroy: the window and its
 /// surface are still out there, so the state is **kept** — dropping it would
 /// hide a live surface and let a later teardown claim it had cleaned up
-/// (Angela's review, MUST 2). The caller must surface that refusal.
+/// (review MUST 2). The caller must surface that refusal.
 pub fn dispose_window() -> Result<(), &'static str> {
     let Some(s) = state() else {
         return Ok(());

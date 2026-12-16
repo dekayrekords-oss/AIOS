@@ -683,7 +683,7 @@ fn wallpaper_gradient_runs_top_to_bottom() {
 static REENTRANT_DRAWS: AtomicUsize = AtomicUsize::new(0);
 
 /// A handler that calls back into the global `wm` — the only way a handler can
-/// draw or mark damage. This is what Dwight's MUST was about: it must not run
+/// draw or mark damage. It must not run
 /// inside the compositor borrow.
 fn reentrant_handler(win: WinId, _ev: &KeyEvent) {
     let marked = wm::damage_window(win);

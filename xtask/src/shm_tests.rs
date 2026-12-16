@@ -98,3 +98,94 @@ fn auto_vaddr_skips_unsorted_occupied_spans_and_fills_gaps() {
         None
     );
 }
+
+#[test]
+fn file_and_handle_limits_fail_independently() {
+    use crate::shm_model::{
+        check_handle_quota, check_open_file_quota, QuotaError, ResourceQuotas, ResourceUsage,
+    };
+
+    let quotas = ResourceQuotas::best_effort_default();
+    let mut usage = ResourceUsage {
+        handles: quotas.max_handles - 1,
+        open_files: quotas.max_open_files - 1,
+        ..ResourceUsage::default()
+    };
+    assert_eq!(check_handle_quota(quotas, usage), Ok(()));
+    assert_eq!(check_open_file_quota(quotas, usage), Ok(()));
+    usage.open_files += 1;
+    let error = check_open_file_quota(quotas, usage).unwrap_err();
+    assert_eq!(error, QuotaError::OpenFileQuotaExceeded);
+    assert_eq!(error.as_str(), "quota: max_open_files exceeded");
+    assert_eq!(check_handle_quota(quotas, usage), Ok(()));
+    usage.open_files -= 1;
+    usage.handles += 1;
+    let error = check_handle_quota(quotas, usage).unwrap_err();
+    assert_eq!(error, QuotaError::HandleQuotaExceeded);
+    assert_eq!(error.as_str(), "quota: max_handles exceeded");
+    assert_eq!(check_open_file_quota(quotas, usage), Ok(()));
+}
+
+#[test]
+fn region_admission_checks_each_limit_and_page_overflow() {
+    use crate::shm_model::{check_shm_create_quota, QuotaError, ResourceQuotas, ResourceUsage};
+
+    let mut quotas = ResourceQuotas::normal_default();
+    let mut usage = ResourceUsage {
+        handles: quotas.max_handles - 1,
+        shm_regions: quotas.max_shm_regions - 1,
+        shm_pages: quotas.max_shm_pages - 2,
+        ..ResourceUsage::default()
+    };
+    assert_eq!(check_shm_create_quota(quotas, usage, 2, 2, 0), Ok(()));
+    usage.shm_pages += 1;
+    assert_eq!(
+        check_shm_create_quota(quotas, usage, 2, 2, 0),
+        Err(QuotaError::ShmPagesQuotaExceeded)
+    );
+    usage.shm_regions += 1;
+    assert_eq!(
+        check_shm_create_quota(quotas, usage, 1, 1, 0),
+        Err(QuotaError::ShmRegionsQuotaExceeded)
+    );
+    usage.handles += 1;
+    assert_eq!(
+        check_shm_create_quota(quotas, usage, 1, 1, 0),
+        Err(QuotaError::HandleQuotaExceeded)
+    );
+    quotas.max_shm_pages = u64::MAX;
+    let overflow = ResourceUsage {
+        shm_pages: u64::MAX,
+        ..ResourceUsage::default()
+    };
+    assert_eq!(
+        check_shm_create_quota(quotas, overflow, 1, 1, 0),
+        Err(QuotaError::ShmPagesQuotaExceeded)
+    );
+}
+
+#[test]
+fn huge_region_keeps_the_kernel_page_reserve() {
+    use crate::shm_model::{
+        check_shm_create_quota, QuotaError, ResourceQuotas, ResourceUsage, HUGE_PAGE_SIZE,
+        SHM_PMM_HEADROOM_PAGES,
+    };
+
+    let pages = HUGE_PAGE_SIZE / PAGE_SIZE;
+    assert_eq!(pages, 512);
+    assert_eq!(validate_create(pages, SHM_HUGE), Ok(pages));
+    let floor = SHM_PMM_HEADROOM_PAGES;
+    let admit = |free| {
+        check_shm_create_quota(
+            ResourceQuotas::normal_default(),
+            ResourceUsage::default(),
+            pages,
+            free,
+            floor,
+        )
+    };
+    assert_eq!(admit(pages + floor), Ok(()));
+    let error = admit(pages + floor - 1).unwrap_err();
+    assert_eq!(error, QuotaError::InsufficientPmmHeadroom);
+    assert_eq!(error.as_str(), "shared: insufficient PMM headroom");
+}

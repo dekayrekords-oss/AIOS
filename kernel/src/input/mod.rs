@@ -19,6 +19,17 @@ pub fn init() {
     i8042::init();
 }
 
+/// Stop the framebuffer console, so its entry points no-op until `begin` runs
+/// again.
+///
+/// The console is a private module (`fb`), and a screen another owner took over
+/// must stop the console from painting over it — the shell's `selftest`
+/// reconcile calls this when the battery's release was refused. The wrapper
+/// keeps `fb`'s privacy intact while giving the crate one audited way in.
+pub(crate) fn stop_console() {
+    fb::stop();
+}
+
 pub(crate) fn on_mouse_irq() {
     i8042::on_mouse_irq();
 }

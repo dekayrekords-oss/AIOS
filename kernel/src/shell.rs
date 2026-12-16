@@ -227,14 +227,20 @@ pub fn run(db: &MemoryDb) -> ! {
             // ticking around AP scheduler start. Run before/after batteries.
             "mcprobe" => mcprobe(),
             "uitest" => uitest(),
-            "selftest" => selftest(),
+            "selftest" => {
+                // Ownership before the battery ran, so the reconcile can tell
+                // a compositor the battery left behind from one that was
+                // already installed when it started — the battery skips its
+                // bodies on an existing compositor and releases nothing of it.
+                let installed_before = crate::desktop::wm::compositor_installed();
+                selftest();
+                reconcile_display_after_selftest(installed_before);
+            }
             "kbdtime" => cmd_kbdtime(words.next().unwrap_or("")),
             "diag" => {
-                crate::graphics::render_diagnostic_pattern();
+                gated_display_command("diag", || crate::graphics::render_diagnostic_pattern())
             }
-            "demo" => {
-                crate::graphics::render_terminal_demo();
-            }
+            "demo" => gated_display_command("demo", || crate::graphics::render_terminal_demo()),
             "gfx" | "gfxstat" => {
                 // `gfx timing on|off` arms the per-presentation stage timestamps;
                 // a bare `gfx` reports the descriptor, the transfer tally, and the
@@ -2378,6 +2384,40 @@ fn print_info(db: &MemoryDb) {
         db.usable_pages() * 4096 / 1024 / 1024
     );
     crate::kprintln!("Serial console: COM1 @ 115200 8N1");
+}
+
+/// The shell's painting diagnostics, gated on the framebuffer's **current**
+/// owner.
+///
+/// `diag` and `demo` write pixels, so they run only when the screen is free to
+/// draw on right now: `session::display_available` refuses while the desktop is
+/// running or any compositor is installed, not only on the boot-time record —
+/// a successful desktop leaves that record true while its own windows own the
+/// screen. A refused machine gets one serial line and no framebuffer write.
+fn gated_display_command(name: &str, draw: impl FnOnce()) {
+    if !crate::desktop::session::display_available() {
+        crate::kprintln!("{name}: another owner holds the screen; serial console only");
+        return;
+    }
+    draw();
+}
+
+/// The shell's `selftest` runs the self-test battery, which can install a
+/// compositor and present on the framebuffer. When its release is refused, a
+/// compositor still owns the screen, so the console this boot started must stop
+/// painting over it and the shell stays on serial from there; `diag`/`demo` are
+/// refused by [`gated_display_command`] for the same reason. A clean release
+/// leaves the console exactly as it was, and a compositor that was already
+/// installed when the battery started (a committed desktop, whose compositor
+/// the battery skips and never releases) is not the battery's to report. The
+/// startup battery needs none of this: it runs before the shell, so the console
+/// it could paint over does not exist yet, and the boot's own ownership probe
+/// covers that machine.
+fn reconcile_display_after_selftest(installed_before: bool) {
+    if crate::desktop::wm::compositor_installed() && !installed_before {
+        crate::input::stop_console();
+        crate::kprintln!("[DESKTOP] the battery left a compositor installed; serial console only");
+    }
 }
 
 /// `kbdtime`: arm, stop, or print the opt-in timing ring.

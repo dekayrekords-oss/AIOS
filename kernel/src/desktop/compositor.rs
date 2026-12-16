@@ -72,7 +72,7 @@ pub mod guest_test;
 /// it was installed by this call.
 ///
 /// The ownership answer is what makes a failed session boot transactional:
-/// only the attempt that installed the compositor may dispose it (Angela's
+/// only the attempt that installed the compositor may dispose it (the
 /// first-present rollback design, item 1).
 pub fn init_from_graphics() -> Result<wm::Startup, &'static str> {
     let Some(desc) = graphics::descriptor() else {
