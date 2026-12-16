@@ -23,10 +23,10 @@ const _: () = assert!(core::mem::offset_of!(EntryStackRegion, guard) == 0);
 const _: () = assert!(core::mem::offset_of!(EntryStackRegion, stack) == PAGE_BYTES);
 const _: () = assert!(CALL_OFFSET % 16 == 0 && REGION_BYTES % 16 == 0);
 
+// Keep normal zero-initialized static placement, as for BSS_WITNESS.
 // The linked PE/map check must prove virtual zero-fill, not raw file payload.
 #[used]
 #[no_mangle]
-#[link_section = ".data$zz"]
 pub static mut AIOS_ENTRY_STACK_REGION: EntryStackRegion = EntryStackRegion {
     guard: [0; PAGE_BYTES], stack: [0; ENTRY_STACK_PAGES * PAGE_BYTES],
 };

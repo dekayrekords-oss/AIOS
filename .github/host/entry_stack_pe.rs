@@ -36,6 +36,29 @@ fn symbol(map: &str, name: &str, image_base: u64, image_size: u64) -> u64 {
     require(image_base <= rows[0] && rows[0] < end, &format!("symbol inside image {name}"));
     rows[0] - image_base
 }
+// Install only after the bounded header and stack symbol have been decoded.
+// Keep the original panic, but include every section even if validation fails
+// before the main section walk has reached it.
+fn diagnose_layout_on_failure(image: &[u8], sections: usize, count: usize, stack_rva: u64) {
+    let mut report = format!(
+        "ENTRY_STACK_PE_LAYOUT symbol=AIOS_ENTRY_STACK_REGION RVA={stack_rva:#x} size={}\n",
+        33 * 4096);
+    for i in 0..count {
+        let at = add(sections, i * 40);
+        let name = String::from_utf8_lossy(bytes(image, at, 8));
+        let name = name.trim_end_matches('\0');
+        report.push_str(&format!(
+            "ENTRY_STACK_PE_SECTION name={name:?} VirtualAddress={:#x} VirtualSize={:#x} PointerToRawData={:#x} SizeOfRawData={:#x}\n",
+            u32_at(image, add(at, 12)), u32_at(image, add(at, 8)),
+            u32_at(image, add(at, 20)), u32_at(image, add(at, 16))));
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |failure| {
+        eprint!("{report}");
+        previous(failure);
+    }));
+}
+
 fn main() {
     let args: Vec<_> = env::args_os().collect();
     require(args.len() == 3, "expected image and link map");
@@ -55,6 +78,7 @@ fn main() {
     let sections = add(opt, optional_size);
     require(add(sections, count * 40) <= image.len(), "section table bounds");
     let start = symbol(&map, "AIOS_ENTRY_STACK_REGION", image_base, image_size);
+    diagnose_layout_on_failure(&image, sections, count, start);
     require(entry == symbol(&map, "aios_entry", image_base, image_size), "AddressOfEntryPoint must name trampoline");
     require(entry == symbol(&map, "efi_main", image_base, image_size), "normal EFI entry must name trampoline");
     let rust_entry = symbol(&map, "aios_rust_entry", image_base, image_size);

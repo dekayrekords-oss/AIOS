@@ -4758,7 +4758,16 @@ fn entry_switch_precedes_rust_boot_body() {
     assert!(main.contains("call_rsp = const entry_stack::CALL_OFFSET"));
     assert!(entry.contains("static AIOS_EBS_COMMITTED: AtomicBool = AtomicBool::new(false)"));
     assert!(entry.contains("#[used]\n#[no_mangle]\npub static AIOS_EBS_COMMITTED"));
-    assert!(entry.contains("#[link_section = \".data$zz\"]"));
+    let entry_code = without_rust_comments(entry);
+    assert!(!entry_code.contains("link_section"));
+    assert!(entry_code.contains(
+        "#[used]\n#[no_mangle]\npub static mut AIOS_ENTRY_STACK_REGION: EntryStackRegion = EntryStackRegion"));
+    let region = headed_block(entry,
+        "pub static mut AIOS_ENTRY_STACK_REGION: EntryStackRegion = EntryStackRegion").0;
+    let initializer: String = without_rust_comments(region).chars()
+        .filter(|c| !c.is_whitespace()).collect();
+    assert_eq!(initializer,
+        "guard:[0;PAGE_BYTES],stack:[0;ENTRY_STACK_PAGES*PAGE_BYTES],");
     assert!(entry.contains("offset_of!(EntryStackRegion, stack) == PAGE_BYTES"));
     assert!(entry.contains("size_of::<EntryStackRegion>() == REGION_BYTES"));
 }
