@@ -166,6 +166,14 @@ pub fn presentation_stats() -> Option<PresentationStats> {
     }
 }
 
+// Reserve before zeroing so a refused allocation can leave the serial shell usable.
+fn offscreen_buffer(words: usize) -> Option<alloc::vec::Vec<u32>> {
+    let mut buffer = alloc::vec::Vec::new();
+    buffer.try_reserve_exact(words).ok()?;
+    buffer.resize(words, 0);
+    Some(buffer)
+}
+
 pub fn begin() {
     let c = cons();
     let Some(desc) = crate::graphics::descriptor() else {
@@ -205,7 +213,14 @@ pub fn begin() {
     };
 
     if c.off.as_ref().map_or(true, |buf| buf.len() < words) {
-        c.off = Some(alloc::vec![0u32; words]);
+        let Some(buffer) = offscreen_buffer(words) else {
+            c.on = false;
+            c.vp = None;
+            c.bordered = false;
+            crate::kprintln!("[KBD] fb buffer allocation refused; serial console only");
+            return;
+        };
+        c.off = Some(buffer);
     }
     c.vp = Some(vp);
     c.term.reset();

@@ -263,6 +263,14 @@ fn boot_main() -> Status {
         }
     };
 
+    // Snapshot the configuration-table root while firmware mappings are live.
+    // No root reference or UEFI table lookup is used after the handoff.
+    if let Err(reason) = acpi::capture_root(&captured) {
+        raw_boot_message(b"ACPI: ERROR root snapshot: ");
+        raw_boot_message(reason.as_bytes());
+        halt_post_exit(b"; halting\n");
+    }
+
     // Plan C2: `allocate_pool` is a boot service, so the frame bitmap is
     // allocated here — the last boot-service allocation before the handoff —
     // and `FrameAlloc::new` (inside `mm::init`, below) only consumes it. Same

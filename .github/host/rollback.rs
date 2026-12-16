@@ -13,14 +13,22 @@
 //! refusals we repeat on demand. In particular disposing a compositor
 //! invalidates every window id it owned, so a retained assistant id cannot
 //! survive a compositor disposal unnoticed.
+//! Launch recovery additionally includes the actual main launch tail, shell run
+//! prefix through its first line read, serial line reader, framebuffer begin and
+//! fallible offscreen allocator. The run prefix ends at a host sentinel instead
+//! of dispatching commands. Serial, geometry, rendering and device endpoints are
+//! controlled seams; this does not emulate interrupt delivery or test commands.
 #![allow(dead_code)]
+extern crate alloc;
 use std::cell::{RefCell, UnsafeCell};
+use std::collections::VecDeque;
 
 // `$crate::` is required: a bare function name in a macro_rules! body resolves
 // where the macro is *used* (inside guest_test/desktop), not where it is defined.
 #[macro_export]
 macro_rules! kprintln { ($($arg:tt)*) => {{
     let msg = ::std::format!($($arg)*);
+    $crate::machine(|m| m.messages.push(msg.clone()));
     if msg == "[DESKTOP:READY]" { $crate::record("ready"); }
     if msg.starts_with("[TEST:") { $crate::record_test_line(msg); }
 }} }
@@ -28,6 +36,13 @@ macro_rules! kprintln { ($($arg:tt)*) => {{
 #[derive(Default)]
 struct Machine {
     log: Vec<&'static str>,
+    messages: Vec<String>,
+    serial_rx: VecDeque<Option<u8>>,
+    serial_tx: Vec<u8>,
+    accepted: usize,
+    serial_idle: usize,
+    fb_bad_words: bool,
+    fb_allocation_overflow: bool,
     test_lines: Vec<String>,
     destroyed: Vec<u32>,
     // Who installed the compositor that boot/battery see. None = nobody yet,
@@ -88,7 +103,9 @@ const CHECK_NAMES: [&str; 3] = [
 pub struct WinId(u32);
 impl WinId { const INVALID: Self = Self(0); }
 // `desc.width`/`desc.height` are `usize` in the real guest_test.rs signatures.
-pub struct Screen { width: usize, height: usize }
+pub struct Screen { width: usize, height: usize, stride: usize, format: Format }
+pub struct Format;
+impl Format { fn name(&self) -> &'static str { "host" } }
 pub enum WindowKind { Panel }
 mod graphics {
     pub fn descriptor() -> Option<super::Screen> {
@@ -118,7 +135,7 @@ pub mod wm {
     use super::*;
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum Startup { New, Existing }
-    pub fn dimensions() -> Option<Screen> { Some(Screen { width: 1024, height: 768 }) }
+    pub fn dimensions() -> Option<Screen> { Some(Screen { width: 1024, height: 768, stride: 1024, format: Format }) }
     pub fn screen() -> Option<Screen> { record("screen"); if machine(|m| m.no_screen) { None } else { dimensions() } }
     pub fn set_theme(_: ()) { record("theme"); }
     pub fn set_wallpaper(_: ()) { record("wallpaper"); }
@@ -210,6 +227,18 @@ pub mod llm_bridge_glue {
 /// until it runs (see the production `input::fb`). A fallback that must stay
 /// serial never reaches it, so the console writes nothing.
 pub mod input {
+    pub fn arm_shell() { crate::shell_wiring::arm_shell(); }
+    pub fn poll_shell_byte() -> Option<u8> { None }
+    pub fn fb_prompt() { crate::record("prompt"); }
+    pub fn fb_service() { crate::machine(|m| m.serial_idle += 1); }
+    pub fn telemetry_accepted(keyboard: bool) {
+        assert!(!keyboard);
+        crate::machine(|m| m.accepted += 1);
+    }
+    pub fn telemetry_rejected() { panic!("unexpected full line"); }
+    pub fn fb_newline() {}
+    pub fn fb_backspace() {}
+    pub fn fb_insert(_: u8) {}
     // Mirror the private console and the crate-visible stop wrapper.
     mod fb {
         pub fn stop() {
@@ -224,9 +253,10 @@ pub mod input {
     }
     /// The production `input::arm_shell` rule: the full-screen console starts
     /// only when the session is not running AND its record says the screen has
-    /// no owner. `xtask`'s source guard pins the kernel branch to this shape;
-    /// this fixture cannot compile the kernel's `input::fb` at all.
-    pub fn arm_shell(running: bool, takeover_allowed: bool) -> &'static str {
+    /// no owner. `xtask`'s source guard pins the kernel branch to this shape.
+    /// Older label-only assertions use this helper; new launch tests below instead
+    /// include the real arm_shell, framebuffer startup and serial reader.
+    pub fn fallback_label(running: bool, takeover_allowed: bool) -> &'static str {
         if running {
             "desktop"
         } else if takeover_allowed {
@@ -293,11 +323,6 @@ pub mod assistant_window {
         Some(win)
     }
     pub fn created_by_last_open() -> bool { true }
-    pub fn start_transport() {
-        // Match the real window: no assistant state means no bridge start, and
-        // a refused bridge start does not undo an already committed desktop.
-        if state().is_some() { super::llm_bridge_glue::start_transport(); }
-    }
     include!(env!("AIOS_DISPOSE_PATH"));
 }
 mod desktop {
@@ -360,6 +385,7 @@ mod desktop {
     pub mod session {
         use super::wm;
         fn session() -> &'static mut super::Session { super::session() }
+        pub fn boot() -> bool { super::boot() }
         include!(env!("AIOS_FB_STATE_PATH"));
     }
 }
@@ -368,7 +394,67 @@ mod desktop {
 // here are stand-ins. Record every call, including duplicate console starts.
 mod shell_wiring {
     mod i8042 { pub fn arm_shell() { crate::record("kbd"); } }
-    mod fb { pub fn begin() { crate::record("framebuffer"); } }
+    pub mod fb {
+        use crate::Slot;
+        const COLS: usize = 80;
+        const ROWS: usize = 24;
+        #[derive(Default)]
+        struct Terminal;
+        impl Terminal {
+            fn reset(&mut self) {}
+            fn set_colors(&mut self, _: u8, _: u8) {}
+            fn write_str(&mut self, _: &str) {}
+        }
+        #[derive(Default)]
+        struct Edit;
+        impl Edit { fn clear(&mut self) {} }
+        #[derive(Default)]
+        struct Cons {
+            term: Terminal,
+            edit: Edit,
+            off: Option<Vec<u32>>,
+            vp: Option<Viewport>,
+            on: bool,
+            bordered: bool,
+        }
+        static CONS: Slot<Option<Cons>> = Slot(std::cell::UnsafeCell::new(None));
+        fn cons() -> &'static mut Cons { unsafe { (*CONS.0.get()).as_mut().unwrap() } }
+        pub fn reset() { unsafe { *CONS.0.get() = Some(Cons::default()); } }
+        pub fn active() -> bool { cons().on }
+        pub fn cleared() -> bool { let c = cons(); !c.on && c.vp.is_none() && !c.bordered }
+        pub fn buffer() -> Option<Vec<u32>> { cons().off.clone() }
+        pub fn seed_buffer() {
+            let c = cons();
+            c.off = Some(vec![9]); c.on = true; c.bordered = true;
+            c.vp = Some(Viewport { scale: 2, offset_x: 0, offset_y: 0 });
+        }
+        struct GridMargins { x: usize, y: usize }
+        #[derive(Clone, Copy)]
+        struct Viewport { scale: usize, offset_x: usize, offset_y: usize }
+        impl Viewport {
+            fn compute(_: usize, _: usize, _: usize, _: usize, _: usize,
+                       _: GridMargins, _: usize) -> Result<Self, &'static str> {
+                if crate::machine(|m| m.no_layout) { return Err("layout"); }
+                Ok(Self { scale: 2, offset_x: 0, offset_y: 0 })
+            }
+            fn required_buffer_words(&self) -> Result<usize, ()> {
+                crate::machine(|m| {
+                    if m.fb_bad_words { Err(()) }
+                    else if m.fb_allocation_overflow { Ok(usize::MAX) }
+                    else { Ok(16) }
+                })
+            }
+        }
+        struct Damage;
+        impl Damage { fn full(_: usize, _: usize) -> Self { Self } }
+        fn present(c: &mut Cons, _: Damage) {
+            assert!(c.on && c.vp.is_some());
+            assert!(c.off.as_ref().is_some_and(|buf| buf.len() == 16));
+            crate::record("framebuffer");
+        }
+        // The production allocation and startup bodies, not a copied fallback rule.
+        include!(env!("AIOS_FB_BEGIN_PATH"));
+    }
     mod mirror { pub fn arm() { crate::record("mirror"); } }
     include!(env!("AIOS_ARM_PATH"));
 }
@@ -453,6 +539,7 @@ fn reset() {
     machine(|m| *m = Machine::default());
     desktop::reset();
     assistant_window::reset();
+    shell_wiring::fb::reset();
 }
 fn log() -> Vec<&'static str> { machine(|m| m.log.clone()) }
 
@@ -775,7 +862,7 @@ fn a_foreign_compositor_keeps_the_fallback_on_serial() {
     // `begin`, which never happens.
     assert!(!log().contains(&"dispose"));
     assert_eq!(
-        input::arm_shell(desktop::running(), desktop::fb_takeover_allowed()),
+        input::fallback_label(desktop::running(), desktop::fb_takeover_allowed()),
         "serial"
     );
     assert!(
@@ -803,7 +890,7 @@ fn an_incomplete_rollback_keeps_the_fallback_on_serial() {
     );
     assert!(wm::compositor_live());
     assert_eq!(
-        input::arm_shell(desktop::running(), desktop::fb_takeover_allowed()),
+        input::fallback_label(desktop::running(), desktop::fb_takeover_allowed()),
         "serial"
     );
     assert!(
@@ -840,7 +927,7 @@ fn an_incomplete_rollback_keeps_the_fallback_on_serial() {
     );
     assert!(wm::compositor_live());
     assert_eq!(
-        input::arm_shell(desktop::running(), desktop::fb_takeover_allowed()),
+        input::fallback_label(desktop::running(), desktop::fb_takeover_allowed()),
         "serial"
     );
     assert!(
@@ -879,7 +966,7 @@ fn a_clean_release_allows_the_framebuffer_fallback() {
                 "a refused install leaves ownership unanswerable: serial only"
             );
             assert_eq!(
-                input::arm_shell(desktop::running(), desktop::fb_takeover_allowed()),
+                input::fallback_label(desktop::running(), desktop::fb_takeover_allowed()),
                 "serial"
             );
         } else {
@@ -888,7 +975,7 @@ fn a_clean_release_allows_the_framebuffer_fallback() {
                 "no owner ever existed: fault {fault} may hand the screen to the console"
             );
             assert_eq!(
-                input::arm_shell(desktop::running(), desktop::fb_takeover_allowed()),
+                input::fallback_label(desktop::running(), desktop::fb_takeover_allowed()),
                 "fb"
             );
         }
@@ -915,7 +1002,7 @@ fn a_clean_release_allows_the_framebuffer_fallback() {
         "a clean rollback hands the screen back"
     );
     assert_eq!(
-        input::arm_shell(false, desktop::fb_takeover_allowed()),
+        input::fallback_label(false, desktop::fb_takeover_allowed()),
         "fb"
     );
     machine(|m| {
@@ -929,7 +1016,7 @@ fn a_clean_release_allows_the_framebuffer_fallback() {
     // running session must add none of its own.
     let writes_before = log().iter().filter(|e| **e == "fb_begin").count();
     assert_eq!(
-        input::arm_shell(desktop::running(), desktop::fb_takeover_allowed()),
+        input::fallback_label(desktop::running(), desktop::fb_takeover_allowed()),
         "desktop",
         "a running session never starts the fallback console"
     );
@@ -1102,4 +1189,190 @@ fn a_refused_battery_release_stops_the_console_and_keeps_the_gate_shut() {
         !log().contains(&"paint"),
         "a running desktop still owns the screen: nothing painted"
     );
+}
+
+
+mod memory { pub struct MemoryDb; }
+mod arch {
+    pub fn serial_write(text: &str) {
+        crate::machine(|m| m.serial_tx.extend_from_slice(text.as_bytes()));
+    }
+    pub fn serial_write_byte(byte: u8) { crate::machine(|m| m.serial_tx.push(byte)); }
+    pub fn serial_read_byte() -> Option<u8> {
+        crate::machine(|m| m.serial_rx.pop_front().expect("serial script exhausted"))
+    }
+}
+mod shell {
+    use crate::{arch, memory::MemoryDb};
+    include!(env!("AIOS_SHELL_LINE_PATH"));
+    include!(env!("AIOS_SHELL_RUN_PATH"));
+}
+mod launch {
+    use crate::{desktop, graphics, shell};
+    include!(env!("AIOS_LAUNCH_PATH"));
+}
+#[derive(Debug)]
+struct ShellReached(Vec<u8>);
+fn shell_reached(_: &memory::MemoryDb, line: &[u8]) -> ! { std::panic::panic_any(ShellReached(line.to_vec())) }
+
+// Stop only after the real shell prefix and reader deliver a full serial line.
+// Exhausting the input script panics separately, so a broken serial handoff fails
+// promptly in the host fixture rather than spinning forever.
+fn reach_serial_shell() {
+    machine(|m| {
+        m.serial_rx = [None, Some(b'h'), Some(b'e'), Some(b'l'), Some(b'p'), Some(b'\n')]
+            .into_iter().collect();
+        m.serial_tx.clear();
+        m.accepted = 0;
+        m.serial_idle = 0;
+    });
+    let result: Result<(), _> = std::panic::catch_unwind(|| launch::launch(&memory::MemoryDb));
+    let error = result.expect_err("the production launch tail must enter the shell");
+    let reached = match error.downcast::<ShellReached>() {
+        Ok(reached) => reached,
+        Err(other) => std::panic::resume_unwind(other),
+    };
+    assert_eq!(reached.0, b"help");
+    machine(|m| {
+        assert!(m.serial_rx.is_empty());
+        assert_eq!(m.serial_tx, b"aios> help\n\r\n");
+        assert_eq!(m.accepted, 5);
+        assert_eq!(m.serial_idle, 1);
+    });
+    let events = log();
+    let kbd = events.iter().rposition(|e| *e == "kbd").unwrap();
+    let mirror = events.iter().rposition(|e| *e == "mirror").unwrap();
+    let prompt = events.iter().rposition(|e| *e == "prompt").unwrap();
+    assert!(kbd < mirror && mirror < prompt);
+}
+
+#[test]
+fn launch_refusals_reach_the_real_serial_line_reader() {
+    for fault in 0..10 {
+        reset();
+        machine(|m| match fault {
+            0 => m.no_gop = true,
+            1 => m.no_layout = true,
+            2 => m.low_heap = true,
+            3 => m.fail_init = true,
+            4 => { m.owner = Owner::Foreign; m.compositor_live = true; }
+            5 => m.no_screen = true,
+            6..=8 => m.fail_create = fault - 5,
+            _ => {} // Every first-present attempt transfers zero pixels.
+        });
+        reach_serial_shell();
+        desktop::check_failed(false);
+        assert!(!desktop::running());
+        assert_eq!(wm::compositor_live(), fault == 4);
+        assert_eq!(machine(|m| m.live.len()), 0);
+        assert!(!assistant_window::retained());
+        let messages = machine(|m| m.messages.clone());
+        assert_eq!(messages.iter().filter(|s| s.as_str() ==
+            "[DESKTOP] no desktop session this boot; serial console only").count(),
+            if fault == 0 { 0 } else { 1 });
+        if fault == 9 {
+            assert_eq!(machine(|m| m.presents), desktop::FIRST_PRESENT_ATTEMPTS);
+            assert!(messages.iter().any(|s| s.contains("first frame was not presented")));
+        }
+        // Failed install and existing ownership cannot start a framebuffer console.
+        if fault == 3 || fault == 4 { assert!(!log().contains(&"framebuffer")); }
+        assert!(!log().contains(&"transport"));
+    }
+}
+
+#[test]
+fn incomplete_launch_rollback_keeps_serial_input_and_the_owner() {
+    for fault in 1..=5 {
+        reset();
+        machine(|m| match fault {
+            1..=3 => m.fail_window = fault,
+            4 => m.refuse_once = Some(4),
+            _ => m.fail_dispose = true,
+        });
+        reach_serial_shell();
+        desktop::check_failed(true);
+        assert!(wm::compositor_live());
+        assert!(!log().contains(&"framebuffer"));
+        let attempts = machine(|m| (m.creations, m.presents));
+        // A second launch remains serial; it must not discard a retained owner
+        // or retry a latched incomplete transaction.
+        reach_serial_shell();
+        assert_eq!(machine(|m| (m.creations, m.presents)), attempts);
+        desktop::check_failed(true);
+        assert!(wm::compositor_live());
+        assert!(!log().contains(&"framebuffer"));
+    }
+}
+
+#[test]
+fn transport_start_refusal_preserves_desktop_and_serial_input() {
+    for missing_assistant in [false, true] {
+        reset();
+        machine(|m| {
+            m.transfer_on = 1;
+            m.fail_transport = true;
+            if missing_assistant { m.fail_create = 4; }
+        });
+        reach_serial_shell();
+        assert!(desktop::running());
+        assert!(wm::compositor_live());
+        assert_eq!(machine(|m| m.live.len()), if missing_assistant { 3 } else { 4 });
+        assert_eq!(log().iter().filter(|e| **e == "ready").count(), 1);
+        assert_eq!(log().contains(&"transport_refused"), !missing_assistant);
+        assert_eq!(assistant_window::retained(), !missing_assistant);
+        assert!(!log().contains(&"framebuffer"));
+        let attempts = machine(|m| (m.creations, m.presents));
+        reach_serial_shell();
+        assert_eq!(machine(|m| (m.creations, m.presents)), attempts);
+        assert_eq!(log().iter().filter(|e| **e == "ready").count(), 1);
+    }
+}
+
+#[test]
+fn display_gate_refusal_leaves_the_serial_reader_usable() {
+    reset();
+    machine(|m| { m.owner = Owner::Foreign; m.compositor_live = true; });
+    reach_serial_shell();
+    let before = log().len();
+    for command in ["diag", "demo"] {
+        assert!(!display_gate::draws(command));
+        assert!(machine(|m| m.messages.iter().any(|s| s == &format!(
+            "{command}: another owner holds the screen; serial console only"))));
+    }
+    assert!(!log()[before..].contains(&"paint"));
+    reach_serial_shell();
+    assert!(wm::compositor_live());
+    assert!(!log().contains(&"framebuffer"));
+}
+
+#[test]
+fn framebuffer_startup_refusals_keep_shell_arming_and_serial_input() {
+    for fault in 0..5 {
+        reset();
+        shell_wiring::fb::seed_buffer();
+        machine(|m| {
+            // Force desktop refusal before allocation, but allow fallback startup.
+            m.low_heap = true;
+            m.no_gop = fault == 0;
+            m.no_layout = fault == 1;
+            m.fb_bad_words = fault == 2;
+            m.fb_allocation_overflow = fault == 3;
+        });
+        reach_serial_shell();
+        assert!(!wm::compositor_live());
+        assert!(!desktop::running());
+        if fault < 4 {
+            assert!(shell_wiring::fb::cleared());
+            assert_eq!(shell_wiring::fb::buffer(), Some(vec![9]));
+            assert!(!log().contains(&"framebuffer"));
+        } else {
+            assert!(shell_wiring::fb::active());
+            assert_eq!(shell_wiring::fb::buffer(), Some(vec![0; 16]));
+            assert_eq!(log().iter().filter(|e| **e == "framebuffer").count(), 1);
+        }
+        if fault == 3 {
+            assert!(machine(|m| m.messages.iter().any(|s| s ==
+                "[KBD] fb buffer allocation refused; serial console only")));
+        }
+    }
 }

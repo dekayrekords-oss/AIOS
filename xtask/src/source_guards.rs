@@ -3720,14 +3720,14 @@ fn ebs_c2_bitmap_allocated_before_exit_only() {
 /// loop with no second retry of ours around it, one copy of the final map
 /// into the kernel buffer (no prefix, no `.take`), one `install`, and the
 /// boot manifest between `install` and `vmm::init` (D1). After the return the
-/// only `uefi::` use left is `with_config_table`.
+/// configuration-table root has already been captured into kernel-owned data.
 #[test]
 fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
     let main = without_comments(include_str!("../../kernel/src/main.rs"));
     let memory = without_comments(include_str!("../../kernel/src/memory.rs"));
     let pmm = without_comments(include_str!("../../kernel/src/mm/pmm.rs"));
     let vmm = without_comments(include_str!("../../kernel/src/mm/vmm.rs"));
-    let acpi = without_comments(include_str!("../../kernel/src/acpi/mod.rs"));
+    let acpi = include_str!("../../kernel/src/acpi/mod.rs");
 
     let boot = fn_body(&main, "boot_main");
 
@@ -3741,6 +3741,7 @@ fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
             "mm::vmm::capture_kernel_image()",
             "graphics::init_boot_graphics()",
             "MemoryDb::capture",
+            "acpi::capture_root(&captured)",
             "mm::pmm::alloc_bitmap(",
             "mm::pmm::install_bitmap(bitmap)",
             "exit_boot_services(",
@@ -3821,11 +3822,10 @@ fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
         !new.contains("allocate_pool"),
         "post-exit FrameAlloc::new must never call allocate_pool"
     );
-    // The only `uefi::` use left past the return is the configuration-table
-    // read ACPI needs; every other module's uefi use is pre-exit.
+    // ACPI's only configuration-table read is part of the pre-exit capture.
     assert!(
-        acpi.contains("with_config_table"),
-        "ACPI keeps the legal configuration-table read"
+        body_without_comments(acpi, "capture_root").contains("with_config_table"),
+        "ACPI captures the configuration-table root before the cutover"
     );
     assert!(
         !memory.contains("boot::memory_map(") || memory.matches("boot::memory_map(").count() == 1,
@@ -4430,4 +4430,74 @@ fn boot_interrupt_failures_refuse_before_timer_start() {
             "Ok((bus_hz, tsc_hz))",
         ],
     );
+}
+
+
+/// Root discovery must not read UEFI-owned configuration tables after cutover.
+#[test]
+fn acpi_root_capture_precedes_exit_and_post_exit_lookups_use_only_snapshot() {
+    let main = include_str!("../../kernel/src/main.rs");
+    let acpi = include_str!("../../kernel/src/acpi/mod.rs");
+    let root = include_str!("../../kernel/src/acpi/root.rs");
+    let boot = body_without_comments(main, "boot_main");
+    assert_ordered(&boot, &[
+        "MemoryDb::capture",
+        "if let Err(reason) = acpi::capture_root(&captured)",
+        "raw_boot_message(b\"ACPI: ERROR root snapshot: \")",
+        "raw_boot_message(reason.as_bytes())",
+        "halt_post_exit(b\"; halting\\n\")",
+        "mm::pmm::alloc_bitmap(",
+        "exit_boot_services(",
+    ]);
+    assert_eq!(boot.matches("acpi::capture_root(").count(), 1);
+    assert_eq!(boot.matches("exit_boot_services(").count(), 1);
+    let after_exit = boot.split("exit_boot_services(MemoryType::LOADER_DATA) };")
+        .nth(1).expect("one final map/exit transaction");
+    assert!(!after_exit.contains("capture_root(") && !after_exit.contains("uefi::"));
+
+    let capture = body_without_comments(acpi, "capture_root");
+    assert_eq!(acpi.matches("with_config_table(").count(), 1);
+    assert_ordered(&capture, &[
+        "uefi::system::with_config_table(",
+        ".ok_or(\"RSDP: no ACPI 2.0 configuration-table entry\")?",
+        "root_span_covered(db, addr, RSDP_V2_BYTES)",
+        "let prefix = unsafe",
+        "root::root_length(prefix)?",
+        "root_span_covered(db, addr, len)",
+        "let bytes = unsafe",
+        "ROOT.capture(addr, bytes)",
+    ]);
+    for (name, needle) in [
+        ("find_rsdp", "ROOT.get().map(|root| root.rsdp)"),
+        ("find_xsdt", "ROOT.get().map(|root| root.xsdt)"),
+    ] {
+        let body = body_without_comments(acpi, name);
+        assert!(body.contains(needle));
+        assert!(!body.contains("uefi::") && !body.contains("unsafe"));
+    }
+    for name in ["parse_madt", "parse_mcfg_region", "parse_ivrs", "parse_dmar", "check_tables"] {
+        let body = body_without_comments(acpi, name);
+        assert!(body.contains("find_xsdt()"), "{name} must use the saved XSDT");
+        assert!(!body.contains("as *const Rsdp") && !body.contains("read_firmware_bytes(rsdp"));
+        assert!(!body.contains("with_config_table("));
+    }
+    let publish = body_without_comments(root, "capture");
+    assert_ordered(&publish, &[
+        "compare_exchange(",
+        "storage[..len].copy_from_slice(&bytes[..len])",
+        "let xsdt = match check_rsdp(owned)",
+        "self.rsdp.store(",
+        "self.xsdt.store(",
+        "self.state.store(2, Ordering::Release)",
+    ]);
+    let root_copy = body_without_comments(acpi, "rsdp_snapshot_bytes");
+    assert!(root_copy.contains("ROOT.bytes().map(Vec::from)"));
+    let shell = include_str!("../../kernel/src/shell.rs");
+    assert!(shell.contains("crate::acpi::rsdp_snapshot_bytes()"));
+    assert!(!shell.contains("read_firmware_bytes(proof.rsdp"));
+    let owned_bytes = body_without_comments(root, "bytes");
+    assert!(owned_bytes.contains("self.state.load(Ordering::Acquire) != 2"));
+    let lookup = body_without_comments(root, "get");
+    assert!(lookup.contains("self.state.load(Ordering::Acquire) != 2"));
+    assert!(!lookup.contains("unsafe") && !lookup.contains("uefi::"));
 }

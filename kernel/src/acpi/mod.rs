@@ -1,11 +1,17 @@
 //! ACPI table parsing: RSDP → XSDT → MADT/X/FADT/MCFG.
 //!
-//! The RSDP is obtained from the UEFI configuration table (ACPI 2.0 GUID).
+//! The validated RSDP and XSDT addresses are captured before ExitBootServices.
 //! We then walk the XSDT to locate the tables needed for SMP bringup and
 //! PCI interrupt routing.
 
 use alloc::string::String;
 use alloc::vec::Vec;
+
+mod root;
+pub use root::check_rsdp;
+use root::{checksum_ok, RootSnapshot, RSDP_V2_BYTES};
+
+static ROOT: RootSnapshot = RootSnapshot::new();
 
 /// ACPI table header (common to all SDTs).
 #[repr(C, packed)]
@@ -20,20 +26,6 @@ pub struct AcpiHeader {
     pub oem_revision: u32,
     pub creator_id: u32,
     pub creator_revision: u32,
-}
-
-/// Root System Description Pointer (ACPI 2.0+).
-#[repr(C, packed)]
-pub struct Rsdp {
-    pub signature: [u8; 8], // "RSD PTR "
-    pub checksum: u8,
-    pub oem_id: [u8; 6],
-    pub revision: u8,
-    pub rsdt_address: u32, // ACPI 1.0
-    pub length: u32,       // ACPI 2.0+: length of RSDP (minimum 36)
-    pub xsdt_address: u64, // ACPI 2.0+ 64-bit RSDT address
-    pub extended_checksum: u8,
-    pub reserved: [u8; 3],
 }
 
 /// XSDT entries: 64-bit physical addresses, read as validated byte chunks.
@@ -71,30 +63,55 @@ fn parse_xsdt(xsdt_phys: u64) -> Option<Vec<u64>> {
     Some(entries)
 }
 
-/// Find the RSDP through the UEFI configuration table.
-///
-/// The UEFI crate reads the system table and configuration-table array here.
-/// Those root reads rely on their retained mappings and lifetime; they are
-/// not covered by the parsers' explicit checks on the returned RSDP pointer.
-pub fn find_rsdp() -> Option<u64> {
-    let mut result: u64 = 0;
-    let ptr = &mut result as *mut u64;
-    uefi::system::with_config_table(|entries| {
-        for entry in entries {
-            if entry.guid == uefi::table::cfg::ACPI2_GUID {
-                // SAFETY: ptr is valid for the duration of this closure.
-                unsafe {
-                    *ptr = entry.address as u64;
-                }
-                break;
-            }
-        }
-    });
-    if result != 0 {
-        Some(result)
-    } else {
-        None
+/// Firmware still owns the active mappings here. Bound root reads to data RAM
+/// from the preliminary map, before touching either the header or declared body.
+fn root_span_covered(db: &crate::memory::MemoryDb, addr: u64, len: usize) -> bool {
+    use uefi::boot::MemoryType;
+    let ranges = db.entries().iter().filter(|d| matches!(d.ty,
+        MemoryType::LOADER_DATA | MemoryType::BOOT_SERVICES_DATA |
+        MemoryType::RUNTIME_SERVICES_DATA | MemoryType::ACPI_RECLAIM |
+        MemoryType::ACPI_NON_VOLATILE
+    )).map(|d| (d.phys_start, d.page_count));
+    root::span_covered(addr, len, ranges)
+}
+
+/// The sole configuration-table lookup, called before the final map/exit pair.
+/// Keep validated bytes and addresses in image-backed storage; no firmware slice or
+/// configuration-table reference survives this call. Table pages stay reserved.
+pub fn capture_root(db: &crate::memory::MemoryDb) -> Result<(), &'static str> {
+    let addr = uefi::system::with_config_table(|entries| {
+        entries.iter().find(|entry| entry.guid == uefi::table::cfg::ACPI2_GUID)
+            .map(|entry| entry.address as u64)
+    }).ok_or("RSDP: no ACPI 2.0 configuration-table entry")?;
+    if !root_span_covered(db, addr, RSDP_V2_BYTES) {
+        return Err("RSDP: header is outside readable firmware data RAM");
     }
+    // SAFETY: the firmware-provided pointer is bounded to data RAM while the
+    // firmware's boot mappings are active. No kernel page tables are loaded yet.
+    let prefix = unsafe { core::slice::from_raw_parts(addr as *const u8, RSDP_V2_BYTES) };
+    let len = root::root_length(prefix)?;
+    if !root_span_covered(db, addr, len) {
+        return Err("RSDP: declared body is outside readable firmware data RAM");
+    }
+    // SAFETY: the bounded declared span was checked before this extended read.
+    let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+    ROOT.capture(addr, bytes)
+}
+
+/// Firmware address retained for diagnostics, never a new firmware lookup.
+pub fn find_rsdp() -> Option<u64> {
+    ROOT.get().map(|root| root.rsdp)
+}
+
+/// Owned bytes for the shell's checksum negative controls, including any
+/// validated extension. This never rereads the firmware RSDP after exit.
+pub fn rsdp_snapshot_bytes() -> Option<Vec<u8>> {
+    ROOT.bytes().map(Vec::from)
+}
+
+/// Every post-exit parser takes its root address from the validated snapshot.
+fn find_xsdt() -> Option<u64> {
+    ROOT.get().map(|root| root.xsdt)
 }
 
 /// Parsed MADT (Multiple APIC Description Table) data.
@@ -203,15 +220,7 @@ fn table_identity_covers(table: &str, addr: u64, len: u64) -> bool {
 }
 
 fn parse_mcfg_region() -> Option<McfgRegion> {
-    let rsdp = find_rsdp()?;
-    if !table_identity_covers("MCFG RSDP", rsdp, core::mem::size_of::<Rsdp>() as u64) {
-        return None;
-    }
-    let rsdp_ref = unsafe { &*(rsdp as *const Rsdp) };
-    if rsdp_ref.xsdt_address == 0 {
-        return None;
-    }
-    let entries = parse_xsdt(rsdp_ref.xsdt_address)?;
+    let entries = parse_xsdt(find_xsdt()?)?;
     for &entry_addr in entries.iter() {
         if entry_addr == 0 {
             continue;
@@ -269,23 +278,7 @@ pub fn mcfg_region() -> Option<McfgRegion> {
 
 /// Parse the MADT to discover CPU and interrupt-controller topology.
 pub fn parse_madt() -> Option<MadtInfo> {
-    let rsdp = find_rsdp()?;
-    if !crate::mm::identity_covers(rsdp, core::mem::size_of::<Rsdp>() as u64) {
-        return None;
-    }
-    let rsdp_ref = unsafe { &*(rsdp as *const Rsdp) };
-
-    // Validate signature.
-    if &rsdp_ref.signature != b"RSD PTR " {
-        return None;
-    }
-
-    let xsdt_addr = rsdp_ref.xsdt_address;
-    if xsdt_addr == 0 {
-        return None;
-    }
-
-    let entries = parse_xsdt(xsdt_addr)?;
+    let entries = parse_xsdt(find_xsdt()?)?;
 
     let mut madt_addr: u64 = 0;
     for &entry_addr in entries.iter() {
@@ -425,22 +418,13 @@ pub fn parse_madt() -> Option<MadtInfo> {
 /// from firmware, so the bound is applied before the read, not after it.
 const MAX_TABLE_BYTES: usize = 1024 * 1024;
 
-/// The ACPI 1.0 RSDP prefix whose checksum is always present, and the ACPI 2.0
-/// layout this kernel requires.
-const RSDP_V1_BYTES: usize = 20;
-const RSDP_V2_BYTES: usize = 36;
-
-/// ACPI's checksum rule: the unsigned byte-sum over a table is 0.
-fn checksum_ok(bytes: &[u8]) -> bool {
-    bytes.iter().fold(0u8, |acc, b| acc.wrapping_add(*b)) == 0
-}
-
 /// Copy `len` bytes of firmware memory into the kernel heap, refusing when the
 /// request is absurd or when the kernel's own map does not cover it.
 ///
 /// This is the only place the report walk *copies* firmware memory; the table
 /// parsers check returned table spans before reading them in place. The UEFI
-/// system/configuration-table root in `find_rsdp` is a separate, ungated read.
+/// root addresses are validated and captured before exit; no parser rereads
+/// the UEFI system/configuration tables or the original RSDP.
 /// Table checks use an explicit `identity_covers` refusal
 /// (`parse_xsdt`, `parse_madt`, `parse_mcfg_region`, `parse_ivrs` and
 /// `parse_dmar`). Before it, `report()` dereferenced a chain of
@@ -508,50 +492,6 @@ pub fn check_sdt(bytes: &[u8], signature: &[u8; 4], name: &'static str) -> Resul
     Ok(head.length)
 }
 
-/// Validate RSDP bytes and return the XSDT address it publishes.
-pub fn check_rsdp(bytes: &[u8]) -> Result<u64, String> {
-    if bytes.len() < RSDP_V2_BYTES {
-        return Err(alloc::format!(
-            "RSDP: only {n} bytes readable, ACPI 2.0 needs {need}",
-            n = bytes.len(),
-            need = RSDP_V2_BYTES
-        ));
-    }
-    // SAFETY: length checked immediately above, and `Rsdp` is `packed`, so the
-    // 36-byte layout matches the copy that was just bounded.
-    let rsdp = unsafe { &*(bytes.as_ptr() as *const Rsdp) };
-    if rsdp.signature != *b"RSD PTR " {
-        return Err(String::from("RSDP: signature is not \"RSD PTR \""));
-    }
-    if !checksum_ok(&bytes[..RSDP_V1_BYTES]) {
-        return Err(String::from(
-            "RSDP: the always-present checksum does not balance",
-        ));
-    }
-    if rsdp.revision < 2 {
-        return Err(alloc::format!(
-            "RSDP: revision {} publishes no XSDT",
-            rsdp.revision
-        ));
-    }
-    let len = rsdp.length as usize;
-    if len < RSDP_V2_BYTES || len > bytes.len() {
-        return Err(alloc::format!(
-            "RSDP: declared length {len} outside the {have}-byte copy",
-            have = bytes.len()
-        ));
-    }
-    if !checksum_ok(&bytes[..len]) {
-        return Err(alloc::format!(
-            "RSDP: extended checksum over {len} bytes does not balance"
-        ));
-    }
-    if rsdp.xsdt_address == 0 {
-        return Err(String::from("RSDP: null XSDT address"));
-    }
-    Ok(rsdp.xsdt_address)
-}
-
 /// Validate XSDT bytes and return its non-null entry addresses.
 pub fn check_xsdt(bytes: &[u8]) -> Result<Vec<u64>, String> {
     let len = check_sdt(bytes, b"XSDT", "XSDT")?;
@@ -586,11 +526,8 @@ pub struct AcpiProof {
 /// answer about the CPU count. Every failure here is a name, and every read is
 /// bounded by a copy that checks the map first.
 pub fn check_tables() -> Result<AcpiProof, String> {
-    let rsdp_addr =
-        find_rsdp().ok_or_else(|| String::from("no RSDP in the UEFI configuration table"))?;
-    let rsdp_bytes = read_firmware_bytes(rsdp_addr, RSDP_V2_BYTES)
-        .ok_or_else(|| alloc::format!("RSDP at 0x{rsdp_addr:x} is not mapped"))?;
-    let xsdt = check_rsdp(&rsdp_bytes)?;
+    let rsdp_addr = find_rsdp().ok_or_else(|| String::from("ACPI root snapshot is unavailable"))?;
+    let xsdt = find_xsdt().ok_or_else(|| String::from("ACPI root snapshot is unavailable"))?;
 
     let hdr_size = core::mem::size_of::<AcpiHeader>();
     let xhead = read_firmware_bytes(xsdt, hdr_size)
@@ -669,14 +606,7 @@ pub struct IvrsIvhd {
 
 /// Parse the IVRS (AMD I/O Virtualization Reporting Structure) table.
 pub fn parse_ivrs() -> Option<Vec<IvrsIvhd>> {
-    let rsdp = find_rsdp()?;
-    if !table_identity_covers("IVRS RSDP", rsdp, core::mem::size_of::<Rsdp>() as u64) {
-        return None;
-    }
-    let rsdp_ref = unsafe { &*(rsdp as *const Rsdp) };
-    let xsdt_addr = rsdp_ref.xsdt_address;
-    if xsdt_addr == 0 { return None; }
-    let entries = parse_xsdt(xsdt_addr)?;
+    let entries = parse_xsdt(find_xsdt()?)?;
     let mut ivrs_addr = 0;
     for &entry_addr in entries.iter() {
         if entry_addr == 0 { continue; }
@@ -732,16 +662,7 @@ pub fn parse_ivrs() -> Option<Vec<IvrsIvhd>> {
 
 /// Parse the DMAR (Intel VT-d) table and return the list of DRHD units.
 pub fn parse_dmar() -> Option<Vec<DmarDrhd>> {
-    let rsdp = find_rsdp()?;
-    if !table_identity_covers("DMAR RSDP", rsdp, core::mem::size_of::<Rsdp>() as u64) {
-        return None;
-    }
-    let rsdp_ref = unsafe { &*(rsdp as *const Rsdp) };
-    let xsdt_addr = rsdp_ref.xsdt_address;
-    if xsdt_addr == 0 {
-        return None;
-    }
-    let entries = parse_xsdt(xsdt_addr)?;
+    let entries = parse_xsdt(find_xsdt()?)?;
     let mut dmar_addr: u64 = 0;
     for &entry_addr in entries.iter() {
         if entry_addr == 0 {

@@ -1066,7 +1066,7 @@ pub fn selftest() {
         ),
         Ok(proof) => {
             let copied = (
-                crate::acpi::read_firmware_bytes(proof.rsdp, 36),
+                crate::acpi::rsdp_snapshot_bytes(),
                 crate::acpi::read_firmware_bytes(proof.xsdt, proof.xsdt_len),
             );
             match copied {
