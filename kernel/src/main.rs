@@ -90,12 +90,12 @@ mod waitq_model;
 // `xtask/src/sync_diag_tests.rs` compiles the same file on the host and tests
 // the diagnostics the kernel will run. The kernel `LockSource` lives in
 // `lock_src`; first production consumer is `syscall::AUDIT` (`audit.ring`).
+mod entry_stack;
 mod lock_src;
 mod sync_diag;
 
 use log::info;
 use uefi::boot::MemoryType;
-use uefi::prelude::*;
 use uefi::Status;
 
 /// Kernel version string (crate version from Cargo.toml).
@@ -103,37 +103,65 @@ pub const fn kernel_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Permanently relocate the BSP onto an image-free, identity-mapped kernel
-/// stack. The firmware hands the BSP a stack that overlaps the loaded image's
-/// `.text`, so any deep stack growth (interrupt frames, the LAPIC timer test,
-/// the shell) clobbers live code. `tail_jump_to_stack` sets RSP to a freshly
-/// allocated low stack and tail-jumps into the continuation, so the BSP never
-/// returns to the overlapping firmware stack for the rest of the boot.
+/// Leave the reserved image stack for a permanently guarded, registered BSP stack.
 #[inline(never)]
 fn relocate_bsp_stack(db: &memory::MemoryDb) -> ! {
-    // Reserve the BSP's dedicated kernel stack in image-free low memory, the
-    // same region the AP stacks live in (identity-mapped and far from `.text`).
-    const BSP_STACK_PAGES: u64 = 32;
-    let bottom = match crate::mm::alloc_frame_range(BSP_STACK_PAGES) {
-        Some(f) => f.start,
-        None => {
-            crate::kprintln!("[BOOT] ERROR: no memory for BSP kernel stack");
-            loop {}
-        }
+    let stack = match mm::stack::KernelStack::with_size(entry_stack::ENTRY_STACK_PAGES as u64) {
+        Ok(stack) => stack,
+        Err(_) => halt_post_exit(b"Boot: ERROR permanent BSP stack allocation failed; halting\n"),
     };
-    let top = bottom + BSP_STACK_PAGES * crate::mm::PAGE_SIZE;
-    // SAFETY: `top` is the top of a dedicated 128KiB kernel stack in
-    // identity-mapped memory; `boot_tail` never returns, so no code runs on the
-    // superseded firmware stack afterward. `db` is `memory::installed()`, the
-    // kernel static, not the `boot_main` frame this jump abandons.
+    let layout = entry_stack::Layout::new(stack.base()).expect("guarded stack extent");
+    if entry_stack::verify_tables(mm::kernel_pml4(), layout).is_err() {
+        halt_post_exit(b"Boot: ERROR permanent BSP stack verification failed; halting\n");
+    }
+    let top = stack.top();
+    core::mem::forget(stack);
+    // SAFETY: a guarded, NX, identity-mapped stack. The continuation is
+    // divergent and borrows only the installed static, not this abandoned frame.
     unsafe {
         tail_jump_to_stack(
             top,
-            boot_tail as extern "C" fn(*const core::ffi::c_void) -> Status as usize,
+            boot_tail as extern "C" fn(*const core::ffi::c_void) -> !,
             (db as *const memory::MemoryDb).cast(),
         )
     }
 }
+
+// Microsoft x64 EFI ABI: RCX/RDX survive untouched until the Rust entry body.
+// Only volatile R10 is used before the stack switch; no firmware-stack
+// data is read. The post-EBS path never reads the saved RSP and never returns.
+core::arch::global_asm!(
+    ".text",
+    ".p2align 4",
+    ".global efi_main",
+    ".global aios_entry",
+    "efi_main:",
+    "aios_entry:",
+    "mov qword ptr [rip + {region} + {saved}], rsp",
+    "mov r10, {canary}",
+    "mov qword ptr [rip + {region}], r10",
+    "mov qword ptr [rip + {region} + {middle}], r10",
+    "mov qword ptr [rip + {region} + {last}], r10",
+    "lea rsp, [rip + {region} + {call_rsp}]",
+    "call {rust_entry}",
+    "cmp byte ptr [rip + {phase}], 0",
+    "jne 2f",
+    "mov rsp, qword ptr [rip + {region} + {saved}]",
+    "ret",
+    "2:",
+    "cli",
+    "3:",
+    "hlt",
+    "jmp 3b",
+    rust_entry = sym aios_rust_entry,
+    region = sym entry_stack::AIOS_ENTRY_STACK_REGION,
+    phase = sym entry_stack::AIOS_EBS_COMMITTED,
+    saved = const entry_stack::SAVED_RSP_OFFSET,
+    call_rsp = const entry_stack::CALL_OFFSET,
+    canary = const entry_stack::CANARY,
+    middle = const entry_stack::CANARY_OFFSETS[1],
+    last = const entry_stack::CANARY_OFFSETS[2],
+);
 
 // Set `rsp` to the low BSP kernel stack, stage the continuation's argument,
 // then tail-jump into it so the new stack is used from here on (never returns).
@@ -148,39 +176,37 @@ core::arch::global_asm!(
 );
 
 extern "C" {
-    fn tail_jump_to_stack(top: u64, cont: usize, arg0: *const core::ffi::c_void) -> !;
+    fn tail_jump_to_stack(
+        top: u64,
+        cont: extern "C" fn(*const core::ffi::c_void) -> !,
+        arg0: *const core::ffi::c_void,
+    ) -> !;
 }
 
-#[entry]
-fn efi_main() -> Status {
-    // The firmware bootstraps the BSP on a stack that may overlap the kernel
-    // image. boot_main does the shallow (frame-light) setup on it, then
-    // relocate_bsp_stack moves the BSP onto an image-free low stack for the
-    // remainder of the boot (AP bring-up, timer test, shell).
+// The target's normal efi_main symbol is the assembly entry above. Perform
+// the same state setup as uefi::entry only after switching to the image stack.
+// SAFETY: the EFI loader supplies the live image handle and system table;
+// the assembly preserves both arguments unchanged until this sole call.
+#[no_mangle]
+extern "efiapi" fn aios_rust_entry(
+    image_handle: uefi::Handle,
+    system_table: *const core::ffi::c_void,
+) -> Status {
+    unsafe {
+        uefi::boot::set_image_handle(image_handle);
+        uefi::table::set_system_table(system_table.cast());
+    }
     boot_main()
 }
 
-/// Firmware-stack extent while the BSP is still on it.
-///
-/// The stack grows down. `efi_main` says it may overlap the image, so the
-/// LoadedImage extent does not cover the part that extends below the image
-/// base. The range is the page that contains RSP, plus 128 KiB below that
-/// page: the same depth as `BSP_STACK_PAGES` (32), which is the stack the
-/// BSP moves onto later.
-fn firmware_stack_extent() -> (u64, u64) {
-    let rsp: u64;
-    unsafe {
-        core::arch::asm!(
-            "mov {}, rsp",
-            out(reg) rsp,
-            options(nomem, nostack, preserves_flags)
-        );
+// Keep the entry body's ABI, argument types and status return checked even
+// though its only caller is assembly, which cannot enforce Rust signatures.
+const _: extern "efiapi" fn(uefi::Handle, *const core::ffi::c_void) -> Status = aios_rust_entry;
+
+fn check_entry_canary() {
+    if !entry_stack::canary_ok() {
+        halt_post_exit(b"Boot: ERROR entry stack canary damaged; halting\n");
     }
-    const FIRMWARE_STACK_MARGIN: u64 = 32 * mm::PAGE_SIZE;
-    let page = rsp & !(mm::PAGE_SIZE - 1);
-    let start = page.saturating_sub(FIRMWARE_STACK_MARGIN);
-    let bytes = page.saturating_add(mm::PAGE_SIZE).saturating_sub(start);
-    (start, bytes)
 }
 
 /// Emit a fixed boot diagnostic without the formatted logger's stack buffer.
@@ -194,14 +220,10 @@ fn raw_boot_message(msg: &[u8]) {
 #[inline(never)]
 /// Raw halt: a preformatted string, one raw byte at a time, and nothing else.
 ///
-/// Used where the formatted logger is unavailable or unsafe. After the
-/// handoff its scratch buffer lived on the firmware stack this function
-/// abandoned at `exit_boot_services`, and the shell must not start on a map
-/// the kernel could not fully adopt. Before the handoff (the LoadedImage
-/// failure, plan step 4) a formatted print would use a stack buffer on the
-/// live firmware stack, which is the corruption `vmm::capture_kernel_image`'s
-/// note records. COM1 is plain port I/O, so it is safe in both places, and the
-/// halt is deliberately silent beyond the string.
+/// Used before formatted logging is available and on boot refusals. The
+/// image-backed entry stack remains live across EBS; failure must not return
+/// to firmware after that boundary or start the shell on an unadopted map.
+/// COM1 uses plain port I/O, without a formatting buffer or firmware service.
 fn halt_post_exit(msg: &[u8]) -> ! {
     raw_boot_message(msg);
     loop {}
@@ -211,6 +233,7 @@ fn boot_main() -> Status {
     // Order matters: the serial console must be live before any logging starts.
     arch::initialize();
     logger::init();
+    check_entry_canary();
 
     // Initialize the kernel heap before any alloc usage: `mm::init`'s region
     // building takes a `Vec`, and so does the pool's bitmap split. `HEAP_MEM`
@@ -222,11 +245,14 @@ fn boot_main() -> Status {
     // The GetMemoryMap scratch buffer is freed when `capture` returns; its
     // type is loader data, which the pool filter does not admit.
     if !mm::vmm::capture_kernel_image() {
-        // Plan step 4: halt with a preformatted string and a raw byte write,
-        // not a formatted log — a formatted print uses a stack buffer on the
-        // firmware stack, and that buffer is what corrupted the first process
-        // exit (see the note in `vmm::capture_kernel_image`).
+        // Keep boot refusal output independent of formatting and allocation.
         halt_post_exit(b"Memory: ERROR LoadedImage extent unavailable; halting\n");
+    }
+
+    check_entry_canary();
+    let image = mm::vmm::kernel_image().expect("image captured above");
+    if !entry_stack::layout().is_some_and(|s| s.inside_image(image.0, image.1)) {
+        halt_post_exit(b"Boot: ERROR entry stack outside LoadedImage; halting\n");
     }
 
     // GOP, one shot: select, SetMode only when the current mode is unacceptable,
@@ -286,7 +312,9 @@ fn boot_main() -> Status {
     // that two-try loop: no log, no allocate, no protocol, no pool free, and
     // no second retry around the call — the failure policy is the crate's
     // COLD reset.
+    check_entry_canary();
     let final_map = unsafe { uefi::boot::exit_boot_services(MemoryType::LOADER_DATA) };
+    entry_stack::AIOS_EBS_COMMITTED.store(true, core::sync::atomic::Ordering::SeqCst);
 
     // Copy the final map into the kernel's buffer and publish it once. A map
     // longer than the buffer is a halt, never a prefix — and this halt is
@@ -296,6 +324,7 @@ fn boot_main() -> Status {
         halt_post_exit(b"Memory: ERROR final map exceeds the kernel buffer; halting\n");
     };
     memory::install(final_db);
+    check_entry_canary();
     let db = memory::installed();
 
     // Establish NXE after firmware's last boot-service call and before any
@@ -332,8 +361,6 @@ fn boot_main() -> Status {
         loop {}
     };
     let image_pages = image_size.div_ceil(mm::PAGE_SIZE);
-    let (stack_base, stack_bytes) = firmware_stack_extent();
-    let stack_pages = stack_bytes.div_ceil(mm::PAGE_SIZE);
     let fb = graphics::descriptor().and_then(|desc| {
         if desc.phys_addr == 0 || desc.size_bytes == 0 {
             None
@@ -348,7 +375,6 @@ fn boot_main() -> Status {
     // usable page) is recorded in `reserved` and is not written into `free`.
     mm::with(|fa| {
         fa.reserve_range(image_base, image_pages);
-        fa.reserve_range(stack_base, stack_pages);
         if let Some((addr, pages)) = fb {
             fa.reserve_range(addr, pages);
         }
@@ -363,7 +389,15 @@ fn boot_main() -> Status {
         info!("Memory: ERROR usable descriptor end overflows; halting");
         loop {}
     };
-    let ksp = mm::vmm::init(top).expect("paging init failed");
+    check_entry_canary();
+    let ksp = match mm::vmm::init(top) {
+        Ok(ksp) => ksp,
+        Err(reason) => {
+            raw_boot_message(b"Boot: ERROR paging/entry-stack protection: ");
+            raw_boot_message(reason.as_bytes());
+            halt_post_exit(b"; halting\n");
+        }
+    };
     let stack_top =
         crate::mm::with(|fa| fa.alloc(16)).expect("no IST stack") + 16 * mm::vmm::PAGE_SIZE;
     arch::init_gdt(stack_top);
@@ -372,15 +406,15 @@ fn boot_main() -> Status {
     unsafe { mm::vmm::load_cr3(ksp) };
 
     // Everything from here on runs on the BSP's dedicated image-free kernel
-    // stack (relocated in-place, never returning to the firmware stack).
+    // stack (relocated in-place, never returning to the entry stack).
     relocate_bsp_stack(db)
 }
 
 /// Continuation that runs entirely on the BSP's dedicated low kernel stack.
 /// `passed` is `*const c_void` so `MemoryDb` stays out of this `extern "C"` type.
-extern "C" fn boot_tail(passed: *const core::ffi::c_void) -> Status {
+extern "C" fn boot_tail(passed: *const core::ffi::c_void) -> ! {
     // Address compare only. The shell borrows the installed static, whose
-    // storage is not the firmware stack this trampoline just left.
+    // storage is not the entry stack this trampoline just left.
     let db = memory::installed();
     assert!(
         core::ptr::eq(

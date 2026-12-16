@@ -15,6 +15,7 @@ const GUARD_PAGES: u64 = 1;
 
 /// Maximum number of kernel stacks the audit registry tracks.
 const MAX_REGISTERED: usize = 32;
+const _: () = assert!(MAX_REGISTERED >= crate::percpu::MAX_CPUS + 1);
 
 /// How much of a registry entry is the base address.
 ///
@@ -29,11 +30,11 @@ const BASE_MASK: u64 = 0x0000_ffff_ffff_ffff;
 
 /// Registry of live kernel stacks, so the page-table audit can check that each
 /// one still has an unmapped guard page below it. Registration is advisory:
-/// a stack allocated outside this module (e.g. the BSP stack in `main.rs`)
-/// simply does not appear in the audit's guard census.
+/// the permanent BSP and per-CPU stacks all use `KernelStack::with_size`;
+/// the image-backed entry guard remains reserved with the full image.
 ///
-/// `KernelStack::with_size` is the only writer, and both of its live call
-/// sites run on the BSP: `smp::setup_cpu` allocates once per CPU (cpu0, then
+/// `KernelStack::with_size` is the only writer, and all of its live call
+/// sites run on the BSP (including permanent BSP relocation): `smp::setup_cpu` allocates once per CPU (cpu0, then
 /// each AP in a `1..total` loop) and `kernel_self_test` allocates one from
 /// the boot path. One writer on one CPU is what makes `register`'s load-n /
 /// store-n+1 sound today; a stack allocated from an AP would need `fetch_add`,
@@ -157,6 +158,13 @@ impl KernelStack {
         let ksp = mm::kernel_pml4();
         crate::mm::vmm::map_identity(ksp, stack_start, stack_start + stack_size, flags::KERNEL_RW)
             .map_err(|_| "stack: map failed")?;
+        // This table is already active on the allocating CPU. A page may
+        // retain an executable identity translation from its previous use;
+        // publish the new body permissions locally before using the stack.
+        for page in 0..stack_pages {
+            // SAFETY: invalidate this remapped page, without dereferencing it.
+            unsafe { vmm::invlpg(stack_start + page * crate::mm::PAGE_SIZE) };
+        }
 
         // Take the guard out of circulation *before* punching the hole, so
         // there is no window in which the page is both absent and allocatable.

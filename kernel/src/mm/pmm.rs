@@ -309,7 +309,7 @@ impl FrameAlloc {
     fn reserve_kernel_own(&mut self) {
         // Bitmap backing was allocated pre-exit (`alloc_bitmap`) and installed into
         // the allocator by `FrameAlloc::new` before this call.
-        // `boot_main` records the LoadedImage extent, the firmware stack, and
+        // `boot_main` records the LoadedImage extent (including the entry stack/guard) and
         // the framebuffer aperture once those extents exist. `HEAP_MEM` and
         // `MEMORY_DB` are statics inside the image extent.
 

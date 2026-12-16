@@ -170,7 +170,7 @@ static mut SHARED_IDT: idt::Idt = idt::Idt::empty();
 /// That wrote the stub over whatever followed it in `.bss` and left the gate
 /// pointing at garbage — which is invisible until something actually delivers
 /// an interrupt through it.
-static mut IRQ_STUBS: [u8; 256 * 16] = [0u8; 256 * 16];
+pub(crate) static mut IRQ_STUBS: [u8; 256 * 16] = [0u8; 256 * 16];
 
 /// BSP apic id (from CPUID).
 fn bsp_apic_id() -> u32 {

@@ -414,6 +414,19 @@ pub fn verify(s: &KernelSections) -> SectionCheck {
     // file-backed part and zero-filled tail are reported separately.
     check.bss = contains_any(s.data(), bss_addr) || contains_any(s.bss(), bss_addr);
 
+    // Independent compiler placement witness for every entry guard/body page.
+    // The whole object must be writable data or loader-zero-filled BSS.
+    check.bss &= crate::entry_stack::layout().is_some_and(|stack| {
+        let whole = Range::new(stack.guard,
+            (crate::entry_stack::GUARD_PAGES + crate::entry_stack::ENTRY_STACK_PAGES) as u64);
+        s.image().contains_range(whole)
+            && !(s.text().iter().chain(s.rodata()).any(|r| whole.overlaps(*r)))
+            && (0..whole.pages).all(|page| {
+                let addr = whole.start + page * audit::PAGE_SIZE;
+                contains_any(s.data(), addr) || contains_any(s.bss(), addr)
+            })
+    });
+
     let mut disjoint = audit::ranges_disjoint(s.text())
         && audit::ranges_disjoint(s.rodata())
         && audit::ranges_disjoint(s.data())

@@ -123,7 +123,7 @@ pub struct PoolPtr {
 }
 impl PoolPtr {
     fn new(v: Vec<u64>) -> Self {
-        let mut leaked: &'static mut [u64] = Box::leak(v.into_boxed_slice());
+        let leaked: &'static mut [u64] = Box::leak(v.into_boxed_slice());
         Self { ptr: leaked.as_mut_ptr().cast::<u8>() }
     }
     pub fn as_ptr(&self) -> *mut u8 {

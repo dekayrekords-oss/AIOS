@@ -85,7 +85,9 @@ pub struct EnforcementReport {
 impl EnforcementReport {
     /// True when both phases ran, rewrote pages, and reported no failure.
     pub fn ok(&self) -> bool {
-        self.ran && self.verified && self.split.failed == 0 && self.split.pages > 0
+        self.ran && self.verified
+            && self.split.failed == 0 && self.split.skipped == 0 && self.split.pages > 0
+            && self.readonly.failed == 0 && self.readonly.skipped == 0 && self.readonly.pages > 0
     }
 
     /// One line for the serial log, in a stable field order.
@@ -335,6 +337,9 @@ fn pack(r: &EnforcementReport) -> u64 {
     v |= r.split.failed.min(0xFF) << 8;
     v |= r.readonly.failed.min(0xFF) << 16;
     v |= (r.carve_outs.min(0xFF) as u64) << 24;
+    // Keep the strict verdict when reconstructing the compact boot report.
+    v |= u64::from(r.split.skipped != 0) << 32;
+    v |= u64::from(r.readonly.skipped != 0) << 33;
     v
 }
 
@@ -344,12 +349,12 @@ fn unpack(v: u64) -> EnforcementReport {
         verified: v & 2 != 0,
         split: ProtectOutcome {
             pages: if v & 0x10 != 0 { 1 } else { 0 },
-            skipped: 0,
+            skipped: (v >> 32) & 1,
             failed: (v >> 8) & 0xFF,
         },
         readonly: ProtectOutcome {
             pages: if v & 0x20 != 0 { 1 } else { 0 },
-            skipped: 0,
+            skipped: (v >> 33) & 1,
             failed: (v >> 16) & 0xFF,
         },
         carve_outs: ((v >> 24) & 0xFF) as u32,

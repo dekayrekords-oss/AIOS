@@ -848,6 +848,31 @@ pub fn init(mem_top: u64) -> Result<u64, &'static str> {
     // mappings take effect when CR3 is loaded.
     let enforcement = crate::mm::enforce::enforce(frame.start);
     crate::kprintln!("mm: enforce {}", enforcement.summary());
+    if !enforcement.ok() { return Err("paging: section split/readonly enforcement failed"); }
+    let sections = crate::mm::sections::kernel_sections().ok_or("entry stack: sections missing")?;
+    let stack = crate::entry_stack::layout().ok_or("entry stack: extent overflow")?;
+    let mut writable = [crate::mm::audit::Range::new(0, 0); 16];
+    let writable_n = sections.writable_ranges(&mut writable);
+    let mut forbidden = alloc::vec::Vec::new();
+    forbidden.extend_from_slice(sections.text());
+    forbidden.extend_from_slice(sections.rodata());
+    let mut executable = [crate::mm::audit::Range::new(0, 0); 10];
+    let mut exec_n = crate::mm::enforce::executable_data_ranges(&mut executable[..8]);
+    // Compiler-derived extents, including the full 256-vector IRQ array.
+    fn static_extent<T>(ptr: *const T) -> Option<crate::mm::audit::Range> {
+        crate::mm::audit::Range::from_bytes(ptr as u64, core::mem::size_of::<T>() as u64)
+    }
+    for witness in [
+        static_extent(core::ptr::addr_of!(crate::arch::x86_64::idt::STUBS)),
+        static_extent(core::ptr::addr_of!(crate::arch::x86_64::smp::IRQ_STUBS)),
+    ] {
+        executable[exec_n] = witness.ok_or("entry stack: executable witness overflow")?;
+        exec_n += 1;
+    }
+    crate::entry_stack::protect_tables(
+        frame.start, stack, &writable[..writable_n], &forbidden,
+        &executable[..exec_n], nx_enabled(),
+    )?;
 
     info!(
         "paging: kernel address space initialized (PML4=0x{:x}, CR0.WP=1)",

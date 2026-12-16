@@ -3768,21 +3768,20 @@ fn ebs_c1_pre_exit_capacity_and_reservations() {
             "exit_boot_services(",
             "memory::install(final_db)",
             "mm::init(db)",
-            "firmware_stack_extent()",
             "graphics::descriptor()",
             "reserve_range(image_base, image_pages)",
         ],
     );
-    let stack_raw = fn_body(main_raw, "firmware_stack_extent");
-    let stack = without_rust_comments(stack_raw);
-    assert!(
-        stack.contains("mov {}, rsp") && stack.contains("FIRMWARE_STACK_MARGIN"),
-        "the firmware stack extent is the page containing RSP plus the margin"
-    );
-    assert!(
-        stack.contains("32 * mm::PAGE_SIZE"),
-        "the margin is 32 pages, the same depth as the later BSP stack"
-    );
+    assert!(!main.contains("firmware_stack_extent") && !main.contains("FIRMWARE_STACK_MARGIN"));
+    assert!(!boot.contains("reserve_range(stack_base, stack_pages)"));
+    assert_ordered(&boot, &[
+        "mm::vmm::capture_kernel_image()",
+        "entry_stack::layout().is_some_and(|s| s.inside_image(image.0, image.1))",
+        "exit_boot_services(",
+        "reserve_range(image_base, image_pages)",
+        "proc::init()",
+        "mm::vmm::init(top)",
+    ]);
 
     let reserve_raw = fn_body(pmm_raw, "reserve_range");
     let reserve = without_rust_comments(reserve_raw);
@@ -3933,6 +3932,7 @@ fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
             "mm::pmm::alloc_bitmap(",
             "mm::pmm::install_bitmap(bitmap)",
             "exit_boot_services(",
+            "entry_stack::AIOS_EBS_COMMITTED.store(true, core::sync::atomic::Ordering::SeqCst)",
             "MemoryDb::from_final_map",
             "memory::install(final_db)",
             "memory::report(db)",
@@ -4718,4 +4718,114 @@ fn acpi_root_capture_precedes_exit_and_post_exit_lookups_use_only_snapshot() {
     let lookup = body_without_comments(root, "get");
     assert!(lookup.contains("self.state.load(Ordering::Acquire) != 2"));
     assert!(!lookup.contains("unsafe") && !lookup.contains("uefi::"));
+}
+
+
+/// The normal EFI entry switches stacks before UEFI state setup in Rust.
+#[test]
+fn entry_switch_precedes_rust_boot_body() {
+    let main = include_str!("../../kernel/src/main.rs");
+    let entry = include_str!("../../kernel/src/entry_stack.rs");
+    assert!(main.contains("\".global efi_main\""));
+    assert!(main.contains("\"efi_main:\",\n    \"aios_entry:\""));
+    assert!(!main.contains("#[entry]"));
+    assert!(main.contains("#[no_mangle]\nextern \"efiapi\" fn aios_rust_entry("));
+    assert!(main.contains("const _: extern \"efiapi\" fn(uefi::Handle, *const core::ffi::c_void) -> Status = aios_rust_entry;"));
+    let rust_entry = rust_body_without_comments(main, "aios_rust_entry");
+    assert_ordered(&rust_entry, &[
+        "uefi::boot::set_image_handle(image_handle)",
+        "uefi::table::set_system_table(system_table.cast())", "boot_main()",
+    ]);
+    assert_eq!(main.matches("uefi::boot::set_image_handle(").count(), 1);
+    assert_eq!(main.matches("uefi::table::set_system_table(").count(), 1);
+    assert!(main.contains("rust_entry = sym aios_rust_entry"));
+    let start = main.find("\"aios_entry:\"").expect("entry symbol");
+    let end = main[start..].find("region = sym").expect("assembly operands") + start;
+    let asm = &main[start..end];
+    assert_ordered(asm, &[
+        "mov qword ptr [rip + {region} + {saved}], rsp",
+        "mov r10, {canary}",
+        "lea rsp, [rip + {region} + {call_rsp}]",
+        "call {rust_entry}",
+        "cmp byte ptr [rip + {phase}], 0",
+        "jne 2f",
+        "mov rsp, qword ptr [rip + {region} + {saved}]",
+        "ret", "2:", "cli", "3:", "hlt", "jmp 3b",
+    ]);
+    assert_eq!(asm.matches("call ").count(), 1);
+    assert!(!asm.contains("rcx") && !asm.contains("rdx") && !asm.contains("and rsp"));
+    assert!(main.contains("saved = const entry_stack::SAVED_RSP_OFFSET"));
+    assert!(main.contains("call_rsp = const entry_stack::CALL_OFFSET"));
+    assert!(entry.contains("static AIOS_EBS_COMMITTED: AtomicBool = AtomicBool::new(false)"));
+    assert!(entry.contains("#[used]\n#[no_mangle]\npub static AIOS_EBS_COMMITTED"));
+    assert!(entry.contains("#[link_section = \".data$zz\"]"));
+    assert!(entry.contains("offset_of!(EntryStackRegion, stack) == PAGE_BYTES"));
+    assert!(entry.contains("size_of::<EntryStackRegion>() == REGION_BYTES"));
+}
+
+#[test]
+fn entry_firmware_return_is_forbidden_after_ebs() {
+    let main = include_str!("../../kernel/src/main.rs");
+    let boot = rust_body_without_comments(main, "boot_main");
+    let after_exit = boot.split("let final_map = unsafe { uefi::boot::exit_boot_services(MemoryType::LOADER_DATA) };")
+        .nth(1).expect("the single successful EBS return");
+    assert!(after_exit.trim_start().starts_with(
+        "entry_stack::AIOS_EBS_COMMITTED.store(true, core::sync::atomic::Ordering::SeqCst);"));
+    assert_eq!(boot.matches("AIOS_EBS_COMMITTED.store(").count(), 1);
+    assert!(!main.contains("AIOS_EBS_COMMITTED.store(false"));
+    let return_path = main.split("\"cmp byte ptr [rip + {phase}], 0\"").nth(1).expect("phase gate");
+    assert_ordered(return_path, &["jne 2f", "mov rsp, qword ptr [rip + {region} + {saved}]", "ret", "2:", "cli", "hlt", "jmp 3b"]);
+    let halt = return_path.split("\"2:\"").nth(1).unwrap().split("region = sym").next().unwrap();
+    assert!(!halt.contains("ret") && !halt.contains("saved") && !halt.contains("call "));
+    assert!(main.contains("extern \"C\" fn boot_tail(passed: *const core::ffi::c_void) -> !"));
+    assert!(main.contains("cont: extern \"C\" fn(*const core::ffi::c_void) -> !"));
+    assert!(rust_body_without_comments(main, "relocate_bsp_stack").contains(
+        "boot_tail as extern \"C\" fn(*const core::ffi::c_void) -> !"));
+}
+
+#[test]
+fn entry_stack_nx_and_guard_are_checked_after_enforcement() {
+    let main = include_str!("../../kernel/src/main.rs");
+    let vmm = include_str!("../../kernel/src/mm/vmm.rs");
+    let entry = include_str!("../../kernel/src/entry_stack.rs");
+    let enforce = include_str!("../../kernel/src/mm/enforce.rs");
+    let sections = include_str!("../../kernel/src/mm/sections.rs");
+    let boot = rust_body_without_comments(main, "boot_main");
+    assert_eq!(boot.matches("check_entry_canary()").count(), 5);
+    assert_ordered(&boot, &[
+        "mm::vmm::capture_kernel_image()", "check_entry_canary()",
+        "s.inside_image(image.0, image.1)", "graphics::init_boot_graphics()",
+        "mm::pmm::install_bitmap(bitmap)", "check_entry_canary()",
+        "exit_boot_services(", "AIOS_EBS_COMMITTED.store(true",
+        "memory::install(final_db)", "check_entry_canary()",
+        "mm::init(db)", "check_entry_canary()", "mm::vmm::init(top)",
+    ]);
+    assert_ordered(&boot, &["logger::init()", "check_entry_canary()", "mm::heap::init()"]);
+    let after_load = boot.split("mm::vmm::load_cr3(ksp)").nth(1).unwrap();
+    assert!(!after_load.contains("check_entry_canary") && !after_load.contains("canary_ok"));
+    assert_ordered(&boot, &["reserve_range(image_base, image_pages)", "mm::vmm::init(top)", "arch::init_idt()", "mm::vmm::load_cr3(ksp)"]);
+    let init = rust_body_without_comments(vmm, "init");
+    assert_ordered(&init, &["enforce::enforce(frame.start)", "if !enforcement.ok()", "sections::kernel_sections()", "entry_stack::protect_tables(", "nx_enabled()", "Ok(frame.start)"]);
+    assert!(init.contains("addr_of!(crate::arch::x86_64::idt::STUBS)"));
+    assert!(init.contains("addr_of!(crate::arch::x86_64::smp::IRQ_STUBS)"));
+    assert!(init.contains("enforce::executable_data_ranges"));
+    assert!(rust_body_without_comments(enforce, "ok").contains("self.readonly.failed == 0"));
+    assert!(rust_body_without_comments(enforce, "ok").contains("self.readonly.pages > 0"));
+    assert!(rust_body_without_comments(sections, "verify").contains("entry_stack::layout()"));
+    let protect = rust_body_without_comments(entry, "protect_tables");
+    assert_ordered(&protect, &["!nx_enabled", "whole.overlaps", "let mut before", "vmm::protect_ranges(", "flags::KERNEL_RW", "outcome.pages != ENTRY_STACK_PAGES as u64", "outcome.skipped != 0", "outcome.failed != 0", "vmm::unmap_page(pml4, stack.guard)?", "verify_tables(pml4, stack)?", "vmm::walk(pml4, addr) != Some(old)"]);
+    let verify = rust_body_without_comments(entry, "verify_tables");
+    for needle in ["stack.guard).is_some()", "ENTRY_STACK_PAGES", "m.virt != addr", "m.phys != addr", "m.size != PAGE_BYTES", "!attrs.present()", "!attrs.writable()", "attrs.user()", "attrs.executable()"] { assert!(verify.contains(needle), "{needle}"); }
+}
+
+#[test]
+fn bsp_handoff_uses_guarded_kernel_stack() {
+    let main = include_str!("../../kernel/src/main.rs");
+    let stack = include_str!("../../kernel/src/mm/stack.rs");
+    let relocate = rust_body_without_comments(main, "relocate_bsp_stack");
+    assert_ordered(&relocate, &["KernelStack::with_size(entry_stack::ENTRY_STACK_PAGES as u64)", "entry_stack::verify_tables(mm::kernel_pml4(), layout)", "let top = stack.top()", "core::mem::forget(stack)", "tail_jump_to_stack("]);
+    assert!(!relocate.contains("alloc_frame_range"));
+    assert!(stack.contains("MAX_REGISTERED >= crate::percpu::MAX_CPUS + 1"));
+    let create = rust_body_without_comments(stack, "with_size");
+    assert_ordered(&create, &["mm::alloc_frame_range(total)", "flags::KERNEL_RW", ".map_err(|_| \"stack: map failed\")?", "for page in 0..stack_pages", "vmm::invlpg(stack_start + page * crate::mm::PAGE_SIZE)", "fa.reserve_range(base, GUARD_PAGES)", "vmm::unmap_page(ksp, base)", "register(stack_start, stack_pages)"]);
 }
