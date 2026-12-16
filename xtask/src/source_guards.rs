@@ -60,6 +60,157 @@ fn without_comments(source: &str) -> String {
         .join("\n")
 }
 
+/// Strip Rust comments without treating string contents or `#` as comments.
+/// Replace comment bytes with spaces, preserving newlines and byte offsets for
+/// guards that compare a raw block's end with a position in the filtered body.
+/// The legacy `without_comments` remains the assembly-comment filter.
+fn without_rust_comments(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"//") {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out[i] = b' ';
+                i += 1;
+            }
+        } else if bytes[i..].starts_with(b"/*") {
+            let mut depth = 1;
+            let start = i;
+            i += 2;
+            while depth != 0 {
+                assert!(i < bytes.len(), "unterminated Rust block comment");
+                if bytes[i..].starts_with(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i..].starts_with(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            for byte in &mut out[start..i] {
+                if *byte != b'\n' && *byte != b'\r' {
+                    *byte = b' ';
+                }
+            }
+        } else if bytes[i] == b'r' {
+            // Also reached at the r in br#"..."# or cr#"..."#.
+            let mut quote = i + 1;
+            while bytes.get(quote) == Some(&b'#') {
+                quote += 1;
+            }
+            if bytes.get(quote) != Some(&b'"') {
+                i += 1;
+                continue;
+            }
+            let hashes = quote - i - 1;
+            i = quote + 1;
+            loop {
+                assert!(i < bytes.len(), "unterminated Rust raw string");
+                if bytes[i] == b'"'
+                    && bytes.get(i + 1..i + 1 + hashes)
+                        .is_some_and(|tail| tail.iter().all(|&b| b == b'#'))
+                {
+                    i += 1 + hashes;
+                    break;
+                }
+                i += 1;
+            }
+        } else if bytes[i] == b'"' {
+            i += 1;
+            loop {
+                assert!(i < bytes.len(), "unterminated Rust string");
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    b'"' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+        } else if bytes[i] == b'\'' {
+            // Distinguish chars (including escapes) from lifetimes and labels.
+            let mut end = i + 1;
+            if bytes.get(end) == Some(&b'\\') {
+                end += 2;
+                if bytes.get(i + 2) == Some(&b'x') {
+                    end += 2;
+                } else if bytes.get(i + 2) == Some(&b'u')
+                    && bytes.get(end) == Some(&b'{')
+                {
+                    while end < bytes.len() && bytes[end] != b'}' {
+                        end += 1;
+                    }
+                    end += 1;
+                }
+            } else if let Some(c) = source[end..].chars().next() {
+                end += c.len_utf8();
+            }
+            if bytes.get(end) == Some(&b'\'') {
+                i = end + 1;
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(out).expect("comment filtering preserves UTF-8")
+}
+
+/// Match braces on intact source; only then remove Rust comments.
+fn rust_body_without_comments(source: &str, name: &str) -> String {
+    without_rust_comments(fn_body(source, name))
+}
+
+#[test]
+fn rust_comment_filter_preserves_literals_and_separates_asm_hash_comments() {
+    let source = concat!(
+        "fn victim<'a>() {\n",
+        "    log!(\"{:#x} // /* literal */\", cap_names(caps)); // removed_line\n",
+        "    let raw = br##\"quoted \\\" // # /* raw */\"##;\n",
+        "    /* removed_braces } /* { */ } */ after_comment();\n",
+        "    let plain = r\"plain } { // # /* literal */\";\n",
+        "    let hashed = r#\"interior \" } // /* literal */\"#;\n",
+        "    let two_hashes = br##\"interior \"# } // /* literal */\"##;\n",
+        "    let slash = '/'; let quote = '\\\''; let unicode = '\\u{23}';\n",
+        "    let borrowed: &'a str = \"#\"; 'label: loop { break 'label; }\n",
+        "    before(); /* removed_outer /* removed_nested */ tail */ after();\n",
+        "}\n",
+        "fn after_victim() { outside(); }\n",
+    );
+    let raw = fn_body(source, "victim<'a>");
+    let body = rust_body_without_comments(source, "victim<'a>");
+    assert_eq!(body.len(), raw.len());
+    assert_eq!(body.find("after();"), raw.find("after();"));
+    for literal in [
+        "{:#x} // /* literal */",
+        "cap_names(caps)",
+        "// # /* raw */",
+        "plain } { // # /* literal */",
+        "interior \" } // /* literal */",
+        "interior \"# } // /* literal */",
+        "after_comment();",
+        "let slash = '/'",
+        "let quote = '\\\''",
+        "'\\u{23}'",
+        "&'a str",
+        "'label:",
+    ] {
+        assert!(body.contains(literal), "lost live Rust: {literal}");
+    }
+    for comment in ["removed_line", "removed_outer", "removed_nested", "removed_braces", "tail */"] {
+        assert!(!body.contains(comment), "retained comment: {comment}");
+    }
+    assert!(!body.contains("outside()"));
+    let asm = without_comments("cli # not_hlt\ncld // not_sti");
+    assert!(asm.contains("cli") && asm.contains("cld"));
+    assert!(!asm.contains("not_hlt") && !asm.contains("not_sti"));
+}
+
 fn assert_ordered(source: &str, needles: &[&str]) {
     let mut from = 0usize;
     for needle in needles {
@@ -172,11 +323,7 @@ fn kernel_entry_stubs_clear_user_df_and_ac() {
 #[test]
 fn df_guest_probe_observes_handler_and_scheduler() {
     let idt = include_str!("../../kernel/src/arch/x86_64/idt.rs");
-    let handler = idt
-        .split("pub extern \"C\" fn generic_exception_handler")
-        .nth(1)
-        .expect("exception handler must exist");
-    let handler = without_comments(handler);
+    let handler = rust_body_without_comments(idt, "generic_exception_handler");
     let from_user = handler
         .find("let from_user = (cs & 0x3) == 0x3;")
         .expect("handler must classify CPL");
@@ -191,12 +338,8 @@ fn df_guest_probe_observes_handler_and_scheduler() {
         "DF evidence must be captured before repair/termination decisions"
     );
 
-    let proc = include_str!("../../kernel/src/proc.rs");
-    let run = proc
-        .split("fn run_thread(tid: u16)")
-        .nth(1)
-        .expect("scheduler thread runner must exist");
-    let run = without_comments(run);
+    let proc_raw = include_str!("../../kernel/src/proc.rs");
+    let run = rust_body_without_comments(proc_raw, "run_thread");
     let entered = run
         .find("arch::jump_user(")
         .expect("thread entry must exist");
@@ -212,19 +355,13 @@ fn df_guest_probe_observes_handler_and_scheduler() {
         "scheduler DF evidence must be captured before finalization"
     );
 
-    let probe = without_comments(include_str!("../../user/bad_pointer/src/main.rs"));
+    let probe_raw = include_str!("../../user/bad_pointer/src/main.rs");
+    let probe = without_rust_comments(probe_raw);
     assert!(probe.contains("asm!(\"std\""));
     assert!(probe.contains("read_volatile(null_ptr)"));
 
-    let multicore = without_comments(include_str!("../../kernel/src/multicore_test.rs"));
-    let test = multicore
-        .split("fn test_df_fault_cleared_in_handler_and_scheduler()")
-        .nth(1)
-        .expect("DF guest regression must exist");
-    let test = test
-        .split("fn test_work_on_every_cpu()")
-        .next()
-        .unwrap_or(test);
+    let multicore_raw = include_str!("../../kernel/src/multicore_test.rs");
+    let test = rust_body_without_comments(multicore_raw, "test_df_fault_cleared_in_handler_and_scheduler");
     let arm = test
         .find("arm_df_fault_probe();")
         .expect("probe must be armed");
@@ -238,28 +375,17 @@ fn df_guest_probe_observes_handler_and_scheduler() {
     assert!(test.contains("proc::spawn_pinned(\"hello\""));
     assert!(test.contains("probe.cpu == fault_cpu as u32"));
     assert!(test.contains("probe.scheduler_seen == 1"));
-    assert!(without_comments(idt).contains("DF_PROBE_SCHED_SEEN"));
+    assert!(without_rust_comments(idt).contains("DF_PROBE_SCHED_SEEN"));
 }
 
 #[test]
 fn pinned_spawn_sets_affinity_before_runqueue_publication() {
-    let proc = without_comments(include_str!("../../kernel/src/proc.rs"));
-    let wrapper = proc
-        .split("pub(crate) fn spawn_pinned(")
-        .nth(1)
-        .expect("pinned spawn wrapper must exist");
-    let wrapper = wrapper
-        .split("fn spawn_with_grants_affinity(")
-        .next()
-        .unwrap_or(wrapper);
+    let proc_raw = include_str!("../../kernel/src/proc.rs");
+    let wrapper = rust_body_without_comments(proc_raw, "spawn_pinned");
     assert!(wrapper.contains("!cpu_schedules(cpu)"));
     assert!(wrapper.contains("Some(1u32 << cpu)"));
 
-    let body = proc
-        .split("fn spawn_with_grants_affinity(")
-        .nth(1)
-        .expect("internal spawn path must exist");
-    let body = body.split("fn map_interrupt_mmio(").next().unwrap_or(body);
+    let body = rust_body_without_comments(proc_raw, "spawn_with_grants_affinity");
     let affinity = body
         .find("if let Some(mask) = affinity")
         .expect("spawn must accept a pre-publication affinity");
@@ -279,12 +405,8 @@ fn pinned_spawn_sets_affinity_before_runqueue_publication() {
 
 #[test]
 fn scheduler_pick_masks_irqs_before_queue_bookkeeping() {
-    let proc = without_comments(include_str!("../../kernel/src/proc.rs"));
-    let pick = proc
-        .split("fn sched_step_pick(")
-        .nth(1)
-        .expect("scheduler pick must exist");
-    let pick = pick.split("fn idle_spin(").next().unwrap_or(pick);
+    let proc_raw = include_str!("../../kernel/src/proc.rs");
+    let pick = rust_body_without_comments(proc_raw, "sched_step_pick");
     let cli = pick
         .find("asm!(\"cli\"")
         .expect("scheduler pick must mask IRQs before bookkeeping");
@@ -308,25 +430,35 @@ fn scheduler_pick_masks_irqs_before_queue_bookkeeping() {
     // The guard is defense in depth: current Ring-0 preemption refusal is why
     // the old prologue window was unreachable, and this pins that documented
     // premise so a policy change cannot silently invalidate the rationale.
-    let model = without_comments(include_str!("../../kernel/src/sched_model.rs"));
-    let decision = model
-        .split("pub fn preemption_decision(")
-        .nth(1)
-        .expect("preemption policy must exist");
+    let model_raw = include_str!("../../kernel/src/sched_model.rs");
+    // The old open-ended slice found the refusal in the following callee.
+    // Pin the wrapper's delegation and the callee's actual refusal separately.
+    let wrapper = rust_body_without_comments(model_raw, "preemption_decision");
+    assert!(wrapper.contains("preemption_decision_with_class("));
+    // The delegated result must be the wrapper's tail expression: merely
+    // calling it, discarding its error and returning Ok would not be safe.
+    assert_eq!(
+        wrapper.split_whitespace().collect::<String>(),
+        concat!(
+            "{preemption_decision_with_class(",
+            "in_syscall,from_user,current,current_state,start_tick,now,false,",
+            ")}"
+        )
+    );
+    let decision = rust_body_without_comments(model_raw, "preemption_decision_with_class");
     assert!(decision.contains("PreemptBlock::FromKernel"));
+    // Pin the top-level conditional returns, before any other body code.
+    // A token in a string or an unreachable nested block cannot satisfy it.
+    assert!(decision.split_whitespace().collect::<String>().starts_with(concat!(
+        "{ifin_syscall{returnErr(PreemptBlock::InSyscallWindow);}",
+        "if!from_user{returnErr(PreemptBlock::FromKernel);}"
+    )));
 }
 
 #[test]
 fn irq_preempt_honours_disallowed_affinity_for_lone_thread() {
-    let proc = without_comments(include_str!("../../kernel/src/proc.rs"));
-    let body = proc
-        .split("pub fn irq_preempt(")
-        .nth(1)
-        .expect("irq_preempt must exist");
-    let body = body
-        .split("pub fn deferred_preemption_owed(")
-        .next()
-        .unwrap_or(body);
+    let proc_raw = include_str!("../../kernel/src/proc.rs");
+    let body = rust_body_without_comments(proc_raw, "irq_preempt");
 
     let kill_check = body
         .find("t.kill_requested")
@@ -345,27 +477,22 @@ fn irq_preempt_honours_disallowed_affinity_for_lone_thread() {
         "kill_requested and disallowed affinity checks must feed switch_worthwhile before consuming reschedule"
     );
 
-    let multicore = without_comments(include_str!("../../kernel/src/multicore_test.rs"));
+    let multicore_raw = include_str!("../../kernel/src/multicore_test.rs");
+    let multicore = without_rust_comments(multicore_raw);
     assert!(multicore.contains("run!(test_migrate_lone_remote_hog());"));
     assert!(multicore.contains("fn test_migrate_lone_remote_hog()"));
 }
 
 #[test]
 fn m1_sched_class_and_rt_isolation_guards() {
-    let model = without_comments(include_str!("../../kernel/src/sched_model.rs"));
+    let model_raw = include_str!("../../kernel/src/sched_model.rs");
+    let model = without_rust_comments(model_raw);
     assert!(model.contains("pub enum SchedClass"));
     assert!(model.contains("pub const fn cpu_admits_class("));
     assert!(model.contains("pub fn preemption_decision_with_class("));
 
-    let proc = without_comments(include_str!("../../kernel/src/proc.rs"));
-    let body = proc
-        .split("pub fn irq_preempt(")
-        .nth(1)
-        .expect("irq_preempt must exist");
-    let body = body
-        .split("pub fn deferred_preemption_owed(")
-        .next()
-        .unwrap_or(body);
+    let proc_raw = include_str!("../../kernel/src/proc.rs");
+    let body = rust_body_without_comments(proc_raw, "irq_preempt");
     let expire = body
         .find("expire_higher_class_sleepers(")
         .expect("irq_preempt must wake higher-class sleepers");
@@ -377,21 +504,15 @@ fn m1_sched_class_and_rt_isolation_guards() {
         "higher-class sleeper wake must precede preemption_decision_with_class"
     );
 
-    let multicore = without_comments(include_str!("../../kernel/src/multicore_test.rs"));
+    let multicore_raw = include_str!("../../kernel/src/multicore_test.rs");
+    let multicore = without_rust_comments(multicore_raw);
     assert!(multicore.contains("run!(test_rt_isolated_core());"));
     assert!(multicore.contains("fn test_rt_isolated_core()"));
     assert!(multicore.contains("run!(test_rt_preempts_best_effort());"));
     assert!(multicore.contains("fn test_rt_preempts_best_effort()"));
 
-    let bus_test = without_comments(include_str!("../../kernel/src/bus_test.rs"));
-    let worker_spawn = bus_test
-        .split("fn spawn_m1_ai_worker(")
-        .nth(1)
-        .expect("spawn_m1_ai_worker must exist in bus_test.rs");
-    let worker_spawn = worker_spawn
-        .split("fn test_m1_ai_worker_coexist()")
-        .next()
-        .unwrap_or(worker_spawn);
+    let bus_test_raw = include_str!("../../kernel/src/bus_test.rs");
+    let worker_spawn = rust_body_without_comments(bus_test_raw, "spawn_m1_ai_worker");
     assert!(
         worker_spawn.contains("SchedClass::BestEffort"),
         "m1_ai_worker must be spawned in SchedClass::BestEffort"
@@ -426,12 +547,9 @@ fn m1_gate_and_parser_guards() {
 
 #[test]
 fn spawn_grant_failures_release_image_and_lifecycle_state() {
-    let proc = without_comments(include_str!("../../kernel/src/proc.rs"));
-    let body = proc
-        .split("fn spawn_with_grants_affinity(")
-        .nth(1)
-        .expect("internal spawn path must exist");
-    let body = body.split("fn map_interrupt_mmio(").next().unwrap_or(body);
+    let proc_raw = include_str!("../../kernel/src/proc.rs");
+    let body_raw = fn_body(proc_raw, "spawn_with_grants_affinity");
+    let body = without_rust_comments(body_raw);
     let early = body
         .find("image.release();")
         .expect("early grant rollback must release the image");
@@ -445,14 +563,7 @@ fn spawn_grant_failures_release_image_and_lifecycle_state() {
             .expect("early rollback must eventually release reserved slots");
     assert!(early < destroy && destroy < release_slot);
 
-    let failure = body
-        .split("if grant_failed {")
-        .nth(1)
-        .expect("post-publication grant rollback must exist");
-    let failure = failure
-        .split("let granted = match granted_res")
-        .next()
-        .unwrap_or(failure);
+    let failure = without_rust_comments(headed_block(body_raw, "if grant_failed {").0);
     assert!(
         !failure.contains("publish_pml4(pid, 0)"),
         "rollback must keep the PML4 published until reap clears it"
@@ -662,15 +773,8 @@ fn heap_pf_syscall_is_one_shot_and_process_bound() {
 
 #[test]
 fn heap_pf_guest_is_gated_until_the_probe_is_armed() {
-    let multicore = without_comments(include_str!("../../kernel/src/multicore_test.rs"));
-    let test = multicore
-        .split("fn test_heap_pf_release()")
-        .nth(1)
-        .expect("heap-PF guest regression must exist");
-    let test = test
-        .split("fn test_work_on_every_cpu()")
-        .next()
-        .unwrap_or(test);
+    let multicore_raw = include_str!("../../kernel/src/multicore_test.rs");
+    let test = rust_body_without_comments(multicore_raw, "test_heap_pf_release");
     let spawn = test
         .find("proc::spawn_with_grants(")
         .expect("faulting child must receive its gate before publication");
@@ -694,11 +798,8 @@ fn heap_pf_guest_is_gated_until_the_probe_is_armed() {
     assert!(test.contains("proc::sched_step_once()"));
     assert!(test.contains("proc::spawn_pinned(\"schedtask\""));
 
-    let user = without_comments(include_str!("../../user/schedtask/src/main.rs"));
-    let mode = user
-        .split("\"heap_pf\" =>")
-        .nth(1)
-        .expect("heap-PF guest mode must exist");
+    let user_raw = include_str!("../../user/schedtask/src/main.rs");
+    let mode = without_rust_comments(headed_block(user_raw, "\"heap_pf\" =>").0);
     let recv = mode
         .find("ipc_recv(gate")
         .expect("guest must park on its gate before faulting");
@@ -1065,7 +1166,9 @@ const SMP: &str = include_str!("../../kernel/src/arch/x86_64/smp.rs");
 /// (`wake_object_locked`, `settle`) and a guard that could only see `pub fn`
 /// would silently stop checking them.
 ///
-/// This skips string literals, char literals and comments while counting.
+/// This skips ordinary/raw strings, char literals, line comments and nested
+/// block comments while counting. Raw-string quotes close only when followed
+/// by the opening delimiter's number of hashes; backslashes do not escape.
 ///
 /// That is not decoration. A naive counter terminates on the first `}` that is
 /// *not* code, and these bodies are full of `kprintln!` format strings with
@@ -1098,6 +1201,46 @@ fn fn_body<'a>(source: &'a str, name: &str) -> &'a str {
             // Line comment.
             b'/' if bytes.get(i + 1) == Some(&b'/') => {
                 while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let mut comments = 1usize;
+                i += 2;
+                while comments != 0 {
+                    assert!(i < bytes.len(), "unterminated block comment in {name}");
+                    if bytes[i..].starts_with(b"/*") {
+                        comments += 1;
+                        i += 2;
+                    } else if bytes[i..].starts_with(b"*/") {
+                        comments -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            // Also reached at the r in br#"..."# and cr#"..."#.
+            b'r' => {
+                let mut quote = i + 1;
+                while bytes.get(quote) == Some(&b'#') {
+                    quote += 1;
+                }
+                if bytes.get(quote) != Some(&b'"') {
+                    i += 1;
+                    continue;
+                }
+                let hashes = quote - i - 1;
+                i = quote + 1;
+                loop {
+                    assert!(i < bytes.len(), "unterminated raw string in {name}");
+                    if bytes[i] == b'"'
+                        && bytes.get(i + 1..i + 1 + hashes)
+                            .is_some_and(|tail| tail.iter().all(|&b| b == b'#'))
+                    {
+                        i += 1 + hashes;
+                        break;
+                    }
                     i += 1;
                 }
             }
@@ -2741,8 +2884,9 @@ fn boot_tail(db: &crate::memory::MemoryDb) -> Status {
 
 #[test]
 fn bus_sys_clock_ns_uses_userlib_clock_ns_and_kernel_u128_monotonic_floor() {
-    let bus_sys = without_comments(include_str!("../../sdk/bus/src/sys.rs"));
-    let bus_clock = fn_body(&bus_sys, "clock_ns");
+    let bus_sys_raw = include_str!("../../sdk/bus/src/sys.rs");
+    let bus_clock_raw = fn_body(bus_sys_raw, "clock_ns");
+    let bus_clock = without_rust_comments(bus_clock_raw);
     assert!(
         bus_clock.contains("userlib::clock_ns()"),
         "sdk/bus/src/sys.rs::clock_ns() must delegate to userlib::clock_ns(): {bus_clock}"
@@ -2752,18 +2896,21 @@ fn bus_sys_clock_ns_uses_userlib_clock_ns_and_kernel_u128_monotonic_floor() {
         "sdk/bus/src/sys.rs::clock_ns() must not multiply clock_ms(): {bus_clock}"
     );
 
-    let userlib = without_comments(include_str!("../../user/userlib/src/lib.rs"));
+    let userlib_raw = include_str!("../../user/userlib/src/lib.rs");
+    let userlib = without_rust_comments(userlib_raw);
     assert!(
         userlib.contains("pub const SYS_CLOCK_NS: u64 = 38;"),
         "userlib must define SYS_CLOCK_NS = 38"
     );
-    let user_clock = fn_body(&userlib, "clock_ns");
+    let user_clock_raw = fn_body(userlib_raw, "clock_ns");
+    let user_clock = without_rust_comments(user_clock_raw);
     assert!(
         user_clock.contains("syscall(SYS_CLOCK_NS, 0, 0, 0)"),
         "userlib::clock_ns() must invoke SYS_CLOCK_NS: {user_clock}"
     );
 
-    let syscall = without_comments(include_str!("../../kernel/src/syscall.rs"));
+    let syscall_raw = include_str!("../../kernel/src/syscall.rs");
+    let syscall = without_rust_comments(syscall_raw);
     assert!(
         syscall.contains("pub const SYS_CLOCK_NS: u64 = 38;"),
         "kernel/src/syscall.rs must define SYS_CLOCK_NS = 38"
@@ -2780,9 +2927,10 @@ fn bus_sys_clock_ns_uses_userlib_clock_ns_and_kernel_u128_monotonic_floor() {
     // divisor and the zero-frequency branch used to be unchecked, so changing
     // either left this guard green while the separate host-test copy below still
     // passed. `assert_ordered` pins both their presence and their order.
-    let kernel_clock = fn_body(&syscall, "clock_ns_now");
+    let kernel_clock_raw = fn_body(syscall_raw, "clock_ns_now");
+    let kernel_clock = without_rust_comments(kernel_clock_raw);
     assert_ordered(
-        kernel_clock,
+        &kernel_clock,
         &[
             "if hz == 0",
             "as u128 * 1_000_000_000u128",
@@ -2883,12 +3031,13 @@ fn m1_rt_ctrl_is_no_std_zero_alloc_zero_ipc_with_cbf_and_telemetry() {
         rt_ctrl_raw.contains("#![no_std]") && rt_ctrl_raw.contains("#![no_main]"),
         "user/m1_rt_ctrl must be a freestanding #![no_std] #![no_main] binary"
     );
-    let rt_ctrl = without_comments(rt_ctrl_raw);
+    let rt_ctrl = without_rust_comments(rt_ctrl_raw);
     assert!(
         !rt_ctrl.contains("extern crate alloc"),
         "user/m1_rt_ctrl must not link alloc or allocate on the heap"
     );
-    let rt_loop = fn_body(&rt_ctrl, "run_rt_loop<F>");
+    let rt_loop_raw = fn_body(rt_ctrl_raw, "run_rt_loop<F>");
+    let rt_loop = without_rust_comments(rt_loop_raw);
     for forbidden in [
         "ipc_send",
         "ipc_recv",
@@ -2914,7 +3063,8 @@ fn m1_rt_ctrl_is_no_std_zero_alloc_zero_ipc_with_cbf_and_telemetry() {
         "run_rt_loop must enforce the 1D CBF supervisor, Sample::Stale safe-hold, clock_ns() jitter measurement, and Kind 2 telemetry ring publishing"
     );
 
-    let bus_test = without_comments(include_str!("../../kernel/src/bus_test.rs"));
+    let bus_test_raw = include_str!("../../kernel/src/bus_test.rs");
+    let bus_test = without_rust_comments(bus_test_raw);
     assert!(
         bus_test.contains("fn spawn_m1_rt_ctrl(")
             && bus_test.contains("run(test_m1_rt_ctrl_standalone());")
@@ -2925,19 +3075,21 @@ fn m1_rt_ctrl_is_no_std_zero_alloc_zero_ipc_with_cbf_and_telemetry() {
 
 #[test]
 fn m2_2_fpu_context_isolation_and_parity_guards() {
-    let proc = without_comments(include_str!("../../kernel/src/proc.rs"));
+    let proc_raw = include_str!("../../kernel/src/proc.rs");
     // `M2-1` SHOULD 4: `fpu::save` requires IF=0, but `save_syscall_frame` runs
     // after the syscall entry `sti`. Both save sites must go through the helper
     // that masks interrupts and restores the caller's flag, not call `save`
     // bare.
     for fn_name in ["irq_preempt", "save_syscall_frame"] {
-        let body = fn_body(&proc, fn_name);
+        let body_raw = fn_body(proc_raw, fn_name);
+    let body = without_rust_comments(body_raw);
         assert!(
             body.contains("save_fpu_masked(&mut t.fpu)"),
             "{fn_name} must save Ring-3 FPU/SIMD state into t.fpu through the IRQ-masked helper"
         );
     }
-    let masked = fn_body(&proc, "save_fpu_masked");
+    let masked_raw = fn_body(proc_raw, "save_fpu_masked");
+    let masked = without_rust_comments(masked_raw);
     assert!(
         masked.contains("flags_and_cli()")
             && masked.contains("fpu::save(area)")
@@ -2946,7 +3098,7 @@ fn m2_2_fpu_context_isolation_and_parity_guards() {
     );
 
     let fpu_raw = include_str!("../../kernel/src/arch/x86_64/fpu.rs");
-    let fpu = without_comments(fpu_raw);
+    let fpu = without_rust_comments(fpu_raw);
     let cfg_start = fpu_raw.find("#[cfg(any(").expect("scalar cfg guard");
     let cfg_len = fpu_raw[cfg_start..].find("))]").expect("scalar cfg close") + 3;
     let scalar_cfg = &fpu_raw[cfg_start..cfg_start + cfg_len];
@@ -2966,14 +3118,16 @@ fn m2_2_fpu_context_isolation_and_parity_guards() {
             && fpu_raw.contains("aios-kernel must remain scalar"),
         "scalar cfg guard must produce a compile error"
     );
-    let bsp = fn_body(&fpu, "init_bsp");
+    let bsp_raw = fn_body(fpu_raw, "init_bsp");
+    let bsp = without_rust_comments(bsp_raw);
     let fallback_xcr0 = bsp.find("write_xcr0(XCR0_X87)");
     let final_cr4 = bsp.find("write_cr4(final_cr4)");
     assert!(
         fallback_xcr0.is_some() && final_cr4.is_some() && fallback_xcr0 < final_cr4,
         "FXSAVE fallback must normalize XCR0 before clearing OSXSAVE"
     );
-    let probe = fn_body(&fpu, "probe_mismatch");
+    let probe_raw = fn_body(fpu_raw, "probe_mismatch");
+    let probe = without_rust_comments(probe_raw);
     for comparison in [
         "bsp.max_leaf != ap.max_leaf",
         "bsp.cpuid1_ecx != ap.cpuid1_ecx",
@@ -2989,8 +3143,10 @@ fn m2_2_fpu_context_isolation_and_parity_guards() {
             "production AP probe lost comparison: {comparison}"
         );
     }
-    let footprint_body = fn_body(&fpu, "xsave_footprint");
-    let layout_body = fn_body(&fpu, "xsave_layout_ok");
+    let footprint_body_raw = fn_body(fpu_raw, "xsave_footprint");
+    let footprint_body = without_rust_comments(footprint_body_raw);
+    let layout_body_raw = fn_body(fpu_raw, "xsave_layout_ok");
+    let layout_body = without_rust_comments(layout_body_raw);
     assert!(
         footprint_body.contains("let mut end = 576u32")
             && footprint_body.contains("avx.ebx.saturating_add(avx.eax)")
@@ -2999,7 +3155,8 @@ fn m2_2_fpu_context_isolation_and_parity_guards() {
             && !fpu.contains("cpuid(0x0000_000D, 1)"),
         "production XSAVE footprint/layout validation must remain fail-closed"
     );
-    let init_ap = fn_body(&fpu, "init_ap");
+    let init_ap_raw = fn_body(fpu_raw, "init_ap");
+    let init_ap = without_rust_comments(init_ap_raw);
     assert!(
         init_ap.contains("probe_mismatch(&bsp, &ap)")
             && init_ap.contains("keeping AP offline")
@@ -3023,18 +3180,21 @@ fn m2_2_fpu_context_isolation_and_parity_guards() {
             && fpu.contains("compare_exchange("),
         "every AP probe path must publish through the terminal CAS state machine"
     );
-    let run_thread = fn_body(&proc, "run_thread");
+    let run_thread_raw = fn_body(proc_raw, "run_thread");
+    let run_thread = without_rust_comments(run_thread_raw);
     assert!(
         run_thread.contains("arch::x86_64::resume_user(&mut sched().ctx, cr3, &saved, fpu_state)"),
         "run_thread must pass thread FpuSaveArea into resume_user"
     );
-    let reap_body = fn_body(&proc, "reap");
+    let reap_body_raw = fn_body(proc_raw, "reap");
+    let reap_body = without_rust_comments(reap_body_raw);
     assert!(
         reap_body.contains("t.fpu.sanitize_zero()"),
         "proc::reap must wipe FpuSaveArea on thread slot reclaim"
     );
 
-    let arch_x86 = without_comments(include_str!("../../kernel/src/arch/x86_64/mod.rs"));
+    let arch_x86_raw = include_str!("../../kernel/src/arch/x86_64/mod.rs");
+    let arch_x86 = without_rust_comments(arch_x86_raw);
     assert!(
         arch_x86.contains("fpu::restore_clean()"),
         "jump_user must restore clean FPU/SIMD state before first Ring-3 entry"
@@ -3044,7 +3204,8 @@ fn m2_2_fpu_context_isolation_and_parity_guards() {
         "resume_user must restore FpuSaveArea before resuming Ring-3"
     );
 
-    let smp = without_comments(include_str!("../../kernel/src/arch/x86_64/smp.rs"));
+    let smp_raw = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let smp = without_rust_comments(smp_raw);
     assert!(
         smp.contains("if !super::fpu::init_ap(cpu)")
             && smp.contains("asm!(\"cli; hlt\"")
@@ -3076,7 +3237,8 @@ fn m2_2_fpu_context_isolation_and_parity_guards() {
             && probe_break < probe_break + probe_increment,
         "BSP must wait, stop, break, and only then increment the viable prefix"
     );
-    let stop_body = fn_body(&smp, "stop_ap_bringup");
+    let stop_body_raw = fn_body(smp_raw, "stop_ap_bringup");
+    let stop_body = without_rust_comments(stop_body_raw);
     assert!(
         stop_body.contains("for cpu in first..total"),
         "first failure must mark every higher AP offline"
@@ -3089,8 +3251,10 @@ fn m2_2_fpu_context_isolation_and_parity_guards() {
         "timeout cancellation and all prefix consumers must use the viable online set"
     );
 
-    let k_sys = without_comments(include_str!("../../kernel/src/syscall.rs"));
-    let u_lib = without_comments(include_str!("../../user/userlib/src/lib.rs"));
+    let k_sys_raw = include_str!("../../kernel/src/syscall.rs");
+    let k_sys = without_rust_comments(k_sys_raw);
+    let u_lib_raw = include_str!("../../user/userlib/src/lib.rs");
+    let u_lib = without_rust_comments(u_lib_raw);
     assert!(
         k_sys.contains("pub const SYS_CPU_FEATURES: u64 = 39;")
             && u_lib.contains("pub const SYS_CPU_FEATURES: u64 = 39;")
@@ -3098,7 +3262,8 @@ fn m2_2_fpu_context_isolation_and_parity_guards() {
         "SYS_CPU_FEATURES = 39 must match between kernel/syscall.rs and user/userlib"
     );
 
-    let shell = without_comments(include_str!("../../kernel/src/shell.rs"));
+    let shell_raw = include_str!("../../kernel/src/shell.rs");
+    let shell = without_rust_comments(shell_raw);
     assert!(
         shell.contains("crate::fpu_test::run_all()"),
         "shell::selftest must invoke crate::fpu_test::run_all()"
@@ -3461,8 +3626,8 @@ fn m3_7_gate_is_wired_end_to_end() {
 #[test]
 fn memory_db_lives_in_a_kernel_static_not_on_the_boot_stack() {
     let memory_raw = include_str!("../../kernel/src/memory.rs");
-    let memory = without_comments(memory_raw);
-    let main = without_comments(include_str!("../../kernel/src/main.rs"));
+    let memory = without_rust_comments(memory_raw);
+    let main_raw = include_str!("../../kernel/src/main.rs");
 
     assert!(
         memory.contains("static MEMORY_DB: MemoryDbSlot"),
@@ -3479,23 +3644,26 @@ fn memory_db_lives_in_a_kernel_static_not_on_the_boot_stack() {
         "the capacity constant must not be described as the storage"
     );
 
-    let install = fn_body(&memory, "install");
+    let install_raw = fn_body(memory_raw, "install");
+    let install = without_rust_comments(install_raw);
     assert_ordered(
-        install,
+        &install,
         &[
             "(*MEMORY_DB.0.get()).write(db)",
             "MEMORY_DB_READY.store(true, Ordering::Release)",
         ],
     );
-    let installed_body = fn_body(&memory, "installed");
+    let installed_body_raw = fn_body(memory_raw, "installed");
+    let installed_body = without_rust_comments(installed_body_raw);
     assert_ordered(
-        installed_body,
+        &installed_body,
         &["load(Ordering::Acquire)", "assume_init_ref"],
     );
 
-    let boot = fn_body(&main, "boot_main");
+    let boot_raw = fn_body(main_raw, "boot_main");
+    let boot = without_rust_comments(boot_raw);
     assert_ordered(
-        boot,
+        &boot,
         &[
             "uefi::boot::exit_boot_services(",
             "memory::MemoryDb::from_final_map(&final_map)",
@@ -3515,7 +3683,8 @@ fn memory_db_lives_in_a_kernel_static_not_on_the_boot_stack() {
         "the jump must receive the installed static, not a stack borrow"
     );
 
-    let tail = fn_body(&main, "boot_tail");
+    let tail_raw = fn_body(main_raw, "boot_tail");
+    let tail = without_rust_comments(tail_raw);
     assert!(
         tail.contains("let db = memory::installed()"),
         "boot_tail must read the installed static"
@@ -3550,20 +3719,23 @@ fn memory_db_lives_in_a_kernel_static_not_on_the_boot_stack() {
 #[test]
 fn ebs_c1_pre_exit_capacity_and_reservations() {
     let memory_raw = include_str!("../../kernel/src/memory.rs");
-    let memory = without_comments(memory_raw);
+    let memory = without_rust_comments(memory_raw);
     let main_raw = include_str!("../../kernel/src/main.rs");
-    let main = without_comments(&main_raw);
-    let pmm = without_comments(include_str!("../../kernel/src/mm/pmm.rs"));
-    let vmm = without_comments(include_str!("../../kernel/src/mm/vmm.rs"));
+    let main = without_rust_comments(&main_raw);
+    let pmm_raw = include_str!("../../kernel/src/mm/pmm.rs");
+    let pmm = without_rust_comments(pmm_raw);
+    let vmm_raw = include_str!("../../kernel/src/mm/vmm.rs");
+    let vmm = without_rust_comments(vmm_raw);
 
     assert!(
         memory.contains("pub const MAX_DESCRIPTORS: usize = 512"),
         "the snapshot cap stays 512"
     );
-    let capture = fn_body(&memory, "capture");
+    let capture_raw = fn_body(memory_raw, "capture");
+    let capture = without_rust_comments(capture_raw);
     // Check the actual crate-owned map path, not an unused margin constant.
     assert_ordered(
-        capture,
+        &capture,
         &["boot::memory_map(owner)", "for desc in map.entries()"],
     );
     assert!(
@@ -3575,7 +3747,7 @@ fn ebs_c1_pre_exit_capacity_and_reservations() {
         "do not claim an 8 GB map exceeds 512"
     );
     assert_ordered(
-        capture,
+        &capture,
         &["if len >= MAX_DESCRIPTORS", "CaptureError::ExceedsCapacity"],
     );
     assert!(
@@ -3583,11 +3755,12 @@ fn ebs_c1_pre_exit_capacity_and_reservations() {
         "capture walks every descriptor"
     );
 
-    let boot = fn_body(&main, "boot_main");
+    let boot_raw = fn_body(main_raw, "boot_main");
+    let boot = without_rust_comments(boot_raw);
     // The cutover order C4 leaves behind (commits 1-3 did not exit and did not
     // move `mm::init`; this list is the post-C4 order, re-cited in C4).
     assert_ordered(
-        boot,
+        &boot,
         &[
             "mm::vmm::capture_kernel_image()",
             "CaptureError::ExceedsCapacity",
@@ -3600,7 +3773,8 @@ fn ebs_c1_pre_exit_capacity_and_reservations() {
             "reserve_range(image_base, image_pages)",
         ],
     );
-    let stack = fn_body(&main, "firmware_stack_extent");
+    let stack_raw = fn_body(main_raw, "firmware_stack_extent");
+    let stack = without_rust_comments(stack_raw);
     assert!(
         stack.contains("mov {}, rsp") && stack.contains("FIRMWARE_STACK_MARGIN"),
         "the firmware stack extent is the page containing RSP plus the margin"
@@ -3610,25 +3784,29 @@ fn ebs_c1_pre_exit_capacity_and_reservations() {
         "the margin is 32 pages, the same depth as the later BSP stack"
     );
 
-    let reserve = fn_body(&pmm, "reserve_range");
+    let reserve_raw = fn_body(pmm_raw, "reserve_range");
+    let reserve = without_rust_comments(reserve_raw);
     assert_ordered(
-        reserve,
+        &reserve,
         &[
             "self.reserved.push((s, rounded))",
             "if start_page >= bits",
             "self.mark_free(s, in_bitmap, false)",
         ],
     );
-    let mark = fn_body(&pmm, "mark_free");
-    assert_ordered(mark, &["if bit >= limit", "self.free[word]"]);
-    let probe = fn_body(&pmm, "is_free_range");
-    assert_ordered(probe, &["if bit >= limit", "self.free[word]"]);
+    let mark_raw = fn_body(pmm_raw, "mark_free");
+    let mark = without_rust_comments(mark_raw);
+    assert_ordered(&mark, &["if bit >= limit", "self.free[word]"]);
+    let probe_raw = fn_body(pmm_raw, "is_free_range");
+    let probe = without_rust_comments(probe_raw);
+    assert_ordered(&probe, &["if bit >= limit", "self.free[word]"]);
     assert!(
         !pmm.contains("self.free[bit") && !pmm.contains("free[bit"),
         "bitmap indexing goes through a bounds-checked word"
     );
 
-    let init = fn_body(&vmm, "init");
+    let init_raw = fn_body(vmm_raw, "init");
+    let init = without_rust_comments(init_raw);
     assert!(
         !init.contains("capture_kernel_image"),
         "vmm::init must not open LoadedImage; boot_main already did"
@@ -3659,16 +3837,19 @@ fn ebs_c1_pre_exit_capacity_and_reservations() {
 /// `vmm::init` from regressing while this commit lands.
 #[test]
 fn ebs_c2_bitmap_allocated_before_exit_only() {
-    let main = without_comments(include_str!("../../kernel/src/main.rs"));
-    let pmm = without_comments(include_str!("../../kernel/src/mm/pmm.rs"));
-    let vmm = without_comments(include_str!("../../kernel/src/mm/vmm.rs"));
+    let main_raw = include_str!("../../kernel/src/main.rs");
+    let pmm_raw = include_str!("../../kernel/src/mm/pmm.rs");
+    let pmm = without_rust_comments(pmm_raw);
+    let vmm_raw = include_str!("../../kernel/src/mm/vmm.rs");
+    let vmm = without_rust_comments(vmm_raw);
 
     // The pre-exit step exists, is ordered before the pool is built, and the
     // pool refuses rather than reaching for a boot service when it did not
     // run.
-    let boot = fn_body(&main, "boot_main");
+    let boot_raw = fn_body(main_raw, "boot_main");
+    let boot = without_rust_comments(boot_raw);
     assert_ordered(
-        boot,
+        &boot,
         &[
             "mm::vmm::capture_kernel_image()",
             "mm::pmm::alloc_bitmap(",
@@ -3684,12 +3865,14 @@ fn ebs_c2_bitmap_allocated_before_exit_only() {
         1,
         "the bitmap allocation is the one and only allocate_pool in pmm.rs"
     );
-    let alloc = fn_body(&pmm, "alloc_bitmap");
+    let alloc_raw = fn_body(pmm_raw, "alloc_bitmap");
+    let alloc = without_rust_comments(alloc_raw);
     assert!(
         alloc.contains("uefi::boot::allocate_pool("),
         "the pre-exit allocator is where the pool call lives"
     );
-    let new = fn_body(&pmm, "new");
+    let new_raw = fn_body(pmm_raw, "new");
+    let new = without_rust_comments(new_raw);
     assert!(
         !new.contains("allocate_pool"),
         "FrameAlloc::new must not call a boot service (the C4 gate)"
@@ -3700,12 +3883,13 @@ fn ebs_c2_bitmap_allocated_before_exit_only() {
     );
     // The slice length is the region-derived bit count on both sides.
     assert!(
-        fn_body(&pmm, "bitmap_words").contains("descriptor_end"),
+        rust_body_without_comments(pmm_raw, "bitmap_words").contains("descriptor_end"),
         "the bitmap length derives from the checked region ends"
     );
     // C1's invariant survives this commit: vmm::init still does not open
     // LoadedImage.
-    let init = fn_body(&vmm, "init");
+    let init_raw = fn_body(vmm_raw, "init");
+    let init = without_rust_comments(init_raw);
     assert!(
         !init.contains("capture_kernel_image"),
         "vmm::init must not open LoadedImage; boot_main already did"
@@ -3723,17 +3907,21 @@ fn ebs_c2_bitmap_allocated_before_exit_only() {
 /// configuration-table root has already been captured into kernel-owned data.
 #[test]
 fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
-    let main = without_comments(include_str!("../../kernel/src/main.rs"));
-    let memory = without_comments(include_str!("../../kernel/src/memory.rs"));
-    let pmm = without_comments(include_str!("../../kernel/src/mm/pmm.rs"));
-    let vmm = without_comments(include_str!("../../kernel/src/mm/vmm.rs"));
+    let main_raw = include_str!("../../kernel/src/main.rs");
+    let memory_raw = include_str!("../../kernel/src/memory.rs");
+    let memory = without_rust_comments(memory_raw);
+    let pmm_raw = include_str!("../../kernel/src/mm/pmm.rs");
+    let pmm = without_rust_comments(pmm_raw);
+    let vmm_raw = include_str!("../../kernel/src/mm/vmm.rs");
+    let vmm = without_rust_comments(vmm_raw);
     let acpi = include_str!("../../kernel/src/acpi/mod.rs");
 
-    let boot = fn_body(&main, "boot_main");
+    let boot_raw = fn_body(main_raw, "boot_main");
+    let boot = without_rust_comments(boot_raw);
 
     // The cutover order, item by item (plan v2.1's boot_main list).
     assert_ordered(
-        boot,
+        &boot,
         &[
             "arch::initialize()",
             "logger::init()",
@@ -3762,7 +3950,8 @@ fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
         "no hand-rolled retry around the crate's two-try exit"
     );
     // The copy keeps every descriptor or halts: no prefix, no `.take`.
-    let from_final = fn_body(&memory, "from_final_map");
+    let from_final_raw = fn_body(memory_raw, "from_final_map");
+    let from_final = without_rust_comments(from_final_raw);
     assert!(
         from_final.contains("if len >= MAX_DESCRIPTORS") && from_final.contains("return None"),
         "an over-long final map is refused whole, not silently truncated"
@@ -3775,14 +3964,16 @@ fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
     assert_eq!(boot.matches("memory::install(").count(), 1);
     // The post-exit halt is raw: preformatted string, raw serial bytes, no
     // formatted logger (its buffer died with the firmware stack).
-    let halt = fn_body(&main, "halt_post_exit");
+    let halt_raw = fn_body(main_raw, "halt_post_exit");
+    let halt = without_rust_comments(halt_raw);
     assert!(
         halt.contains("raw_boot_message(msg)")
             && !halt.contains("info!")
             && !halt.contains("kprintln!"),
         "the post-exit halt delegates to raw boot output without formatting"
     );
-    let raw = fn_body(&main, "raw_boot_message");
+    let raw_raw = fn_body(main_raw, "raw_boot_message");
+    let raw = without_rust_comments(raw_raw);
     assert!(
         raw.contains("serial::write_byte")
             && !raw.contains("info!")
@@ -3803,7 +3994,7 @@ fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
     // Boot manifest between install and vmm::init (D1): `memory::report` reads
     // the installed static, and PCI stays before the paging handoff.
     assert_ordered(
-        boot,
+        &boot,
         &[
             "memory::install(final_db)",
             "memory::report(db)",
@@ -3812,26 +4003,29 @@ fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
         ],
     );
     // The C1 and C4 gates survive the cutover.
-    let init = fn_body(&vmm, "init");
+    let init_raw = fn_body(vmm_raw, "init");
+    let init = without_rust_comments(init_raw);
     assert!(
         !init.contains("capture_kernel_image"),
         "vmm::init must not open LoadedImage"
     );
-    let new = fn_body(&pmm, "new");
+    let new_raw = fn_body(pmm_raw, "new");
+    let new = without_rust_comments(new_raw);
     assert!(
         !new.contains("allocate_pool"),
         "post-exit FrameAlloc::new must never call allocate_pool"
     );
     // ACPI's only configuration-table read is part of the pre-exit capture.
     assert!(
-        body_without_comments(acpi, "capture_root").contains("with_config_table"),
+        rust_body_without_comments(acpi, "capture_root").contains("with_config_table"),
         "ACPI captures the configuration-table root before the cutover"
     );
     assert!(
         !memory.contains("boot::memory_map(") || memory.matches("boot::memory_map(").count() == 1,
         "the sizing GetMemoryMap is the only memory_map call"
     );
-    let capture = fn_body(&memory, "capture");
+    let capture_raw = fn_body(memory_raw, "capture");
+    let capture = without_rust_comments(capture_raw);
     assert!(
         capture.contains("boot::memory_map("),
         "the sizing call lives in MemoryDb::capture"
@@ -3900,7 +4094,7 @@ fn headed_block<'a>(source: &'a str, header: &str) -> (&'a str, usize) {
 #[test]
 fn boot_retries_a_failed_first_present_without_sleeping() {
     let raw = include_str!("../../kernel/src/desktop/session.rs");
-    let session = without_comments(raw);
+    let session = without_rust_comments(raw);
     // Rustdoc can wrap a sentence across several /// lines. Only consider
     // documentation attached to this constant, never an unrelated comment.
     let (before, _) = raw
@@ -3922,10 +4116,12 @@ fn boot_retries_a_failed_first_present_without_sleeping() {
         session.contains("pub const FIRST_PRESENT_ATTEMPTS: u32 = 3"),
         "the first-present bound must stay a named constant of 3"
     );
-    let boot = fn_body(&session, "boot");
-    let (loop_body, after_loop) = headed_block(boot, "while attempt < FIRST_PRESENT_ATTEMPTS");
+    let boot_raw = fn_body(raw, "boot");
+    let boot = without_rust_comments(boot_raw);
+    let (loop_body_raw, after_loop) = headed_block(boot_raw, "while attempt < FIRST_PRESENT_ATTEMPTS");
+    let loop_body = without_rust_comments(loop_body_raw);
     assert_ordered(
-        loop_body,
+        &loop_body,
         &[
             "presented = compositor::present()",
             "if presented != 0",
@@ -3935,7 +4131,8 @@ fn boot_retries_a_failed_first_present_without_sleeping() {
     );
     // `break;` has to be the success arm. A break between the condition text
     // and the increment, but outside this body, still exits every attempt.
-    let (success, after_success) = headed_block(loop_body, "if presented != 0");
+    let (success_raw, after_success) = headed_block(loop_body_raw, "if presented != 0");
+    let success = without_rust_comments(success_raw);
     assert!(
         success.contains("break;"),
         "a complete transfer breaks out of the retry"
@@ -3957,9 +4154,10 @@ fn boot_retries_a_failed_first_present_without_sleeping() {
     );
     // The return has to be inside this arm. A return between the arm and
     // `s.running` would refuse a boot that already presented.
-    let (fail_body, _) = headed_block(&boot[after_loop..running], "if presented == 0");
+    let (fail_body_raw, _) = headed_block(&boot_raw[after_loop..running], "if presented == 0");
+    let fail_body = without_rust_comments(fail_body_raw);
     assert_ordered(
-        fail_body,
+        &fail_body,
         &["[DESKTOP] first frame was not presented", "return false"],
     );
     let ready = boot
@@ -4103,15 +4301,17 @@ fn battery_teardown_shape(source: &str) {
 #[test]
 fn the_framebuffer_fallback_respects_compositor_ownership() {
     // Consumer: exactly one console start, gated by the session's answer.
-    let input = without_comments(include_str!("../../kernel/src/input/mod.rs"));
+    let input_raw = include_str!("../../kernel/src/input/mod.rs");
+    let input = without_rust_comments(input_raw);
     assert_eq!(
         input.matches("fb::begin()").count(),
         1,
         "one console start: the retained-owner case is decided at that one site"
     );
-    let arm = fn_body(&input, "arm_shell");
+    let arm_raw = fn_body(input_raw, "arm_shell");
+    let arm = without_rust_comments(arm_raw);
     assert_ordered(
-        arm,
+        &arm,
         &[
             "if !crate::desktop::session::is_running()",
             "&& crate::desktop::session::fb_takeover_allowed()",
@@ -4129,9 +4329,10 @@ fn the_framebuffer_fallback_respects_compositor_ownership() {
     // and the install's own answer overrides a stale snapshot: an Existing
     // compositor and a refused install both keep the fallback serial, because
     // either can mean someone else owns the screen.
-    let session = without_comments(include_str!("../../kernel/src/desktop/session.rs"));
-    let boot = fn_body(&session, "boot");
-    assert_ordered(boot, &["s.fb_takeover = !wm::compositor_installed();"]);
+    let session_raw = include_str!("../../kernel/src/desktop/session.rs");
+    let boot_raw = fn_body(session_raw, "boot");
+    let boot = without_rust_comments(boot_raw);
+    assert_ordered(&boot, &["s.fb_takeover = !wm::compositor_installed();"]);
     let recorded = boot
         .find("s.fb_takeover = !wm::compositor_installed();")
         .expect("the pre-attempt owner is recorded");
@@ -4141,33 +4342,38 @@ fn the_framebuffer_fallback_respects_compositor_ownership() {
         "the owner is recorded before any refusal can return"
     );
     assert_ordered(
-        boot,
+        &boot,
         &["Ok(wm::Startup::Existing)", "s.fb_takeover = false;"],
     );
     // Each override sits inside its own arm's block, so one arm's assignment
     // can never stand in for the other's.
-    let existing = headed_block(boot, "Ok(wm::Startup::Existing) =>").0;
+    let existing_raw = headed_block(boot_raw, "Ok(wm::Startup::Existing) =>").0;
+    let existing = without_rust_comments(existing_raw);
     assert!(
         existing.contains("s.fb_takeover = false;"),
         "an adopted compositor keeps the screen serial in its own arm"
     );
-    let refused = headed_block(boot, "Err(reason) =>").0;
+    let refused_raw = headed_block(boot_raw, "Err(reason) =>").0;
+    let refused = without_rust_comments(refused_raw);
     assert!(
         refused.contains("s.fb_takeover = false;"),
         "a refused install keeps the screen serial in its own arm"
     );
-    assert_ordered(boot, &["Err(reason)", "s.fb_takeover = false;"]);
+    assert_ordered(&boot, &["Err(reason)", "s.fb_takeover = false;"]);
     // A rollback that could not release keeps the screen; a clean one hands it
     // back. Both transitions are explicit statements, not inferred states.
-    let incomplete = fn_body(&session, "incomplete");
+    let incomplete_raw = fn_body(session_raw, "incomplete");
+    let incomplete = without_rust_comments(incomplete_raw);
     assert_ordered(
-        incomplete,
+        &incomplete,
         &["s.rollback_incomplete = true;", "s.fb_takeover = false;"],
     );
-    let rollback = fn_body(&session, "rollback");
-    assert_ordered(rollback, &["s.win.reset();", "s.fb_takeover = true;"]);
+    let rollback_raw = fn_body(session_raw, "rollback");
+    let rollback = without_rust_comments(rollback_raw);
+    assert_ordered(&rollback, &["s.win.reset();", "s.fb_takeover = true;"]);
     // The query the input layer asks reads that record and nothing else.
-    let query = fn_body(&session, "fb_takeover_allowed");
+    let query_raw = fn_body(session_raw, "fb_takeover_allowed");
+    let query = without_rust_comments(query_raw);
     assert!(query.contains("session().fb_takeover"));
 }
 
@@ -4181,10 +4387,11 @@ fn the_framebuffer_fallback_respects_compositor_ownership() {
 fn the_shell_display_gate_asks_current_ownership() {
     // The live query exists and consults every owner, in an order where the
     // compositor's exact answer is not skipped by a cheaper one.
-    let session = without_comments(include_str!("../../kernel/src/desktop/session.rs"));
-    let available = fn_body(&session, "display_available");
+    let session_raw = include_str!("../../kernel/src/desktop/session.rs");
+    let available_raw = fn_body(session_raw, "display_available");
+    let available = without_rust_comments(available_raw);
     assert_ordered(
-        available,
+        &available,
         &[
             "!session().running",
             "!wm::compositor_installed()",
@@ -4194,8 +4401,10 @@ fn the_shell_display_gate_asks_current_ownership() {
 
     // The shell's gate asks that query, and both painting commands go through
     // it: one call site each, inside a gated arm.
-    let shell = without_comments(include_str!("../../kernel/src/shell.rs"));
-    let gated = fn_body(&shell, "gated_display_command");
+    let shell_raw = include_str!("../../kernel/src/shell.rs");
+    let shell = without_rust_comments(shell_raw);
+    let gated_raw = fn_body(shell_raw, "gated_display_command");
+    let gated = without_rust_comments(gated_raw);
     assert!(gated.contains("session::display_available()"));
     for painter in ["render_diagnostic_pattern()", "render_terminal_demo()"] {
         assert_eq!(
@@ -4226,9 +4435,10 @@ fn the_shell_display_gate_asks_current_ownership() {
     // left behind is installed — and only then: the snapshot taken before the
     // battery keeps a pre-existing owner (a committed desktop, whose compositor
     // the battery skips and never releases) out of the report.
-    let reconcile = fn_body(&shell, "reconcile_display_after_selftest");
+    let reconcile_raw = fn_body(shell_raw, "reconcile_display_after_selftest");
+    let reconcile = without_rust_comments(reconcile_raw);
     assert_ordered(
-        reconcile,
+        &reconcile,
         &[
             "compositor_installed() && !installed_before",
             "crate::input::stop_console();",
@@ -4239,7 +4449,8 @@ fn the_shell_display_gate_asks_current_ownership() {
     // around it cannot satisfy this — the stop must precede any nested block.
     // `headed_block` returns the block's contents (inside the braces), so the
     // first nested `{` after the branch's own is a nested block, not the branch.
-    let branch = headed_block(reconcile, "compositor_installed() && !installed_before").0;
+    let branch_raw = headed_block(reconcile_raw, "compositor_installed() && !installed_before").0;
+    let branch = without_rust_comments(branch_raw);
     let stop_at = branch
         .find("stop_console();")
         .expect("the stop is in the branch");
@@ -4252,12 +4463,14 @@ fn the_shell_display_gate_asks_current_ownership() {
     // crate-visible wrapper, so a shell that reached into it directly would be
     // a privacy error the kernel — and the fixture's mirrored visibility —
     // both catch.
-    let input = without_comments(include_str!("../../kernel/src/input/mod.rs"));
+    let input_raw = include_str!("../../kernel/src/input/mod.rs");
+    let input = without_rust_comments(input_raw);
     assert!(
         !input.contains("pub mod fb"),
         "the console module stays private to input"
     );
-    let wrapper = fn_body(&input, "stop_console");
+    let wrapper_raw = fn_body(input_raw, "stop_console");
+    let wrapper = without_rust_comments(wrapper_raw);
     assert!(
         wrapper.contains("fb::stop();"),
         "the wrapper stops the console"
@@ -4266,8 +4479,9 @@ fn the_shell_display_gate_asks_current_ownership() {
         !shell.contains("input::fb::stop"),
         "the shell stops the console through the wrapper, not the private module"
     );
-    let fb = without_comments(include_str!("../../kernel/src/input/fb.rs"));
-    let stop = fn_body(&fb, "stop");
+    let fb_raw = include_str!("../../kernel/src/input/fb.rs");
+    let stop_raw = fn_body(fb_raw, "stop");
+    let stop = without_rust_comments(stop_raw);
     assert!(
         stop.contains("c.on = false"),
         "stop must turn the console off so later entry points no-op"
@@ -4275,9 +4489,10 @@ fn the_shell_display_gate_asks_current_ownership() {
     // The selftest arm snapshots ownership, runs the battery, and reconciles
     // unconditionally: a reconcile parked inside a never-taken branch, or a
     // missing snapshot, cannot pass.
-    let selftest_arm = headed_block(&shell, "\"selftest\" =>").0;
+    let selftest_arm_raw = headed_block(shell_raw, "\"selftest\" =>").0;
+    let selftest_arm = without_rust_comments(selftest_arm_raw);
     assert_ordered(
-        selftest_arm,
+        &selftest_arm,
         &[
             "let installed_before = crate::desktop::wm::compositor_installed();",
             "selftest();",
@@ -4300,12 +4515,13 @@ fn the_shell_display_gate_asks_current_ownership() {
 /// AP setup is too late to establish the BSP's no-execute invariant.
 #[test]
 fn bsp_nxe_is_verified_before_nx_mappings_and_cr3() {
-    let main = without_comments(include_str!("../../kernel/src/main.rs"));
-    let arch = without_comments(include_str!("../../kernel/src/arch/x86_64/mod.rs"));
-    let vmm = without_comments(include_str!("../../kernel/src/mm/vmm.rs"));
-    let boot = fn_body(&main, "boot_main");
+    let main_raw = include_str!("../../kernel/src/main.rs");
+    let arch_raw = include_str!("../../kernel/src/arch/x86_64/mod.rs");
+    let vmm_raw = include_str!("../../kernel/src/mm/vmm.rs");
+    let boot_raw = fn_body(main_raw, "boot_main");
+    let boot = without_rust_comments(boot_raw);
     assert_ordered(
-        boot,
+        &boot,
         &[
             "graphics::init_boot_graphics()",
             "exit_boot_services(",
@@ -4317,9 +4533,10 @@ fn bsp_nxe_is_verified_before_nx_mappings_and_cr3() {
             "mm::vmm::load_cr3(ksp)",
         ],
     );
-    let enable = fn_body(&arch, "enable_bsp_nx");
+    let enable_raw = fn_body(arch_raw, "enable_bsp_nx");
+    let enable = without_rust_comments(enable_raw);
     assert_ordered(
-        enable,
+        &enable,
         &[
             "cpu::max_extended_leaf()",
             "cpu::cpuid(0x8000_0001, 0)",
@@ -4335,12 +4552,13 @@ fn bsp_nxe_is_verified_before_nx_mappings_and_cr3() {
     assert!(enable.contains("if max_extended_leaf >= 0x8000_0001"));
     assert!(enable.contains("in(\"eax\") enabled as u32"));
     assert!(enable.contains("in(\"edx\") (enabled >> 32) as u32"));
-    let readback = fn_body(&vmm, "nx_enabled");
+    let readback_raw = fn_body(vmm_raw, "nx_enabled");
+    let readback = without_rust_comments(readback_raw);
     assert!(readback.contains("\"rdmsr\""));
     assert!(readback.contains("EFER_NXE: u64 = 1 << 11"));
     assert!(readback.contains("& EFER_NXE != 0"));
     assert_ordered(
-        fn_body(&vmm, "init"),
+        &rust_body_without_comments(vmm_raw, "init"),
         &["crate::graphics::map_framebuffer(", "crate::mm::enforce::enforce("],
     );
     assert!(!enable.contains("info!") && !enable.contains("kprintln!"));
