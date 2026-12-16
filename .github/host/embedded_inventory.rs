@@ -130,12 +130,24 @@ fn loaded_data(image: &[u8]) -> Check<Vec<&[u8]>> {
     Ok(regions)
 }
 
+// A complete program must occur once across all loaded data sections.
+// Search the ELF tag first, then compare every byte of the matching input.
 fn present(regions: &[&[u8]], program: &[u8]) -> bool {
-    program.len() >= 64 && regions.iter().any(|data| {
-        data.windows(4).enumerate().any(|(offset, tag)| {
-            tag == b"\x7fELF" && data[offset..].starts_with(program)
-        })
-    })
+    if program.len() < 64 {
+        return false;
+    }
+    let mut found = false;
+    for data in regions {
+        for (offset, tag) in data.windows(4).enumerate() {
+            if tag == b"\x7fELF" && data[offset..].starts_with(program) {
+                if found {
+                    return false;
+                }
+                found = true;
+            }
+        }
+    }
+    found
 }
 
 fn main() -> Result<(), String> {
@@ -152,7 +164,7 @@ fn main() -> Result<(), String> {
             let regions = loaded_data(&bytes)?;
             for &(name, program) in embedded::PROGRAMS {
                 if !present(&regions, program) {
-                    return Err(format!("missing complete program in loaded data: {name}"));
+                    return Err(format!("expected one complete copy in loaded data: {name}"));
                 }
                 println!("EMBED_PRESENT {name} {}", program.len());
             }
@@ -240,6 +252,20 @@ mod tests {
             pe[pos..pos + 64].copy_from_slice(&elf);
             assert!(!present(&loaded_data(&pe).unwrap(), &elf));
         }
+    }
+
+    #[test]
+    fn embedded_image_rejects_duplicate_programs_in_loaded_data() {
+        let elf = sample();
+        let mut pe = image();
+        pe[512..576].copy_from_slice(&elf);
+        pe[640..704].copy_from_slice(&elf); // outside the 128 loaded bytes
+        assert!(present(&loaded_data(&pe).unwrap(), &elf));
+        pe[576..640].copy_from_slice(&elf);
+        assert!(!present(&loaded_data(&pe).unwrap(), &elf));
+        assert!(!present(&[&elf, &elf], &elf));
+        pe[639] ^= 1;
+        assert!(present(&loaded_data(&pe).unwrap(), &elf));
     }
 
     #[test]

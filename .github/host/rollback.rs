@@ -210,6 +210,15 @@ pub mod llm_bridge_glue {
 /// until it runs (see the production `input::fb`). A fallback that must stay
 /// serial never reaches it, so the console writes nothing.
 pub mod input {
+    // Mirror the private console and the crate-visible stop wrapper.
+    mod fb {
+        pub fn stop() {
+            crate::record("fb_stop");
+        }
+    }
+    pub(crate) fn stop_console() {
+        fb::stop();
+    }
     pub fn begin() {
         super::record("fb_begin");
     }
@@ -364,21 +373,7 @@ mod shell_wiring {
     include!(env!("AIOS_ARM_PATH"));
 }
 
-// The console's stop, at the absolute path the extracted reconcile names. The
-// visibility mirrors the kernel's: `fb` is a private module of `input`, so the
-// only reachable way to stop the console is the wrapper — a privacy error in
-// the kernel cannot hide behind a fixture that made the module public.
-mod input {
-    mod fb {
-        pub fn stop() {
-            crate::record("fb_stop");
-        }
-    }
-    pub(crate) fn stop_console() {
-        fb::stop();
-    }
-}
-
+// The display gate uses the same input module as the startup fixture.
 // The runner extracts the shell's display gate and its post-selftest reconcile
 // verbatim. The paint closure records its call; the session and wm answers are
 // the real extracted/fake ones above. The extracted functions keep the kernel's

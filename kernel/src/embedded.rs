@@ -7,7 +7,11 @@
 //! `crate::elf`.
 
 /// (name, ELF bytes) for every embedded user binary.
-pub const PROGRAMS: &[(&str, &[u8])] = &[
+pub const PROGRAMS: &[(&str, &[u8])] = &PROGRAM_TABLE;
+
+// Give the table a single address. A promoted slice literal at each use can
+// carry another copy of every ELF into that code generation unit's read-only data.
+static PROGRAM_TABLE: [(&str, &[u8]); 34] = [
     ("hello", include_bytes!("../embedded/hello")),
     ("entry_gprs", include_bytes!("../embedded/entry_gprs")),
     ("primes", include_bytes!("../embedded/primes")),
