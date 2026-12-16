@@ -79,10 +79,16 @@ fn dword(data: &[u8], pos: usize) -> Check<usize> {
     Ok(u32::from_le_bytes(value(data, pos)?) as usize)
 }
 
-// Count full bytes only in readable initialized sections loaded into memory.
-// Exclude the file overlay, raw alignment padding, headers and discardable data.
-// This is an inclusion check. It does not simulate the firmware loader.
-fn loaded_data(image: &[u8]) -> Check<Vec<&[u8]>> {
+struct KernelImage<'a> {
+    data: Vec<&'a [u8]>,
+    entry_rva: usize,
+    entry_offset: usize,
+}
+
+// Check the linked file, without loading or executing it. Count complete program
+// bytes only in initialized readable data. For this kernel the EFI entry point
+// must also have a unique file-backed location in executable, retained code.
+fn inspect_kernel(image: &[u8]) -> Check<KernelImage<'_>> {
     if !image.starts_with(b"MZ") {
         return Err("missing DOS signature");
     }
@@ -103,6 +109,11 @@ fn loaded_data(image: &[u8]) -> Check<Vec<&[u8]>> {
     if headers > image.len() || headers < (image.len() - pe.len()) + table + 40 * count {
         return Err("invalid PE section table");
     }
+    let entry_rva = dword(pe, 24 + 16)?;
+    if entry_rva < headers || entry_rva >= size {
+        return Err("EFI entry outside the image body");
+    }
+    let mut entry_offset = None;
     let mut regions = Vec::new();
     for i in 0..count {
         let s = table + i * 40;
@@ -111,6 +122,20 @@ fn loaded_data(image: &[u8]) -> Check<Vec<&[u8]>> {
         let virtual_start = dword(pe, s + 12)?;
         let raw_size = dword(pe, s + 16)?;
         let raw = dword(pe, s + 20)?;
+        // Count possible owners before ignoring empty-raw sections. A second
+        // mapping through padding or zero-filled memory is also ambiguous.
+        if let Some(delta) = entry_rva.checked_sub(virtual_start) {
+            if delta < virtual_size.max(raw_size) {
+                const CODE_EXECUTE: usize = 0x2000_0020;
+                const DISCARDABLE: usize = 0x0200_0000;
+                if entry_offset.is_some() || delta >= virtual_size.min(raw_size)
+                    || flags & CODE_EXECUTE != CODE_EXECUTE || flags & DISCARDABLE != 0
+                {
+                    return Err("EFI entry must have one file-backed executable code owner");
+                }
+                entry_offset = Some(raw.checked_add(delta).ok_or("EFI entry offset overflow")?);
+            }
+        }
         if raw_size == 0 || virtual_size == 0 {
             continue;
         }
@@ -127,7 +152,11 @@ fn loaded_data(image: &[u8]) -> Check<Vec<&[u8]>> {
     if regions.is_empty() {
         return Err("no initialized data");
     }
-    Ok(regions)
+    Ok(KernelImage {
+        data: regions,
+        entry_rva,
+        entry_offset: entry_offset.ok_or("EFI entry is in a section gap")?,
+    })
 }
 
 // A complete program must occur once across all loaded data sections.
@@ -161,7 +190,9 @@ fn main() -> Result<(), String> {
         }
         (Some("--image"), Some(path), None) => {
             let bytes = fs::read(path).map_err(|e| e.to_string())?;
-            let regions = loaded_data(&bytes)?;
+            let checked = inspect_kernel(&bytes)?;
+            let regions = checked.data;
+            println!("EFI_ENTRY rva={} file_offset={}", checked.entry_rva, checked.entry_offset);
             for &(name, program) in embedded::PROGRAMS {
                 if !present(&regions, program) {
                     return Err(format!("expected one complete copy in loaded data: {name}"));
@@ -188,15 +219,16 @@ mod tests {
     }
 
     fn image() -> Vec<u8> {
-        let mut data = vec![0; 1024];
+        let mut data = vec![0; 1536];
         data[..2].copy_from_slice(b"MZ");
         data[60..64].copy_from_slice(&128u32.to_le_bytes());
         data[128..132].copy_from_slice(b"PE\0\0");
         data[132..134].copy_from_slice(&0x8664u16.to_le_bytes());
-        data[134..136].copy_from_slice(&1u16.to_le_bytes());
+        data[134..136].copy_from_slice(&2u16.to_le_bytes());
         data[148..150].copy_from_slice(&240u16.to_le_bytes());
         data[152..154].copy_from_slice(&0x20bu16.to_le_bytes());
-        data[208..212].copy_from_slice(&8192u32.to_le_bytes());
+        set32(&mut data, 168, 8208);
+        set32(&mut data, 208, 12288);
         data[212..216].copy_from_slice(&512u32.to_le_bytes());
         data[220..222].copy_from_slice(&10u16.to_le_bytes());
         let sec = &mut data[392..432];
@@ -205,7 +237,64 @@ mod tests {
         sec[16..20].copy_from_slice(&512u32.to_le_bytes());
         sec[20..24].copy_from_slice(&512u32.to_le_bytes());
         sec[36..40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+        let code = &mut data[432..472];
+        code[8..12].copy_from_slice(&128u32.to_le_bytes());
+        code[12..16].copy_from_slice(&8192u32.to_le_bytes());
+        code[16..20].copy_from_slice(&512u32.to_le_bytes());
+        code[20..24].copy_from_slice(&1024u32.to_le_bytes());
+        code[36..40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
         data
+    }
+
+    fn loaded_data(bytes: &[u8]) -> Check<Vec<&[u8]>> {
+        Ok(inspect_kernel(bytes)?.data)
+    }
+
+    fn set32(bytes: &mut [u8], at: usize, value: u32) {
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn entry_resolves_the_first_interior_and_last_code_bytes() {
+        let mut pe = image();
+        for delta in [0u32, 16, 127] {
+            set32(&mut pe, 168, 8192 + delta);
+            let checked = inspect_kernel(&pe).unwrap();
+            assert_eq!(checked.entry_rva, 8192 + delta as usize);
+            assert_eq!(checked.entry_offset, 1024 + delta as usize);
+        }
+    }
+
+    #[test]
+    fn entry_rejects_headers_gaps_padding_and_zero_fill() {
+        for rva in [0, 511, 512, 4096, 8191, 8320, 8703, 8704, 12288, u32::MAX] {
+            let mut pe = image();
+            set32(&mut pe, 168, rva);
+            assert!(inspect_kernel(&pe).is_err(), "accepted RVA {rva}");
+        }
+        let mut pe = image();
+        set32(&mut pe, 440, 1024);
+        set32(&mut pe, 168, 8703);
+        assert_eq!(inspect_kernel(&pe).unwrap().entry_offset, 1535);
+        set32(&mut pe, 168, 8704);
+        assert!(inspect_kernel(&pe).is_err());
+    }
+
+    #[test]
+    fn entry_requires_retained_code_and_an_unambiguous_mapping() {
+        for flags in [0x4000_0020, 0x6000_0040, 0x6200_0020] {
+            let mut pe = image();
+            set32(&mut pe, 468, flags);
+            assert!(inspect_kernel(&pe).is_err());
+        }
+        let mut pe = image();
+        pe[134..136].copy_from_slice(&3u16.to_le_bytes());
+        pe.copy_within(432..472, 472);
+        assert!(inspect_kernel(&pe).is_err());
+        set32(&mut pe, 488, 0);
+        assert!(inspect_kernel(&pe).is_err());
+        set32(&mut pe, 484, 10240);
+        assert!(inspect_kernel(&pe).is_ok());
     }
 
     #[test]
@@ -246,9 +335,9 @@ mod tests {
             assert!(!present(&loaded_data(&pe).unwrap(), &elf));
             pe[576 + i] ^= 1;
         }
-        for pos in [0x40, 577, 640, 960, 1024] {
+        for pos in [0x40, 577, 640, 960, 1024, 1536] {
             let mut pe = image();
-            pe.resize(1088, 0);
+            pe.resize(1600, 0);
             pe[pos..pos + 64].copy_from_slice(&elf);
             assert!(!present(&loaded_data(&pe).unwrap(), &elf));
         }
