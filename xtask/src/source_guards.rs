@@ -1142,6 +1142,35 @@ fn fn_body<'a>(source: &'a str, name: &str) -> &'a str {
     panic!("unbalanced braces in {name}")
 }
 
+/// Isolate intact Rust before the line-oriented comment filter can truncate a
+/// quoted `#` or `//` and leave the brace matcher with an unterminated literal.
+fn body_without_comments(source: &str, name: &str) -> String {
+    without_comments(fn_body(source, name))
+}
+
+#[test]
+fn raw_body_extraction_survives_quoted_comment_markers() {
+    let source = concat!(
+        "fn victim() {\n",
+        "    let text = \"{:#x} // still a literal }\";\n",
+        "    // stripped_line_comment }\n",
+        "    if ready() { finish(); } // stripped_inline_comment\n",
+        "}\n",
+        "fn after() { outside(); }\n",
+    );
+    let raw = fn_body(source, "victim");
+    assert!(raw.contains("\"{:#x} // still a literal }\""));
+    assert!(raw.contains("if ready() { finish(); }"));
+    assert!(!raw.contains("outside()"));
+
+    let body = body_without_comments(source, "victim");
+    assert!(body.contains("if ready() { finish(); }"));
+    assert!(body.ends_with('}'));
+    assert!(!body.contains("stripped_line_comment"));
+    assert!(!body.contains("stripped_inline_comment"));
+    assert!(!body.contains("outside()"));
+}
+
 /// `fn_body` is what a text guard calls to isolate one function, so it gets its
 /// own proof: a body full of literal braces and comments has to come back
 /// whole. The guards World B wrote against it keyed on `unmap_cr3` shapes this
@@ -4320,16 +4349,16 @@ fn bsp_nxe_is_verified_before_nx_mappings_and_cr3() {
 /// Pure policy tests cover the decisions; this checks the hardware wiring.
 #[test]
 fn boot_interrupt_failures_refuse_before_timer_start() {
-    let smp = without_comments(include_str!("../../kernel/src/arch/x86_64/smp.rs"));
-    let acpi = without_comments(include_str!("../../kernel/src/acpi/mod.rs"));
-    let apic = without_comments(include_str!("../../kernel/src/arch/x86_64/apic.rs"));
-    let ioapic = without_comments(include_str!("../../kernel/src/arch/x86_64/ioapic.rs"));
-    assert!(fn_body(&ioapic, "init").contains("mask_all()"));
-    assert!(fn_body(&ioapic, "mask_all").contains("mask_all_with(ioapic_read, ioapic_write)?"));
-    assert!(fn_body(&ioapic, "redirection_entry_count")
+    let smp = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let acpi = include_str!("../../kernel/src/acpi/mod.rs");
+    let apic = include_str!("../../kernel/src/arch/x86_64/apic.rs");
+    let ioapic = include_str!("../../kernel/src/arch/x86_64/ioapic.rs");
+    assert!(body_without_comments(ioapic, "init").contains("mask_all()"));
+    assert!(body_without_comments(ioapic, "mask_all").contains("mask_all_with(ioapic_read, ioapic_write)?"));
+    assert!(body_without_comments(ioapic, "redirection_entry_count")
         .contains("max_pin_from_version(ioapic_read(0x01))"));
     assert_ordered(
-        fn_body(&ioapic, "max_pin_from_version"),
+        &body_without_comments(ioapic, "max_pin_from_version"),
         &[
             "if version == u32::MAX",
             "return Err(",
@@ -4339,9 +4368,9 @@ fn boot_interrupt_failures_refuse_before_timer_start() {
             "Ok(max_index)",
         ],
     );
-    let boot = fn_body(&smp, "init");
+    let boot = body_without_comments(smp, "init");
     assert_ordered(
-        boot,
+        &boot,
         &[
             "asm!(\"cli\"",
             "let madt = match acpi::discover()",
@@ -4363,11 +4392,11 @@ fn boot_interrupt_failures_refuse_before_timer_start() {
             "bsp_mark_online();",
         ],
     );
-    let refuse = fn_body(&smp, "refuse_boot");
-    assert_ordered(refuse, &["asm!(\"cli\"", "super::serial::write_byte(byte)", "loop {", "asm!(\"hlt\""]);
+    let refuse = body_without_comments(smp, "refuse_boot");
+    assert_ordered(&refuse, &["asm!(\"cli\"", "super::serial::write_byte(byte)", "loop {", "asm!(\"hlt\""]);
     assert!(!refuse.contains("info!") && !refuse.contains("kprintln!") && !refuse.contains("format!"));
     assert_ordered(
-        fn_body(&acpi, "parse_madt"),
+        &body_without_comments(acpi, "parse_madt"),
         &[
             "crate::mm::identity_covers(madt_addr, len as u64)",
             "core::slice::from_raw_parts(madt_addr as *const u8, len)",
@@ -4377,7 +4406,7 @@ fn boot_interrupt_failures_refuse_before_timer_start() {
         ],
     );
     assert_ordered(
-        fn_body(&apic, "pit_wait"),
+        &body_without_comments(apic, "pit_wait"),
         &[
             "out8(PIT_COMMAND, 0x30)",
             "boot_policy::wait_for_pit(",
@@ -4387,7 +4416,7 @@ fn boot_interrupt_failures_refuse_before_timer_start() {
         ],
     );
     assert_ordered(
-        fn_body(&apic, "timer_calibrate"),
+        &body_without_comments(apic, "timer_calibrate"),
         &[
             "BUS_HZ.store(0,",
             "TSC_HZ.store(0,",
