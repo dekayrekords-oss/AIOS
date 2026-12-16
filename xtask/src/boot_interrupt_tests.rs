@@ -1,0 +1,251 @@
+//! The same byte validation, polling and calibration used during BSP boot.
+#[path = "../../kernel/src/arch/x86_64/boot_policy.rs"]
+mod boot_policy;
+
+use boot_policy::{
+    calibration_frequencies, interrupt_override, ioapic_covers_fixed_gsis, madt_bytes,
+    wait_for_pit, Refusal,
+};
+
+fn checksum(bytes: &mut [u8]) {
+    bytes[9] = 0;
+    bytes[9] = 0u8.wrapping_sub(bytes.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)));
+}
+
+fn madt(records: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0u8; 44];
+    bytes[..4].copy_from_slice(b"APIC");
+    bytes[8] = 1;
+    bytes[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+    bytes.extend_from_slice(records);
+    let len = bytes.len() as u32;
+    bytes[4..8].copy_from_slice(&len.to_le_bytes());
+    checksum(&mut bytes);
+    bytes
+}
+
+fn io_record(base: u32) -> [u8; 12] {
+    let mut record = [1, 12, 2, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0];
+    record[8..12].copy_from_slice(&base.to_le_bytes());
+    record
+}
+
+fn routed_madt(records: &[u8]) -> Vec<u8> {
+    let mut with_controller = io_record(0).to_vec();
+    with_controller.extend_from_slice(records);
+    madt(&with_controller)
+}
+
+#[test]
+fn no_madt_is_an_explicit_boot_refusal() {
+    assert_eq!(madt_bytes(None), Err(Refusal::NoMadt));
+    assert_eq!(Refusal::NoMadt.message(), Refusal::BadMadt.message());
+    assert!(Refusal::NoMadt.message().ends_with(b"halting\n"));
+}
+
+#[test]
+fn malformed_madt_never_admits_a_valid_prefix() {
+    // Enabled CPU followed by a truncated record, a zero-length record or
+    // an otherwise well-formed record too short for its known type.
+    let cpu = [0, 8, 0, 1, 1, 0, 0, 0];
+    for tail in [&[1][..], &[1, 12, 0][..], &[7, 0][..], &[0, 2][..], &[2, 9, 0, 0, 0, 0, 0, 0, 0][..]] {
+        let mut records = cpu.to_vec();
+        records.extend_from_slice(tail);
+        assert_eq!(madt_bytes(Some(&routed_madt(&records))), Err(Refusal::BadMadt));
+    }
+    let valid = routed_madt(&cpu);
+    for field in [0, 4, 9] {
+        let mut bad = valid.clone();
+        bad[field] ^= 1;
+        assert_eq!(madt_bytes(Some(&bad)), Err(Refusal::BadMadt));
+    }
+    assert_eq!(madt_bytes(Some(&[0; 43])), Err(Refusal::BadMadt));
+}
+
+#[test]
+fn valid_madt_and_ten_byte_override_preserve_irq_flags() {
+    let iso = [2, 10, 0, 9, 23, 0, 0, 0, 0x0f, 0];
+    let mut records = vec![0, 8, 0, 1, 1, 0, 0, 0];
+    records.extend_from_slice(&[1, 12, 2, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0]);
+    records.extend_from_slice(&iso);
+    records.extend_from_slice(&[0x7f, 3, 0]); // Unknown, bounded record.
+    let bytes = madt(&records);
+    assert_eq!(madt_bytes(Some(&bytes)), Ok(bytes.as_slice()));
+    assert_eq!(interrupt_override(&iso), Some((0, 9, 23, 0x000f)));
+    assert_eq!(interrupt_override(&iso[..9]), None);
+}
+
+#[test]
+fn unsupported_or_invalid_controller_addresses_are_refused() {
+    for address in [0u32, 0xfee0_0001] {
+        let mut bytes = routed_madt(&[]);
+        bytes[36..40].copy_from_slice(&address.to_le_bytes());
+        checksum(&mut bytes);
+        assert_eq!(madt_bytes(Some(&bytes)), Err(Refusal::BadMadt));
+    }
+    for address in [0u32, 0xfec0_0001] {
+        let mut io = vec![1, 12, 2, 0];
+        io.extend_from_slice(&address.to_le_bytes());
+        io.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(madt_bytes(Some(&madt(&io))), Err(Refusal::BadMadt));
+    }
+    assert_eq!(madt_bytes(Some(&routed_madt(&[5, 12, 0, 0, 0, 0, 0xe0, 0xfe, 0, 0, 0, 0]))), Err(Refusal::BadMadt));
+}
+
+fn rates(pit: Result<(), Refusal>) -> Result<(u64, u64), Refusal> {
+    calibration_frequencies(pit, 10_000_000, 9_500_000, 100, 10_000_100, 1_193_182, 5_966)
+}
+
+#[test]
+fn pit_calibration_failure_is_bounded_and_propagated() {
+    let mut reads = 0;
+    let (polls, result) = wait_for_pit(|| { reads += 1; 0x30 }, 7);
+    assert_eq!((reads, polls), (7, 7));
+    assert_eq!(result, Err(Refusal::PitTimeout));
+    assert_eq!(rates(result), Err(Refusal::PitTimeout));
+    assert!(Refusal::PitTimeout.message().ends_with(b"halting\n"));
+}
+
+#[test]
+fn pit_reading_zero_refuses_without_a_zero_clock() {
+    let mut reads = 0;
+    let (polls, result) = wait_for_pit(|| { reads += 1; 0 }, 7);
+    assert_eq!((reads, polls), (1, 1));
+    assert_eq!(result, Err(Refusal::PitZero));
+    assert_eq!(rates(result), Err(Refusal::PitZero));
+    assert!(Refusal::PitZero.message().ends_with(b"halting\n"));
+}
+
+#[test]
+fn pit_floating_bus_is_not_a_terminal_count() {
+    let (polls, result) = wait_for_pit(|| 0xff, 7);
+    assert_eq!(polls, 1);
+    assert_eq!(rates(result), Err(Refusal::PitBadStatus));
+    assert!(Refusal::PitBadStatus.message().ends_with(b"halting\n"));
+}
+
+#[test]
+fn pit_waits_for_loaded_terminal_count_then_calibrates() {
+    let mut statuses = [0x70, 0xf0, 0x30, 0xb0].into_iter();
+    let (polls, result) = wait_for_pit(|| statuses.next().expect("poll bound"), 7);
+    assert_eq!(polls, 4);
+    assert_eq!(result, Ok(()));
+    assert_eq!(rates(result), Ok((99_998_491, 1_999_969_829)));
+}
+
+#[test]
+fn completed_pit_with_unusable_counters_is_refused() {
+    let bad = Err(Refusal::BadCalibration);
+    // Stopped LAPIC, stopped TSC, backward TSC, overflow, zero divisor.
+    assert_eq!(calibration_frequencies(Ok(()), 9, 9, 0, 10_000_000, 1_193_182, 5_966), bad);
+    assert_eq!(calibration_frequencies(Ok(()), 500_000, 0, 9, 9, 1_193_182, 5_966), bad);
+    assert_eq!(calibration_frequencies(Ok(()), 500_000, 0, 10, 9, 1_193_182, 5_966), bad);
+    assert_eq!(calibration_frequencies(Ok(()), 500_000, 0, 0, u64::MAX, 1_193_182, 5_966), bad);
+    assert_eq!(calibration_frequencies(Ok(()), 500_000, 0, 0, 10_000_000, 1_193_182, 0), bad);
+    assert!(Refusal::BadCalibration.message().ends_with(b"halting\n"));
+}
+
+#[test]
+fn ioapic_gsi_window_overflow_is_refused_before_routing() {
+    // The MMIO version field can describe at most 256 pins. Admission must
+    // reserve that whole window before the actual count is available.
+    let mut io = [1, 12, 2, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0];
+    for base in [u32::MAX - 255, u32::MAX - 1, u32::MAX] {
+        io[8..12].copy_from_slice(&base.to_le_bytes());
+        let bytes = routed_madt(&io);
+        assert_eq!(madt_bytes(Some(&bytes)), Err(Refusal::BadMadt));
+    }
+    for base in [0, 24, u32::MAX - 256] {
+        io[8..12].copy_from_slice(&base.to_le_bytes());
+        let bytes = routed_madt(&io);
+        let admitted = madt_bytes(Some(&bytes)).expect("representable GSI window");
+        let admitted_base = u32::from_le_bytes(admitted[64..68].try_into().unwrap());
+        // Arithmetic safety applies to every admitted record, even though
+        // boot only routes through the first (base-zero here) controller.
+        assert_eq!(admitted_base + 1, base.checked_add(1).unwrap());
+        assert!(admitted_base.checked_add(256).is_some());
+    }
+}
+
+fn iso_record(bus: u8, source: u8, gsi: u32, flags: u16) -> [u8; 10] {
+    let mut record = [2, 10, bus, source, 0, 0, 0, 0, 0, 0];
+    record[4..8].copy_from_slice(&gsi.to_le_bytes());
+    record[8..10].copy_from_slice(&flags.to_le_bytes());
+    record
+}
+
+#[test]
+fn reserved_iso_flags_are_refused_before_routing() {
+    for flags in [2, 6, 14, 8, 9, 11, 0x10, 0x8000] {
+        let bytes = routed_madt(&iso_record(0, 9, 23, flags));
+        assert_eq!(madt_bytes(Some(&bytes)), Err(Refusal::BadMadt));
+    }
+    // Conforms-to-bus, active high/low and edge/level are defined encodings.
+    for flags in [0, 1, 3, 4, 5, 7, 12, 13, 15] {
+        let record = iso_record(0, 9, 23, flags);
+        let bytes = routed_madt(&record);
+        assert_eq!(madt_bytes(Some(&bytes)), Ok(bytes.as_slice()));
+        assert_eq!(interrupt_override(&record), Some((0, 9, 23, flags)));
+    }
+    // The consumers assume ISA: do not treat an unknown bus as ISA defaults.
+    for (bus, source) in [(1, 9), (0, 16)] {
+        let bytes = routed_madt(&iso_record(bus, source, 23, 0));
+        assert_eq!(madt_bytes(Some(&bytes)), Err(Refusal::BadMadt));
+    }
+}
+
+#[test]
+fn fixed_legacy_irq_remaps_are_explicitly_refused() {
+    // The kernel routes these lines without source-to-GSI translation.
+    // Reject both moving a fixed source and stealing its fixed destination.
+    for (source, gsi) in [(1, 2), (12, 23), (1, 12), (12, 1), (0, 1), (0, 12)] {
+        let bytes = routed_madt(&iso_record(0, source, gsi, 0));
+        assert_eq!(madt_bytes(Some(&bytes)), Err(Refusal::BadMadt));
+    }
+    for source in [1, 12] {
+        let record = iso_record(0, source, source as u32, 0x0f);
+        let bytes = routed_madt(&record);
+        assert_eq!(madt_bytes(Some(&bytes)), Ok(bytes.as_slice()));
+        assert_eq!(interrupt_override(&record), Some((0, source, source as u32, 0x0f)));
+    }
+    // Common PIT IRQ0 -> GSI2 remains admissible; this is not a ban on all
+    // MADT overrides, and the PIT calibration uses polling rather than IRQ0.
+    let bytes = routed_madt(&iso_record(0, 0, 2, 0));
+    assert_eq!(madt_bytes(Some(&bytes)), Ok(bytes.as_slice()));
+}
+
+#[test]
+fn first_ioapic_must_own_the_fixed_gsi_lower_bound() {
+    let mut wrong_order = io_record(24).to_vec();
+    wrong_order.extend_from_slice(&io_record(0));
+    let bytes = madt(&wrong_order);
+    assert_eq!(madt_bytes(Some(&bytes)), Err(Refusal::BadMadt));
+
+    let mut usable_order = io_record(0).to_vec();
+    usable_order.extend_from_slice(&io_record(24));
+    let bytes = madt(&usable_order);
+    assert_eq!(madt_bytes(Some(&bytes)), Ok(bytes.as_slice()));
+    assert!(ioapic_covers_fixed_gsis(0, 23));
+    assert!(!ioapic_covers_fixed_gsis(24, 23));
+
+    // No initialized controller, or a first base above GSI1, cannot work.
+    assert_eq!(madt_bytes(Some(&madt(&[]))), Err(Refusal::BadMadt));
+    assert_eq!(madt_bytes(Some(&madt(&io_record(2)))), Err(Refusal::BadMadt));
+    // Base 1 can cover every required GSI if the actual last pin is >= 11.
+    let bytes = madt(&io_record(1));
+    assert_eq!(madt_bytes(Some(&bytes)), Ok(bytes.as_slice()));
+}
+
+#[test]
+fn first_ioapic_hardware_window_must_cover_all_fixed_routes() {
+    assert!(!ioapic_covers_fixed_gsis(0, 0));
+    assert!(!ioapic_covers_fixed_gsis(0, 1));
+    assert!(!ioapic_covers_fixed_gsis(0, 11));
+    assert!(ioapic_covers_fixed_gsis(0, 12));
+    assert!(!ioapic_covers_fixed_gsis(1, 10));
+    assert!(ioapic_covers_fixed_gsis(1, 11));
+    assert!(!ioapic_covers_fixed_gsis(2, 255));
+    assert!(ioapic_covers_fixed_gsis(0, 255));
+    assert!(!ioapic_covers_fixed_gsis(0, 256));
+    assert!(!ioapic_covers_fixed_gsis(u32::MAX, 1));
+}

@@ -240,34 +240,21 @@ unsafe fn in8(port: u16) -> u8 {
     v
 }
 
-/// Busy-wait for `ticks` PIT counts using channel 0 in mode 0 (terminal
-/// count), polling the OUT pin through the read-back command.
-///
-/// Returns false if OUT never asserted, which happens only if the PIT is not
-/// present or not counting. Bounded so a broken PIT costs a fixed, short delay
-/// rather than a hang.
-fn pit_wait(ticks: u16) -> bool {
-    // SAFETY: the 8254 ports are architecturally fixed and always present on
-    // a PC/AT-compatible machine.
+/// Wait for a real terminal count, refusing timeout and invalid readback.
+fn pit_wait(ticks: u16) -> Result<(), super::boot_policy::Refusal> {
+    // SAFETY: the PC/AT PIT ports; the shared bounded policy refuses an
+    // absent or incompatible device instead of accepting its floating bus.
     unsafe {
-        // Channel 0, LSB then MSB, mode 0 (interrupt on terminal count).
         out8(PIT_COMMAND, 0x30);
         out8(PIT_CHANNEL0, (ticks & 0xFF) as u8);
         out8(PIT_CHANNEL0, (ticks >> 8) as u8);
-        let mut polls = 0u32;
-        for _ in 0..200_000u32 {
-            polls = polls.saturating_add(1);
-            // Read-back command: latch the *status* of counter 0 only.
+        let (polls, result) = super::boot_policy::wait_for_pit(|| {
+            // Read-back: latch channel 0 status only.
             out8(PIT_COMMAND, 0xE2);
-            // Status byte bit 7 == the OUT pin, which goes high at terminal
-            // count in mode 0.
-            if in8(PIT_CHANNEL0) & 0x80 != 0 {
-                PIT_POLLS.store(polls, Ordering::Relaxed);
-                return true;
-            }
-        }
+            in8(PIT_CHANNEL0)
+        }, 200_000);
         PIT_POLLS.store(polls, Ordering::Relaxed);
-        false
+        result
     }
 }
 
@@ -288,13 +275,16 @@ const CAL_LAPIC_START: u32 = 0xFFFF_FF00;
 ///
 /// Both measurements share one 5 ms PIT window: the LAPIC timer free-runs
 /// (masked, so no IRQ is delivered) for the duration, and we read the TSC
-/// either side. Returns `(bus_hz, tsc_hz)`; `(0, 0)` if the PIT never reached
-/// terminal count.
+/// either side. Returns usable `(bus_hz, tsc_hz)` or an explicit refusal;
+/// a failed measurement never publishes a calibrated zero clock.
 ///
-/// Called once by the BSP during bring-up, before any interrupt is enabled.
-pub fn timer_calibrate() -> (u64, u64) {
+/// Called once by the BSP during bring-up with interrupts disabled.
+pub fn timer_calibrate() -> Result<(u64, u64), super::boot_policy::Refusal> {
+    BUS_HZ.store(0, Ordering::SeqCst);
+    TSC_HZ.store(0, Ordering::SeqCst);
+    CALIBRATED.store(false, Ordering::SeqCst);
     if !is_initialized() {
-        return (0, 0);
+        return Err(super::boot_policy::Refusal::BadCalibration);
     }
     // Mask the LVT: the counter still runs, but nothing is delivered.
     lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
@@ -309,20 +299,14 @@ pub fn timer_calibrate() -> (u64, u64) {
     // Park the timer again; `timer_start` programs the real mode.
     lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
 
-    if !ok {
-        return (0, 0);
-    }
-
-    // Counts elapsed during the window, scaled from "per window" to "per Hz".
-    let bus_elapsed = (CAL_LAPIC_START as u64).saturating_sub(remaining as u64);
-    let tsc_elapsed = tsc1.wrapping_sub(tsc0);
-    let bus_hz = (bus_elapsed.saturating_mul(PIT_HZ)) / CAL_WINDOW_TICKS as u64;
-    let tsc_hz = (tsc_elapsed.saturating_mul(PIT_HZ)) / CAL_WINDOW_TICKS as u64;
+    let (bus_hz, tsc_hz) = super::boot_policy::calibration_frequencies(
+        ok, CAL_LAPIC_START, remaining, tsc0, tsc1, PIT_HZ, CAL_WINDOW_TICKS,
+    )?;
 
     BUS_HZ.store(bus_hz, Ordering::SeqCst);
     TSC_HZ.store(tsc_hz, Ordering::SeqCst);
     CALIBRATED.store(true, Ordering::SeqCst);
-    (bus_hz, tsc_hz)
+    Ok((bus_hz, tsc_hz))
 }
 
 /// The measured APIC bus frequency (0 before [`timer_calibrate`]).

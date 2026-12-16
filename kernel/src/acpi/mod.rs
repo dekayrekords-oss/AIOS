@@ -152,7 +152,7 @@ pub struct IoApicInfo {
 
 /// Discover ACPI MADT topology (used by SMP init).
 pub fn discover() -> Result<Madt, &'static str> {
-    let info = parse_madt().ok_or("MADT not found")?;
+    let info = parse_madt().ok_or("MADT missing or malformed")?;
     let lapics = info
         .processors
         .iter()
@@ -302,26 +302,22 @@ pub fn parse_madt() -> Option<MadtInfo> {
         }
     }
 
-    if madt_addr == 0 {
-        crate::kprintln!("acpi: MADT not found in XSDT");
-        return None;
-    }
-
-    let madt_hdr = unsafe { &*(madt_addr as *const AcpiHeader) };
-    let madt_len = madt_hdr.length as u64;
-    let madt_hdr_len = core::mem::size_of::<AcpiHeader>() as u64;
-    if madt_len < madt_hdr_len {
-        return None;
-    }
-    if !crate::mm::identity_covers(madt_addr, madt_len) {
-        return None;
-    }
-    let madt_data_start = madt_addr + madt_hdr_len;
-    let madt_data_len = madt_len - madt_hdr_len;
-
-    let table_data = unsafe {
-        core::slice::from_raw_parts(madt_data_start as *const u8, madt_data_len as usize)
+    let mapped = if madt_addr == 0 {
+        None
+    } else {
+        let hdr = unsafe { &*(madt_addr as *const AcpiHeader) };
+        let len = hdr.length as usize;
+        if len < core::mem::size_of::<AcpiHeader>() || len > MAX_TABLE_BYTES
+            || !crate::mm::identity_covers(madt_addr, len as u64)
+        {
+            return None;
+        }
+        // SAFETY: the complete, bounded byte span is mapped. Topology is not
+        // consumed until the shared checksum/record validator admits it.
+        Some(unsafe { core::slice::from_raw_parts(madt_addr as *const u8, len) })
     };
+    let madt = crate::arch::x86_64::boot_policy::madt_bytes(mapped).ok()?;
+    let table_data = &madt[core::mem::size_of::<AcpiHeader>()..];
 
     // Parse the first 8 bytes: LocalInterruptControllerAddress + Flags.
     if table_data.len() < 8 {
@@ -340,7 +336,7 @@ pub fn parse_madt() -> Option<MadtInfo> {
         let entry_type = table_data[offset];
         let entry_length = table_data[offset + 1] as usize;
         if entry_length < 2 || offset + entry_length > table_data.len() {
-            break;
+            return None;
         }
         let entry_data = &table_data[offset..offset + entry_length];
 
@@ -376,12 +372,10 @@ pub fn parse_madt() -> Option<MadtInfo> {
                 }
             }
             2 => {
-                // Interrupt Override
-                if entry_length >= 12 {
-                    let bus = entry_data[2];
-                    let source = entry_data[3];
-                    let global_vector = u32::from_le_bytes(entry_data[4..8].try_into().unwrap());
-                    let override_flags = u16::from_le_bytes(entry_data[10..12].try_into().unwrap());
+                // Interrupt Source Override: ten bytes, flags at bytes 8..10.
+                if let Some((bus, source, global_vector, override_flags)) =
+                    crate::arch::x86_64::boot_policy::interrupt_override(entry_data)
+                {
                     interrupt_overrides.push(InterruptOverride {
                         bus,
                         source,

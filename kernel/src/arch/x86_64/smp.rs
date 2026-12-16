@@ -1675,33 +1675,36 @@ fn online_barrier(total: usize) -> usize {
     BARRIER_ARRIVED.load(Ordering::SeqCst)
 }
 
+/// Terminal boot refusal: no formatted logger, no scheduler, no return.
+fn refuse_boot(message: &[u8]) -> ! {
+    unsafe { asm!("cli", options(nomem, nostack)); }
+    for &byte in message {
+        super::serial::write_byte(byte);
+    }
+    loop {
+        unsafe { asm!("hlt", options(nomem, nostack)); }
+    }
+}
+
 /// The public boot entry, called from the BSP after paging/GDT/IDT/syscall.
 pub fn init(_db: &crate::memory::MemoryDb) {
+    unsafe { asm!("cli", options(nomem, nostack)); }
     crate::kprintln!("[TEST:BEGIN] smp");
     // "apic" attests the LAPIC/IOAPIC half of this bring-up and closes at
     // the acceptance banner below. It opens here, next to "smp", because
     // the MADT walk two statements down is the first thing it depends on;
-    // every return out of this function closes both names.
+    // a refused boot halts without reporting either as a pass.
     crate::kprintln!("[TEST:BEGIN] apic");
     crate::kprintln!("[SMP] SMP+APIC bring-up start");
 
-    // Must disable the legacy PIC before enabling interrupts so our IRQ gates
-    // are the only vector source.
-    mask_pic();
-
     crate::kprintln!("[SMP] step 1: discover MADT");
-
-    // 1. Discover MADT.
+    // An absent or malformed MADT is not a working uniprocessor fallback.
     let madt = match acpi::discover() {
         Ok(m) => m,
-        Err(e) => {
-            crate::kprintln!("[APIC] MADT parse failed: {e}");
-            crate::kprintln!("[TEST] SMP_PASS");
-            crate::kprintln!("[TEST:SKIP] smp reason=\"no MADT: {e}\"");
-            crate::kprintln!("[TEST:SKIP] apic reason=\"no MADT: {e}\"");
-            return;
-        }
+        Err(_) => refuse_boot(super::boot_policy::Refusal::NoMadt.message()),
     };
+    // Do not mask the PIC and then return to a partially initialized boot.
+    mask_pic();
     crate::kprintln!(
         "[APIC] MADT: lapic_base=0x{:x} ioapic(s)={} lapic_entries={}",
         madt.lapic_base,
@@ -1739,11 +1742,7 @@ pub fn init(_db: &crate::memory::MemoryDb) {
         apic_ids.push(entry.apic_id);
     }
     if apic_ids.is_empty() {
-        crate::kprintln!("[APIC] no usable local APICs; continuing uniprocessor");
-        crate::kprintln!("[TEST] SMP_PASS");
-        crate::kprintln!("[TEST:SKIP] smp reason=\"no usable local APICs\"");
-        crate::kprintln!("[TEST:SKIP] apic reason=\"no usable local APICs\"");
-        return;
+        refuse_boot(b"[BOOT] ERROR: MADT has no usable local APICs; halting\n");
     }
     crate::kprintln!("[SMP] step 2: register apic ids");
     percpu::set_apic_ids(&apic_ids);
@@ -1872,14 +1871,26 @@ pub fn init(_db: &crate::memory::MemoryDb) {
     // and route a test IRQ.
     ioapic::apply_overrides(&madt.interrupt_overrides);
     if let Some(io) = madt.ioapics.first() {
-        ioapic::init(io.address as u64, io.global_irq_base);
+        if let Err(message) = ioapic::init(io.address as u64, io.global_irq_base) {
+            refuse_boot(message);
+        }
+        // This existing accessor returns the raw maximum redirection index
+        // from IOAPICVER, despite its name. Do not substitute a 256-pin guess
+        // for actual coverage of the fixed routes.
+        let max_pin_index = match ioapic::redirection_entry_count() {
+            Ok(index) => index,
+            Err(message) => refuse_boot(message),
+        };
+        if !super::boot_policy::ioapic_covers_fixed_gsis(io.global_irq_base, max_pin_index) {
+            refuse_boot(b"[BOOT] ERROR: first I/O APIC cannot route GSI 1, 2 and 12; halting\n");
+        }
         crate::kprintln!(
             "[APIC] IOAPIC id={} addr=0x{:x} gsi={} ver=0x{:x} entries={}",
             io.io_apic_id,
             io.address,
             io.global_irq_base,
             apic::read_version(),
-            ioapic::redirection_entry_count()
+            max_pin_index + 1
         );
         // Use a global IRQ that exists (e.g., IRQ 1 = keyboard on ISA <> GSIs).
         let gsi = io.global_irq_base + 1;
@@ -1905,7 +1916,10 @@ pub fn init(_db: &crate::memory::MemoryDb) {
     setup_cpu(0, apic_ids[0]);
 
     crate::kprintln!("[SMP] step 7: calibrate and start the LAPIC timer");
-    let (bus_hz, tsc_hz) = apic::timer_calibrate();
+    let (bus_hz, tsc_hz) = match apic::timer_calibrate() {
+        Ok(hz) => hz,
+        Err(reason) => refuse_boot(reason.message()),
+    };
     let _mode = apic::timer_start(apic::LAPIC_TIMER_VECTOR, TIMER_PERIOD_US);
 
     // The BSP is a CPU too. `ap_main` never runs on it, so its half of the
@@ -1932,13 +1946,13 @@ pub fn init(_db: &crate::memory::MemoryDb) {
         crate::kprintln!("[IDT] ERROR: no IST1 stack; refusing to enable interrupts");
         crate::kprintln!("[TEST:FAIL] smp reason=\"no IST1 stack; interrupts not enabled\"");
         crate::kprintln!("[TEST:FAIL] apic reason=\"no IST1 stack; interrupts not enabled\"");
-        return;
+        refuse_boot(b"[BOOT] ERROR: no IST1 stack for interrupts; halting\n");
     }
     if !verify_vector_map() {
         crate::kprintln!("[IDT] ERROR: vector map invalid; refusing to enable interrupts");
         crate::kprintln!("[TEST:FAIL] smp reason=\"vector map invalid\"");
         crate::kprintln!("[TEST:FAIL] apic reason=\"vector map invalid\"");
-        return;
+        refuse_boot(b"[BOOT] ERROR: invalid interrupt vector map; halting\n");
     }
 
     // Stage A1 boot self-check: drive the gated vectors with software

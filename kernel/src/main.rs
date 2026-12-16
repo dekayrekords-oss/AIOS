@@ -290,6 +290,12 @@ fn boot_main() -> Status {
     memory::install(final_db);
     let db = memory::installed();
 
+    // Establish NXE after firmware's last boot-service call and before any
+    // kernel paging setup. Refusal must not enter the formatted logger.
+    if let Err(msg) = arch::x86_64::enable_bsp_nx() {
+        halt_post_exit(msg);
+    }
+
     // Boot manifest, after the single install (D1). `memory::report` reads the
     // installed static — a `db` captured before `install` would panic on the
     // one-shot publish — and PCI enumeration stays before `vmm::init` because

@@ -50,6 +50,10 @@ mod file_stream_tests;
 #[cfg(test)]
 mod fpu_model_tests;
 #[cfg(test)]
+mod nx_policy_tests;
+#[cfg(test)]
+mod boot_interrupt_tests;
+#[cfg(test)]
 mod graphics_tests;
 
 // The desktop's look and session content (DESKTOP-3/6): the kernel's pure

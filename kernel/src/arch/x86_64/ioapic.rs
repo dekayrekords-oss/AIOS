@@ -56,10 +56,10 @@ static TEST_IRQ_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomi
 
 /// Configure the I/O APIC base + global base (from MADT), then mask every
 /// redirection entry.
-pub fn init(address: u64, global_base: u32) {
+pub fn init(address: u64, global_base: u32) -> Result<(), &'static [u8]> {
     IOAPIC_ADDR.store(address, core::sync::atomic::Ordering::SeqCst);
     IOAPIC_GLOBAL_BASE.store(global_base, core::sync::atomic::Ordering::SeqCst);
-    mask_all();
+    mask_all()
 }
 
 /// Mask every redirection entry.
@@ -70,14 +70,24 @@ pub fn init(address: u64, global_base: u32) {
 /// (`#GP` with the IDT bit set) instead of being handled, so take ownership by
 /// masking everything first; only lines the kernel explicitly routes are
 /// unmasked afterwards.
-pub fn mask_all() {
-    let count = redirection_entry_count();
-    for index in 0..count {
-        let reg_lo = 0x10 + 2 * index;
-        let lo = ioapic_read(reg_lo);
-        ioapic_write(reg_lo, lo | REDIR_MASKED);
-    }
+pub fn mask_all() -> Result<(), &'static [u8]> {
+    let count = mask_all_with(ioapic_read, ioapic_write)?;
     crate::kprintln!("[APIC] IOAPIC masked {count} redirection entries");
+    Ok(())
+}
+
+/// Shared register transaction used by hardware and the host register fixture.
+pub(crate) fn mask_all_with(
+    mut read: impl FnMut(u32) -> u32,
+    mut write: impl FnMut(u32, u32),
+) -> Result<u32, &'static [u8]> {
+    let max_index = max_pin_from_version(read(0x01))?;
+    for index in 0..=max_index {
+        let reg_lo = 0x10 + 2 * index;
+        let lo = read(reg_lo);
+        write(reg_lo, lo | REDIR_MASKED);
+    }
+    Ok(max_index + 1)
 }
 
 /// Set the IRQ line to route the test vector through (a global IRQ).
@@ -155,9 +165,23 @@ fn ioapic_write(reg: u32, val: u32) {
     }
 }
 
-/// Read the I/O APIC's IOREDTBL count (from the version register).
-pub fn redirection_entry_count() -> u32 {
-    (ioapic_read(0x01) >> 16) & 0xFF
+/// Read the maximum IOREDTBL pin index, refusing an unaddressable or
+/// floating-bus version.
+pub fn redirection_entry_count() -> Result<u32, &'static [u8]> {
+    max_pin_from_version(ioapic_read(0x01))
+}
+
+fn max_pin_from_version(version: u32) -> Result<u32, &'static [u8]> {
+    if version == u32::MAX {
+        return Err(b"[BOOT] ERROR: I/O APIC version read is all ones; halting\n");
+    }
+    let max_index = (version >> 16) & 0xFF;
+    // Both halves must fit the eight-bit IOREGSEL selector: index 119
+    // uses 0xfe/0xff, while index 120 would start at 0x100.
+    if max_index > 119 {
+        return Err(b"[BOOT] ERROR: I/O APIC redirection index exceeds selector range; halting\n");
+    }
+    Ok(max_index)
 }
 
 /// Program redirection entry `index` (relative to the I/O APIC) to route the

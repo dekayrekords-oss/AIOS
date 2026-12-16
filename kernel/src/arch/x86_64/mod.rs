@@ -2,12 +2,14 @@
 
 pub mod ap_trampoline;
 pub mod apic;
+pub(crate) mod boot_policy;
 pub mod cpu;
 pub mod fpu;
 pub mod gdt;
 pub mod idt;
 pub mod ioapic;
 pub mod iommu;
+mod nx_policy;
 pub mod pci;
 pub mod serial;
 pub mod smp;
@@ -378,6 +380,49 @@ impl X8664 {
             core::hint::spin_loop();
         }
     }
+}
+
+/// Establish BSP no-execute enforcement before constructing or loading NX mappings.
+/// Failures return fixed raw-serial diagnostics; no formatting or allocation is used.
+pub fn enable_bsp_nx() -> Result<(), &'static [u8]> {
+    const IA32_EFER: u32 = 0xC000_0080;
+    let max_extended_leaf = cpu::max_extended_leaf();
+    let extended_edx = if max_extended_leaf >= 0x8000_0001 {
+        cpu::cpuid(0x8000_0001, 0).edx
+    } else {
+        0
+    };
+    let (lo, hi): (u32, u32);
+    // SAFETY: EFER exists in the x86-64 execution environment, including on
+    // CPUs without NX. No NX bit is written until the feature policy admits it.
+    unsafe {
+        asm!(
+            "rdmsr",
+            in("ecx") IA32_EFER,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack)
+        );
+    }
+    let current = ((hi as u64) << 32) | lo as u64;
+    let Some(enabled) = nx_policy::efer_with_nxe(max_extended_leaf, extended_edx, current) else {
+        return Err(b"[BOOT] ERROR: CPU lacks NX; refusing NX page tables\n");
+    };
+    // SAFETY: CPUID admitted NX; preserve all EFER bits and set only NXE.
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") IA32_EFER,
+            in("eax") enabled as u32,
+            in("edx") (enabled >> 32) as u32,
+            options(nostack)
+        );
+    }
+    // Read the architectural MSR again; a requested bit is not proof it stuck.
+    if !crate::mm::vmm::nx_enabled() {
+        return Err(b"[BOOT] ERROR: EFER.NXE readback failed; refusing NX page tables\n");
+    }
+    Ok(())
 }
 
 impl Architecture for X8664 {

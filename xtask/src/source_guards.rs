@@ -4267,3 +4267,138 @@ fn the_shell_display_gate_asks_current_ownership() {
         "the reconcile is an unconditional statement after the battery, not a branch"
     );
 }
+
+/// AP setup is too late to establish the BSP's no-execute invariant.
+#[test]
+fn bsp_nxe_is_verified_before_nx_mappings_and_cr3() {
+    let main = without_comments(include_str!("../../kernel/src/main.rs"));
+    let arch = without_comments(include_str!("../../kernel/src/arch/x86_64/mod.rs"));
+    let vmm = without_comments(include_str!("../../kernel/src/mm/vmm.rs"));
+    let boot = fn_body(&main, "boot_main");
+    assert_ordered(
+        boot,
+        &[
+            "graphics::init_boot_graphics()",
+            "exit_boot_services(",
+            "memory::install(final_db)",
+            "if let Err(msg) = arch::x86_64::enable_bsp_nx()",
+            "halt_post_exit(msg)",
+            "mm::init(db)",
+            "mm::vmm::init(top)",
+            "mm::vmm::load_cr3(ksp)",
+        ],
+    );
+    let enable = fn_body(&arch, "enable_bsp_nx");
+    assert_ordered(
+        enable,
+        &[
+            "cpu::max_extended_leaf()",
+            "cpu::cpuid(0x8000_0001, 0)",
+            "\"rdmsr\"",
+            "let Some(enabled) = nx_policy::efer_with_nxe(",
+            "return Err(b\"[BOOT] ERROR: CPU lacks NX;",
+            "\"wrmsr\"",
+            "if !crate::mm::vmm::nx_enabled()",
+            "return Err(b\"[BOOT] ERROR: EFER.NXE readback failed;",
+            "Ok(())",
+        ],
+    );
+    assert!(enable.contains("if max_extended_leaf >= 0x8000_0001"));
+    assert!(enable.contains("in(\"eax\") enabled as u32"));
+    assert!(enable.contains("in(\"edx\") (enabled >> 32) as u32"));
+    let readback = fn_body(&vmm, "nx_enabled");
+    assert!(readback.contains("\"rdmsr\""));
+    assert!(readback.contains("EFER_NXE: u64 = 1 << 11"));
+    assert!(readback.contains("& EFER_NXE != 0"));
+    assert_ordered(
+        fn_body(&vmm, "init"),
+        &["crate::graphics::map_framebuffer(", "crate::mm::enforce::enforce("],
+    );
+    assert!(!enable.contains("info!") && !enable.contains("kprintln!"));
+}
+
+/// Pure policy tests cover the decisions; this checks the hardware wiring.
+#[test]
+fn boot_interrupt_failures_refuse_before_timer_start() {
+    let smp = without_comments(include_str!("../../kernel/src/arch/x86_64/smp.rs"));
+    let acpi = without_comments(include_str!("../../kernel/src/acpi/mod.rs"));
+    let apic = without_comments(include_str!("../../kernel/src/arch/x86_64/apic.rs"));
+    let ioapic = without_comments(include_str!("../../kernel/src/arch/x86_64/ioapic.rs"));
+    assert!(fn_body(&ioapic, "init").contains("mask_all()"));
+    assert!(fn_body(&ioapic, "mask_all").contains("mask_all_with(ioapic_read, ioapic_write)?"));
+    assert!(fn_body(&ioapic, "redirection_entry_count")
+        .contains("max_pin_from_version(ioapic_read(0x01))"));
+    assert_ordered(
+        fn_body(&ioapic, "max_pin_from_version"),
+        &[
+            "if version == u32::MAX",
+            "return Err(",
+            "let max_index = (version >> 16) & 0xFF",
+            "if max_index > 119",
+            "return Err(",
+            "Ok(max_index)",
+        ],
+    );
+    let boot = fn_body(&smp, "init");
+    assert_ordered(
+        boot,
+        &[
+            "asm!(\"cli\"",
+            "let madt = match acpi::discover()",
+            "Err(_) => refuse_boot(super::boot_policy::Refusal::NoMadt.message())",
+            "mask_pic();",
+            "if apic_ids.is_empty()",
+            "refuse_boot(b\"[BOOT] ERROR: MADT has no usable local APICs;",
+            "ioapic::apply_overrides(&madt.interrupt_overrides)",
+            "if let Err(message) = ioapic::init(io.address as u64, io.global_irq_base)",
+            "refuse_boot(message)",
+            "let max_pin_index = match ioapic::redirection_entry_count()",
+            "Err(message) => refuse_boot(message)",
+            "if !super::boot_policy::ioapic_covers_fixed_gsis(io.global_irq_base, max_pin_index)",
+            "refuse_boot(b\"[BOOT] ERROR: first I/O APIC cannot route GSI 1, 2 and 12;",
+            "let gsi = io.global_irq_base + 1;",
+            "match apic::timer_calibrate()",
+            "Err(reason) => refuse_boot(reason.message())",
+            "apic::timer_start(",
+            "bsp_mark_online();",
+        ],
+    );
+    let refuse = fn_body(&smp, "refuse_boot");
+    assert_ordered(refuse, &["asm!(\"cli\"", "super::serial::write_byte(byte)", "loop {", "asm!(\"hlt\""]);
+    assert!(!refuse.contains("info!") && !refuse.contains("kprintln!") && !refuse.contains("format!"));
+    assert_ordered(
+        fn_body(&acpi, "parse_madt"),
+        &[
+            "crate::mm::identity_covers(madt_addr, len as u64)",
+            "core::slice::from_raw_parts(madt_addr as *const u8, len)",
+            "boot_policy::madt_bytes(mapped).ok()?",
+            "let mut processors = Vec::new()",
+            "boot_policy::interrupt_override(entry_data)",
+        ],
+    );
+    assert_ordered(
+        fn_body(&apic, "pit_wait"),
+        &[
+            "out8(PIT_COMMAND, 0x30)",
+            "boot_policy::wait_for_pit(",
+            "out8(PIT_COMMAND, 0xE2)",
+            "in8(PIT_CHANNEL0)",
+            "200_000",
+        ],
+    );
+    assert_ordered(
+        fn_body(&apic, "timer_calibrate"),
+        &[
+            "BUS_HZ.store(0,",
+            "TSC_HZ.store(0,",
+            "let ok = pit_wait(",
+            "lapic_write(LAPIC_LVT_TIMER, LVT_MASKED)",
+            "boot_policy::calibration_frequencies(",
+            ")?;",
+            "BUS_HZ.store(bus_hz,",
+            "TSC_HZ.store(tsc_hz,",
+            "CALIBRATED.store(true,",
+            "Ok((bus_hz, tsc_hz))",
+        ],
+    );
+}

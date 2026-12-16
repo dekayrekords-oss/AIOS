@@ -311,9 +311,9 @@ pub fn walk_range<F: FnMut(&Run)>(pml4_phys: u64, start: u64, end: u64, out: &mu
 
 /// Read `IA32_EFER` and report whether NX is actually enforced.
 ///
-/// If `EFER.NXE` is clear the CPU ignores bit 63 entirely, so every "non
-/// executable" page in the report is in fact executable. The audit states this
-/// explicitly instead of implying a protection that does not exist.
+/// If `EFER.NXE` is clear, bit 63 is reserved in present paging entries;
+/// setting it can cause a reserved-bit page fault, not an executable fallback.
+/// Boot enables and verifies NXE before constructing the kernel's NX mappings.
 pub fn nx_enabled() -> bool {
     const IA32_EFER: u32 = 0xC000_0080;
     const EFER_NXE: u64 = 1 << 11;
