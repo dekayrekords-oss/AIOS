@@ -99,8 +99,51 @@ fn entry_stack_canary_detects_every_witness_overwrite() {
 
 #[test]
 fn entry_stack_pass_makes_only_body_nx_and_leaves_guard_absent() {
-    let (root, stack, witnesses) = tables();
+    let (root, stack, mut witnesses) = tables();
     assert!(entry_stack::verify_tables(root, stack).is_err());
+    // A stack must become ordinary WB RAM even if its old leaf carried
+    // another cache encoding. At PT level bit 7 is PAT, not a huge-page bit.
+    use audit_real::CachePolicy::{WriteBack, WriteThrough, UncachableMinus,
+        Uncachable, WriteCombining};
+    let cache_modes = [
+        (0, WriteBack),
+        (flags::WRITE_THROUGH, WriteThrough),
+        (flags::CACHE_DISABLE, UncachableMinus),
+        (flags::WRITE_THROUGH | flags::CACHE_DISABLE, Uncachable),
+        (flags::PAT, WriteBack),
+        (flags::PAT | flags::WRITE_THROUGH, WriteThrough),
+        (flags::PAT | flags::CACHE_DISABLE, WriteCombining),
+        (flags::PAT | flags::WRITE_THROUGH | flags::CACHE_DISABLE, Uncachable),
+    ];
+    let ad = audit_real::flags::ACCESSED | audit_real::flags::DIRTY;
+    for (i, (cache, policy)) in cache_modes.into_iter().enumerate() {
+        let addr = stack.body + (i * PAGE_BYTES) as u64;
+        let attrs = flags::PRESENT | flags::WRITABLE | cache;
+        vmm::map_page(root, addr, addr, attrs | ad).unwrap();
+        let dirty = vmm::walk(root, addr).unwrap();
+        assert_eq!(dirty.size, PAGE_BYTES as u64);
+        assert_eq!(audit_real::cache_policy(dirty.attrs), policy);
+        assert_eq!(dirty.attrs & ad, ad);
+        assert_eq!(dirty.stable_attrs(), attrs);
+        // The real remapper clears A/D while preserving the requested policy.
+        vmm::map_page(root, addr, addr, attrs).unwrap();
+        let clean = vmm::walk(root, addr).unwrap();
+        assert_eq!(clean.attrs & ad, 0);
+        assert_eq!(clean.stable_attrs(), dirty.stable_attrs());
+        assert_eq!(audit_real::cache_policy(clean.attrs), policy);
+    }
+    // Additional executable image witnesses retain their cache policy and
+    // read-only permissions; keep the original writable WB witnesses too.
+    let extra_witnesses = [Range::new(0x60_0000, 1), Range::new(0x70_0000, 1)];
+    for (range, cache) in extra_witnesses.iter().zip([
+        flags::WRITE_THROUGH, flags::PAT | flags::CACHE_DISABLE,
+    ]) {
+        for i in 0..range.pages {
+            let addr = range.start + i * PAGE_BYTES as u64;
+            vmm::map_page(root, addr, addr, flags::PRESENT | cache).unwrap();
+        }
+    }
+    witnesses.extend(extra_witnesses);
     let before: Vec<_> = witnesses.iter().flat_map(|r| (0..r.pages).map(move |i| r.start + i * 4096))
         .map(|addr| (addr, vmm::walk(root, addr))).collect();
     entry_stack::protect_tables(root, stack, &writable(stack), &[], &witnesses, true).unwrap();
@@ -112,6 +155,8 @@ fn entry_stack_pass_makes_only_body_nx_and_leaves_guard_absent() {
         let m = vmm::walk(root, addr).unwrap();
         assert_eq!((m.virt, m.phys, m.size), (addr, addr, 4096));
         assert_eq!(m.attrs().entry & (flags::PRESENT | flags::WRITABLE | flags::USER | flags::NXE), flags::KERNEL_RW);
+        assert_eq!(m.stable_attrs(), flags::KERNEL_RW);
+        assert_eq!(audit_real::cache_policy(m.attrs), WriteBack);
     }
 }
 
@@ -132,7 +177,10 @@ fn entry_stack_verification_rejects_every_bad_body_page() {
     entry_stack::protect_tables(root, stack, &writable(stack), &[], &witnesses, true).unwrap();
     for i in 0..ENTRY_STACK_PAGES {
         let addr = stack.body + (i * PAGE_BYTES) as u64;
-        for attrs in [flags::PRESENT, flags::PRESENT | flags::WRITABLE, flags::USER_RW, 0] {
+        // Neither user instruction pages nor read-only user data may be
+        // admitted as a supervisor-only writable entry-stack body.
+        for attrs in [flags::PRESENT, flags::PRESENT | flags::WRITABLE,
+            flags::USER_RW, flags::USER_RX, flags::USER_RO, 0] {
             vmm::map_page(root, addr, addr, attrs).unwrap();
             assert!(entry_stack::verify_tables(root, stack).is_err());
         }

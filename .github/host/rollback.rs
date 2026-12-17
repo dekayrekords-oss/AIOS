@@ -8,9 +8,9 @@
 //! verbatim. Only the battery's three check bodies (`body`, `assistant_body`,
 //! `bridge_body`) are stand-ins; each has a switch to fail its stage. `release`
 //! is deliberately NOT redefined here: the fixed source provides it in the same
-//! extraction as `run` (the old source has none and never calls it). Everything else —
-//! the compositor, windows, transport, graphics and layout — is a fake whose
-//! refusals we repeat on demand. In particular disposing a compositor
+//! extraction as `run` (the old source has none and never calls it). The
+//! short-blit case uses the real window manager for damage and presentation.
+//! Other endpoints use controlled fakes. In particular disposing a compositor
 //! invalidates every window id it owned, so a retained assistant id cannot
 //! survive a compositor disposal unnoticed.
 //! Launch recovery additionally includes the actual main launch tail, shell run
@@ -22,6 +22,11 @@
 extern crate alloc;
 use std::cell::{RefCell, UnsafeCell};
 use std::collections::VecDeque;
+
+// Built as an xtask integration test so the actual compositor can use the
+// same keyboard and text crates as in the existing window manager tests.
+#[path = "../../kernel/src/desktop/wm.rs"]
+mod transfer_wm;
 
 // `$crate::` is required: a bare function name in a macro_rules! body resolves
 // where the macro is *used* (inside guest_test/desktop), not where it is defined.
@@ -72,6 +77,7 @@ struct Machine {
     presents: u32,
     transfer_on: u32,
     partial_on: u32,
+    short_blits: Option<u32>,
     compositor_live: bool,
     // Live window ids. Disposing the compositor clears this: every id it owned
     // becomes stale, which is exactly what a retained assistant id must not be
@@ -191,7 +197,12 @@ pub mod wm {
     pub fn focus(_: WinId) { record("focus"); }
     pub fn set_cursor_visible(_: bool) { record("cursor"); }
     pub fn set_pointer(_: i32, _: i32) { record("pointer"); }
-    pub fn damage_all() { record("damage"); }
+    pub fn damage_all() {
+        record("damage");
+        if machine(|m| m.short_blits.is_some()) {
+            transfer_wm::damage_all();
+        }
+    }
     pub fn destroy_window(id: WinId) -> bool {
         record("destroy");
         machine(|m| {
@@ -251,9 +262,25 @@ pub mod compositor {
         record("present");
         machine(|m| {
             m.presents += 1;
+            if let Some(short) = m.short_blits {
+                // The device alone reports a short write. Let the production
+                // compositor decide what boot observes and what to repaint.
+                return transfer_wm::compose_and_present(|report, back, screen| {
+                    assert!(report.full, "each retry must repaint the whole screen");
+                    assert_eq!(report.pixels, screen.width * screen.height);
+                    assert_eq!(report.pixels, back.len());
+                    if m.presents <= short {
+                        m.log.push("short");
+                        report.pixels - 1
+                    } else {
+                        m.log.push("complete");
+                        report.pixels
+                    }
+                });
+            }
             if m.partial_on != 0 && m.presents == m.partial_on {
-                // A partial transfer: some of the damaged words reached the
-                // device, not the whole frame.
+                // Inject a positive return directly at the session boundary.
+                // This bypasses the compositor's transfer-completion check.
                 1024 * 768 - 1
             } else if m.presents == m.transfer_on {
                 1024 * 768
@@ -1595,18 +1622,55 @@ fn a_screen_with_no_room_for_the_assistant_keeps_three_windows() {
     assert!(log().contains(&"ready"));
 }
 
-/// A partial first transfer is a presented frame. The boot commits on the
-/// first nonzero transfer and spends no further attempt on a frame that is
-/// already on screen: the damage the partial blit left behind is the session
-/// loop's to finish (`failed_or_partial_present_retries_full_damage` covers
-/// that half), and the rollback path is never entered.
+/// Feed the real compositor's result to the real session boot loop. The
+/// transfer callback reports one missing pixel on each requested short blit.
+#[test]
+fn short_first_blits_retry_before_ready_or_roll_back() {
+    use aios_text_render::PixelFormat;
+    for short in 0..=3u32 {
+        reset();
+        let screen = transfer_wm::ScreenInfo::new(1024, 768, PixelFormat::GOP_BGR);
+        assert!(matches!(
+            transfer_wm::init_with_ownership(screen, &transfer_wm::HEAP_PIXELS),
+            Ok(transfer_wm::Startup::New)
+        ));
+        // Consume the initial damage. Only boot's explicit damage_all and the
+        // compositor's own failed-transfer recovery can re-arm the callback.
+        assert_eq!(transfer_wm::compose_and_present(|r, _, _| r.pixels), 1024 * 768);
+        machine(|m| m.short_blits = Some(short));
+        let started = desktop::boot();
+        let events = log();
+        transfer_wm::dispose_owned().expect("release the test compositor");
+        let phases: Vec<_> = events.iter().copied().filter(|e| {
+            matches!(*e, "short" | "complete" | "ready" | "transport" | "dispose")
+        }).collect();
+        let mut expected = vec!["short"; short as usize];
+        if short < 3 {
+            expected.extend(["complete", "ready", "transport"]);
+            assert!(started && desktop::running());
+            assert_eq!(machine(|m| m.presents), short + 1);
+            assert!(wm::compositor_live() && assistant_window::retained());
+        } else {
+            expected.push("dispose");
+            assert!(!started);
+            desktop::check_failed(false);
+            assert_eq!(machine(|m| m.presents), 3);
+            assert!(!wm::compositor_live() && !assistant_window::retained());
+            assert!(machine(|m| m.live.is_empty()));
+        }
+        assert_eq!(phases, expected, "short transfers: {short}, log: {events:?}");
+    }
+}
+
+/// A synthetic positive result tests the session decision in isolation.
+/// A short device blit goes through the real compositor in the test above.
 #[test]
 fn a_partial_first_frame_commits_without_a_second_try() {
     reset();
     machine(|m| {
         m.partial_on = 1;
     });
-    assert!(desktop::boot(), "a partial first transfer must commit the desktop");
+    assert!(desktop::boot(), "an injected nonzero result must commit the desktop");
     assert!(desktop::running());
     assert_eq!(machine(|m| m.presents), 1, "a nonzero transfer ends the retry loop");
     let events = log();
@@ -1617,7 +1681,7 @@ fn a_partial_first_frame_commits_without_a_second_try() {
     );
     assert!(
         events.contains(&"transport"),
-        "the transport starts after a partial first frame too"
+        "the transport starts after the injected positive result"
     );
     assert!(
         !events.contains(&"dispose"),
