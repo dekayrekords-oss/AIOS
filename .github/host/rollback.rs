@@ -334,7 +334,7 @@ mod guest_test {
     fn body(name: &str, _width: usize, _height: usize) -> Result<&'static str, &'static str> {
         crate::machine(|m| m.body_count += 1);
         if crate::machine(|m| m.fail_check) == 1 { return Err("the smoke check refused"); }
-        wm::create_window(name, ()).map_err(|_| "the smoke window refused")?;
+        wm::create_window(name, wm::Rect::new(0, 0, 240, 160)).map_err(|_| "the smoke window refused")?;
         Ok("smoke=ok")
     }
     fn assistant_body(name: &str, _width: usize, _height: usize) -> Result<&'static str, &'static str> {
@@ -348,7 +348,7 @@ mod guest_test {
     fn bridge_body(name: &str, _width: usize, _height: usize) -> Result<&'static str, &'static str> {
         crate::machine(|m| m.body_count += 1);
         if crate::machine(|m| m.fail_check) == 3 { return Err("the bridge check refused"); }
-        wm::create_window(name, ()).map_err(|_| "the bridge window refused")?;
+        wm::create_window(name, wm::Rect::new(0, 0, 240, 160)).map_err(|_| "the bridge window refused")?;
         Ok("bridge=ok")
     }
     // No `release` here. The fixed source's real `fn release` is extracted into
