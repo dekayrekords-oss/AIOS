@@ -58,12 +58,20 @@ struct Machine {
     fail_check: u32,
     body_count: u32,
     refuse_once: Option<u32>,
+    // The screen leaves no room for the assistant panel at all.
+    no_assistant_room: bool,
+    // The assistant client area is too small for a usable panel.
+    assistant_client_small: bool,
+    // Exact heap bytes in use, so a test can sit between the desktop's own
+    // admission and the assistant panel's.
+    heap_used: usize,
     fail_window: u32,
     fail_dispose: bool,
     creations: u32,
     fail_create: u32,
     presents: u32,
     transfer_on: u32,
+    partial_on: u32,
     compositor_live: bool,
     // Live window ids. Disposing the compositor clears this: every id it owned
     // becomes stale, which is exactly what a retained assistant id must not be
@@ -117,14 +125,18 @@ mod mm { pub mod heap {
     pub fn size_bytes() -> usize { 8 << 20 }
     pub fn peak_used_bytes() -> usize { 0 }
     pub fn used_bytes() -> usize {
-        if super::super::machine(|m| m.low_heap) { size_bytes() } else { 0 }
+        if super::super::machine(|m| m.low_heap) {
+            size_bytes()
+        } else {
+            super::super::machine(|m| m.heap_used)
+        }
     }
 } }
 mod layout {
     pub const BAR_TITLE: &str = "bar";
     pub const TERM_TITLE: &str = "term";
     pub const INFO_TITLE: &str = "info";
-    pub struct Layout { pub bar: (), pub terminal: (), pub info: (), pub cell: u32 }
+    pub struct Layout { pub bar: (), pub terminal: (), pub info: (), pub cell: usize }
     pub fn compute(_:usize,_:usize) -> Option<Layout> {
         if super::machine(|m| m.no_layout) { return None; }
         Some(Layout { bar: (), terminal: (), info: (), cell: 8 })
@@ -135,17 +147,45 @@ pub mod wm {
     use super::*;
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum Startup { New, Existing }
+    /// The outer frame a window is created with. The shipped kernel type is
+    /// richer; this is the geometry the extracted paths actually read.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Rect { pub x: i32, pub y: i32, pub w: u32, pub h: u32 }
+    impl Rect {
+        pub fn new(x: i32, y: i32, w: u32, h: u32) -> Self { Self { x, y, w, h } }
+        pub const fn is_empty(&self) -> bool {
+            self.w == 0 || self.h == 0
+        }
+    }
     pub fn dimensions() -> Option<Screen> { Some(Screen { width: 1024, height: 768, stride: 1024, format: Format }) }
     pub fn screen() -> Option<Screen> { record("screen"); if machine(|m| m.no_screen) { None } else { dimensions() } }
     pub fn set_theme(_: ()) { record("theme"); }
     pub fn set_wallpaper(_: ()) { record("wallpaper"); }
-    pub fn create_window_with(t: &str, r: (), _: WindowKind) -> Result<WinId,()> { create_window(t,r) }
-    pub fn create_window(_: &str, _: ()) -> Result<WinId,()> {
+    pub fn create_window_with(t: &str, r: Rect, _: WindowKind) -> Result<WinId,()> { create_window(t,r) }
+    pub fn create_window(_: &str, _: Rect) -> Result<WinId,()> {
         record("create");
         machine(|m| {
             m.creations += 1;
             if m.fail_create == m.creations { Err(()) }
             else { m.live.push(m.creations); Ok(WinId(m.creations)) }
+        })
+    }
+    /// The client area a frame will get: the machine's switch decides whether
+    /// the assistant's panel fits, so the extracted open path can be driven
+    /// into its own refusals rather than past them.
+    pub fn client_rect(r: Rect) -> Rect {
+        record("client_rect");
+        if machine(|m| m.assistant_client_small) {
+            Rect::new(r.x, r.y, 8, 8)
+        } else {
+            r
+        }
+    }
+    pub fn window_client_rect(_: WinId) -> Option<Rect> {
+        Some(if machine(|m| m.assistant_client_small) {
+            Rect::new(0, 0, 8, 8)
+        } else {
+            Rect::new(0, 0, 240, 160)
         })
     }
     pub fn focus(_: WinId) { record("focus"); }
@@ -209,7 +249,18 @@ pub mod compositor {
     }
     pub fn present() -> usize {
         record("present");
-        machine(|m| { m.presents += 1; if m.presents == m.transfer_on { 1024 * 768 } else { 0 } })
+        machine(|m| {
+            m.presents += 1;
+            if m.partial_on != 0 && m.presents == m.partial_on {
+                // A partial transfer: some of the damaged words reached the
+                // device, not the whole frame.
+                1024 * 768 - 1
+            } else if m.presents == m.transfer_on {
+                1024 * 768
+            } else {
+                0
+            }
+        })
     }
 }
 pub mod llm_bridge_glue {
@@ -290,7 +341,8 @@ mod guest_test {
         crate::machine(|m| m.body_count += 1);
         if crate::machine(|m| m.fail_check) == 2 { return Err("the assistant check refused"); }
         let _ = name;
-        crate::assistant_window::open_deferred(()).ok_or("the assistant window refused")?;
+        crate::assistant_window::open_deferred(wm::Rect::new(0, 0, 240, 160))
+            .ok_or("the assistant window refused")?;
         Ok("assistant=ok")
     }
     fn bridge_body(name: &str, _width: usize, _height: usize) -> Result<&'static str, &'static str> {
@@ -308,21 +360,64 @@ mod guest_test {
 // Access the cells only on the single test thread (`--test-threads=1`).
 struct Slot<T>(UnsafeCell<T>);
 unsafe impl<T: Send> Sync for Slot<T> {}
+/// The panel, stubbed: the extracted open path's decisions are about
+/// windows, heap and geometry, so the panel itself only needs a size. It sits
+/// at the crate root, a sibling of `assistant_window` exactly as the kernel's
+/// `desktop::assistant` is its sibling, because the extracted
+/// `super::assistant::MAX_TRANSCRIPT_BYTES` resolves that way.
+mod assistant {
+    pub const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
+    #[derive(Default)]
+    pub struct Assistant {
+        pub cols: usize,
+        pub rows: usize,
+    }
+    impl Assistant {
+        pub fn new(cols: usize, rows: usize) -> Self {
+            Self { cols, rows }
+        }
+    }
+}
+
 pub mod assistant_window {
+    // The kernel file's own `use` is not extracted, so the names its extracted
+    // text needs are imported here: the window manager's surface types and the
+    // atomic the created-by-last-open flag lives in. `WinId` comes from the
+    // crate root: `wm` only glob-imports it privately, so `super::wm::WinId`
+    // is not a path that resolves from here.
+    use super::assistant::Assistant;
+    use super::wm::{self, Rect};
+    use super::WinId;
     use super::*;
-    struct State { win: WinId }
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    struct State {
+        win: WinId,
+        panel: Assistant,
+        cell: usize,
+        pending: Vec<u64>,
+    }
     static STATE: Slot<Option<State>> = Slot(UnsafeCell::new(None));
-    fn state() -> Option<&'static mut State> { unsafe { (*STATE.0.get()).as_mut() } }
-    pub fn reset() { unsafe { *STATE.0.get() = None; } }
+    fn state() -> Option<&'static mut State> {
+        unsafe { (*STATE.0.get()).as_mut() }
+    }
+    pub fn reset() {
+        unsafe {
+            *STATE.0.get() = None;
+        }
+        CREATED_BY_LAST_OPEN.store(false, Ordering::Relaxed);
+    }
     pub fn win() -> Option<WinId> { state().map(|s| s.win) }
     pub fn retained() -> bool { state().is_some() }
     pub fn retained_id() -> Option<WinId> { state().map(|s| s.win) }
-    pub fn open_deferred(_: ()) -> Option<WinId> {
-        let win = wm::create_window("assistant", ()).ok()?;
-        unsafe { *STATE.0.get() = Some(State {win}); }
-        Some(win)
+    // `start_transport`, `open_without_transport`, `open_deferred`,
+    // `created_by_last_open` and `dispose_window` are the real extracted
+    // ones: the workflow's sed pulls them out of the kernel file. Only the
+    // paint step stays stubbed — the first paint draws no pixels this
+    // fixture can observe, and every refusal under test happens before it.
+    fn render(s: &mut State, _win: WinId) {
+        let _ = &s.panel;
     }
-    pub fn created_by_last_open() -> bool { true }
     include!(env!("AIOS_DISPOSE_PATH"));
 }
 mod desktop {
@@ -372,8 +467,18 @@ mod desktop {
     }
     const HEAP_SLACK: usize = 1 << 18;
     fn heap_need() -> usize { 1 << 16 }
-    fn rect(_: ()) {}
-    fn assistant_rect(_: &layout::Layout) -> Option<()> { Some(()) }
+    fn rect(_: ()) -> wm::Rect {
+        wm::Rect::new(0, 0, 240, 160)
+    }
+    /// The assistant's outer frame. The machine's switch decides whether the
+    /// screen leaves room at all, which is the session's own branch.
+    fn assistant_rect(_: &layout::Layout) -> Option<wm::Rect> {
+        if machine(|m| m.no_assistant_room) {
+            None
+        } else {
+            Some(wm::Rect::new(700, 40, 300, 700))
+        }
+    }
     fn bar_data(_: &()) {}
     fn paint_bar(_: &Session, _: &()) {}
     fn paint_term(_: &mut Session) {}
@@ -1375,4 +1480,155 @@ fn framebuffer_startup_refusals_keep_shell_arming_and_serial_input() {
                 "[KBD] fb buffer allocation refused; serial console only")));
         }
     }
+}
+
+/// The assistant window's open path is the real extracted one, so its own
+/// refusals are covered: a client too small for a usable panel leaves no
+/// window and no state, and the desktop still commits without it.
+#[test]
+fn the_assistant_window_refuses_a_client_too_small_for_a_panel() {
+    reset();
+    machine(|m| {
+        m.assistant_client_small = true;
+        m.transfer_on = 1;
+    });
+    assert!(
+        desktop::boot(),
+        "a refused assistant is not a refused desktop"
+    );
+    assert!(desktop::running());
+    assert!(
+        !assistant_window::retained(),
+        "a client too small for the panel leaves no assistant state"
+    );
+    assert_eq!(
+        machine(|m| m.creations),
+        3,
+        "no assistant window was created for a client that cannot hold one"
+    );
+    assert!(
+        !machine(|m| m.live.contains(&4)),
+        "the assistant took no window id the compositor owns"
+    );
+    assert!(log().contains(&"ready"));
+    assert!(!log().contains(&"transport"), "no window, no bridge start");
+}
+
+/// A heap that holds the desktop but not the assistant's panel keeps the
+/// desktop and drops the fourth window, rather than starting one it cannot
+/// finish.
+#[test]
+fn the_assistant_window_refuses_when_the_heap_cannot_hold_the_panel() {
+    reset();
+    // Free bytes sit above the desktop's own admission and below the panel's
+    // need, so the desktop commits and the assistant declines.
+    machine(|m| {
+        m.heap_used = (8 << 20) - 340_000;
+        m.transfer_on = 1;
+    });
+    assert!(
+        desktop::boot(),
+        "the desktop's own budget admits this machine"
+    );
+    assert!(desktop::running());
+    assert!(
+        !assistant_window::retained(),
+        "a heap that cannot hold the panel leaves no assistant state"
+    );
+    assert_eq!(
+        machine(|m| m.creations),
+        3,
+        "no assistant window was created"
+    );
+    assert!(log().contains(&"ready"));
+}
+
+/// The open records whether the window is this call's to roll back: the first
+/// open creates and claims it; a second open adopts the live window and claims
+/// nothing.
+#[test]
+fn the_assistant_window_records_whether_it_created_the_window() {
+    reset();
+    machine(|m| {
+        m.transfer_on = 1;
+    });
+    assert!(desktop::boot());
+    assert!(assistant_window::retained());
+    let created = assistant_window::retained_id().expect("the boot's assistant");
+    assert!(
+        assistant_window::created_by_last_open(),
+        "the boot's own open created the window"
+    );
+    let creations = machine(|m| m.creations);
+    // A second open adopts the window that already exists.
+    let adopted = assistant_window::open_deferred(wm::Rect::new(700, 40, 300, 700))
+        .expect("a preexisting window is returned");
+    assert_eq!(adopted, created, "the same window is adopted, not rebuilt");
+    assert!(
+        !assistant_window::created_by_last_open(),
+        "an adopted window is not this call's to roll back"
+    );
+    assert_eq!(
+        machine(|m| m.creations),
+        creations,
+        "adopting created no window"
+    );
+}
+
+/// A screen with no room for the assistant at all keeps the three windows and
+/// still reaches the first frame.
+#[test]
+fn a_screen_with_no_room_for_the_assistant_keeps_three_windows() {
+    reset();
+    machine(|m| {
+        m.no_assistant_room = true;
+        m.transfer_on = 1;
+    });
+    assert!(desktop::boot());
+    assert!(desktop::running());
+    assert!(!assistant_window::retained(), "no room, no assistant");
+    assert_eq!(
+        machine(|m| m.creations),
+        3,
+        "exactly the three session windows"
+    );
+    assert!(log().contains(&"ready"));
+}
+
+/// A partial first transfer is a presented frame. The boot commits on the
+/// first nonzero transfer and spends no further attempt on a frame that is
+/// already on screen: the damage the partial blit left behind is the session
+/// loop's to finish (`failed_or_partial_present_retries_full_damage` covers
+/// that half), and the rollback path is never entered.
+#[test]
+fn a_partial_first_frame_commits_without_a_second_try() {
+    reset();
+    machine(|m| {
+        m.partial_on = 1;
+    });
+    assert!(desktop::boot(), "a partial first transfer must commit the desktop");
+    assert!(desktop::running());
+    assert_eq!(machine(|m| m.presents), 1, "a nonzero transfer ends the retry loop");
+    let events = log();
+    assert_eq!(
+        events.iter().filter(|event| **event == "ready").count(),
+        1,
+        "one committed frame"
+    );
+    assert!(
+        events.contains(&"transport"),
+        "the transport starts after a partial first frame too"
+    );
+    assert!(
+        !events.contains(&"dispose"),
+        "a committed desktop rolls nothing back"
+    );
+    assert!(wm::compositor_live());
+    assert_eq!(machine(|m| m.live.len()), 4, "the four windows survive");
+    assert!(assistant_window::retained());
+    assert_eq!(
+        assistant_window::retained_id(),
+        Some(WinId(4)),
+        "the assistant window this attempt created is the one that stays"
+    );
 }

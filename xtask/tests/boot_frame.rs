@@ -65,11 +65,22 @@ thread_local! {
     static DEVICE: RefCell<Option<GraphicsOutput>> = const { RefCell::new(None) };
     static SETS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     static READS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    /// 0 = both protocol steps succeed, 1 = no handle, 2 = open refused.
+    static PROTOCOL_FAULT: std::cell::Cell<u8> = const {std::cell::Cell::new(0)};
 }
 pub mod boot {
-    pub fn get_handle_for_protocol<T>() -> Result<(),()> { Ok(()) }
-    pub fn open_protocol_exclusive<T>(_: ()) -> Result<super::GraphicsOutput,()> {
-        super::DEVICE.with(|g|g.take().ok_or(()))
+    pub fn get_handle_for_protocol<T>() -> Result<(), ()> {
+        if super::PROTOCOL_FAULT.with(|f| f.get()) == 1 {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+    pub fn open_protocol_exclusive<T>(_: ()) -> Result<super::GraphicsOutput, ()> {
+        if super::PROTOCOL_FAULT.with(|f| f.get()) == 2 {
+            return Err(());
+        }
+        super::DEVICE.with(|g| g.take().ok_or(()))
     }
 }
 fn mode(w:usize, h:usize, addr:usize) -> Mode {
@@ -181,6 +192,40 @@ impl wm::PixelAllocator for Pixels {
         unsafe { wm::HEAP_PIXELS.free(b); }
     }
 }
+#[test]
+fn a_missing_gop_device_is_reported_not_invented() {
+    let m = mode(1024, 768, 0x1000);
+    PROTOCOL_FAULT.with(|f| f.set(1));
+    let got = run(m, vec![], false, 0);
+    PROTOCOL_FAULT.with(|f| f.set(0));
+    assert!(
+        matches!(got, Err(framebuffer::FramebufferError::DeviceNotFound)),
+        "a machine with no GOP device is a headless machine, not an error to invent"
+    );
+    assert_eq!(
+        SETS.with(|s| s.get()),
+        0,
+        "no mode was set on a machine without a device"
+    );
+}
+
+#[test]
+fn a_refused_protocol_open_is_reported_not_invented() {
+    let m = mode(1024, 768, 0x1000);
+    PROTOCOL_FAULT.with(|f| f.set(2));
+    let got = run(m, vec![], false, 0);
+    PROTOCOL_FAULT.with(|f| f.set(0));
+    assert!(
+        matches!(got, Err(framebuffer::FramebufferError::ProtocolOpenFailed)),
+        "a firmware refusal to open GOP is reported, and no descriptor is published"
+    );
+    assert_eq!(
+        SETS.with(|s| s.get()),
+        0,
+        "no mode was set after a refused open"
+    );
+}
+
 #[test]
 fn owned_compositor_releases_back_and_client_buffers_once() {
     static P:Pixels=Pixels(AtomicUsize::new(0));

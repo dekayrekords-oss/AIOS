@@ -134,3 +134,114 @@ mod transfer {
     use wm::{ScreenInfo, HEAP_PIXELS as PMM_PIXELS};
     include!(env!("AIOS_TRANSFER_SOURCE"));
 }
+
+/// A `PixelAllocator` that refuses every buffer: the frame allocator on a
+/// machine that cannot serve the compositor's back buffer. The refusal has to
+/// reach the boot log as what it is.
+struct NoPixels;
+impl wm::PixelAllocator for NoPixels {
+    fn alloc(&self, _words: usize) -> Option<wm::PixelBuf> {
+        None
+    }
+
+    unsafe fn free(&self, _buf: wm::PixelBuf) {}
+}
+
+/// The same extracted transfer path, bound to an allocator that refuses, so
+/// every refusal `init_from_graphics` reports is the real one the boot log
+/// prints.
+mod refused_transfer {
+    use super::{framebuffer::PixelFormat as GopFormat, graphics, surface::SubRect, wm, NoPixels};
+    use aios_text_render::PixelFormat as CrateFormat;
+    use wm::ScreenInfo;
+
+    static PMM_PIXELS: NoPixels = NoPixels;
+
+    include!(env!("AIOS_TRANSFER_SOURCE"));
+}
+
+/// Every refusal the compositor install can answer is reported with its real
+/// cause, through the extracted `init_from_graphics` itself: a machine that
+/// cannot serve the back buffer says so instead of blaming the screen, an
+/// installed compositor names the other screen, and a refused borrow stays
+/// honest. Only a machine with no framebuffer at all is silent, which is what
+/// the desktop boot's own headless path is.
+#[test]
+fn the_compositor_refusal_names_the_real_cause() {
+    use aios_text_render::PixelFormat as Format;
+    use framebuffer::{FramebufferDescriptor, PixelFormat as FbFormat};
+    use graphics::DISPLAY;
+    use wm::ScreenInfo;
+    const W: usize = 1024;
+    const H: usize = 768;
+
+    // Stage `width x height` as this machine's GOP framebuffer.
+    let stage = |width: usize, height: usize| {
+        let pixels = vec![0u32; width * height + 31];
+        let desc = FramebufferDescriptor::new(
+            width,
+            height,
+            width,
+            FbFormat::Bgr,
+            4096,
+            width * height * 4,
+        );
+        DISPLAY.with(|d| {
+            d.replace(Some(graphics::Display {
+                desc,
+                pixels,
+                available: false,
+            }))
+        });
+    };
+
+    // No GOP framebuffer at all: the reason names the machine, not the screen.
+    DISPLAY.with(|d| d.replace(None));
+    assert_eq!(
+        refused_transfer::init_from_graphics().unwrap_err(),
+        "no GOP framebuffer"
+    );
+
+    // A screen past the window manager's ceiling: memory is not the problem.
+    stage(wm::MAX_SCREEN_W + 1, H);
+    assert_eq!(
+        refused_transfer::init_from_graphics().unwrap_err(),
+        "compositor refused this screen (size)"
+    );
+
+    // The case the boot log used to blame on the screen: the back buffer comes
+    // from the frame allocator, so a refusal there is the machine's memory.
+    stage(W, H);
+    assert_eq!(
+        refused_transfer::init_from_graphics().unwrap_err(),
+        "compositor could not allocate the back buffer"
+    );
+
+    // A compositor for another screen is already installed: adopting it is
+    // refused, and the reason says whose it is.
+    assert!(matches!(
+        wm::init_with_ownership(ScreenInfo::new(800, 600, Format::GOP_RGB), &wm::HEAP_PIXELS),
+        Ok(wm::Startup::New)
+    ));
+    assert_eq!(
+        refused_transfer::init_from_graphics().unwrap_err(),
+        "a compositor for another screen is installed"
+    );
+    wm::dispose_owned().unwrap();
+
+    // A live borrow refuses the install outright; the reason is the refusal,
+    // not a guess about why.
+    assert!(matches!(
+        wm::init_with_ownership(ScreenInfo::new(W, H, Format::GOP_BGR), &wm::HEAP_PIXELS),
+        Ok(wm::Startup::New)
+    ));
+    wm::with_back_buffer(|_, _| {
+        assert_eq!(
+            refused_transfer::init_from_graphics().unwrap_err(),
+            "compositor refused to start"
+        );
+    })
+    .unwrap();
+    wm::dispose_owned().unwrap();
+    DISPLAY.with(|d| d.take());
+}
