@@ -133,6 +133,14 @@ pub use adapter_flow_tests::BlockError;
 pub use adapter_flow_tests::SyncBehaviour;
 #[cfg(test)]
 pub use adapter_flow_tests::SyncError;
+// desktop/session.rs and assistant_window.rs name kernel services as `crate::`.
+// Compiled into this crate, that root is here. The rollback fixture is a
+// separate crate and does not see these.
+#[cfg(test)]
+#[path = "desktop_host.rs"]
+mod desktop_host;
+#[cfg(test)]
+pub use desktop_host::{arch, graphics, input, mm, proc};
 // session.rs (and the block lib generally) uses `alloc::` paths, and so does
 // the window manager the desktop preview compiles in (`desktop_preview::wm`),
 // which is built into the binary as well as into the tests.
