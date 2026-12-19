@@ -13,8 +13,29 @@
 #[path = "../../kernel/src/desktop/wm.rs"]
 pub mod wm;
 
-#[path = "../../kernel/src/desktop/window_owner.rs"]
-mod window_owner;
+// Real close paths. The pure siblings are the kernel sources. `compositor`,
+// `info`, and `llm_bridge_glue` stand in for kernel services this crate does
+// not link. `crate::` paths stay in the kernel text and resolve through
+// `desktop_host`, re-exported from the crate root. The guest build still uses
+// the real modules.
+#[path = "../../kernel/src/desktop/look.rs"]
+mod look;
+#[path = "../../kernel/src/desktop/launcher.rs"]
+mod launcher;
+#[path = "../../kernel/src/desktop/termwin.rs"]
+mod termwin;
+#[path = "../../kernel/src/desktop/topbar.rs"]
+mod topbar;
+#[path = "../../kernel/src/desktop/sysinfo.rs"]
+mod sysinfo;
+#[path = "../../kernel/src/desktop/layout.rs"]
+mod layout;
+#[path = "../../kernel/src/desktop/assistant.rs"]
+mod assistant;
+#[path = "../../kernel/src/desktop/assistant_window.rs"]
+mod assistant_window;
+#[path = "../../kernel/src/desktop/session.rs"]
+mod session;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -31,6 +52,13 @@ const FMT: PixelFormat = PixelFormat::GOP_BGR;
 
 fn screen(w: usize, h: usize) -> ScreenInfo {
     ScreenInfo::new(w, h, FMT)
+}
+
+/// One compositor global is shared by this file and by `session`'s and
+/// `assistant_window`'s close tests. CI still passes `--test-threads=1`.
+fn host_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
 fn comp(w: usize, h: usize) -> Compositor {
@@ -816,6 +844,7 @@ fn cursor_sprite_and_hotspot_are_theme_hooks() {
 
 #[test]
 fn global_is_single_owner_and_reusable() {
+    let lock = host_lock();
     let s = screen(320, 240);
     assert!(wm::init(s).is_ok());
     assert!(wm::is_ready());
@@ -865,6 +894,7 @@ fn global_is_single_owner_and_reusable() {
 
     assert!(wm::destroy_window(w));
     assert_eq!(wm::window_count(), 0);
+    drop(lock);
 }
 
 // ---------------------------------------------------------------- surfaces
@@ -1049,190 +1079,86 @@ fn a_key_that_makes_no_byte_does_not_hide_the_key_behind_it() {
     );
 }
 
-/// The id a runtime close holds. Drop it only when destroy says the window is gone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Held {
-    id: Option<u32>,
-}
+/// `session` asks the compositor glue to boot and to present. These tests
+/// install the window manager themselves and never call `boot`.
+mod compositor {
+    use super::wm;
 
-impl Held {
-    fn empty() -> Self {
-        Self { id: None }
+    pub fn init_from_graphics() -> Result<wm::Startup, &'static str> {
+        Err("host close tests do not boot the session")
     }
 
-    fn close(&mut self, destroyed: bool) {
-        if self.id.is_some() && window_owner::may_drop_id(destroyed) {
-            self.id = None;
-        }
-    }
-
-    /// Reopen. A held id is the same window; `mint` runs only when nothing is held.
-    fn open(&mut self, mint: impl FnOnce() -> u32) -> u32 {
-        if let Some(id) = self.id {
-            return id;
-        }
-        let id = mint();
-        self.id = Some(id);
-        id
-    }
-}
-
-#[test]
-fn refused_destroy_keeps_the_id_and_reopen_does_not_add_a_window() {
-    let mut held = Held::empty();
-    let mut minted = 0u32;
-    let first = held.open(|| {
-        minted += 1;
-        11
-    });
-    assert_eq!(first, 11);
-    assert_eq!(minted, 1);
-
-    held.close(false);
-    assert_eq!(held.id, Some(11), "a refused destroy must not lose the id");
-    let again = held.open(|| {
-        minted += 1;
-        22
-    });
-    assert_eq!(again, 11, "reopen must not mint a second window");
-    assert_eq!(minted, 1);
-
-    held.close(true);
-    assert_eq!(held.id, None, "a successful destroy still drops the id");
-    let third = held.open(|| {
-        minted += 1;
-        33
-    });
-    assert_eq!(third, 33);
-    assert_eq!(minted, 2);
-    assert!(window_owner::may_drop_id(true));
-    assert!(!window_owner::may_drop_id(false));
-}
-
-/// `compose_and_present` holds the compositor borrow across the blit. A destroy
-/// from inside that blit is the refusal runtime close has to survive.
-#[test]
-fn a_borrowed_compositor_refuses_destroy_and_the_window_stays_one() {
-    struct Cleanup;
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = wm::dispose_owned();
-        }
-    }
-    let _cleanup = Cleanup;
-    let _ = wm::dispose_owned();
-    wm::init(screen(320, 240)).expect("compositor");
-    let id = wm::create_window("held", Rect::new(10, 10, 100, 60)).expect("window");
-    assert_eq!(wm::window_count(), 1);
-
-    let mut saw = false;
-    let mut destroyed = true;
-    wm::compose_and_present(|_, _, _| {
-        saw = true;
-        destroyed = wm::destroy_window(id);
+    pub fn present() -> usize {
         0
-    });
-    assert!(saw, "the blit ran while the borrow was held");
-    assert!(
-        !destroyed,
-        "destroy during the borrow must refuse rather than alias the compositor"
-    );
-    assert_eq!(wm::window_count(), 1, "the refused window is still live");
-    assert!(wm::window_rect(id).is_some());
-
-    let mut held = Held { id: Some(id.0) };
-    held.close(destroyed);
-    assert_eq!(held.id, Some(id.0));
-    let mut minted = 0;
-    let same = held.open(|| {
-        minted += 1;
-        99
-    });
-    assert_eq!(same, id.0);
-    assert_eq!(minted, 0, "reopen must not create a second window");
-    assert_eq!(wm::window_count(), 1);
-
-    assert!(wm::destroy_window(id), "outside the borrow the same id is removed");
-    held.close(true);
-    assert_eq!(held.id, None);
-    assert_eq!(wm::window_count(), 0);
-    let fresh = wm::create_window("again", Rect::new(10, 10, 100, 60)).expect("reopen");
-    assert_eq!(wm::window_count(), 1);
-    assert_ne!(fresh, id);
-    assert!(wm::destroy_window(fresh));
-    assert_eq!(wm::window_count(), 0);
+    }
 }
 
-#[test]
-fn runtime_closes_drop_an_id_only_after_destroy_says_so() {
-    let assistant = include_str!("../../kernel/src/desktop/assistant_window.rs");
-    let session = include_str!("../../kernel/src/desktop/session.rs");
-    let compact = |source: &str| -> String { source.chars().filter(|c| !c.is_whitespace()).collect() };
+/// The numbers `session` formats into the bar. The close tests do not read them.
+mod info {
+    pub struct WallClock {
+        pub hour: u8,
+        pub minute: u8,
+        pub second: u8,
+    }
 
-    let close = fn_body(assistant, "fn close");
-    let close_c = compact(close);
-    let gate = close_c
-        .find("if!super::window_owner::may_drop_id(wm::destroy_window(s.win)){returnfalse;}")
-        .expect("close keeps the id when destroy refuses");
-    let stop = close_c
-        .find("super::llm_bridge_glue::stop();")
-        .expect("a successful close still stops the transport");
-    let clear = close_c
-        .find("*STATE.0.get()=None;")
-        .expect("a successful close still clears the state");
-    assert!(gate < stop && stop < clear);
+    pub struct SystemInfo {
+        pub uptime_secs: u64,
+        pub cpu_online: u32,
+        pub cpu_total: u32,
+        pub mem_total_kb: u64,
+        pub mem_used_kb: u64,
+        pub clock: Option<WallClock>,
+    }
 
-    let menu = compact(fn_body(session, "fn close_menu"));
-    let menu_gate = menu
-        .find("ifsuper::window_owner::may_drop_id(wm::destroy_window(s.menu)){")
-        .expect("the menu id drops only after destroy");
-    let menu_clear = menu
-        .find("s.menu=WinId::INVALID;")
-        .expect("a successful menu close still clears the id");
-    assert!(menu_gate < menu_clear);
-    assert_eq!(menu.matches("s.menu=WinId::INVALID;").count(), 1);
-
-    let term = fn_body(session, "fn toggle_terminal");
-    let term_c = compact(term);
-    let term_gate = term_c
-        .find("if!super::window_owner::may_drop_id(wm::destroy_window(s.term)){")
-        .expect("the terminal id drops only after destroy");
-    let term_clear = term_c
-        .find("s.term=WinId::INVALID;")
-        .expect("a successful terminal close still clears the id");
-    let term_log = term_c
-        .find("launcher:terminalclosed")
-        .expect("the success line is unchanged");
-    assert!(term_gate < term_clear && term_clear < term_log);
-
-    let toggle = fn_body(session, "fn toggle_assistant");
-    let closed = toggle
-        .find("assistant closed")
-        .expect("a successful assistant close still says so");
-    let refused = toggle
-        .find("assistant close refused")
-        .expect("a refused assistant close says the window stays");
-    let call = toggle
-        .find("assistant_window::close()")
-        .expect("the launcher close is the assistant close");
-    assert!(call < closed && closed < refused);
-}
-
-fn fn_body<'a>(source: &'a str, name: &str) -> &'a str {
-    let start = source.find(name).unwrap_or_else(|| panic!("{name} exists"));
-    let open = start + source[start..].find('{').expect("function body");
-    let mut depth = 0;
-    for (offset, &byte) in source.as_bytes()[open..].iter().enumerate() {
-        match byte {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &source[open..=open + offset];
-                }
-            }
-            _ => {}
+    pub fn read() -> SystemInfo {
+        SystemInfo {
+            uptime_secs: 0,
+            cpu_online: 0,
+            cpu_total: 0,
+            mem_total_kb: 0,
+            mem_used_kb: 0,
+            clock: None,
         }
     }
-    panic!("{name} body is closed");
+}
+
+/// Records the transport calls `assistant_window::close` and `open` make.
+/// The real glue stays in its own host tests; this crate cannot link it.
+mod llm_bridge_glue {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static STARTS: AtomicUsize = AtomicUsize::new(0);
+    static STOPS: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn reset() {
+        STARTS.store(0, Ordering::SeqCst);
+        STOPS.store(0, Ordering::SeqCst);
+    }
+
+    pub fn starts() -> usize {
+        STARTS.load(Ordering::SeqCst)
+    }
+
+    pub fn stops() -> usize {
+        STOPS.load(Ordering::SeqCst)
+    }
+
+    pub fn start_transport() -> bool {
+        STARTS.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    pub fn stop() {
+        STOPS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn submit(prompt: &str, req_id: u64) -> bool {
+        false
+    }
+
+    pub fn failure_reason() -> Option<&'static str> {
+        None
+    }
+
+    pub fn service<F>(apply: &mut F) {}
 }

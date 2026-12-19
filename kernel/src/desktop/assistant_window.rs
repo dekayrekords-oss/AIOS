@@ -392,7 +392,7 @@ pub fn reply_failed(req_id: u64) -> bool {
 /// transport and clears the state.
 pub fn close() -> bool {
     if let Some(s) = state() {
-        if !super::window_owner::may_drop_id(wm::destroy_window(s.win)) {
+        if !wm::destroy_window(s.win) {
             return false;
         }
     }
@@ -402,4 +402,81 @@ pub fn close() -> bool {
         *STATE.0.get() = None;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::llm_bridge_glue;
+    use super::super::wm::{self, Rect};
+
+    struct Cleanup;
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            release_desktop();
+        }
+    }
+
+    fn release_desktop() {
+        // SAFETY: this test holds the desktop lock and is the only user of the cell.
+        unsafe {
+            *super::STATE.0.get() = None;
+        }
+        let _ = wm::dispose_owned();
+        llm_bridge_glue::reset();
+    }
+
+    fn screen() -> wm::ScreenInfo {
+        wm::ScreenInfo::new(1280, 800, aios_text_render::PixelFormat::GOP_BGR)
+    }
+
+    #[test]
+    fn assistant_close_keeps_transport_and_id_until_destroy_succeeds() {
+        // Lock first, cleanup second, so a panic still disposes while the lock is held.
+        let lock = super::super::host_lock();
+        let cleanup = Cleanup;
+        release_desktop();
+        wm::init(screen()).expect("compositor");
+        let rect = Rect::new(80, 40, 640, 480);
+        let id = super::open(rect).expect("assistant window");
+        assert_eq!(wm::window_count(), 1);
+        assert_eq!(super::win(), Some(id));
+        assert_eq!(llm_bridge_glue::starts(), 1, "open brings the transport up");
+        assert_eq!(llm_bridge_glue::stops(), 0);
+
+        let mut ran = false;
+        let mut kept = false;
+        wm::compose_and_present(|_, _, _| {
+            ran = true;
+            kept = !super::close() && super::win() == Some(id);
+            0
+        });
+        assert!(ran, "the blit ran while the compositor borrow was held");
+        assert!(kept, "a refused close keeps the id and returns false");
+        assert_eq!(llm_bridge_glue::stops(), 0, "a refused close does not stop the transport");
+        assert_eq!(llm_bridge_glue::starts(), 1);
+        assert_eq!(wm::window_count(), 1);
+        assert!(wm::window_rect(id).is_some());
+
+        let again = super::open(rect).expect("the same window");
+        assert_eq!(again, id, "open does not create a second assistant");
+        assert_eq!(wm::window_count(), 1);
+        assert_eq!(llm_bridge_glue::stops(), 0, "the transport is still up");
+        assert_eq!(llm_bridge_glue::starts(), 2, "opening the live window calls start again");
+
+        assert!(super::close(), "outside the borrow the same id is removed");
+        assert!(super::win().is_none(), "a successful close clears the id");
+        assert_eq!(wm::window_count(), 0);
+        assert!(wm::window_rect(id).is_none());
+        assert_eq!(llm_bridge_glue::stops(), 1, "a successful close stops the transport");
+
+        let fresh = super::open(rect).expect("a new assistant");
+        assert_ne!(fresh, id);
+        assert_eq!(super::win(), Some(fresh));
+        assert_eq!(wm::window_count(), 1);
+        assert!(wm::window_rect(fresh).is_some());
+        assert_eq!(llm_bridge_glue::stops(), 1);
+        drop(cleanup);
+        drop(lock);
+    }
 }

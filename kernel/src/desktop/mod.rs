@@ -48,5 +48,4 @@ pub mod terminal;
 pub mod termwin;
 pub mod topbar;
 pub mod vt_policy;
-pub mod window_owner;
 pub mod wm;
