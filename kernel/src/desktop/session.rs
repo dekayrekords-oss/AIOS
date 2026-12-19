@@ -808,10 +808,14 @@ fn open_menu(s: &mut Session) {
 }
 
 fn close_menu(s: &mut Session) {
-    if s.menu.is_valid() {
-        wm::destroy_window(s.menu);
-        s.menu = WinId::INVALID;
+    if !s.menu.is_valid() {
+        return;
     }
+    if super::window_owner::may_drop_id(wm::destroy_window(s.menu)) {
+        s.menu = WinId::INVALID;
+        return;
+    }
+    crate::kprintln!("[DESKTOP] launcher: menu close refused; the window stays");
 }
 
 /// Close the terminal window, or put it back where the layout had it.
@@ -821,7 +825,10 @@ fn close_menu(s: &mut Session) {
 /// is repainted when the window comes back.
 fn toggle_terminal(s: &mut Session) {
     if s.term.is_valid() {
-        wm::destroy_window(s.term);
+        if !super::window_owner::may_drop_id(wm::destroy_window(s.term)) {
+            crate::kprintln!("[DESKTOP] launcher: terminal close refused; the window stays");
+            return;
+        }
         s.term = WinId::INVALID;
         crate::kprintln!("[DESKTOP] launcher: terminal closed");
         return;
@@ -850,8 +857,11 @@ fn toggle_terminal(s: &mut Session) {
 /// whose replies stay pending until its own card gives the transport back.
 fn toggle_assistant() {
     if super::assistant_window::win().is_some() {
-        super::assistant_window::close();
-        crate::kprintln!("[DESKTOP] launcher: assistant closed");
+        if super::assistant_window::close() {
+            crate::kprintln!("[DESKTOP] launcher: assistant closed");
+        } else {
+            crate::kprintln!("[DESKTOP] launcher: assistant close refused; the window stays");
+        }
         return;
     }
     let Some(rect) = current_layout().and_then(|layout| assistant_rect(&layout)) else {

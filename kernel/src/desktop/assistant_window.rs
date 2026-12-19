@@ -384,13 +384,22 @@ pub fn reply_failed(req_id: u64) -> bool {
 }
 
 /// Close the assistant window, drop its panel and tear the transport down.
-pub fn close() {
+///
+/// Returns false when `destroy_window` refuses. The window is still in the
+/// compositor, so the id and the transport stay. A later close retries, and
+/// [`open`] will not create a second window over this one. Returns true when
+/// there was no window, or the destroy removed it: that path stops the
+/// transport and clears the state.
+pub fn close() -> bool {
     if let Some(s) = state() {
-        let _ = wm::destroy_window(s.win);
+        if !super::window_owner::may_drop_id(wm::destroy_window(s.win)) {
+            return false;
+        }
     }
     super::llm_bridge_glue::stop();
     // SAFETY: see StateCell.
     unsafe {
         *STATE.0.get() = None;
     }
+    true
 }
