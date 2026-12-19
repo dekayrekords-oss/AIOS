@@ -1180,14 +1180,16 @@ const SMP: &str = include_str!("../../kernel/src/arch/x86_64/smp.rs");
 /// claims to check. A guard that cannot fail is worse than no guard, so the
 /// matcher has to be right rather than convenient.
 fn fn_body<'a>(source: &'a str, name: &str) -> &'a str {
-    // Prefer the most explicit spelling present, so a `pub fn f` and a
-    // `pub(crate) fn f` cannot be confused for one another.
+    // Match an exact name followed by parameters or generic parameters.
+    // Keep the earliest declaration, preferring its most explicit visibility.
     let start = ["pub fn ", "pub(crate) fn ", "fn "]
         .iter()
-        .filter_map(|prefix| {
-            source
-                .find(&format!("{prefix}{name}("))
-                .map(|at| (at, prefix.len()))
+        .flat_map(|prefix| {
+            ['(', '<'].into_iter().filter_map(move |suffix| {
+                source
+                    .find(&format!("{prefix}{name}{suffix}"))
+                    .map(|at| (at, prefix.len()))
+            })
         })
         .min_by_key(|(at, len)| (*at, std::cmp::Reverse(*len)))
         .map(|(at, _)| at)
@@ -1313,6 +1315,31 @@ fn raw_body_extraction_survives_quoted_comment_markers() {
     assert!(!body.contains("stripped_line_comment"));
     assert!(!body.contains("stripped_inline_comment"));
     assert!(!body.contains("outside()"));
+}
+
+#[test]
+fn raw_body_extraction_survives_quoted_comment_markers_in_generic_functions() {
+    let expected = r#"{ let text = "{:#x} // }"; // removed_generic_comment
+    first(); }"#;
+    for visibility in ["pub fn ", "pub(crate) fn ", "fn "] {
+        let source = format!(
+            "fn foo_bar() {{ wrong(); }}\n\
+             {visibility}foo<'a>(value: &'a str) {expected}\n\
+             pub fn foo() {{ later(); }}"
+        );
+        assert_eq!(fn_body(&source, "foo"), expected);
+        let filtered = rust_body_without_comments(&source, "foo");
+        assert!(filtered.contains("\"{:#x} // }\""));
+        assert!(filtered.contains("first();"));
+        assert!(!filtered.contains("removed_generic_comment"));
+        assert!(!filtered.contains("wrong();") && !filtered.contains("later();"));
+    }
+    // A later generic declaration must not displace an earlier plain one.
+    let plain_first = "fn foo() { first(); }\npub fn foo<'a>() { later(); }";
+    assert_eq!(fn_body(plain_first, "foo"), "{ first(); }");
+    let plain = "fn foo_bar() { wrong(); }\nfn foo() { right(); }";
+    assert_eq!(fn_body(plain, "foo"), "{ right(); }");
+    assert!(std::panic::catch_unwind(|| fn_body("fn foo_bar() { wrong(); }", "foo")).is_err());
 }
 
 /// `fn_body` is what a text guard calls to isolate one function, so it gets its
@@ -4674,18 +4701,40 @@ fn acpi_root_capture_precedes_exit_and_post_exit_lookups_use_only_snapshot() {
         .nth(1).expect("one final map/exit transaction");
     assert!(!after_exit.contains("capture_root(") && !after_exit.contains("uefi::"));
 
-    let capture = body_without_comments(acpi, "capture_root");
+    let capture = rust_body_without_comments(acpi, "capture_root");
     assert_eq!(acpi.matches("with_config_table(").count(), 1);
     assert_ordered(&capture, &[
         "uefi::system::with_config_table(",
         ".ok_or(\"RSDP: no ACPI 2.0 configuration-table entry\")?",
-        "root_span_covered(db, addr, RSDP_V2_BYTES)",
-        "let prefix = unsafe",
-        "root::root_length(prefix)?",
-        "root_span_covered(db, addr, len)",
-        "let bytes = unsafe",
+        "let len = root::capture_length(",
+        "|len| root_span_covered(db, addr, len)",
+        "|len| unsafe { core::slice::from_raw_parts(addr as *const u8, len) }",
+        ")?;",
+        "let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len) }",
         "ROOT.capture(addr, bytes)",
     ]);
+    assert_eq!(capture.matches("root::capture_length(").count(), 1);
+    assert_eq!(capture.matches("from_raw_parts(").count(), 2);
+    let staged = rust_body_without_comments(root, "capture_length");
+    assert_ordered(&staged, &[
+        "if !covered(RSDP_V1_BYTES)", "let prefix = read(RSDP_V1_BYTES)",
+        "if prefix.len() < RSDP_V1_BYTES", "let len = if prefix[15] == 0",
+        "root_length(prefix)?", "if !covered(RSDP_V2_BYTES)",
+        "root_length(read(RSDP_V2_BYTES))?", "if !covered(len)", "Ok(len)",
+    ]);
+    for (gate, error) in [
+        ("if !covered(RSDP_V1_BYTES)", "RSDP: header is outside readable firmware data RAM"),
+        ("if !covered(RSDP_V2_BYTES)", "RSDP: header is outside readable firmware data RAM"),
+        ("if !covered(len)", "RSDP: declared body is outside readable firmware data RAM"),
+    ] {
+        let (refusal, _) = headed_block(&staged, gate);
+        assert!(refusal.contains(&format!("return Err({error:?});")));
+    }
+    let (v1, v1_end) = headed_block(&staged, "let len = if prefix[15] == 0");
+    assert_eq!(v1.trim(), "root_length(prefix)?");
+    let (v2, _) = headed_block(&staged[v1_end..], "else");
+    assert_ordered(v2, &["if !covered(RSDP_V2_BYTES)", "root_length(read(RSDP_V2_BYTES))?"]);
+    assert_eq!(staged.matches("read(").count(), 2);
     for (name, needle) in [
         ("find_rsdp", "ROOT.get().map(|root| root.rsdp)"),
         ("find_xsdt", "ROOT.get().map(|root| root.xsdt)"),
