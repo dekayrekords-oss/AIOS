@@ -126,6 +126,20 @@ mod graphics {
         if super::machine(|m| m.no_gop) { return None; }
         super::wm::dimensions()
     }
+
+    /// Serial sentence for the current graphics state.
+    ///
+    /// The kernel names a sentence only for a mode miss. `no_gop` is absence,
+    /// which is quiet. A present GOP is ready, which is quiet too. No flag on
+    /// this machine is an unusable mode, so a session refusal keeps the
+    /// neutral summary.
+    pub fn fallback_reason() -> Option<&'static str> {
+        enum State { Absent, Ready }
+        let state = super::machine(|m| if m.no_gop { State::Absent } else { State::Ready });
+        match state {
+            State::Absent | State::Ready => None,
+        }
+    }
 }
 mod mm { pub mod heap {
     pub fn size_bytes() -> usize { 8 << 20 }

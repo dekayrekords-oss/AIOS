@@ -1,11 +1,13 @@
-// PRE-EBS-REFUSALS host harness: real pre-ExitBootServices halt gates.
+// BOOT-HALT-REFUSALS host harness: real halt gates from main.rs -- three
+// before ExitBootServices and the post-exit final-map cutover (EBS C4).
 // Static-only host fixture. The workflow extracts verbatim:
 //   memory.rs  : MAX_DESCRIPTORS, PAGE_SIZE, CaptureError, MemoryDb + methods,
-//                is_usable / is_acpi_reclaim / descriptor_end
+//                is_usable / is_acpi_reclaim / descriptor_end, plus the
+//                one-shot install/installed publication pair
 //   mm/vmm.rs  : IMAGE_BASE / IMAGE_SIZE, kernel_image, capture_kernel_image
 //   mm/pmm.rs  : MIB, is_pool_owned, build_regions, bitmap_words, alloc_bitmap
-//   main.rs    : the three pre-exit if/match gates, kept verbatim inside
-//                whole host wrapper functions emitted by the workflow
+//   main.rs    : the four if/match gates, kept verbatim inside whole host
+//                wrapper functions emitted by the workflow
 // Only UEFI/device seams and the divergent halt sink are stubbed. No copied
 // capacity, classifier, sizing or halt-decision logic; no lint-suppression
 // attributes; no cfg hiding and no test deletion.
@@ -181,6 +183,9 @@ pub use crate::uefi::boot::MemoryType;
 pub mod memory {
     use super::{uefi, MemoryDescriptor, MemoryMapOwned, MemoryType};
     use super::uefi::boot;
+    use core::cell::UnsafeCell;
+    use core::mem::MaybeUninit;
+    use core::sync::atomic::{AtomicBool, Ordering};
     include!("bf_pre_ebs_memory.rs");
 }
 
@@ -204,13 +209,14 @@ pub mod mm {
     }
 }
 
-// The three real main.rs gates, kept verbatim inside whole host wrapper
+// The four real main.rs gates, kept verbatim inside whole host wrapper
 // functions emitted by the workflow ($RUNNER_TEMP/bf_gate_*.rs). Each include
 // is an item include of a complete `fn`, not an expression-position include of
 // bare `let` statements.
 include!("bf_gate_loaded_image.rs");
 include!("bf_gate_capture.rs");
 include!("bf_gate_bitmap.rs");
+include!("bf_gate_final_map.rs");
 
 fn clear_records() {
     HALT.with(|h| h.borrow_mut().clear());
@@ -337,4 +343,46 @@ fn bitmap_gate_halts_on_empty_regions_malformed_end_and_pool_failure() {
     bitmap_gate(&good);
     assert_eq!(take_installed(), Some(8));
     assert!(take_halt().is_empty());
+}
+
+// EBS C4's second half, after the handoff: the map `exit_boot_services` handed
+// back is adopted once, or the boot halts. The function-level capacity rule
+// (512 accepted / 513 refused, no prefix) lives in
+// `boot_fragmap_descriptors.rs`; this gate is the decision main.rs makes with
+// that answer, on the only code path that runs after firmware is gone.
+#[test]
+fn final_map_gate_halts_when_the_post_exit_map_exceeds_the_buffer_then_installs_at_capacity() {
+    clear_records();
+    let halt_msg = b"Memory: ERROR final map exceeds the kernel buffer; halting\n";
+
+    // Over capacity: refuse, never truncate. The gate hands the preformatted
+    // bytes to `halt_post_exit` (no formatted logger), and nothing is published
+    // for the pool or the page tables to be built from. The fixture stubs
+    // `halt_post_exit` as the HALT sink, so RAW stays empty here, as in the
+    // capacity halt above; the kernel body's raw-serial write is not extracted.
+    let over = MemoryMapOwned {
+        descs: vec![MemoryDescriptor::default(); 513],
+    };
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| final_map_gate(&over))).is_err()
+    );
+    assert_eq!(take_halt(), halt_msg.to_vec());
+    assert!(take_raw().is_empty());
+
+    // Capacity exactly: the same gate adopts the post-exit map once, whole and
+    // in order, through the real one-shot install/installed pair.
+    let at_capacity = MemoryMapOwned {
+        descs: (0..512)
+            .map(|i| desc(0x10_0000 + i as u64 * 0x1000, 1, MemoryType::CONVENTIONAL))
+            .collect(),
+    };
+    final_map_gate(&at_capacity);
+    let installed = memory::installed();
+    assert_eq!(installed.len(), 512);
+    assert_eq!(installed.entries().len(), 512);
+    assert_eq!(installed.entries()[0].phys_start, 0x10_0000);
+    assert_eq!(
+        installed.entries()[511].phys_start,
+        0x10_0000 + 511 * 0x1000
+    );
 }

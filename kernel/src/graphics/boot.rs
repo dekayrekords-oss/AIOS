@@ -7,6 +7,7 @@
 //! The exclusive handle drops when this function returns, before the caller
 //! stores the descriptor.
 
+use super::fallback::{self, AcquireFailure, LiveReject, ModeSet};
 use super::framebuffer::{FramebufferDescriptor, FramebufferError, PixelFormat};
 use crate::desktop::layout;
 use crate::desktop::wm::{MAX_SCREEN_H, MAX_SCREEN_W};
@@ -22,12 +23,12 @@ pub struct AcquiredGop {
 /// Open GOP once, maybe change mode, and return the descriptor to store.
 ///
 /// The handle is a local. It is closed on every return path.
-pub fn acquire_gop() -> Result<AcquiredGop, FramebufferError> {
+pub fn acquire_gop() -> Result<AcquiredGop, AcquireFailure> {
     let handle = boot::get_handle_for_protocol::<GraphicsOutput>()
-        .map_err(|_| FramebufferError::DeviceNotFound)?;
+        .map_err(|_| quiet(FramebufferError::DeviceNotFound))?;
 
     let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(handle)
-        .map_err(|_| FramebufferError::ProtocolOpenFailed)?;
+        .map_err(|_| quiet(FramebufferError::ProtocolOpenFailed))?;
 
     let rejected = match read_keeper(&mut gop) {
         Ok(desc) => {
@@ -41,14 +42,19 @@ pub fn acquire_gop() -> Result<AcquiredGop, FramebufferError> {
 
     let Some(pick) = pick_mode(&gop) else {
         // Nothing to set. The live mode is not a keeper, so store nothing.
-        return Err(rejected);
+        // The miss follows the live error: an unsupported format is not the
+        // same sentence as an RGB/BGR mode that does not fit.
+        return Err(reject(rejected, false, ModeSet::NotCalled));
     };
 
     if gop.set_mode(&pick).is_err() {
         // Do not assume the mode from before the call is still current.
+        // A fitting mode was advertised, so a leftover `DoesNotFitDesktop`
+        // is a failed set, not an empty mode list.
         return accept_current(
             &mut gop,
             "set mode failed; stored the mode firmware left current",
+            ModeSet::Failed,
         );
     }
 
@@ -60,18 +66,36 @@ pub fn acquire_gop() -> Result<AcquiredGop, FramebufferError> {
         Err(_) => accept_current(
             &mut gop,
             "post-set read was not a keeper; stored the next read",
+            ModeSet::ReportedOk,
         ),
     }
 }
 
-/// Return the live mode when it is a keeper. The caller stores that descriptor.
+/// Return the live mode when it is a keeper. Otherwise name why it was refused.
 fn accept_current(
     gop: &mut GraphicsOutput,
     reason: &'static str,
-) -> Result<AcquiredGop, FramebufferError> {
+    set: ModeSet,
+) -> Result<AcquiredGop, AcquireFailure> {
     match read_keeper(gop) {
         Ok(desc) => Ok(AcquiredGop { desc, reason }),
-        Err(e) => Err(e),
+        Err(e) => Err(reject(e, true, set)),
+    }
+}
+
+/// No GOP device, or the protocol would not open. Quiet at the desktop gate.
+fn quiet(error: FramebufferError) -> AcquireFailure {
+    AcquireFailure {
+        miss: fallback::AcquireMiss::Quiet,
+        error,
+    }
+}
+
+/// A mode was not stored. `miss_for` is the only classifier.
+fn reject(error: FramebufferError, offered_fit: bool, set: ModeSet) -> AcquireFailure {
+    AcquireFailure {
+        miss: fallback::miss_for(LiveReject::from_error(error), offered_fit, set),
+        error,
     }
 }
 

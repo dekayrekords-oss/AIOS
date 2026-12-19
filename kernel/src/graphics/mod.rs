@@ -2,6 +2,7 @@
 //! and validated surface contract for Workbuddy's text/glyph renderer.
 
 mod boot;
+mod fallback;
 pub mod demo;
 pub mod framebuffer;
 pub mod surface;
@@ -24,7 +25,8 @@ static FRAMEBUFFER: FramebufferCell = FramebufferCell {
     inner: UnsafeCell::new(None),
 };
 
-// 0 = uninit, 1 = BSP acquiring GOP, 2 = ready and immutable, 3 = absent/unsupported
+// 0 = uninit, 1 = BSP acquiring GOP. Ready, quiet absence, and the named
+// misses are the constants in `fallback`.
 static STATE: AtomicU8 = AtomicU8::new(0);
 
 /// Acquire GOP framebuffer before exit from UEFI boot services.
@@ -55,30 +57,47 @@ pub fn init_boot_graphics() {
             unsafe {
                 *FRAMEBUFFER.inner.get() = Some(desc);
             }
-            STATE.store(2, Ordering::Release);
+            STATE.store(fallback::STATE_READY, Ordering::Release);
         }
-        Err(e) => {
-            info!(
-                "[GRAPHICS] GOP unavailable or unsupported ({:?}); continuing headless",
-                e
-            );
-            STATE.store(3, Ordering::Release);
+        Err(failure) => {
+            let state = fallback::state_for_miss(failure.miss);
+            if let Some(reason) = fallback::fallback_reason(state) {
+                info!(
+                    "[GRAPHICS] {}; serial console only ({:?})",
+                    reason,
+                    failure.error
+                );
+            } else {
+                info!(
+                    "[GRAPHICS] GOP unavailable or unsupported ({:?}); continuing headless",
+                    failure.error
+                );
+            }
+            STATE.store(state, Ordering::Release);
         }
     }
 }
 
 /// Returns the global framebuffer descriptor if available.
 pub fn descriptor() -> Option<FramebufferDescriptor> {
-    if STATE.load(Ordering::Acquire) == 2 {
+    if fallback::descriptor_visible(STATE.load(Ordering::Acquire)) {
         unsafe { *FRAMEBUFFER.inner.get() }
     } else {
         None
     }
 }
 
+/// The serial sentence for the current graphics state, when one was named.
+pub fn fallback_reason() -> Option<&'static str> {
+    fallback::fallback_reason(STATE.load(Ordering::Acquire))
+}
+
 /// Disable framebuffer access after the kernel mapping could not be established.
+///
+/// The stored descriptor stays in the cell. `descriptor` hides it because
+/// this state is not ready, so nothing paints over the firmware image.
 pub fn disable_after_mapping_failure() {
-    STATE.store(3, Ordering::Release);
+    STATE.store(fallback::state_after_map_failure(), Ordering::Release);
 }
 
 /// Identity-map the framebuffer extent in a PML4 page table.
@@ -119,7 +138,7 @@ pub fn with_surface<F, R>(f: F) -> Option<R>
 where
     F: FnOnce(&mut FramebufferSurface<'static>) -> R,
 {
-    if STATE.load(Ordering::Acquire) != 2 {
+    if !fallback::descriptor_visible(STATE.load(Ordering::Acquire)) {
         return None;
     }
 

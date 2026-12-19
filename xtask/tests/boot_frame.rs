@@ -6,6 +6,8 @@ extern crate self as uefi;
 mod desktop;
 #[path = "../../kernel/src/graphics/framebuffer.rs"]
 mod framebuffer;
+#[path = "../../kernel/src/graphics/fallback.rs"]
+mod fallback;
 #[path = "../../kernel/src/graphics/boot.rs"]
 mod acquire;
 
@@ -87,7 +89,7 @@ fn mode(w:usize, h:usize, addr:usize) -> Mode {
     Mode(ModeInfo(w,h,w,PixelFormat::Bgr), addr, w*h*4)
 }
 fn run_acquired(device:GraphicsOutput, sets:usize) ->
-    Result<acquire::AcquiredGop,framebuffer::FramebufferError> {
+    Result<acquire::AcquiredGop, fallback::AcquireFailure> {
     DEVICE.with(|g|g.replace(Some(device)));
     SETS.with(|s|s.set(0));
     READS.with(|r|r.set(0));
@@ -96,11 +98,11 @@ fn run_acquired(device:GraphicsOutput, sets:usize) ->
     result
 }
 fn run_device(device:GraphicsOutput, sets:usize) ->
-    Result<framebuffer::FramebufferDescriptor,framebuffer::FramebufferError> {
+    Result<framebuffer::FramebufferDescriptor, fallback::AcquireFailure> {
     run_acquired(device,sets).map(|g|g.desc)
 }
 fn run(current:Mode, choices:Vec<Mode>, refuse:bool, sets:usize) ->
-    Result<framebuffer::FramebufferDescriptor,framebuffer::FramebufferError> {
+    Result<framebuffer::FramebufferDescriptor, fallback::AcquireFailure> {
     run_device(GraphicsOutput{
         current,choices,refuse,after_set:std::cell::RefCell::new(vec![]),
     },sets)
@@ -147,7 +149,13 @@ fn failed_set_with_unusable_current_is_refused() {
         current:initial,choices:vec![mode(1280,800,0x9000)],refuse:true,
         after_set:std::cell::RefCell::new(vec![left.0]),
     },1);
-    assert!(matches!(result,Err(framebuffer::FramebufferError::UnsupportedFormat)));
+    let failure = result.expect_err("a refused set must not publish the leftover mode");
+    assert_eq!(failure.error, framebuffer::FramebufferError::UnsupportedFormat);
+    assert_eq!(failure.miss, fallback::AcquireMiss::SetModeFailed);
+    let reason = fallback::fallback_reason(fallback::state_for_miss(failure.miss))
+        .expect("a failed set names a serial owner");
+    assert_eq!(reason, fallback::REASON_SET_MODE_FAILED);
+    assert!(!reason.contains(fallback::REASON_NOTHING_FITS));
 }
 #[test]
 fn post_set_bad_read_rechecks_current_once() {
@@ -198,8 +206,11 @@ fn a_missing_gop_device_is_reported_not_invented() {
     PROTOCOL_FAULT.with(|f| f.set(1));
     let got = run(m, vec![], false, 0);
     PROTOCOL_FAULT.with(|f| f.set(0));
+    let failure = got.expect_err("a missing device is not a descriptor");
+    assert_eq!(failure.error, framebuffer::FramebufferError::DeviceNotFound);
+    assert_eq!(failure.miss, fallback::AcquireMiss::Quiet);
     assert!(
-        matches!(got, Err(framebuffer::FramebufferError::DeviceNotFound)),
+        fallback::fallback_reason(fallback::state_for_miss(failure.miss)).is_none(),
         "a machine with no GOP device is a headless machine, not an error to invent"
     );
     assert_eq!(
@@ -215,8 +226,11 @@ fn a_refused_protocol_open_is_reported_not_invented() {
     PROTOCOL_FAULT.with(|f| f.set(2));
     let got = run(m, vec![], false, 0);
     PROTOCOL_FAULT.with(|f| f.set(0));
+    let failure = got.expect_err("a refused open is not a descriptor");
+    assert_eq!(failure.error, framebuffer::FramebufferError::ProtocolOpenFailed);
+    assert_eq!(failure.miss, fallback::AcquireMiss::Quiet);
     assert!(
-        matches!(got, Err(framebuffer::FramebufferError::ProtocolOpenFailed)),
+        fallback::fallback_reason(fallback::state_for_miss(failure.miss)).is_none(),
         "a firmware refusal to open GOP is reported, and no descriptor is published"
     );
     assert_eq!(
@@ -224,6 +238,121 @@ fn a_refused_protocol_open_is_reported_not_invented() {
         0,
         "no mode was set after a refused open"
     );
+}
+
+/// A listed mode fits, `set_mode` fails, and the mode firmware left current
+/// does not fit. The serial sentence must not say the mode list was empty.
+#[test]
+fn refused_set_of_a_fitting_mode_does_not_claim_the_list_was_empty() {
+    let current = mode(1920, 1080, 4096);
+    let offered = mode(1024, 768, 0x9000);
+    let failure = run_device(
+        GraphicsOutput {
+            current: current.clone(),
+            choices: vec![offered],
+            refuse: true,
+            after_set: std::cell::RefCell::new(vec![current.0]),
+        },
+        1,
+    )
+    .expect_err("the leftover mode is not a desktop mode");
+    assert_eq!(
+        failure.error,
+        framebuffer::FramebufferError::DoesNotFitDesktop
+    );
+    assert_eq!(failure.miss, fallback::AcquireMiss::SetModeFailed);
+    let state = fallback::state_for_miss(failure.miss);
+    assert!(!fallback::descriptor_visible(state));
+    assert_ne!(state, fallback::STATE_ABSENT);
+    assert_ne!(state, fallback::STATE_NOTHING_FITS);
+    let reason = fallback::fallback_reason(state).expect("a failed set names a serial owner");
+    assert_eq!(reason, fallback::REASON_SET_MODE_FAILED);
+    assert!(!reason.contains(fallback::REASON_NOTHING_FITS));
+}
+
+/// The current mode is not RGB/BGR and no offered mode fits. That used to
+/// stay on the quiet no-GOP path.
+#[test]
+fn unsupported_current_with_no_fitting_offer_names_that_format() {
+    let mut current = mode(1024, 768, 4096);
+    current.0.3 = PixelFormat::BltOnly;
+    let mut blt = mode(1280, 800, 0x3000);
+    blt.0.3 = PixelFormat::BltOnly;
+    let too_big = mode(1920, 1080, 0x2000);
+    let failure = run_acquired(
+        GraphicsOutput {
+            current,
+            choices: vec![too_big, blt],
+            refuse: false,
+            after_set: std::cell::RefCell::new(vec![]),
+        },
+        0,
+    )
+    .expect_err("no desktop mode was stored");
+    assert_eq!(
+        failure.error,
+        framebuffer::FramebufferError::UnsupportedFormat
+    );
+    assert_eq!(failure.miss, fallback::AcquireMiss::UnsupportedFormat);
+    let state = fallback::state_for_miss(failure.miss);
+    assert_ne!(state, fallback::STATE_ABSENT);
+    assert!(!fallback::descriptor_visible(state));
+    assert_eq!(
+        fallback::fallback_reason(state),
+        Some(fallback::REASON_UNSUPPORTED_FORMAT)
+    );
+}
+
+/// No listed RGB/BGR mode fits, and the current mode is RGB/BGR but too big.
+#[test]
+fn no_fitting_offered_mode_names_the_exhausted_list() {
+    let current = mode(1920, 1080, 4096);
+    let other = mode(1600, 1200, 0x2000);
+    let tiny = mode(32, 32, 0x3000);
+    let failure = run_acquired(
+        GraphicsOutput {
+            current,
+            choices: vec![other, tiny],
+            refuse: false,
+            after_set: std::cell::RefCell::new(vec![]),
+        },
+        0,
+    )
+    .expect_err("no desktop mode was stored");
+    assert_eq!(
+        failure.error,
+        framebuffer::FramebufferError::DoesNotFitDesktop
+    );
+    assert_eq!(failure.miss, fallback::AcquireMiss::NothingFits);
+    let state = fallback::state_for_miss(failure.miss);
+    assert!(!fallback::descriptor_visible(state));
+    assert_eq!(
+        fallback::fallback_reason(state),
+        Some(fallback::REASON_NOTHING_FITS)
+    );
+}
+
+/// `set_mode` reported success and the buffer read back is not storable.
+#[test]
+fn a_reported_set_that_leaves_a_bad_buffer_is_not_an_empty_list() {
+    let bad = mode(1280, 800, 0);
+    let failure = run_device(
+        GraphicsOutput {
+            current: mode(1, 1, 4096),
+            choices: vec![bad],
+            refuse: false,
+            after_set: std::cell::RefCell::new(vec![]),
+        },
+        1,
+    )
+    .expect_err("a null framebuffer is not stored");
+    assert_eq!(failure.error, framebuffer::FramebufferError::NullAddress);
+    assert_eq!(failure.miss, fallback::AcquireMiss::LeftUnusable);
+    let reason = fallback::fallback_reason(fallback::state_for_miss(failure.miss))
+        .expect("a bad read-back names a serial owner");
+    assert_eq!(reason, fallback::REASON_LEFT_UNUSABLE);
+    assert!(!reason.contains(fallback::REASON_NOTHING_FITS));
+    assert!(!reason.contains("set mode failed"));
 }
 
 #[test]
