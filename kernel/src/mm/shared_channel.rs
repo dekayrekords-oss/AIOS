@@ -146,6 +146,8 @@ enum MappingState {
 pub(crate) struct ShmCharge {
     pub pid: u16,
     pub generation: u32,
+    /// The same frame lifetime also owns a pinned-page charge.
+    pub pinned: bool,
 }
 
 #[derive(Clone, Copy, Debug)]

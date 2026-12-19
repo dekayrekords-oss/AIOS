@@ -214,9 +214,9 @@ pub struct Proc {
     ports: u16,
     /// Per-process resource ceilings (`M2-1`), configurable at spawn.
     quotas: ResourceQuotas,
-    /// Live SHM pages charged to this process; a frame-lifetime charge, so
-    /// only `release_shm_charge` subtracts (close and reap do not).
-    shm_pages_created: u64,
+    /// Live ordinary and pinned SHM pages; both follow the frames through
+    /// grants and reap. Only `release_shm_charge` credits returned frames.
+    shm_frames: shm_model::ShmFrameUsage,
     /// Live SHM regions created by this process (decremented on close/reap).
     shm_regions_created: u16,
     /// Live open files held by this process (decremented on close/reap).
@@ -252,12 +252,11 @@ fn clamp_quotas(quotas: ResourceQuotas) -> ResourceQuotas {
 fn proc_usage(p: &Proc) -> ResourceUsage {
     ResourceUsage {
         handles: p.handles.count() as u16,
-        shm_pages: p.shm_pages_created,
+        shm_pages: p.shm_frames.pages,
         shm_regions: p.shm_regions_created,
         open_files: p.open_files,
-        // GPU-6 counters land with the DMA allocator; until then no process is
-        // charged for pinned or device memory.
-        pinned_pages: 0,
+        pinned_pages: p.shm_frames.pinned_pages,
+        // Device memory is charged by the future device allocator, not SHM.
         dmem_bytes: 0,
     }
 }
@@ -1036,7 +1035,7 @@ pub fn init() {
                     handles: crate::ipc::HandleTable::new(),
                     ports: 0,
                     quotas: ResourceQuotas::normal_default(),
-                    shm_pages_created: 0,
+                    shm_frames: shm_model::ShmFrameUsage::EMPTY,
                     shm_regions_created: 0,
                     open_files: 0,
                 },
@@ -5417,7 +5416,7 @@ fn spawn_with_grants_affinity(
         // slot, had already created one port.
         p.ports = 0;
         p.quotas = quotas;
-        p.shm_pages_created = 0;
+        p.shm_frames = shm_model::ShmFrameUsage::EMPTY;
         p.shm_regions_created = 0;
         p.open_files = 0;
         let mut granted = alloc::vec::Vec::with_capacity(grants.len());
@@ -5982,7 +5981,7 @@ pub fn reap(pid: u16) -> Option<i64> {
             // already sees a dead process; `release_shm_charge` clears the
             // reservation when the last such region retires, under the
             // generation check.
-            let outstanding = p.shm_pages_created;
+            let outstanding = p.shm_frames.pages;
             p.retained = outstanding != 0;
             p.present = false;
             p.state = S_EMPTY;
@@ -5992,7 +5991,7 @@ pub fn reap(pid: u16) -> Option<i64> {
             p.aspace_sealed = false;
             p.reaping = false;
             if outstanding == 0 {
-                p.shm_pages_created = 0;
+                p.shm_frames = shm_model::ShmFrameUsage::EMPTY;
             }
             p.shm_regions_created = 0;
             p.open_files = 0;
@@ -7376,13 +7375,13 @@ pub fn release_shm_charge(charge: crate::mm::shared_channel::ShmCharge, pages: u
     // pid+generation, and it is the one that owns this charge.
     let owner = p.generation == charge.generation && (p.present || p.retained);
     if owner {
-        p.shm_pages_created = p.shm_pages_created.saturating_sub(pages);
+        p.shm_frames.release(pages, charge.pinned);
         // A reaped slot is reserved only to hold this charge. When the last
         // charged region retires the pid is truly free: clear the reservation
         // here, not at reap, or the next create would see a fresh budget while
         // these frames were still pinned. The generation is left untouched so
         // the next spawn bumps it and stale identities stay stale.
-        if p.retained && p.shm_pages_created == 0 {
+        if p.retained && p.shm_frames.pages == 0 {
             p.present = false;
             p.retained = false;
             p.state = S_EMPTY;
@@ -7416,18 +7415,17 @@ pub fn create_shm_handle(pages: u64, flags: u64) -> Result<crate::ipc::Handle, &
             return Err("no such process");
         }
         let usage = proc_usage(p);
-        shm_model::check_shm_create_quota(p.quotas, usage, pages, free_pmm, headroom)
+        p.shm_frames
+            .reserve(p.quotas, usage, pages, flags, free_pmm, headroom)
             .map_err(|e| e.as_str())?;
-        // Reserve quota atomically before backing frames are allocated so two
-        // threads/CPUs cannot race past `max_shm_pages` or `max_shm_regions`.
-        // `shm_pages_created` is now a *frame-lifetime* charge: it is given
-        // back by `release_shm_charge` when the region's last reference drops,
-        // not when this process closes its last handle (`MUST 2`).
+        // Both page charges and the region count are reserved under this lock;
+        // another creator cannot reuse the allowance before frames are backed.
+        // Grants/close/reap retain the charges until the frames really retire.
         p.shm_regions_created = p.shm_regions_created.saturating_add(1);
-        p.shm_pages_created = p.shm_pages_created.saturating_add(pages);
         crate::mm::shared_channel::ShmCharge {
             pid,
             generation: p.generation,
+            pinned: flags & shm_model::SHM_PINNED != 0,
         }
     };
 
@@ -7492,7 +7490,6 @@ pub fn map_shm_handle(
     prot_bits: u64,
 ) -> Result<u64, &'static str> {
     let prot = crate::mm::shm_model::parse_prot(prot_bits).ok_or("invalid shm prot")?;
-    let need = crate::ipc::Rights::from_bits(crate::mm::shm_model::required_rights_bits(prot));
     let (region_id, pin) = {
         let mut sg = lock_sched();
         // `current_pid_checked` takes this same lock. Calling it here deadlocks
@@ -7506,7 +7503,12 @@ pub fn map_shm_handle(
             if !p.present {
                 return Err("no such process");
             }
-            let entry = p.handles.get(handle, need)?;
+            let entry = p.handles.get(handle, crate::ipc::Rights::empty())?;
+            // The table validates identity; apply the SHM rights mask before
+            // using the object or pinning its address space.
+            if !crate::mm::shm_model::rights_allow_prot(entry.rights.bits(), prot) {
+                return Err("insufficient rights");
+            }
             if entry.kind != crate::ipc::ObjectKind::Memory {
                 return Err("wrong object kind");
             }

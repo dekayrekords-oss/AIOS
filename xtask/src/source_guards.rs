@@ -15,7 +15,7 @@
 /// `include_str!` is resolved relative to this file, so all of these sit next
 /// to it. A new module has to be added here to be guarded, which is the only
 /// thing keeping this list honest.
-const MODULES: [(&str, &str); 20] = [
+const MODULES: [(&str, &str); 21] = [
     ("audit_tests.rs", include_str!("audit_tests.rs")),
     ("build.rs", include_str!("build.rs")),
     ("host_test.rs", include_str!("host_test.rs")),
@@ -32,6 +32,7 @@ const MODULES: [(&str, &str); 20] = [
     ("run.rs", include_str!("run.rs")),
     ("runner.rs", include_str!("runner.rs")),
     ("smp_matrix.rs", include_str!("smp_matrix.rs")),
+    ("shm_alloc_tests.rs", include_str!("shm_alloc_tests.rs")),
     ("soak.rs", include_str!("soak.rs")),
     ("stress.rs", include_str!("stress.rs")),
     ("timeout.rs", include_str!("timeout.rs")),
@@ -4837,4 +4838,64 @@ fn bsp_handoff_uses_guarded_kernel_stack() {
     assert!(stack.contains("MAX_REGISTERED >= crate::percpu::MAX_CPUS + 1"));
     let create = rust_body_without_comments(stack, "with_size");
     assert_ordered(&create, &["mm::alloc_frame_range(total)", "flags::KERNEL_RW", ".map_err(|_| \"stack: map failed\")?", "for page in 0..stack_pages", "vmm::invlpg(stack_start + page * crate::mm::PAGE_SIZE)", "fa.reserve_range(base, GUARD_PAGES)", "vmm::unmap_page(ksp, base)", "register(stack_start, stack_pages)"]);
+}
+
+#[test]
+fn shm_admission_map_and_frame_return_keep_the_owner_charge() {
+    let proc = include_str!("../../kernel/src/proc.rs");
+    let shared = include_str!("../../kernel/src/mm/shared_channel.rs");
+    let usage = rust_body_without_comments(proc, "proc_usage");
+    assert!(usage.contains("shm_pages: p.shm_frames.pages"));
+    assert!(usage.contains("pinned_pages: p.shm_frames.pinned_pages"));
+    let create = rust_body_without_comments(proc, "create_shm_handle");
+    assert_ordered(&create, &[
+        "shm_model::validate_create(pages, flags)?",
+        "let mut sg = lock_sched()",
+        "let usage = proc_usage(p)",
+        ".reserve(p.quotas, usage, pages, flags, free_pmm, headroom)",
+        ".map_err(|e| e.as_str())?",
+        "p.shm_regions_created =",
+        "crate::mm::shared_channel::ShmCharge {",
+        "generation: p.generation",
+        "pinned: flags & shm_model::SHM_PINNED != 0",
+        "crate::mm::shared_channel::create_with_owner_and_charge(",
+        "Some(charge)",
+    ]);
+    // Create failures leave frame-credit ownership with the backing allocator.
+    assert!(!create.contains("shm_frames.release("));
+    assert!(!create.contains("shm_frames ="));
+    let release = rust_body_without_comments(proc, "release_shm_charge");
+    assert_ordered(&release, &[
+        "let mut sg = lock_sched()",
+        "p.generation == charge.generation && (p.present || p.retained)",
+        "if owner {",
+        "p.shm_frames.release(pages, charge.pinned)",
+        "if p.retained && p.shm_frames.pages == 0",
+        "p.retained = false",
+    ]);
+    let reap = rust_body_without_comments(proc, "reap");
+    assert_ordered(&reap, &[
+        "let outstanding = p.shm_frames.pages",
+        "p.retained = outstanding != 0",
+        "if outstanding == 0 {",
+        "p.shm_frames = shm_model::ShmFrameUsage::EMPTY",
+    ]);
+    assert!(!reap.contains("shm_frames.release("));
+    let retire = rust_body_without_comments(shared, "retire_frames");
+    assert_ordered(&retire, &[
+        "let freed = free_frames(phys, pages)", "if freed {",
+        "if let Some(charge) = charge", "crate::proc::release_shm_charge(charge, pages)",
+    ]);
+    let refused = rust_body_without_comments(shared, "credit_refused_create");
+    assert!(refused.contains("crate::proc::release_shm_charge(charge, pages)"));
+    let map = rust_body_without_comments(proc, "map_shm_handle");
+    assert_ordered(&map, &[
+        "parse_prot(prot_bits).ok_or(\"invalid shm prot\")?",
+        "let mut sg = lock_sched()", "current_pid_locked(&mut sg)",
+        "p.handles.get(handle, crate::ipc::Rights::empty())?",
+        "if !crate::mm::shm_model::rights_allow_prot(entry.rights.bits(), prot)",
+        "return Err(\"insufficient rights\")", "if entry.kind !=",
+        "entry.object_id", "pin_aspace_locked(&mut sg, pid)",
+        "map_into_cr3_with_prot(region_id, pin.pml4(), hint, prot)",
+    ]);
 }

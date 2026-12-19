@@ -114,6 +114,56 @@ pub struct ResourceUsage {
     pub dmem_bytes: u64,
 }
 
+/// Frame-lifetime SHM charges owned by one process generation.
+///
+/// Handles and mapping references can outlive the creator. Keep ordinary and
+/// pinned pages together until the backing frames are actually returned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShmFrameUsage {
+    pub pages: u64,
+    pub pinned_pages: u64,
+}
+
+impl ShmFrameUsage {
+    pub const EMPTY: Self = Self {
+        pages: 0,
+        pinned_pages: 0,
+    };
+
+    /// Check every create limit before changing either charge. The caller holds
+    /// the process-table lock through this reservation and the region count.
+    /// Argument validation belongs to `validate_create`, before admission.
+    pub fn reserve(
+        &mut self,
+        quotas: ResourceQuotas,
+        mut usage: ResourceUsage,
+        pages: u64,
+        flags: u64,
+        free_pmm_pages: u64,
+        headroom_pages: u64,
+    ) -> Result<(), QuotaError> {
+        usage.shm_pages = self.pages;
+        usage.pinned_pages = self.pinned_pages;
+        check_shm_create_quota(quotas, usage, pages, free_pmm_pages, headroom_pages)?;
+        if flags & SHM_PINNED != 0 {
+            check_pinned_alloc_quota(quotas, usage, pages, free_pmm_pages, headroom_pages)?;
+            // Admission checked both additions; neither counter changes on refusal.
+            self.pinned_pages += pages;
+        }
+        self.pages += pages;
+        Ok(())
+    }
+
+    /// Credit a failed create that left no allocation, or a successful frame
+    /// return. Closing a handle or reaping a process alone is not a credit.
+    pub fn release(&mut self, pages: u64, pinned: bool) {
+        self.pages = self.pages.saturating_sub(pages);
+        if pinned {
+            self.pinned_pages = self.pinned_pages.saturating_sub(pages);
+        }
+    }
+}
+
 /// Reason a per-process quota or PMM headroom gate refused an allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuotaError {
@@ -306,9 +356,8 @@ pub fn required_rights_bits(prot: ShmProt) -> u16 {
 
 /// Check whether `held_rights_bits` authorizes `prot`.
 ///
-/// Production API for the GPU6 path and host tests. `map_shm_handle` uses
-/// `required_rights_bits` to build the mask checked by `HandleTable::get`.
-/// This predicate's unused warning stays until its own caller lands.
+/// Used by `map_shm_handle` after the handle table validates the handle's
+/// identity and before using its object or pinning the address space.
 pub fn rights_allow_prot(held_rights_bits: u16, prot: ShmProt) -> bool {
     let need = required_rights_bits(prot);
     (held_rights_bits & need) == need

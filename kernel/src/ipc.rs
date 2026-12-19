@@ -27,6 +27,11 @@ impl Rights {
         self.0 == 0
     }
 
+    /// Return the raw bits for an object-specific authorization check.
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
     /// The union of two rights sets.
     ///
     /// `const` so an owning process's full right set can be written as a

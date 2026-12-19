@@ -1969,13 +1969,7 @@ fn with<R>(f: impl FnOnce(&mut Compositor) -> R) -> Option<R> {
 /// is a no-op, so a re-entrant boot path cannot leak a buffer.
 #[cfg(test)]
 pub fn init(screen: ScreenInfo) -> Result<(), WmError> {
-    init_with(screen, &HEAP_PIXELS)
-}
-
-/// [`init`] with the surfaces taken from `alloc`. The kernel passes a
-/// page-allocator implementation so the desktop stops costing kernel heap.
-pub fn init_with(screen: ScreenInfo, alloc: &'static dyn PixelAllocator) -> Result<(), WmError> {
-    init_with_ownership(screen, alloc).map(|_| ())
+    init_with_ownership(screen, &HEAP_PIXELS).map(|_| ())
 }
 
 /// Whether a successful [`init_with_ownership`] installed a new compositor or
@@ -1993,7 +1987,7 @@ pub enum Startup {
     Existing,
 }
 
-/// [`init_with`], reporting whether the compositor is new to this caller.
+/// Initialise the global compositor, reporting whether it is new to this caller.
 pub fn init_with_ownership(
     screen: ScreenInfo,
     alloc: &'static dyn PixelAllocator,

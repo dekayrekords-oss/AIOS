@@ -170,6 +170,9 @@ mod shm_model;
 #[cfg(test)]
 mod shm_tests;
 
+#[cfg(test)]
+mod shm_alloc_tests;
+
 // Host tests for the GPU-6 device ledger and pinned/device quotas.
 #[cfg(test)]
 mod gpu_tests;
