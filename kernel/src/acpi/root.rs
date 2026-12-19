@@ -44,6 +44,35 @@ pub fn root_length(prefix: &[u8]) -> Result<usize, &'static str> {
     Ok(len)
 }
 
+/// Stage firmware reads by revision, checking coverage before each read.
+/// The reader lends bytes only for the requested prefix; nothing is published
+/// here. Success proves coverage of the returned declared length, which the
+/// caller can then copy into owned storage and validate with `check_rsdp`.
+pub fn capture_length<'a>(
+    mut covered: impl FnMut(usize) -> bool,
+    mut read: impl FnMut(usize) -> &'a [u8],
+) -> Result<usize, &'static str> {
+    if !covered(RSDP_V1_BYTES) {
+        return Err("RSDP: header is outside readable firmware data RAM");
+    }
+    let prefix = read(RSDP_V1_BYTES);
+    if prefix.len() < RSDP_V1_BYTES {
+        return Err("RSDP: ACPI 1.0 header is truncated");
+    }
+    let len = if prefix[15] == 0 {
+        root_length(prefix)?
+    } else {
+        if !covered(RSDP_V2_BYTES) {
+            return Err("RSDP: header is outside readable firmware data RAM");
+        }
+        root_length(read(RSDP_V2_BYTES))?
+    };
+    if !covered(len) {
+        return Err("RSDP: declared body is outside readable firmware data RAM");
+    }
+    Ok(len)
+}
+
 pub fn checksum_ok(bytes: &[u8]) -> bool {
     bytes.iter().fold(0u8, |acc, b| acc.wrapping_add(*b)) == 0
 }

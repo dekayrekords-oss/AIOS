@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 mod root;
 pub use root::check_rsdp;
-use root::{checksum_ok, RootSnapshot, RSDP_V2_BYTES};
+use root::{checksum_ok, RootSnapshot};
 
 static ROOT: RootSnapshot = RootSnapshot::new();
 
@@ -104,17 +104,13 @@ pub fn capture_root(db: &crate::memory::MemoryDb) -> Result<(), &'static str> {
             .or_else(|| entries.iter().find(|entry| entry.guid == uefi::table::cfg::ACPI_GUID))
             .map(|entry| entry.address as u64)
     }).ok_or("RSDP: no ACPI 2.0 configuration-table entry")?;
-    if !root_span_covered(db, addr, RSDP_V2_BYTES) {
-        return Err("RSDP: header is outside readable firmware data RAM");
-    }
-    // SAFETY: the firmware-provided pointer is bounded to data RAM while the
-    // firmware's boot mappings are active. No kernel page tables are loaded yet.
-    let prefix = unsafe { core::slice::from_raw_parts(addr as *const u8, RSDP_V2_BYTES) };
-    let len = root::root_length(prefix)?;
-    if !root_span_covered(db, addr, len) {
-        return Err("RSDP: declared body is outside readable firmware data RAM");
-    }
-    // SAFETY: the bounded declared span was checked before this extended read.
+    let len = root::capture_length(
+        |len| root_span_covered(db, addr, len),
+        // SAFETY: capture_length checks this prefix's coverage before invoking
+        // the reader. Firmware boot mappings are still active here.
+        |len| unsafe { core::slice::from_raw_parts(addr as *const u8, len) },
+    )?;
+    // SAFETY: capture_length checked the complete declared span before success.
     let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
     ROOT.capture(addr, bytes)
 }
