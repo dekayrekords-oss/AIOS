@@ -1,7 +1,7 @@
-//! ACPI table parsing: RSDP → XSDT → MADT/X/FADT/MCFG.
+//! ACPI table parsing: RSDP → XSDT (RSDT on revision 0) → MADT/X/FADT/MCFG.
 //!
-//! The validated RSDP and XSDT addresses are captured before ExitBootServices.
-//! We then walk the XSDT to locate the tables needed for SMP bringup and
+//! The validated RSDP and root-table addresses are captured before ExitBootServices.
+//! We then walk that table to locate the tables needed for SMP bringup and
 //! PCI interrupt routing.
 
 use alloc::string::String;
@@ -39,12 +39,22 @@ pub struct AcpiHeader {
 /// underflow the subtraction and describe an oversized slice.
 fn parse_xsdt(xsdt_phys: u64) -> Option<Vec<u64>> {
     let hdr_len = core::mem::size_of::<AcpiHeader>();
-    // The XSDT is firmware memory: refuse the walk unless the identity map
-    // covers it, first the header (the length comes from it) and then the
+    // The root table is firmware memory: refuse the walk unless the identity
+    // map covers it, first the header (the length comes from it) and then the
     // whole declared table (every entry read below lands inside it).
     if !crate::mm::identity_covers(xsdt_phys, hdr_len as u64) {
         return None;
     }
+    // Revision 0 publishes an RSDT with 32-bit entries; 2.0+ publishes an
+    // XSDT with 64-bit entries. The signature in the covered header is the
+    // only discriminator needed after the address was snapshotted pre-exit.
+    let signature: [u8; 4] =
+        unsafe { core::ptr::read_unaligned(xsdt_phys as *const [u8; 4]) };
+    let entry_bytes = match &signature {
+        b"RSDT" => 4usize,
+        b"XSDT" => 8usize,
+        _ => return None,
+    };
     let length = unsafe { core::ptr::read_unaligned((xsdt_phys + 4) as *const u32) } as usize;
     if length < hdr_len {
         return None;
@@ -54,11 +64,18 @@ fn parse_xsdt(xsdt_phys: u64) -> Option<Vec<u64>> {
     }
     let mut entries = Vec::new();
     let mut off = hdr_len;
-    while off + 8 <= length {
-        let bytes: [u8; 8] =
-            unsafe { core::ptr::read_unaligned((xsdt_phys as usize + off) as *const [u8; 8]) };
-        entries.push(u64::from_le_bytes(bytes));
-        off += 8;
+    while off + entry_bytes <= length {
+        let addr = if entry_bytes == 4 {
+            let bytes: [u8; 4] =
+                unsafe { core::ptr::read_unaligned((xsdt_phys as usize + off) as *const [u8; 4]) };
+            u32::from_le_bytes(bytes) as u64
+        } else {
+            let bytes: [u8; 8] =
+                unsafe { core::ptr::read_unaligned((xsdt_phys as usize + off) as *const [u8; 8]) };
+            u64::from_le_bytes(bytes)
+        };
+        entries.push(addr);
+        off += entry_bytes;
     }
     Some(entries)
 }
@@ -80,7 +97,11 @@ fn root_span_covered(db: &crate::memory::MemoryDb, addr: u64, len: usize) -> boo
 /// configuration-table reference survives this call. Table pages stay reserved.
 pub fn capture_root(db: &crate::memory::MemoryDb) -> Result<(), &'static str> {
     let addr = uefi::system::with_config_table(|entries| {
+        // ACPI 2.0 publishes the RSDP under ACPI2_GUID; ACPI 1.0 firmware
+        // publishes the same pointer under the original ACPI_GUID instead.
+        // One configuration-table walk, so no firmware reference survives.
         entries.iter().find(|entry| entry.guid == uefi::table::cfg::ACPI2_GUID)
+            .or_else(|| entries.iter().find(|entry| entry.guid == uefi::table::cfg::ACPI_GUID))
             .map(|entry| entry.address as u64)
     }).ok_or("RSDP: no ACPI 2.0 configuration-table entry")?;
     if !root_span_covered(db, addr, RSDP_V2_BYTES) {
@@ -492,17 +513,32 @@ pub fn check_sdt(bytes: &[u8], signature: &[u8; 4], name: &'static str) -> Resul
     Ok(head.length)
 }
 
-/// Validate XSDT bytes and return its non-null entry addresses.
+/// Validate a copied root table (XSDT or RSDT) and return its non-null entries.
 pub fn check_xsdt(bytes: &[u8]) -> Result<Vec<u64>, String> {
-    let len = check_sdt(bytes, b"XSDT", "XSDT")?;
+    let head = parse_head(bytes).ok_or_else(|| String::from("root table: shorter than its header"))?;
+    let (signature, name, entry_bytes) = if head.signature == *b"XSDT" {
+        (*b"XSDT", "XSDT", 8usize)
+    } else if head.signature == *b"RSDT" {
+        (*b"RSDT", "RSDT", 4usize)
+    } else {
+        return Err(alloc::format!(
+            "root table: signature is {:?}",
+            core::str::from_utf8(&head.signature).unwrap_or("not-ascii")
+        ));
+    };
+    let len = check_sdt(bytes, &signature, name)?;
     let body = &bytes[core::mem::size_of::<AcpiHeader>()..len];
     let entries: Vec<u64> = body
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+        .chunks_exact(entry_bytes)
+        .map(|c| if entry_bytes == 4 {
+            u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64
+        } else {
+            u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+        })
         .filter(|addr| *addr != 0)
         .collect();
     if entries.is_empty() {
-        return Err(String::from("XSDT: no usable entries"));
+        return Err(alloc::format!("{name}: no usable entries"));
     }
     Ok(entries)
 }
