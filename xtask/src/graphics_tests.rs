@@ -1,9 +1,10 @@
 //! Host tests for the framebuffer descriptor, validation arithmetic,
 //! and surface contract primitives.
 //!
-//! Compiles `kernel/src/graphics/framebuffer.rs` and `kernel/src/graphics/surface.rs`
-//! directly on the host to verify all bounds checks, overflow protection,
-//! and raster operations without needing QEMU.
+//! Compiles `kernel/src/graphics/framebuffer.rs`, `kernel/src/graphics/surface.rs`,
+//! and `kernel/src/graphics/fallback.rs` directly on the host to verify bounds
+//! checks, overflow protection, raster operations, and the acquire-miss policy
+//! without needing QEMU.
 
 #![cfg(test)]
 #![allow(dead_code)]
@@ -16,6 +17,9 @@ pub mod surface;
 
 #[path = "../../kernel/src/graphics/viewport.rs"]
 pub mod viewport;
+
+#[path = "../../kernel/src/graphics/fallback.rs"]
+pub mod fallback;
 
 use framebuffer::{FramebufferDescriptor, FramebufferError, PixelFormat};
 use surface::{Color, FramebufferSurface, SubRect};
@@ -1896,4 +1900,148 @@ fn test_stage_timing_and_responsiveness_distributions() {
     // Assert that single cell is strictly faster than single row, and row faster than full
     assert!(c_p50 < r_p50, "Single cell p50 must be faster than row p50");
     assert!(r_p50 < f_p50, "Single row p50 must be faster than full p50");
+}
+
+#[test]
+fn acquire_miss_names_set_failure_apart_from_an_empty_list_and_a_bad_format() {
+    use fallback::{
+        descriptor_visible, fallback_reason, miss_for, state_after_map_failure, state_for_miss,
+        AcquireMiss, LiveReject, ModeSet, STATE_ABSENT, STATE_NOTHING_FITS, STATE_READY,
+        STATE_SET_MODE_FAILED, STATE_UNSUPPORTED_FORMAT, REASON_LEFT_UNUSABLE, REASON_MAP_FAILED,
+        REASON_NOTHING_FITS, REASON_SET_MODE_FAILED, REASON_UNSUPPORTED_FORMAT,
+    };
+
+    // A fitting mode was offered, set_mode failed, and the mode left current
+    // does not fit. That is not "no mode fits".
+    let set_failed = miss_for(LiveReject::DoesNotFitDesktop, true, ModeSet::Failed);
+    assert_eq!(set_failed, AcquireMiss::SetModeFailed);
+    let set_state = state_for_miss(set_failed);
+    assert_eq!(set_state, STATE_SET_MODE_FAILED);
+    let set_reason = fallback_reason(set_state).expect("a failed set has a sentence");
+    assert_eq!(set_reason, REASON_SET_MODE_FAILED);
+    assert!(!set_reason.contains(REASON_NOTHING_FITS));
+    assert!(!descriptor_visible(set_state));
+
+    // The leftover format does not relabel a failed set as an empty list.
+    assert_eq!(
+        miss_for(LiveReject::UnsupportedFormat, true, ModeSet::Failed),
+        AcquireMiss::SetModeFailed
+    );
+
+    // Current mode is not RGB/BGR and no offered mode fits: not the quiet no-GOP state.
+    let unsupported = miss_for(LiveReject::UnsupportedFormat, false, ModeSet::NotCalled);
+    assert_eq!(unsupported, AcquireMiss::UnsupportedFormat);
+    let unsupported_state = state_for_miss(unsupported);
+    assert_eq!(unsupported_state, STATE_UNSUPPORTED_FORMAT);
+    assert_ne!(unsupported_state, STATE_ABSENT);
+    assert_eq!(
+        fallback_reason(unsupported_state),
+        Some(REASON_UNSUPPORTED_FORMAT)
+    );
+    assert!(!descriptor_visible(unsupported_state));
+
+    let nothing = miss_for(LiveReject::DoesNotFitDesktop, false, ModeSet::NotCalled);
+    assert_eq!(nothing, AcquireMiss::NothingFits);
+    assert_eq!(state_for_miss(nothing), STATE_NOTHING_FITS);
+    assert_eq!(fallback_reason(STATE_NOTHING_FITS), Some(REASON_NOTHING_FITS));
+    assert!(!descriptor_visible(STATE_NOTHING_FITS));
+
+    let left = miss_for(LiveReject::DoesNotFitDesktop, true, ModeSet::ReportedOk);
+    assert_eq!(left, AcquireMiss::LeftUnusable);
+    let left_reason = fallback_reason(state_for_miss(left)).expect("a bad read-back has a sentence");
+    assert_eq!(left_reason, REASON_LEFT_UNUSABLE);
+    assert!(!left_reason.contains(REASON_NOTHING_FITS));
+    assert!(!left_reason.contains("set mode failed"));
+    assert!(!descriptor_visible(state_for_miss(left)));
+
+    for error in [
+        FramebufferError::DeviceNotFound,
+        FramebufferError::ProtocolOpenFailed,
+        FramebufferError::ZeroDimension,
+        FramebufferError::StrideSmallerThanWidth,
+        FramebufferError::ArithmeticOverflow,
+        FramebufferError::BufferSizeTooSmall {
+            required: 4,
+            actual: 0,
+        },
+        FramebufferError::NullAddress,
+        FramebufferError::AddressOverflow,
+    ] {
+        let miss = miss_for(LiveReject::from_error(error), false, ModeSet::NotCalled);
+        assert_eq!(
+            miss,
+            AcquireMiss::Quiet,
+            "{error:?} stays quiet when no mode was selected"
+        );
+        assert_eq!(state_for_miss(miss), STATE_ABSENT);
+        assert!(fallback_reason(STATE_ABSENT).is_none());
+    }
+
+    assert!(descriptor_visible(STATE_READY));
+    assert!(fallback_reason(STATE_READY).is_none());
+    let mapped = state_after_map_failure();
+    assert_eq!(fallback_reason(mapped), Some(REASON_MAP_FAILED));
+    assert!(!descriptor_visible(mapped));
+    assert_ne!(mapped, STATE_ABSENT);
+    assert_ne!(mapped, STATE_NOTHING_FITS);
+    assert_ne!(mapped, STATE_SET_MODE_FAILED);
+    assert_ne!(mapped, STATE_UNSUPPORTED_FORMAT);
+}
+
+#[test]
+fn kernel_stores_the_classified_miss_and_prints_that_sentence() {
+    fn compact(src: &str) -> String {
+        src.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+    let graphics = compact(include_str!("../../kernel/src/graphics/mod.rs"));
+    let boot = compact(include_str!("../../kernel/src/graphics/boot.rs"));
+    let main = include_str!("../../kernel/src/main.rs");
+    let vmm = compact(include_str!("../../kernel/src/mm/vmm.rs"));
+
+    assert_eq!(boot.matches("fallback::miss_for(").count(), 1);
+    assert!(boot.contains("quiet(FramebufferError::DeviceNotFound)"));
+    assert!(boot.contains("quiet(FramebufferError::ProtocolOpenFailed)"));
+    assert!(!boot.contains("returnErr(rejected)"));
+    assert!(graphics.contains("letstate=fallback::state_for_miss(failure.miss);"));
+    assert!(graphics.contains("ifletSome(reason)=fallback::fallback_reason(state){"));
+    assert!(graphics.contains(
+        "info!(\"[GRAPHICS]{};serialconsoleonly({:?})\",reason,failure.error);"
+    ));
+    assert!(graphics.contains(
+        "*FRAMEBUFFER.inner.get()=Some(desc);}STATE.store(fallback::STATE_READY,Ordering::Release);"
+    ));
+    assert!(graphics.contains(
+        "STATE.store(fallback::state_after_map_failure(),Ordering::Release);"
+    ));
+    assert_eq!(graphics.matches("fallback::descriptor_visible(").count(), 2);
+    assert!(graphics.contains("pubfnfallback_reason()->Option<&'staticstr>"));
+    for literal in [
+        "STATE.store(2",
+        "STATE.store(3",
+        "STATE.store(4",
+        "STATE.store(5",
+        "STATE.store(6",
+        "STATE.store(7",
+        "STATE.store(8",
+    ] {
+        assert!(!graphics.contains(literal), "{literal}");
+    }
+    assert!(graphics.contains("continuingheadless"));
+
+    let boot_call = main
+        .find("!desktop::session::boot()")
+        .expect("the boot asks the session to start");
+    let summary = main
+        .find("no desktop session this boot")
+        .expect("the neutral summary is in place");
+    let span = &main[boot_call..summary];
+    assert!(span.contains("logs its own cause"));
+    assert!(!span.contains("rolls back without its own line"));
+    assert!(span.contains("graphics::fallback_reason()"));
+    assert!(span.contains("[DESKTOP] {}; serial console only"));
+    assert!(span.find("graphics::fallback_reason()").unwrap() < span.find("logs its own cause").unwrap());
+
+    assert!(vmm.contains("ifletErr(e)=crate::graphics::map_framebuffer(frame.start){"));
+    assert!(vmm.contains("crate::graphics::disable_after_mapping_failure();"));
+    assert!(!vmm.contains("map_framebuffer(frame.start)?;"));
 }

@@ -489,16 +489,20 @@ extern "C" fn boot_tail(passed: *const core::ffi::c_void) -> ! {
     // The desktop session (DESKTOP-3): a framebuffer brings up the window
     // manager, the top bar, the terminal window that hosts this shell and the
     // system-info window, and prints `[DESKTOP:READY]` once the first frame
-    // is on screen. A headless boot, an unsupported format or a screen too
-    // small for the layout leaves the serial console exactly as it was; only
-    // the last two say so, because a machine with no framebuffer is normal.
-    if !desktop::session::boot() && graphics::descriptor().is_some() {
-        // Every refusal path above logs its own cause — the compositor's, the
-        // layout's, the heap's, the screen query's, a refused window's, a
-        // first frame that never presented; only a machine with no framebuffer
-        // is silent by design. This line is the summary, so it names no cause
-        // it does not know.
-        crate::kprintln!("[DESKTOP] no desktop session this boot; serial console only");
+    // is on screen. A headless boot leaves the serial console exactly as it
+    // was. A mode the desktop cannot use, or a framebuffer the kernel could
+    // not map, names that cause. A machine with no framebuffer stays quiet.
+    if !desktop::session::boot() {
+        if let Some(reason) = graphics::fallback_reason() {
+            crate::kprintln!("[DESKTOP] {}; serial console only", reason);
+        } else if graphics::descriptor().is_some() {
+            // Every refusal path above logs its own cause — the compositor's, the
+            // layout's, the heap's, the screen query's, a refused window's, a
+            // first frame that never presented; only a machine with no framebuffer
+            // is silent by design. This line is the summary, so it names no cause
+            // it does not know.
+            crate::kprintln!("[DESKTOP] no desktop session this boot; serial console only");
+        }
     }
 
     shell::run(db)
