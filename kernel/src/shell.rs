@@ -1038,8 +1038,9 @@ pub fn selftest() {
     skipped += desk_skipped;
 
     // ACPI table walk. `acpi::report()` has already run by this point, so a
-    // pass here means the RSDP -> XSDT -> MADT chain is both *mapped* (the
-    // identity map has to cover the firmware's own runtime-services memory,
+    // pass here means the RSDP -> root table (XSDT, or RSDT at revision 0)
+    // -> MADT chain is both *mapped* (the identity map has to cover the
+    // firmware's own runtime-services memory,
     // register 1.25) and *valid* on signature and checksum. Before this test
     // neither failure had a name: one halted the boot with a page-fault
     // address, the other printed a confident wrong CPU count.
@@ -1095,12 +1096,16 @@ pub fn selftest() {
                         misses.push("RSDP revision 1 accepted");
                     }
                     let mut m = xsdt.clone();
-                    m[0] = b'R';
+                    // Break the second signature byte: on revision 0 the real
+                    // table is an RSDT, so overwriting byte 0 with 'R' would be
+                    // a no-op and prove nothing.
+                    m[1] = b'Z';
                     if crate::acpi::check_xsdt(&m).is_ok() {
-                        misses.push("XSDT signature accepted");
+                        misses.push("root table signature accepted");
                     }
-                    if xsdt.len() <= 40 {
-                        misses.push("XSDT too short to mutate its body");
+                    // An RSDT with one 32-bit entry is only 40 bytes.
+                    if xsdt.len() <= 36 {
+                        misses.push("root table too short to mutate its body");
                     } else {
                         let mut m = xsdt.clone();
                         let last = m.len() - 1;

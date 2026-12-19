@@ -56,6 +56,23 @@ fn xsdt_rejects_short_headers_and_reads_only_complete_entries() {
             assert_eq!(got, expected, "offset {offset}, length {length}");
         }
     }
+
+    // A revision-0 RSDP points at an RSDT: its entries are 32-bit addresses,
+    // and the same walker must still reach the MADT through them.
+    for offset in 0..8 {
+        let mut bytes = [0xa5u8; 72];
+        let table = &mut bytes[offset..];
+        table[0..4].copy_from_slice(b"RSDT");
+        table[4..8].copy_from_slice(&44u32.to_le_bytes());
+        table[36..40].copy_from_slice(&0x8000u32.to_le_bytes());
+        table[40..44].copy_from_slice(&0x9000u32.to_le_bytes());
+        let _coverage = mm::cover(table);
+        assert_eq!(
+            parse_xsdt(table.as_ptr() as u64),
+            Some(vec![0x8000u64, 0x9000u64]),
+            "RSDT offset {offset}"
+        );
+    }
 }
 
 #[test]
@@ -69,6 +86,7 @@ fn xsdt_refuses_uncovered_header() {
 #[test]
 fn xsdt_refuses_uncovered_body() {
     let mut bytes = [0u8; 44];
+    bytes[0..4].copy_from_slice(b"XSDT");
     bytes[4..8].copy_from_slice(&44u32.to_le_bytes());
     let _coverage = mm::cover(&bytes[..36]);
     assert_eq!(parse_xsdt(bytes.as_ptr() as u64), None);

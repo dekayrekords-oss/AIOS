@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 pub const RSDP_V2_BYTES: usize = 36;
 pub const MAX_RSDP_BYTES: usize = 4096;
-const RSDP_V1_BYTES: usize = 20;
+pub const RSDP_V1_BYTES: usize = 20;
 
 /// Root System Description Pointer (ACPI 2.0+).
 #[repr(C, packed)]
@@ -20,8 +20,18 @@ pub struct Rsdp {
     pub reserved: [u8; 3],
 }
 
-/// The declared ACPI 2.0 root length, bounded before any extended read.
+/// The declared root length, bounded before any extended read.
+///
+/// ACPI 1.0 (revision 0) publishes only the 20-byte prefix and an RSDT.
+/// ACPI 2.0+ declares a 36..4096-byte prefix with an XSDT. Revision 1 is
+/// not an ACPI revision: it still needs the 2.0 header and stays refused.
 pub fn root_length(prefix: &[u8]) -> Result<usize, &'static str> {
+    if prefix.len() < RSDP_V1_BYTES {
+        return Err("RSDP: ACPI 1.0 header is truncated");
+    }
+    if prefix[15] == 0 {
+        return Ok(RSDP_V1_BYTES);
+    }
     if prefix.len() < RSDP_V2_BYTES {
         return Err("RSDP: ACPI 2.0 header is truncated");
     }
@@ -38,37 +48,44 @@ pub fn checksum_ok(bytes: &[u8]) -> bool {
     bytes.iter().fold(0u8, |acc, b| acc.wrapping_add(*b)) == 0
 }
 
-/// Validate both checksums before accepting the XSDT address. No allocation.
+/// Validate the checksums the root's revision actually publishes, then return
+/// the address of its root table: the 32-bit RSDT for revision 0, the XSDT for
+/// 2.0+. Revision 1 is not an ACPI revision and stays refused. No allocation.
 pub fn check_rsdp(bytes: &[u8]) -> Result<u64, &'static str> {
     let len = root_length(bytes)?;
     if len > bytes.len() {
         return Err("RSDP: declared length exceeds readable bytes");
     }
-    // SAFETY: the complete packed 36-byte prefix was bounded above.
-    let rsdp = unsafe { &*(bytes.as_ptr() as *const Rsdp) };
-    if rsdp.signature != *b"RSD PTR " {
+    if bytes.get(..8) != Some(&b"RSD PTR "[..]) {
         return Err("RSDP: signature is not RSD PTR");
     }
     if !checksum_ok(&bytes[..RSDP_V1_BYTES]) {
         return Err("RSDP: the always-present checksum does not balance");
     }
-    if rsdp.revision < 2 {
-        return Err("RSDP: revision publishes no XSDT");
-    }
-    if !checksum_ok(&bytes[..len]) {
-        return Err("RSDP: extended checksum does not balance");
-    }
-    let xsdt = rsdp.xsdt_address;
-    if xsdt == 0 || xsdt.checked_add(36).is_none() {
+    let root = match bytes[15] {
+        0 => u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as u64,
+        1 => return Err("RSDP: revision publishes no XSDT"),
+        _ => {
+            if !checksum_ok(&bytes[..len]) {
+                return Err("RSDP: extended checksum does not balance");
+            }
+            // SAFETY: root_length proved len >= 36 and len <= bytes.len().
+            let rsdp = unsafe { &*(bytes.as_ptr() as *const Rsdp) };
+            rsdp.xsdt_address
+        }
+    };
+    if root == 0 || root.checked_add(36).is_none() {
         return Err("RSDP: XSDT header address is null or overflows");
     }
-    Ok(xsdt)
+    Ok(root)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Root {
     /// Firmware address for diagnostics only; never dereferenced after capture.
     pub rsdp: u64,
+    /// Root table address: XSDT for revision 2+, RSDT for revision 0.
+    /// The name stays for the existing post-exit callers and guards.
     pub xsdt: u64,
 }
 
