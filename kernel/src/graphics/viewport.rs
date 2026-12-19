@@ -396,4 +396,36 @@ mod tests {
         assert_eq!(sub_w, 80 * 16);
         assert_eq!(sub_h, 16);
     }
+
+    #[test]
+    fn test_damage_full_mark_all_and_reset_on_both_console_layouts() {
+        // The scale-2 OVMF layout and the scale-1 fallback layout of the 80x24 console.
+        for (w, h, cell) in [(1280, 800, 16), (1024, 768, 8)] {
+            let vp = Viewport::compute(w, h, w, 80, 24, GridMargins { x: 0, y: 0 }, 2).unwrap();
+            assert_eq!((vp.cell_w, vp.cell_h), (cell, cell));
+            let whole = Some((0, 0, vp.pix_w, vp.pix_h));
+
+            let full = DamageTracker::full(vp.cols, vp.rows);
+            assert!(full.is_damaged());
+            assert_eq!(full.to_pixel_rect(&vp), whole);
+
+            // mark_all widens an existing single-cell box to the whole grid.
+            let mut tracker = DamageTracker::new();
+            tracker.mark_cell(10, 5);
+            tracker.mark_all(vp.cols, vp.rows);
+            assert_eq!(tracker, full);
+            assert_eq!(tracker.to_pixel_rect(&vp), whole);
+
+            // reset returns to the empty tracker: nothing to present.
+            tracker.reset();
+            assert_eq!(tracker, DamageTracker::new());
+            assert!(!tracker.is_damaged());
+            assert_eq!(tracker.to_pixel_rect(&vp), None);
+
+            // After a reset, the next mark starts a fresh box rather than
+            // extending the old full-grid one.
+            tracker.mark_cell(79, 23);
+            assert_eq!(tracker.to_pixel_rect(&vp), Some((79 * cell, 23 * cell, cell, cell)));
+        }
+    }
 }
