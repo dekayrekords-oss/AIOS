@@ -7,17 +7,21 @@ mod surface;
 
 mod graphics {
     use super::{framebuffer::FramebufferDescriptor, surface::FramebufferSurface};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     pub struct Display {
         pub desc: FramebufferDescriptor,
         pub pixels: Vec<u32>,
         pub available: bool,
     }
-    thread_local! { pub static DISPLAY: RefCell<Option<Display>> = const { RefCell::new(None) }; }
+    thread_local! {
+        pub static DISPLAY: RefCell<Option<Display>> = const { RefCell::new(None) };
+        pub static SURFACE_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
     pub fn descriptor() -> Option<FramebufferDescriptor> {
         DISPLAY.with(|d| d.borrow().as_ref().map(|d| d.desc))
     }
     pub fn with_surface<R>(f: impl FnOnce(&mut FramebufferSurface<'_>) -> R) -> Option<R> {
+        SURFACE_CALLS.with(|n| n.set(n.get() + 1));
         DISPLAY.with(|d| {
             let mut slot = d.borrow_mut();
             let dev = slot.as_mut()?;
@@ -244,4 +248,131 @@ fn the_compositor_refusal_names_the_real_cause() {
     .unwrap();
     wm::dispose_owned().unwrap();
     DISPLAY.with(|d| d.take());
+}
+
+/// For the `init_from_graphics` refusals that leave no compositor installed
+/// (missing GOP descriptor, screen past the WM ceiling, back-buffer OOM) and
+/// for a refusal while an active borrow holds the compositor (`Busy`), calling
+/// the real extracted `refused_transfer::present` reports zero transferred
+/// pixels, never enters `graphics::with_surface`, and modifies zero rows and
+/// zero bytes of an available in-memory framebuffer.
+///
+/// By contrast, `AlreadyInitialised` for a different screen preserves the
+/// existing owner and its pending damage (`wm::init_with_ownership`), so a
+/// later standalone `present()` may still draw for that existing owner and is
+/// intentionally outside this zero-transfer contract.
+#[test]
+fn present_transfers_zero_bytes_and_rows_after_no_compositor_or_busy_init_refusals() {
+    use aios_text_render::PixelFormat as Format;
+    use framebuffer::{FramebufferDescriptor, PixelFormat as FbFormat};
+    use graphics::{DISPLAY, SURFACE_CALLS};
+    use std::cell::Cell;
+    use wm::ScreenInfo;
+    const W: usize = 1024;
+    const H: usize = 768;
+    const PAD: usize = 9;
+    const TAIL: usize = 31;
+    const GUARD: u32 = 0xdead_beef;
+
+    let stage_available = |width: usize, height: usize, format: FbFormat| {
+        let stride = width + PAD;
+        let mut pixels = vec![GUARD; stride * height + TAIL];
+        let desc = FramebufferDescriptor::new(
+            width,
+            height,
+            stride,
+            format,
+            pixels.as_mut_ptr() as u64,
+            stride * height * 4,
+        );
+        desc.validate().unwrap();
+        DISPLAY.with(|d| {
+            d.replace(Some(graphics::Display {
+                desc,
+                pixels,
+                available: true,
+            }));
+        });
+        SURFACE_CALLS.with(|n| n.set(0));
+    };
+
+    let assert_zero_transfer = |width: usize, height: usize| {
+        let stride = width + PAD;
+        assert_eq!(refused_transfer::present(), 0);
+        assert_eq!(SURFACE_CALLS.with(Cell::get), 0);
+        DISPLAY.with(|d| {
+            let state = d.borrow();
+            let dev = state.as_ref().expect("staged framebuffer remains mounted");
+            assert!(dev.available);
+            let dirty_rows = (0..height)
+                .filter(|row| {
+                    dev.pixels[*row * stride..(*row + 1) * stride]
+                        .iter()
+                        .any(|word| *word != GUARD)
+                })
+                .count();
+            assert_eq!(dirty_rows, 0, "no scanline row or stride pad may change");
+            let dirty_bytes = dev
+                .pixels
+                .iter()
+                .flat_map(|word| (*word ^ GUARD).to_le_bytes())
+                .filter(|byte| *byte != 0)
+                .count();
+            assert_eq!(dirty_bytes, 0, "zero bytes may transfer after no-compositor or busy init refusal");
+        });
+    };
+
+    // 1. Headless machine (no GOP descriptor): no compositor installed, refusal reported, zero transfer.
+    assert!(!wm::compositor_installed());
+    DISPLAY.with(|d| d.replace(None));
+    SURFACE_CALLS.with(|n| n.set(0));
+    assert_eq!(
+        refused_transfer::init_from_graphics(),
+        Err("no GOP framebuffer")
+    );
+    assert!(!wm::compositor_installed());
+    assert_eq!(refused_transfer::present(), 0);
+    assert_eq!(SURFACE_CALLS.with(Cell::get), 0);
+
+    // 2. Oversized screen (width or height past WM ceiling) with available GOP surface: no compositor installed.
+    for (bad_w, bad_h) in [(wm::MAX_SCREEN_W + 1, H), (W, wm::MAX_SCREEN_H + 1)] {
+        stage_available(bad_w, bad_h, FbFormat::Bgr);
+        assert_eq!(
+            refused_transfer::init_from_graphics(),
+            Err("compositor refused this screen (size)")
+        );
+        assert!(!wm::compositor_installed());
+        wm::damage_all();
+        assert_zero_transfer(bad_w, bad_h);
+    }
+
+    // 3. Frame-allocator back-buffer OOM across both GOP formats with available surface: no compositor installed.
+    for format in [FbFormat::Bgr, FbFormat::Rgb] {
+        stage_available(W, H, format);
+        assert_eq!(
+            refused_transfer::init_from_graphics(),
+            Err("compositor could not allocate the back buffer")
+        );
+        assert!(!wm::compositor_installed());
+        wm::damage_all();
+        assert_zero_transfer(W, H);
+    }
+
+    // 4. Active compositor borrow (Busy): refused init and present transfer nothing while the borrow is held.
+    stage_available(W, H, FbFormat::Bgr);
+    assert!(matches!(
+        wm::init_with_ownership(ScreenInfo::new(W, H, Format::GOP_BGR), &wm::HEAP_PIXELS),
+        Ok(wm::Startup::New)
+    ));
+    wm::with_back_buffer(|_, _| {
+        assert_eq!(
+            refused_transfer::init_from_graphics(),
+            Err("compositor refused to start")
+        );
+        assert_zero_transfer(W, H);
+    })
+    .unwrap();
+    wm::dispose_owned().unwrap();
+    DISPLAY.with(|d| d.take());
+    SURFACE_CALLS.with(|n| n.set(0));
 }

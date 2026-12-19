@@ -27,6 +27,21 @@
 //! value of the real public struct whose `pix_w * pix_h` overflows, and the
 //! real method refuses it. Every other path runs the real layout code.
 //!
+//! The screens this fixture stages are the product's own keepers: the GOP
+//! handoff calls `FramebufferDescriptor::validate` before it stores a
+//! descriptor, so `begin` is never handed one that failed it. The tests check
+//! that each staged screen passes, and that each fault the handoff refuses
+//! carries the error that names it. The stand-in paint records the transfer
+//! through the real `PresentationStats::record_transfer`, as the real paint
+//! does once a blit lands, so the counts the console publishes are the real
+//! arithmetic.
+//!
+//! Not covered: the raster path (the real `present` is not extracted, so an
+//! RGB32 screen is started and named, not rendered) and the opt-in timing
+//! surface: its two fields are touched only by `present`, by the three timing
+//! accessors and by the console's own initializer, and none of those is
+//! extracted here.
+//!
 //! Run with `--test-threads=1`: the console is one global, as in the kernel.
 
 extern crate alloc;
@@ -86,7 +101,7 @@ mod graphics {
 mod fb {
     use core::cell::UnsafeCell;
 
-    use super::framebuffer::{FramebufferDescriptor, PixelFormat};
+    use super::framebuffer::{FramebufferDescriptor, FramebufferError, PixelFormat};
     use super::viewport::{GridMargins, PresentationStats, ViewportError};
     use super::{machine, Machine};
 
@@ -156,10 +171,16 @@ mod fb {
     }
 
     /// Stand-in for the real paint: a refusal must never reach it, a start
-    /// reaches it once with the full grid, and it leaves the border drawn as
-    /// the real blit does.
+    /// reaches it once with the full grid, and it leaves the border drawn and
+    /// the transfer recorded as the real blit does.
     fn present(c: &mut Cons, dmg: Damage) {
         super::record_present(dmg.cols, dmg.rows);
+        // A first paint is a full blit of the console area, and on these
+        // descriptors nothing is clipped, so the device's count is the area's
+        // own pixel count.
+        let vp = c.vp.expect("begin paints only after it stored a layout");
+        c.stats
+            .record_transfer(vp.layout.pix_w * vp.layout.pix_h, true);
         c.bordered = true;
     }
 
@@ -212,11 +233,16 @@ mod fb {
     /// A descriptor the product's own rules accept (`geometry_fits` and
     /// `validate`): the desktop layout needs 514x404, the console grid 640x192.
     fn descriptor(width: usize, height: usize) -> FramebufferDescriptor {
+        descriptor_as(width, height, PixelFormat::Bgr)
+    }
+
+    /// The same keeper in whichever of the two 32-bit formats the handoff read.
+    fn descriptor_as(width: usize, height: usize, format: PixelFormat) -> FramebufferDescriptor {
         FramebufferDescriptor::new(
             width,
             height,
             width,
-            PixelFormat::Bgr,
+            format,
             0x1000_0000,
             width * height * 4,
         )
@@ -238,27 +264,35 @@ mod fb {
         presents: usize,
         buffer: *const u32,
         words: usize,
+        stats: PresentationStats,
     }
 
-    fn start_line(scale: usize, offset: (usize, usize)) -> String {
+    fn start_line(fmt: &str, scale: usize, offset: (usize, usize)) -> String {
         format!(
-            "[KBD] fb 80x24 cells fmt=BGR32 scale={scale} at ({},{})",
+            "[KBD] fb 80x24 cells fmt={fmt} scale={scale} at ({},{})",
             offset.0, offset.1
         )
     }
 
     /// From a clean machine and console, start the console on a framebuffer it
     /// fits and check it really runs.
-    fn started(width: usize, height: usize, scale: usize, offset: (usize, usize)) -> Running {
+    fn started(
+        width: usize,
+        height: usize,
+        format: PixelFormat,
+        scale: usize,
+        offset: (usize, usize),
+    ) -> Running {
         fresh();
         machine(|m| {
-            m.desc = Some(descriptor(width, height));
+            m.desc = Some(descriptor_as(width, height, format));
             m.overflow_words = false;
         });
         // The stand-ins live in the console's one global, so count from here: a
         // later `begin` in the same process resets the terminal a second time.
         let resets = cons().term.resets;
         let clears = cons().edit.clears;
+        let stats = cons().stats;
         begin();
         let c = cons();
         assert!(c.on, "the fixture must reach a running console");
@@ -279,17 +313,32 @@ mod fb {
         assert_eq!(c.term.colors, (11, 0));
         assert_eq!(c.term.text, "AIOS kbd console - i8042 set 1 poll\n");
         assert_eq!(c.edit.clears, clears + 1);
+        // The first paint is one full blit of the console area: the real
+        // `record_transfer` counts it as a full redraw, four bytes a pixel,
+        // and no partial blit.
+        let expected_stats = PresentationStats {
+            full_redraws: stats.full_redraws + 1,
+            partial_blits: stats.partial_blits,
+            pixels_transferred: stats.pixels_transferred + words,
+            bytes_transferred: stats.bytes_transferred + words * 4,
+        };
         let running = Running {
             lines: machine(|m| m.lines.len()),
             presents: machine(|m| m.presents.len()),
             buffer: buffer.as_ptr(),
             words,
+            stats: expected_stats,
         };
         assert!(presentation_stats().is_some());
+        assert_eq!(presentation_stats(), Some(expected_stats));
         assert_eq!(machine(|m| m.presents.clone()), vec![(COLS, ROWS)]);
+        let expected_format = match format {
+            PixelFormat::Bgr => "BGR32",
+            PixelFormat::Rgb => "RGB32",
+        };
         assert_eq!(
             machine(|m| m.lines.clone()),
-            vec![start_line(scale, offset)]
+            vec![start_line(expected_format, scale, offset)]
         );
         running
     }
@@ -312,6 +361,8 @@ mod fb {
         let buffer = c.off.as_ref().expect("a refusal keeps the buffer it had");
         assert_eq!(buffer.as_ptr(), running.buffer);
         assert_eq!(buffer.len(), running.words);
+        // A refusal records no transfer either.
+        assert_eq!(c.stats, running.stats);
     }
 
     #[test]
@@ -325,7 +376,7 @@ mod fb {
         assert!(machine(|m| m.lines.is_empty()));
 
         // The same call over a running console turns it off.
-        let running = started(1280, 800, 2, (0, 208));
+        let running = started(1280, 800, PixelFormat::Bgr, 2, (0, 208));
         machine(|m| m.desc = None);
         begin();
         assert_off();
@@ -334,6 +385,62 @@ mod fb {
 
     #[test]
     fn a_screen_the_console_cannot_hold_is_refused_and_named() {
+        // The console's refusal is the second line. The first is the GOP
+        // handoff's: `read_keeper` calls `validate` before it stores a
+        // descriptor, so `begin` is never handed one that failed it. Every
+        // screen staged here is one the handoff keeps, with the page count the
+        // boot log prints for the extent it maps.
+        let staged: [(usize, usize, u64); 4] = [
+            (1280, 800, 1000),
+            (640, 480, 300),
+            (600, 480, 282),
+            (639, 480, 300),
+        ];
+        for (width, height, pages) in staged {
+            let desc = descriptor(width, height);
+            assert_eq!(desc.validate(), Ok(()));
+            assert_eq!(desc.required_bytes(), Ok(width * height * 4));
+            assert_eq!(desc.page_count(), pages);
+        }
+        // The faults it refuses instead, each with the error that names it.
+        let keeper = descriptor(1280, 800);
+        assert_eq!(
+            FramebufferDescriptor { width: 0, ..keeper }.validate(),
+            Err(FramebufferError::ZeroDimension)
+        );
+        assert_eq!(
+            FramebufferDescriptor {
+                height: 0,
+                ..keeper
+            }
+            .validate(),
+            Err(FramebufferError::ZeroDimension)
+        );
+        assert_eq!(
+            FramebufferDescriptor {
+                stride: 1279,
+                ..keeper
+            }
+            .validate(),
+            Err(FramebufferError::StrideSmallerThanWidth)
+        );
+        assert_eq!(
+            FramebufferDescriptor {
+                phys_addr: 0,
+                ..keeper
+            }
+            .validate(),
+            Err(FramebufferError::NullAddress)
+        );
+        assert_eq!(
+            FramebufferDescriptor {
+                phys_addr: u64::MAX,
+                ..keeper
+            }
+            .validate(),
+            Err(FramebufferError::AddressOverflow)
+        );
+
         // 514..639 px wide is a screen the desktop fits and 80 columns do not.
         for width in [600, 639] {
             let line = format!(
@@ -349,7 +456,7 @@ mod fb {
             assert!(machine(|m| m.presents.is_empty()));
             assert_eq!(machine(|m| m.lines.clone()), vec![line.clone()]);
 
-            let running = started(1280, 800, 2, (0, 208));
+            let running = started(1280, 800, PixelFormat::Bgr, 2, (0, 208));
             machine(|m| m.desc = Some(descriptor(width, 480)));
             begin();
             assert_off();
@@ -359,6 +466,66 @@ mod fb {
 
     #[test]
     fn a_buffer_size_that_overflows_leaves_the_console_off_silently() {
+        // The handoff's size rule: the extent is stride * 4 * height, so a
+        // padded stride needs the padding rows' bytes too, and a buffer one row
+        // short is refused with both numbers.
+        let padded =
+            FramebufferDescriptor::new(1280, 800, 1288, PixelFormat::Bgr, 0x1000_0000, 4_096_000);
+        assert_eq!(padded.bytes_per_pixel(), 4);
+        assert_eq!(padded.required_bytes(), Ok(1288 * 4 * 800));
+        assert_eq!(
+            padded.validate(),
+            Err(FramebufferError::BufferSizeTooSmall {
+                required: 1288 * 4 * 800,
+                actual: 4_096_000,
+            })
+        );
+        // The same padded stride with the extent it claims is a keeper.
+        let kept = FramebufferDescriptor::new(
+            1280,
+            800,
+            1288,
+            PixelFormat::Bgr,
+            0x1000_0000,
+            1288 * 4 * 800,
+        );
+        assert_eq!(kept.validate(), Ok(()));
+        // One row short of the visible extent.
+        let short = FramebufferDescriptor::new(
+            1280,
+            800,
+            1280,
+            PixelFormat::Bgr,
+            0x1000_0000,
+            4_096_000 - 1280 * 4,
+        );
+        assert_eq!(
+            short.validate(),
+            Err(FramebufferError::BufferSizeTooSmall {
+                required: 4_096_000,
+                actual: 4_090_880,
+            })
+        );
+        // Both overflow sites of `required_bytes`: the row, then the extent.
+        let row = FramebufferDescriptor::new(
+            usize::MAX / 2,
+            2,
+            usize::MAX / 2,
+            PixelFormat::Bgr,
+            0x1000_0000,
+            4096,
+        );
+        assert_eq!(row.validate(), Err(FramebufferError::ArithmeticOverflow));
+        let extent = FramebufferDescriptor::new(
+            usize::MAX / 4,
+            2,
+            usize::MAX / 4,
+            PixelFormat::Bgr,
+            0x1000_0000,
+            4096,
+        );
+        assert_eq!(extent.validate(), Err(FramebufferError::ArithmeticOverflow));
+
         // What the seam hands `begin` is a value the real method really refuses.
         let fitting = super::viewport::Viewport::compute(
             1280,
@@ -391,7 +558,7 @@ mod fb {
         assert!(machine(|m| m.presents.is_empty()));
         assert!(machine(|m| m.lines.is_empty()));
 
-        let running = started(1280, 800, 2, (0, 208));
+        let running = started(1280, 800, PixelFormat::Bgr, 2, (0, 208));
         machine(|m| m.overflow_words = true);
         begin();
         assert_off();
@@ -401,11 +568,16 @@ mod fb {
     #[test]
     fn a_screen_the_console_fits_starts_it_once() {
         // The 1280x800 desktop screen: scale 2, 1280x384 pixels.
-        let running = started(1280, 800, 2, (0, 208));
+        let running = started(1280, 800, PixelFormat::Bgr, 2, (0, 208));
         assert_eq!(running.words, 1280 * 384);
 
         // The 640-wide edge the refusal above sits on: scale 1, 640x192.
-        let running = started(640, 480, 1, (0, 144));
+        let running = started(640, 480, PixelFormat::Bgr, 1, (0, 144));
         assert_eq!(running.words, 640 * 192);
+
+        // The other 32-bit format the handoff can store: the console starts it
+        // the same way and names it.
+        let running = started(1280, 800, PixelFormat::Rgb, 2, (0, 208));
+        assert_eq!(running.words, 1280 * 384);
     }
 }
