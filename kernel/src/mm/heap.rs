@@ -83,7 +83,9 @@ impl Drop for HeapMutation {
 }
 
 pub fn init() {
-    let start = core::ptr::addr_of!(HEAP_MEM) as usize;
+    // The heap bytes are `mem`. `repr(C)` places that field at offset 0,
+    // so this pointer matches the wrapper's address.
+    let start = core::ptr::addr_of!(HEAP_MEM.mem) as usize;
     let end = start + HEAP_SIZE;
 
     {
