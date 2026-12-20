@@ -13,6 +13,9 @@ use crate::mm::stack::{guard_check, StackGuardCheck, UserStack, USER_STACK_PAGES
 use crate::mm::FrameAllocator;
 use alloc::vec::Vec;
 
+#[path = "elf_region_records.rs"]
+mod elf_region_records;
+
 /// Verbose per-spawn ELF-loading trace. Off by default in every build
 /// (including plain release) -- measured cost: ~13-20 unconditional
 /// `kprintln!` calls per process spawn, each a real emulated-serial-port
@@ -267,7 +270,9 @@ pub fn load(data: &[u8], exports: &[Export]) -> Result<Image, &'static str> {
     if ELF_TRACE {
         crate::kprintln!("elf: allocating segments");
     }
-    let mut loaded: Vec<(u64, u64, u64)> = Vec::new();
+    // Reserve the complete rollback ledger before taking any physical frames.
+    // Each region contributes at most one entry, so the pushes cannot grow it.
+    let mut loaded = elf_region_records::reserve(regions.len())?;
     for region in &regions {
         if ELF_TRACE {
             crate::kprintln!(

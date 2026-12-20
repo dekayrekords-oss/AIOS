@@ -11,6 +11,8 @@
 
 #[path = "../../kernel/src/desktop/assistant.rs"]
 pub mod assistant;
+#[path = "../../kernel/src/elf_region_records.rs"]
+mod elf_region_records;
 
 use aios_text_render::{PixelFormat, Surface};
 
