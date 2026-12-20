@@ -2134,6 +2134,10 @@ pub fn init(_db: &crate::memory::MemoryDb) {
     // `smp cpus=N` can never be printed for a configuration whose APs are not
     // actually parked.
     let arm = apic::timer_arm_snapshot();
+    // Never publish a PASS banner from an x2APIC handoff: refuse loudly with
+    // the same path enable() and every LAPIC MMIO access use, rather than
+    // printing x2=1 as if it were acceptable evidence.
+    apic::require_xapic(arm.apic_base_msr);
     let bsp_ticks = after[0].0.wrapping_sub(before[0].0);
     crate::kprintln!(
         "[TEST:PASS] smp cpus={online} verdict={} bsp_ticks={bsp_ticks} mode={} bus={} tsc={} period={} lvt={:#x} cur={} tpr={:#x} dl={} now={} isr={} irr={} msr={:#x} mmio={:#x} x2={} pit={}",

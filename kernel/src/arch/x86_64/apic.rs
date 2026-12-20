@@ -449,6 +449,10 @@ pub struct TimerArm {
 /// Read the timer's arming state. Safe to call once the LAPIC MMIO base is set.
 pub fn timer_arm_snapshot() -> TimerArm {
     let vector = LAPIC_TIMER_VECTOR;
+    // Admit this CPU explicitly before the raw IA32_APIC_BASE value enters the
+    // snapshot. Do not rely on another field's `lapic_read` having run first.
+    let apic_base_msr = rdmsr(IA32_APIC_BASE_MSR);
+    require_xapic(apic_base_msr);
     TimerArm {
         bus_hz: bus_hz(),
         tsc_hz: tsc_hz(),
@@ -458,7 +462,7 @@ pub fn timer_arm_snapshot() -> TimerArm {
         tpr: lapic_read(LAPIC_TPR),
         deadline: rdmsr(IA32_TSC_DEADLINE_MSR),
         tsc_now: rdtsc(),
-        apic_base_msr: rdmsr(IA32_APIC_BASE_MSR),
+        apic_base_msr,
         mmio: lapic_base(),
         isr: lapic_vector_bit(0x100, vector),
         irr: lapic_vector_bit(0x200, vector),
@@ -477,7 +481,11 @@ fn lapic_vector_bit(base: u32, vector: u8) -> u32 {
 // ── LAPIC enable / EOI / spurious ───────────────────────────────────────────
 
 /// Refuse unsupported handoff without logging locks or any LAPIC access.
-fn require_xapic(apic_base: u64) {
+///
+/// Public for callers that publish an xAPIC-only result (the SMP acceptance
+/// banner) to check the same MSR readback before emitting it, not to validate
+/// arbitrary software-generated MSR words.
+pub fn require_xapic(apic_base: u64) {
     if let Err(message) = apic_handoff::xapic_handoff(apic_base) {
         unsafe { asm!("cli", options(nomem, nostack)); }
         for &byte in message {

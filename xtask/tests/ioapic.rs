@@ -260,3 +260,59 @@ fn xapic_enable_value_changes_only_bit_eleven_and_is_idempotent() {
         }
     }
 }
+
+#[test]
+fn timer_arm_snapshot_guards_raw_apic_base_read() {
+    // Top-level fn whose closing brace is at column zero. Use the full
+    // signature so the return type's `TimerArm {` cannot be mistaken for the
+    // struct literal inside the body.
+    fn body<'a>(source: &'a str, signature: &str) -> &'a str {
+        source.split_once(signature).expect("function exists").1
+            .split_once("\n}").expect("function closes").0
+    }
+    fn before(source: &str, first: &str, second: &str) {
+        assert!(source.find(first).expect(first) < source.find(second).expect(second));
+    }
+
+    let source = include_str!("../../kernel/src/arch/x86_64/apic.rs");
+    let snapshot = body(source, "fn timer_arm_snapshot() -> TimerArm {");
+    // The raw MSR value is hoisted to a local, admitted explicitly, and only
+    // then stored in the snapshot: no dependence on sibling field order.
+    before(snapshot, "let apic_base_msr = rdmsr(IA32_APIC_BASE_MSR);",
+        "require_xapic(apic_base_msr);");
+    before(snapshot, "require_xapic(apic_base_msr);", "TimerArm {");
+    assert!(snapshot.contains("apic_base_msr,"), "field must use the admitted local");
+    assert!(!snapshot.contains("apic_base_msr: rdmsr("),
+        "a raw read must not re-enter the struct literal");
+    assert_eq!(snapshot.matches("rdmsr(IA32_APIC_BASE_MSR)").count(), 1);
+    // The policy that this explicit call invokes is the one exercised here.
+    let reason = &b"[BOOT] ERROR: x2APIC firmware handoff unsupported; xAPIC MMIO unavailable; halting\n"[..];
+    assert_eq!(apic_handoff::xapic_handoff((1u64 << 10) | (1 << 11)), Err(reason));
+    assert_eq!(apic_handoff::xapic_handoff(1u64 << 11), Ok(()));
+}
+
+#[test]
+fn acceptance_banner_refuses_x2apic_before_pass() {
+    let source = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let call = "apic::require_xapic(arm.apic_base_msr);";
+    let banner = "[TEST:PASS] smp cpus=";
+    let call_pos = source.find(call).expect("banner checks the snapshot MSR");
+    let banner_pos = source.find(banner).expect("acceptance banner exists");
+    assert!(call_pos < banner_pos, "xAPIC refusal must precede the PASS banner");
+    assert_eq!(source.matches(call).count(), 1);
+    assert_eq!(source.matches(banner).count(), 1);
+    let arm_pos = source.find("let arm = apic::timer_arm_snapshot();")
+        .expect("snapshot is taken before the check");
+    assert!(arm_pos < call_pos, "the guarded value must be the snapshot just taken");
+    assert_eq!(source[arm_pos..call_pos].matches("timer_arm_snapshot(").count(), 1,
+        "no second snapshot may intervene before the check");
+    // The banner still prints bit 10 from that same snapshot, so the refusal
+    // and the evidence cannot drift to different MSR readbacks.
+    assert!(source[banner_pos..].contains("(arm.apic_base_msr >> 10) & 1"));
+    // The banner uses the same public refusal as enable() and lapic_addr().
+    let apic = include_str!("../../kernel/src/arch/x86_64/apic.rs");
+    assert!(apic.contains("pub fn require_xapic(apic_base: u64)"));
+    let reason = &b"[BOOT] ERROR: x2APIC firmware handoff unsupported; xAPIC MMIO unavailable; halting\n"[..];
+    assert_eq!(apic_handoff::xapic_handoff((1u64 << 10) | (1 << 11)), Err(reason));
+    assert_eq!(apic_handoff::xapic_handoff(1u64 << 11), Ok(()));
+}
