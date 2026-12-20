@@ -155,8 +155,8 @@ pub struct Assistant {
     rows: usize,
     /// The grid as last rendered, so a render can report exactly what changed.
     grid: Vec<Cell>,
-    /// The grid being built. Swapped with `grid` at the end of a render, so a
-    /// render allocates nothing.
+    /// The grid being built. Swapped with `grid` at the end of a render, so
+    /// cell storage is reused. Nonempty transcript wrapping can still allocate.
     scratch: Vec<Cell>,
     messages: Vec<Message>,
     next_req_id: u64,
@@ -187,6 +187,21 @@ impl Assistant {
         };
         panel.resize(cols, rows);
         panel
+    }
+
+    /// Reserve both cell grids before a window can publish this panel.
+    /// Overflow or a refused allocation leaves no partially constructed panel.
+    pub fn try_new(cols: usize, rows: usize) -> Option<Self> {
+        let cells = cols.checked_mul(rows)?;
+        let mut panel = Self::new(0, 0);
+        panel.grid.try_reserve_exact(cells).ok()?;
+        panel.scratch.try_reserve_exact(cells).ok()?;
+        // Capacity was reserved above; resize only initializes cells.
+        panel.grid.resize(cells, Cell::default());
+        panel.scratch.resize(cells, Cell::default());
+        panel.cols = cols;
+        panel.rows = rows;
+        Some(panel)
     }
 
     /// Grid size.
@@ -569,10 +584,9 @@ impl Assistant {
             };
         }
         let input_row = rows.saturating_sub(1);
-        let mut line = String::from("> ");
-        line.push_str(self.input());
-        put_text(&mut next, cols, input_row, &line, 15, 0);
-        let cursor_col = line.chars().count().min(cols.saturating_sub(1));
+        let input = "> ".chars().chain(self.input().chars());
+        put_chars(&mut next, cols, input_row, input, 15, 0);
+        let cursor_col = (2 + self.input().chars().count()).min(cols.saturating_sub(1));
         if cursor_col < cols {
             next[input_row * cols + cursor_col] = Cell {
                 ch: '_',
@@ -607,8 +621,7 @@ impl Assistant {
                     draw_cell(surface, col * cell_w, row * cell_h, cell_w, cell_h, &cell);
                 }
             }
-            self.grid = next;
-            self.scratch = alloc::vec![Cell::default(); cols * rows];
+            self.scratch = core::mem::replace(&mut self.grid, next);
             self.ever_rendered = true;
             damage.full = true;
             return damage;
@@ -621,8 +634,7 @@ impl Assistant {
             damage.rows[damage.count] = row as u16;
             damage.count += 1;
         }
-        self.grid = next;
-        self.scratch = alloc::vec![Cell::default(); cols * rows];
+        self.scratch = core::mem::replace(&mut self.grid, next);
         self.ever_rendered = true;
         damage
     }
@@ -653,10 +665,17 @@ pub fn scroll_thumb(visible: usize, total: usize, scroll: usize) -> (usize, usiz
 
 /// Write `text` into row `row` of a `cols`-wide grid, one char per cell.
 fn put_text(grid: &mut [Cell], cols: usize, row: usize, text: &str, fg: u8, bg: u8) {
+    put_chars(grid, cols, row, text.chars(), fg, bg);
+}
+
+fn put_chars(
+    grid: &mut [Cell], cols: usize, row: usize,
+    text: impl Iterator<Item = char>, fg: u8, bg: u8,
+) {
     if row * cols >= grid.len() {
         return;
     }
-    for (col, ch) in text.chars().enumerate() {
+    for (col, ch) in text.enumerate() {
         if col >= cols {
             break;
         }
@@ -803,4 +822,39 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
         out.push(line);
     }
     out
+}
+
+#[cfg(test)]
+mod construction_tests {
+    use super::*;
+    use aios_text_render::PixelFormat;
+
+    #[test]
+    fn fallible_grids_refuse_overflow_and_capacity_without_a_panel() {
+        assert!(Assistant::try_new(usize::MAX, 2).is_none());
+        assert!(Assistant::try_new(usize::MAX, 1).is_none());
+        assert_eq!(Assistant::try_new(12, 6).expect("retry").size(), (12, 6));
+    }
+
+    #[test]
+    fn empty_first_paint_reuses_both_grids_and_draws_the_prompt() {
+        let mut panel = Assistant::try_new(12, 6).expect("panel");
+        let old_grid = panel.grid.as_ptr();
+        let old_scratch = panel.scratch.as_ptr();
+        let mut pixels = alloc::vec![0u32; 96 * 48];
+        let mut surface = Surface::new(&mut pixels, 96, 48, 96, PixelFormat::GOP_BGR)
+            .expect("surface");
+        assert!(panel.render(&mut surface, 8, 8).full);
+        assert_eq!(panel.grid.as_ptr(), old_scratch);
+        assert_eq!(panel.scratch.as_ptr(), old_grid);
+        assert_eq!(panel.grid[4 * 12].ch, '-');
+        assert_eq!(panel.grid[5 * 12].ch, '>');
+        assert_eq!(panel.grid[5 * 12 + 1].ch, ' ');
+        assert_eq!(panel.grid[5 * 12 + 2].ch, '_');
+        assert!(panel.render(&mut surface, 8, 8).is_empty());
+        assert_eq!(panel.grid.as_ptr(), old_grid);
+        assert_eq!(panel.scratch.as_ptr(), old_scratch);
+        assert_eq!(panel.messages.capacity(), 0);
+        assert_eq!(panel.input.capacity(), 0);
+    }
 }

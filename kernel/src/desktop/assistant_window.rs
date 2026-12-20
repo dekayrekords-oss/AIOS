@@ -151,9 +151,8 @@ fn open_without_transport(rect: Rect) -> Option<WinId> {
     if let Some(s) = state() {
         return Some(s.win);
     }
-    // Measure before anything is created, so a refusal leaves no window and no
-    // allocation behind. `wm::client_rect` is the default-height geometry the
-    // window will get; the session does not change the title-bar height.
+    // Estimate before taking ownership. The initializer below checks the
+    // actual themed client dimensions while the window is still unpublished.
     let cell = session_cell();
     let client = wm::client_rect(rect);
     let cols = client.w as usize / cell;
@@ -183,46 +182,49 @@ fn open_without_transport(rect: Rect) -> Option<WinId> {
         );
         return None;
     }
-    let win = wm::create_window(TITLE, rect).ok()?;
-    let client = match wm::window_client_rect(win) {
-        Some(c) => c,
-        None => {
-            let _ = wm::destroy_window(win);
+    let (win, panel) = match wm::create_window_initialized(TITLE, rect, |surface| {
+        let cols = surface.width() / cell;
+        let rows = surface.height() / cell;
+        if cols < MIN_COLS || rows < MIN_ROWS {
+            return Err(wm::WmError::InvalidRect);
+        }
+        let need = panel_bytes(cols, rows) + SLACK;
+        let free = crate::mm::heap::size_bytes().saturating_sub(crate::mm::heap::used_bytes());
+        if free < need {
+            return Err(wm::WmError::OutOfMemory);
+        }
+        let mut panel = Assistant::try_new(cols, rows).ok_or(wm::WmError::OutOfMemory)?;
+        // A new panel has no transcript or input. Its first render uses only
+        // the reserved grids, static labels and the unpublished surface.
+        if !panel.render(surface, cell, cell).full {
+            return Err(wm::WmError::InvalidRect);
+        }
+        Ok(panel)
+    }) {
+        Ok(prepared) => prepared,
+        Err(_) => {
+            crate::kprintln!("[DESKTOP] assistant skipped: window or panel preparation refused");
             return None;
         }
     };
-    // Defensive: the geometry was measured above, so this cannot fire unless
-    // the title-bar height changed between the measurement and the creation.
-    let cols = client.w as usize / cell;
-    let rows = client.h as usize / cell;
-    if cols < MIN_COLS || rows < MIN_ROWS {
-        let _ = wm::destroy_window(win);
-        return None;
-    }
+    // Publication and focus happened only after the complete first paint.
+    // Moving these owned values into the static performs no allocation.
     // SAFETY: see StateCell.
     unsafe {
         *STATE.0.get() = Some(State {
             win,
-            panel: Assistant::new(cols, rows),
+            panel,
             cell,
             pending: Vec::new(),
         });
-    }
-    // The render, not `service` (see [`render`]): the deferred boot path must
-    // be side-effect-free for a transport that already exists.
-    if let Some(s) = state() {
-        render(s, win);
     }
     Some(win)
 }
 
 /// Paint the panel into its window surface and mark the rows that changed.
 ///
-/// The construction path calls this instead of [`service`] because a fresh
-/// panel has no keys, no pending prompts and no replies: the render is the
-/// whole first paint, and skipping `service` keeps a deferred boot from
-/// touching a bridge that already exists — `service` reaps and supervises
-/// workers and drains replies.
+/// Construction paints the initial surface before publication. This helper
+/// repaints the published window during [`service`] when its panel changes.
 fn render(s: &mut State, win: WinId) {
     let Some(client) = wm::window_client_rect(win) else {
         return;
@@ -428,6 +430,129 @@ mod tests {
 
     fn screen() -> wm::ScreenInfo {
         wm::ScreenInfo::new(1280, 800, aios_text_render::PixelFormat::GOP_BGR)
+    }
+
+    struct LimitedPixels {
+        live: core::sync::atomic::AtomicUsize,
+        limit: core::sync::atomic::AtomicUsize,
+        frees: core::sync::atomic::AtomicUsize,
+    }
+
+    impl LimitedPixels {
+        const fn new(limit: usize) -> Self {
+            Self {
+                live: core::sync::atomic::AtomicUsize::new(0),
+                limit: core::sync::atomic::AtomicUsize::new(limit),
+                frees: core::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl wm::PixelAllocator for LimitedPixels {
+        fn alloc(&self, words: usize) -> Option<wm::PixelBuf> {
+            let live = self.live.load(core::sync::atomic::Ordering::Relaxed);
+            if live + words > self.limit.load(core::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            let buf = wm::PixelAllocator::alloc(&wm::HEAP_PIXELS, words)?;
+            self.live.fetch_add(words, core::sync::atomic::Ordering::Relaxed);
+            Some(buf)
+        }
+
+        unsafe fn free(&self, buf: wm::PixelBuf) {
+            self.live.fetch_sub(buf.words(), core::sync::atomic::Ordering::Relaxed);
+            self.frees.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            wm::PixelAllocator::free(&wm::HEAP_PIXELS, buf);
+        }
+    }
+
+    #[test]
+    fn assistant_surface_refusal_preserves_focus_state_and_retry() {
+        use core::sync::atomic::Ordering::Relaxed;
+        static PIXELS: LimitedPixels = LimitedPixels::new(usize::MAX);
+        let lock = super::super::host_lock();
+        let cleanup = Cleanup;
+        release_desktop();
+        wm::init_with_ownership(screen(), &PIXELS).expect("compositor");
+        let terminal = wm::create_window("terminal", Rect::new(0, 0, 100, 80))
+            .expect("terminal");
+        let live = PIXELS.live.load(Relaxed);
+        PIXELS.limit.store(live, Relaxed);
+        assert!(super::open_deferred(Rect::new(80, 40, 640, 480)).is_none());
+        assert!(super::win().is_none());
+        assert!(!super::created_by_last_open());
+        assert_eq!(wm::window_count(), 1);
+        assert_eq!(wm::focused(), Some(terminal));
+        assert_eq!(PIXELS.live.load(Relaxed), live);
+        assert_eq!(llm_bridge_glue::starts(), 0);
+        PIXELS.limit.store(usize::MAX, Relaxed);
+        let assistant = super::open_deferred(Rect::new(80, 40, 640, 480)).expect("retry");
+        assert_eq!(assistant.0, terminal.0 + 1, "refusal did not consume an id");
+        assert!(super::created_by_last_open());
+        assert_eq!(wm::window_count(), 2);
+        assert_eq!(wm::focused(), Some(assistant));
+        drop(cleanup);
+        assert_eq!(PIXELS.live.load(Relaxed), 0);
+        drop(lock);
+    }
+
+    #[test]
+    fn panel_capacity_refusal_returns_unpublished_surface_and_keeps_id() {
+        use core::sync::atomic::Ordering::Relaxed;
+        static PIXELS: LimitedPixels = LimitedPixels::new(usize::MAX);
+        let mut c = wm::Compositor::new_with(screen(), &PIXELS).expect("compositor");
+        let terminal = c.create_window("terminal", Rect::new(0, 0, 100, 80)).expect("terminal");
+        let live = PIXELS.live.load(Relaxed);
+        let frees = PIXELS.frees.load(Relaxed);
+        let failed = c.create_window_initialized(
+            "assistant", Rect::new(80, 40, 640, 480), wm::WindowKind::Frame,
+            |_| super::Assistant::try_new(usize::MAX, 1).ok_or(wm::WmError::OutOfMemory),
+        );
+        assert!(matches!(failed, Err(wm::WmError::OutOfMemory)));
+        assert_eq!(c.window_count(), 1);
+        assert_eq!(c.focused(), Some(terminal));
+        assert_eq!(PIXELS.live.load(Relaxed), live);
+        assert_eq!(PIXELS.frees.load(Relaxed), frees + 1);
+        let next = c.create_window("retry", Rect::new(80, 40, 640, 480)).expect("retry");
+        assert_eq!(next.0, terminal.0 + 1);
+        c.dispose();
+        assert_eq!(PIXELS.live.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn actual_client_refusal_needs_no_destroy_and_first_paint_is_complete() {
+        let mut c = wm::Compositor::new(screen()).expect("compositor");
+        assert!(c.set_title_bar_height(wm::MAX_TITLE_BAR_H));
+        // Default-height prediction fits; the real themed client has five rows.
+        let height = wm::MAX_TITLE_BAR_H + 2 * wm::BORDER + 5 * super::CELL as i32;
+        let rect = Rect::new(0, 0, 240, height as u32);
+        assert!(wm::client_rect(rect).h as usize / super::CELL >= super::MIN_ROWS);
+        let refused = c.create_window_initialized("assistant", rect, wm::WindowKind::Frame, |surface| {
+            let rows = surface.height() / super::CELL;
+            assert_eq!(rows, 5);
+            if rows < super::MIN_ROWS {
+                return Err(wm::WmError::InvalidRect);
+            }
+            Ok(())
+        });
+        assert!(matches!(refused, Err(wm::WmError::InvalidRect)));
+        assert_eq!(c.window_count(), 0);
+        assert_eq!(c.focused(), None);
+        let (id, mut panel) = c.create_window_initialized(
+            "assistant", Rect::new(0, 0, 240, 240), wm::WindowKind::Frame,
+            |surface| {
+                let mut panel = super::Assistant::try_new(surface.width() / 8, surface.height() / 8)
+                    .ok_or(wm::WmError::OutOfMemory)?;
+                assert!(panel.render(surface, 8, 8).full);
+                Ok(panel)
+            },
+        ).expect("painted window");
+        assert_eq!(id.0, 1, "geometry refusal did not publish or spend an id");
+        assert_eq!(c.focused(), Some(id));
+        let damage = c.with_window_surface(id, |surface| panel.render(surface, 8, 8))
+            .expect("published surface");
+        assert!(damage.is_empty(), "the first paint was already complete");
+        c.dispose();
     }
 
     #[test]

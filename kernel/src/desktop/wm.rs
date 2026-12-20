@@ -1049,6 +1049,21 @@ impl Compositor {
         rect: Rect,
         kind: WindowKind,
     ) -> Result<WinId, WmError> {
+        self.create_window_initialized(title, rect, kind, |_| Ok(()))
+            .map(|(id, ())| id)
+    }
+
+    /// Prepare and paint a client before publishing its window or focus.
+    /// The initializer runs under the compositor borrow and must not call the
+    /// global window-manager functions. A refusal frees the unpublished surface
+    /// directly; no window id, focus change or fallible destroy is involved.
+    pub fn create_window_initialized<T>(
+        &mut self,
+        title: &str,
+        rect: Rect,
+        kind: WindowKind,
+        initialize: impl FnOnce(&mut Surface<'_>) -> Result<T, WmError>,
+    ) -> Result<(WinId, T), WmError> {
         if self.windows.len() >= MAX_WINDOWS {
             return Err(WmError::TooManyWindows);
         }
@@ -1069,16 +1084,41 @@ impl Compositor {
             return Err(WmError::OutOfMemory);
         }
 
+        // Complete all heap reservations before taking a client surface. A
+        // later push cannot allocate, and title construction is fallible too.
+        self.windows.try_reserve(1).map_err(|_| WmError::OutOfMemory)?;
+        let prefix = title_prefix(title);
+        let mut title = String::new();
+        title.try_reserve_exact(prefix.len()).map_err(|_| WmError::OutOfMemory)?;
+        title.push_str(prefix);
         let id = WinId(self.next_id);
-        self.next_id = self.next_id.saturating_add(1);
         let bg = self.theme.client_bg.to_pixel(self.screen.format);
         let mut client_buf = self.alloc.alloc(pixels).ok_or(WmError::OutOfMemory)?;
         // SAFETY: the allocator just handed this over and nothing else has it.
         unsafe { client_buf.as_mut_slice() }.fill(bg);
+        let initialized = match Surface::new(
+            unsafe { client_buf.as_mut_slice() },
+            client.w as usize,
+            client.h as usize,
+            client.w as usize,
+            self.screen.format,
+        ) {
+            Ok(mut surface) => initialize(&mut surface),
+            Err(_) => Err(WmError::InvalidRect),
+        };
+        let initialized = match initialized {
+            Ok(value) => value,
+            Err(error) => {
+                // It never entered the window table; return its surface while
+                // this same borrow still owns it. PixelBuf has no Drop.
+                unsafe { self.alloc.free(client_buf) };
+                return Err(error);
+            }
+        };
         let window = Window {
             id,
             kind,
-            title: truncate_title(title),
+            title,
             frame: rect,
             title_bar_h,
             client: client_buf,
@@ -1089,6 +1129,7 @@ impl Compositor {
             outside_pressed: false,
         };
         self.windows.push(window);
+        self.next_id = self.next_id.saturating_add(1);
         self.damage_rect(rect);
         if kind == WindowKind::Frame {
             let previous = self.focus.replace(id);
@@ -1098,7 +1139,7 @@ impl Compositor {
                 }
             }
         }
-        Ok(id)
+        Ok((id, initialized))
     }
 
     /// The kind `win` was created with.
@@ -1149,7 +1190,7 @@ impl Compositor {
     /// a surface (`PixelBuf` is `Copy`; the allocator is the owner). There is
     /// no framebuffer work here — a partial blit has already changed pixels
     /// the software side cannot take back.
-    fn dispose(mut self) {
+    pub(super) fn dispose(mut self) {
         for window in self.windows.drain(..) {
             // SAFETY: the surface came from this compositor's allocator, the
             // window is out of the table, and the compositor is out of the
@@ -1925,15 +1966,20 @@ impl Compositor {
 }
 
 /// `title` cut to `TITLE_MAX` bytes on a char boundary.
+#[cfg(test)]
 fn truncate_title(title: &str) -> String {
+    String::from(title_prefix(title))
+}
+
+fn title_prefix(title: &str) -> &str {
     if title.len() <= TITLE_MAX {
-        return String::from(title);
+        return title;
     }
     let mut end = TITLE_MAX;
     while end > 0 && !title.is_char_boundary(end) {
         end -= 1;
     }
-    String::from(&title[..end])
+    &title[..end]
 }
 
 
@@ -2104,6 +2150,17 @@ pub fn create_window(title: &str, rect: Rect) -> Result<WinId, WmError> {
         Some(result) => result,
         None => Err(WmError::NotInitialised),
     }
+}
+
+/// A framed window whose initializer succeeds before publication. See
+/// [`Compositor::create_window_initialized`].
+pub fn create_window_initialized<T>(
+    title: &str,
+    rect: Rect,
+    initialize: impl FnOnce(&mut Surface<'_>) -> Result<T, WmError>,
+) -> Result<(WinId, T), WmError> {
+    with(|c| c.create_window_initialized(title, rect, WindowKind::Frame, initialize))
+        .unwrap_or(Err(WmError::NotInitialised))
 }
 
 /// See [`Compositor::create_window_with`].

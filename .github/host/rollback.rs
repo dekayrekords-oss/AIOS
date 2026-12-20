@@ -190,6 +190,31 @@ pub mod wm {
             else { m.live.push(m.creations); Ok(WinId(m.creations)) }
         })
     }
+    pub use super::transfer_wm::WmError;
+    pub fn create_window_initialized<T>(
+        _: &str,
+        _: Rect,
+        initialize: impl FnOnce(&mut aios_text_render::Surface<'_>) -> Result<T, WmError>,
+    ) -> Result<(WinId, T), WmError> {
+        record("create");
+        let candidate = machine(|m| {
+            m.creations += 1;
+            if m.fail_create == m.creations { Err(WmError::OutOfMemory) }
+            else { Ok(WinId(m.creations)) }
+        })?;
+        let (width, height) = if machine(|m| m.assistant_client_small) {
+            (8, 8)
+        } else {
+            (240, 160)
+        };
+        let mut pixels = vec![0u32; width * height];
+        let mut surface = aios_text_render::Surface::new(
+            &mut pixels, width, height, width, aios_text_render::PixelFormat::GOP_BGR,
+        ).map_err(|_| WmError::InvalidRect)?;
+        let value = initialize(&mut surface)?;
+        machine(|m| m.live.push(candidate.0));
+        Ok((candidate, value))
+    }
     /// The client area a frame will get: the machine's switch decides whether
     /// the assistant's panel fits, so the extracted open path can be driven
     /// into its own refusals rather than past them.
@@ -413,9 +438,25 @@ mod assistant {
         pub cols: usize,
         pub rows: usize,
     }
+    pub struct RenderDamage { pub full: bool }
     impl Assistant {
         pub fn new(cols: usize, rows: usize) -> Self {
             Self { cols, rows }
+        }
+        pub fn try_new(cols: usize, rows: usize) -> Option<Self> {
+            Some(Self::new(cols, rows))
+        }
+        pub fn render(
+            &mut self,
+            surface: &mut aios_text_render::Surface<'_>,
+            cell_w: usize,
+            cell_h: usize,
+        ) -> RenderDamage {
+            RenderDamage {
+                full: cell_w != 0 && cell_h != 0
+                    && self.cols <= surface.width() / cell_w
+                    && self.rows <= surface.height() / cell_h,
+            }
         }
     }
 }
