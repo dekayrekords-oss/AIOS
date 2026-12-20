@@ -210,3 +210,41 @@ pub fn span_covered(
     }
     true
 }
+
+/// Numeric UEFI `MemoryType` discriminants admitted for pre-exit firmware root
+/// reads, and the pure classification over them. The kernel passes the public
+/// raw field `MemoryType.0`; host tests pass the same integers. This module has
+/// no firmware or crate dependency so the host test includes this very file.
+pub mod readable_type {
+    pub const LOADER_DATA: u32 = 2;
+    pub const BOOT_SERVICES_DATA: u32 = 4;
+    pub const RUNTIME_SERVICES_DATA: u32 = 6;
+    pub const ACPI_RECLAIM: u32 = 9;
+    pub const ACPI_NON_VOLATILE: u32 = 10;
+
+    /// The five descriptor types whose ranges may cover an RSDP read.
+    /// Everything else — reserved, loader/boot/runtime code, conventional,
+    /// unusable, MMIO, MMIO port space, PAL, persistent, unaccepted, and
+    /// OEM/OS-loader/custom values — is refused.
+    pub fn is_admitted(raw: u32) -> bool {
+        matches!(raw,
+            LOADER_DATA
+            | BOOT_SERVICES_DATA
+            | RUNTIME_SERVICES_DATA
+            | ACPI_RECLAIM
+            | ACPI_NON_VOLATILE)
+    }
+}
+
+/// Project firmware descriptors `(raw_memory_type, phys_start, page_count)` to
+/// the RAM ranges that may cover a pre-exit root read, preserving descriptor
+/// order. Pure and dependency-free: the kernel calls this unchanged with
+/// `MemoryType.0`, and host tests execute the same classification.
+pub fn readable_ranges<I>(descriptors: I) -> impl Iterator<Item = (u64, u64)> + Clone
+where
+    I: Iterator<Item = (u32, u64, u64)> + Clone,
+{
+    descriptors
+        .filter(|(ty, _, _)| readable_type::is_admitted(*ty))
+        .map(|(_, phys, pages)| (phys, pages))
+}

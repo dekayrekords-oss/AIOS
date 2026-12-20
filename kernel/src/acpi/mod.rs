@@ -83,12 +83,14 @@ fn parse_xsdt(xsdt_phys: u64) -> Option<Vec<u64>> {
 /// Firmware still owns the active mappings here. Bound root reads to data RAM
 /// from the preliminary map, before touching either the header or declared body.
 fn root_span_covered(db: &crate::memory::MemoryDb, addr: u64, len: usize) -> bool {
-    use uefi::boot::MemoryType;
-    let ranges = db.entries().iter().filter(|d| matches!(d.ty,
-        MemoryType::LOADER_DATA | MemoryType::BOOT_SERVICES_DATA |
-        MemoryType::RUNTIME_SERVICES_DATA | MemoryType::ACPI_RECLAIM |
-        MemoryType::ACPI_NON_VOLATILE
-    )).map(|d| (d.phys_start, d.page_count));
+    // The descriptor admission policy is a pure helper in `root`, shared with
+    // the host tests so the exact five-type classification is executed there,
+    // not pinned as source text. `MemoryType.0` is its public raw discriminant.
+    let ranges = root::readable_ranges(
+        db.entries()
+            .iter()
+            .map(|d| (d.ty.0, d.phys_start, d.page_count)),
+    );
     root::span_covered(addr, len, ranges)
 }
 

@@ -433,3 +433,99 @@ fn staged_maximum_declared_length_requires_its_last_byte() {
     snapshot.capture(0x1000, &bytes[..result.unwrap()]).unwrap();
     assert_eq!(snapshot.bytes(), Some(bytes.as_slice()));
 }
+
+// Execute the kernel's actual descriptor admission policy. These tests call
+// the pure helper the kernel calls (`root::readable_ranges`), so the five-type
+// allowlist is checked by behaviour instead of a source-text pin. No raw
+// firmware pointer, MemoryDb or UEFI service is involved.
+#[test]
+fn root_descriptor_filter_admits_each_of_the_five_firmware_types() {
+    use root::readable_type as ty;
+    for raw in [
+        ty::LOADER_DATA,
+        ty::BOOT_SERVICES_DATA,
+        ty::RUNTIME_SERVICES_DATA,
+        ty::ACPI_RECLAIM,
+        ty::ACPI_NON_VOLATILE,
+    ] {
+        assert!(ty::is_admitted(raw), "raw type {raw} must be admitted");
+        let descriptors = [(raw, 0x1000u64, 1u64)];
+        assert!(
+            root::span_covered(0x1000, 36, root::readable_ranges(descriptors.into_iter())),
+            "raw type {raw} must cover the root"
+        );
+    }
+}
+
+#[test]
+fn root_descriptor_filter_refuses_every_other_type() {
+    // 0 reserved, 1 loader code, 3 boot-services code, 5 runtime code,
+    // 7 conventional, 8 unusable, 11 MMIO, 12 MMIO port, 13 PAL, 14
+    // persistent, 15 unaccepted, 16 MAX, then OEM / OS-loader / custom space.
+    for raw in [
+        0u32, 1, 3, 5, 7, 8, 11, 12, 13, 14, 15, 16,
+        0x1234, 0x7000_0000, 0x8000_0000, u32::MAX,
+    ] {
+        assert!(!root::readable_type::is_admitted(raw), "raw type {raw:#x} must be refused");
+        let descriptors = [(raw, 0x1000u64, 1u64)];
+        assert!(
+            !root::span_covered(0x1000, 36, root::readable_ranges(descriptors.into_iter())),
+            "raw type {raw:#x} must not cover the root"
+        );
+    }
+}
+
+#[test]
+fn root_descriptor_filter_respects_abutting_and_boundary_descriptors() {
+    use root::readable_type as ty;
+    // A 36-byte root at 0x1ff0 crosses the 0x1000 -> 0x2000 page boundary:
+    // both pages must be admitted, in either descriptor order.
+    let crossing = [(ty::LOADER_DATA, 0x1000u64, 1u64),
+                    (ty::ACPI_RECLAIM, 0x2000u64, 1u64)];
+    for pair in [crossing, [crossing[1], crossing[0]],
+                 [(ty::BOOT_SERVICES_DATA, 0x1000u64, 1u64),
+                  (ty::ACPI_NON_VOLATILE, 0x2000u64, 1u64)]] {
+        assert!(root::span_covered(
+            0x1ff0, 36, root::readable_ranges(pair.into_iter()),
+        ));
+    }
+    // A refused neighbour on either side of the crossing breaks coverage.
+    for pair in [
+        [(ty::LOADER_DATA, 0x1000u64, 1u64), (0u32, 0x2000u64, 1u64)],
+        [(8u32, 0x1000u64, 1u64), (ty::ACPI_RECLAIM, 0x2000u64, 1u64)],
+        [(11u32, 0x1000u64, 1u64), (ty::LOADER_DATA, 0x2000u64, 1u64)],
+    ] {
+        assert!(!root::span_covered(
+            0x1ff0, 36, root::readable_ranges(pair.into_iter()),
+        ));
+    }
+    // A single admitted page covers a read ending exactly at the page edge,
+    // but not one byte past it.
+    let one_page = [(ty::RUNTIME_SERVICES_DATA, 0x1000u64, 1u64)];
+    assert!(root::span_covered(
+        0x1fec, 20, root::readable_ranges(one_page.into_iter()),
+    ));
+    assert!(!root::span_covered(
+        0x1fec, 21, root::readable_ranges(one_page.into_iter()),
+    ));
+    // Classification is per descriptor: a refused descriptor for a page does
+    // not cancel an admitted descriptor for the same page.
+    let mixed = [(1u32, 0x1000u64, 1u64), (ty::BOOT_SERVICES_DATA, 0x1000u64, 1u64)];
+    assert!(root::span_covered(
+        0x1000, 36, root::readable_ranges(mixed.into_iter()),
+    ));
+}
+
+#[test]
+fn root_descriptor_filter_admits_exactly_the_literal_five_values() {
+    // Independent pin of the numeric identities: the other tests feed the
+    // production constants back into the policy, so a wrong constant could
+    // pass there. This uses only raw literals, never readable_type constants.
+    let mut sample: Vec<u32> = (0..=20).collect();
+    sample.extend([0x7000_0000, 0x8000_0000, u32::MAX]);
+    let admitted: Vec<u32> = sample
+        .into_iter()
+        .filter(|raw| root::readable_type::is_admitted(*raw))
+        .collect();
+    assert_eq!(admitted, [2u32, 4, 6, 9, 10]);
+}
