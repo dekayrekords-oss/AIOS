@@ -58,10 +58,6 @@ pub struct Viewport {
     pub offset_x: usize,
     /// Vertical screen offset for console top-left corner.
     pub offset_y: usize,
-    /// Left and right margin in pixels.
-    pub margin_x: usize,
-    /// Top and bottom margin in pixels.
-    pub margin_y: usize,
 }
 
 impl Viewport {
@@ -183,8 +179,6 @@ impl Viewport {
             pix_h,
             offset_x,
             offset_y,
-            margin_x: offset_x,
-            margin_y: offset_y,
         })
     }
 

@@ -10,7 +10,7 @@
 //!   and hardware MMIO blit transfers.
 //! - Grok owns input semantics, line editing marks ([`LineEdit`]), wrapped erasure across rows,
 //!   buffer capacity limits, and output draining ([`mirror`]).
-//! - Workbuddy owns terminal cell state and raster rendering ([`draw_cell`], [`cell_size`], [`TextTerminal`]).
+//! - Workbuddy owns terminal cell state and raster rendering ([`draw_cell`], [`TextTerminal`]).
 //!
 //! The first paint draws the whole grid, so the offscreen buffer is fully initialised.
 //! After that, a keystroke redraws only the cells [`Damage`] names and blits only those rows.
@@ -25,7 +25,7 @@
 use core::cell::UnsafeCell;
 
 use aios_ps2kbd::{Damage, LineEdit};
-use aios_text_render::{cell_size, draw_cell, PixelFormat as CrateFormat, Surface, TextTerminal};
+use aios_text_render::{draw_cell, PixelFormat as CrateFormat, Surface, TextTerminal};
 
 use super::mirror;
 use crate::graphics::viewport::{GridMargins, PresentationStats, Viewport};
@@ -384,10 +384,10 @@ fn present(c: &mut Cons, dmg: Damage) {
         }
         Blit::Full
     } else {
-        let (cell_w, cell_h) = match cell_size(&surface, COLS, ROWS) {
-            Ok(size) => size,
-            Err(_) => return,
-        };
+        // `pix_w` is `cols * cell_w` and `pix_h` is `rows * cell_h`, and this
+        // surface is that size, so the stored cell size is what `cell_size`
+        // would return. `COLS` and `ROWS` are the grid `compute` was given.
+        let (cell_w, cell_h) = (vp.cell_w, vp.cell_h);
         let Some((sub_x, sub_y, sub_w, sub_h)) = dmg.pixel_rect(COLS, ROWS, cell_w, cell_h) else {
             return;
         };

@@ -106,9 +106,8 @@ pub const TITLE_MAX: usize = 48;
 pub const MAX_DAMAGE_RECTS: usize = 32;
 
 /// Largest screen the compositor will accept, in pixels. The back buffer is
-/// `width * height` words, allocated once from the heap in
-/// [`Compositor::new`]; the kernel heap is 8 MiB, so this is a hard ceiling and
-/// not a hint.
+/// `width * height` words, allocated once by [`Compositor::new_with`]; the
+/// kernel heap is 8 MiB, so this is a hard ceiling and not a hint.
 pub const MAX_SCREEN_W: usize = 1280;
 /// Largest screen height the compositor will accept, in pixels.
 pub const MAX_SCREEN_H: usize = 800;
@@ -559,7 +558,7 @@ pub enum WindowKind {
 /// Why a window-manager call was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WmError {
-    /// [`init`] has not run, or the screen had no usable framebuffer.
+    /// [`init_with_ownership`] has not run, or the screen had no usable framebuffer.
     NotInitialised,
     /// The compositor was already initialised with a different screen.
     AlreadyInitialised,
@@ -583,7 +582,7 @@ pub enum WmError {
 
 /// Key callback for a window. Registered with
 /// [`set_key_handler`](Compositor::set_key_handler); called on the desktop
-/// thread from [`handle_key`](Compositor::handle_key) for the focused window.
+/// thread from [`handle_key`](crate::desktop::wm::handle_key) for the focused window.
 /// A window with no handler gets [`poll_key`](Compositor::poll_key) instead.
 ///
 /// A handler may call back into the `wm` free functions — that is the only way
@@ -595,7 +594,7 @@ pub type KeyHandler = fn(WinId, &KeyEvent);
 
 /// Where one key event goes, decided without calling anything.
 ///
-/// This is the half of [`handle_key`](Compositor::handle_key) that runs inside
+/// This is the half of [`handle_key`](crate::desktop::wm::handle_key) that runs inside
 /// the compositor borrow. Splitting it out is what makes a re-entrant handler
 /// safe: the borrow is over before the callback is invoked, so a handler that
 /// calls `wm::damage_window` or `wm::with_window_surface` takes a fresh,
@@ -688,7 +687,7 @@ pub trait PixelAllocator {
 }
 
 /// The default allocator: heap memory. The host tests use it, and it is what
-/// [`Compositor::new`] and [`init`] reach for when no allocator is named.
+/// [`Compositor::new`] reaches for when no allocator is named.
 /// The UEFI kernel passes a page allocator to [`Compositor::new_with`] instead.
 #[cfg(not(target_os = "uefi"))]
 pub struct HeapPixels;
@@ -964,9 +963,10 @@ impl Compositor {
         Self::new_with(screen, &HEAP_PIXELS)
     }
 
-    /// [`new`](Compositor::new) with the surfaces taken from `alloc` instead of
-    /// the heap. The kernel passes a page-allocator implementation, which is
-    /// what takes the back buffer and every client surface off the kernel heap.
+    /// Build a compositor for `screen`, taking every surface from `alloc`
+    /// instead of the heap. The kernel passes a page-allocator implementation,
+    /// which is what takes the back buffer and every client surface off the
+    /// kernel heap.
     ///
     /// A refused back buffer is [`WmError::OutOfMemory`], and nothing is left
     /// allocated.
@@ -1025,7 +1025,7 @@ impl Compositor {
     /// starts cleared to [`Theme::client_bg`].
     ///
     /// The new window is the focused one, so a following
-    /// [`handle_key`](Compositor::handle_key) is routed to it.
+    /// [`handle_key`](crate::desktop::wm::handle_key) is routed to it.
     ///
     /// Equivalent to [`create_window_with`](Compositor::create_window_with)
     /// with [`WindowKind::Frame`].
@@ -1705,7 +1705,7 @@ impl Compositor {
         }
     }
 
-    /// The routing half of [`handle_key`](Compositor::handle_key): it decides
+    /// The routing half of [`handle_key`](crate::desktop::wm::handle_key): it decides
     /// where the event goes and performs everything that needs the borrow
     /// (focus cycling, queueing), and returns the [`KeyRoute`] so the caller
     /// can invoke a [`KeyHandler`] after the borrow has ended.
@@ -1922,7 +1922,7 @@ fn truncate_title(title: &str) -> String {
 // Desktop thread only (the shell thread on the BSP), exactly like
 // `input::fb`'s console: no lock is taken and none is needed, because nothing
 // else touches this state. Every function is a no-op returning `None`/`false`
-// or [`WmError::NotInitialised`] until [`init`] succeeds.
+// or [`WmError::NotInitialised`] until [`init_with_ownership`] succeeds.
 // ---------------------------------------------------------------------------
 
 struct WmCell(UnsafeCell<Option<Compositor>>);
@@ -1940,7 +1940,7 @@ static WM: WmCell = WmCell(UnsafeCell::new(None));
 /// future callback-added-inside-a-borrow into a refusal instead of UB.
 static BORROWED: AtomicBool = AtomicBool::new(false);
 
-/// How many times [`with`] or [`init`] refused a re-entrant entry.
+/// How many times [`with`] or [`init_with_ownership`] refused a re-entrant entry.
 static REENTRANCY_REFUSALS: AtomicU32 = AtomicU32::new(0);
 
 /// Set for the whole life of an installed compositor, from inside the
@@ -2058,7 +2058,7 @@ pub fn dispose_owned() -> Result<(), WmError> {
     result
 }
 
-/// Whether [`init`] has succeeded.
+/// Whether [`init_with_ownership`] has succeeded.
 pub fn is_ready() -> bool {
     with(|_| true).unwrap_or(false)
 }
@@ -2212,7 +2212,7 @@ pub fn set_key_handler(win: WinId, handler: KeyHandler) -> bool {
     with(|c| c.set_key_handler(win, handler)).unwrap_or(false)
 }
 
-/// See [`Compositor::handle_key`].
+/// Kernel path for one key event. The route comes from [`Compositor::route_key`].
 ///
 /// The route is decided inside the borrow and the [`KeyHandler`] is invoked
 /// only after it has ended, so a handler may call back into `wm::` — that is
