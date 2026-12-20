@@ -157,7 +157,7 @@ fn revision_zero_rsdp_publishes_the_rsdt_address() {
 
 #[test]
 fn revision_zero_rsdt_requires_a_present_address_and_a_balanced_checksum() {
-    let mut bytes = valid_rsdt_root(0);
+    let bytes = valid_rsdt_root(0);
     assert!(root::check_rsdp(&bytes).is_err());
     let snapshot = RootSnapshot::new();
     assert!(snapshot.capture(0x1000, &bytes).is_err());

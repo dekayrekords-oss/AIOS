@@ -494,6 +494,16 @@ fn no_fitting_offered_mode_names_the_exhausted_list() {
     );
 }
 
+/// A failed framebuffer mapping stays invisible and explains the console fallback.
+#[test]
+fn framebuffer_map_failure_remains_hidden_and_is_named() {
+    let state = fallback::state_after_map_failure();
+    assert_eq!(state, fallback::STATE_MAP_FAILED);
+    assert_ne!(state, fallback::STATE_ABSENT);
+    assert!(!fallback::descriptor_visible(state));
+    assert_eq!(fallback::fallback_reason(state), Some(fallback::REASON_MAP_FAILED));
+}
+
 fn with_stride(mut current: Mode, stride: usize) -> Mode {
     current.0.2 = stride;
     current
