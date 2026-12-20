@@ -408,6 +408,7 @@ pub enum Wallpaper {
         bottom: Rgb,
     },
     /// A `cell`-pixel checkerboard of two colours.
+    #[cfg(test)]
     Checker {
         /// First colour.
         a: Rgb,
@@ -1417,6 +1418,7 @@ impl Compositor {
                     canvas.fill(Rect::new(clip.x, y, clip.w, 1), clip, px);
                 }
             }
+            #[cfg(test)]
             Wallpaper::Checker { a, b, cell } => {
                 let cell = cell.max(1) as i32;
                 let (pa, pb) = (a.to_pixel(format), b.to_pixel(format));
