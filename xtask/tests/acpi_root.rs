@@ -267,3 +267,169 @@ fn staged_declared_body_requires_coverage_beyond_the_extension() {
     snapshot.capture(0x2000 - 64, &bytes[..result.unwrap()]).unwrap();
     assert_eq!(snapshot.bytes(), Some(bytes.as_slice()));
 }
+
+// Exercise the shipped staging and span helpers together. Reads are borrowed
+// from owned test data, recorded, and independently required to fit coverage.
+fn staged_with_ranges(
+    bytes: &[u8],
+    addr: u64,
+    ranges: &[(u64, u64)],
+) -> (Result<usize, &'static str>, Vec<(&'static str, usize)>) {
+    let events = std::cell::RefCell::new(Vec::new());
+    let result = root::capture_length(
+        |len| {
+            events.borrow_mut().push(("cover", len));
+            root::span_covered(addr, len, ranges.iter().copied())
+        },
+        |len| {
+            events.borrow_mut().push(("read", len));
+            assert!(root::span_covered(addr, len, ranges.iter().copied()));
+            &bytes[..len]
+        },
+    );
+    (result, events.into_inner())
+}
+
+#[test]
+fn staged_no_admitted_ranges_refuses_without_reading() {
+    for bytes in [valid_rsdt_root(0x9000), valid_root(64)] {
+        let (result, events) = staged_with_ranges(&bytes, 0x1000, &[]);
+        assert_eq!(result, Err("RSDP: header is outside readable firmware data RAM"));
+        assert_eq!(events, [("cover", 20)]);
+    }
+}
+
+#[test]
+fn staged_boundary_matrix_stops_at_the_first_failed_stage() {
+    // Each count is the exact bytes remaining in the single admitted range.
+    for (bytes, available, expected, reads) in [
+        (valid_rsdt_root(0x9000), 19, Err("RSDP: header is outside readable firmware data RAM"), vec![]),
+        (valid_rsdt_root(0x9000), 20, Ok(20), vec![20]),
+        (valid_root(36), 19, Err("RSDP: header is outside readable firmware data RAM"), vec![]),
+        (valid_root(36), 20, Err("RSDP: header is outside readable firmware data RAM"), vec![20]),
+        (valid_root(36), 35, Err("RSDP: header is outside readable firmware data RAM"), vec![20]),
+        (valid_root(36), 36, Ok(36), vec![20, 36]),
+        (valid_root(64), 35, Err("RSDP: header is outside readable firmware data RAM"), vec![20]),
+        (valid_root(64), 36, Err("RSDP: declared body is outside readable firmware data RAM"), vec![20, 36]),
+        (valid_root(64), 63, Err("RSDP: declared body is outside readable firmware data RAM"), vec![20, 36]),
+        (valid_root(64), 64, Ok(64), vec![20, 36]),
+    ] {
+        let (result, events) = staged_at_range_end(&bytes, available);
+        assert_eq!(result, expected, "revision {}, available {available}", bytes[15]);
+        assert_eq!(events.iter().filter_map(|&(kind, len)| (kind == "read").then_some(len))
+            .collect::<Vec<_>>(), reads);
+        let failed_len = match (available, bytes[15]) {
+            (0..=19, _) => Some(20),
+            (20..=35, 2) => Some(36),
+            (36..=63, 2) if bytes.len() == 64 => Some(64),
+            _ => None,
+        };
+        if let Some(len) = failed_len {
+            assert_eq!(events.last(), Some(&("cover", len)));
+        }
+    }
+}
+
+#[test]
+fn staged_each_read_stage_can_cross_abutting_ranges_in_either_order() {
+    let bytes = valid_root(64);
+    for ranges in [vec![(0x1000, 1), (0x2000, 1)],
+                   vec![(0x2000, 1), (0x1000, 1)],
+                   vec![(0x1000, 2), (0x2000, 1)]] {
+        // Respectively cross the range end in the 20-, 36-, or 64-byte span.
+        for available in [19, 35, 63] {
+            let addr = 0x2000 - available;
+            let (result, events) = staged_with_ranges(&bytes, addr, &ranges);
+            assert_eq!(result, Ok(64));
+            assert_eq!(events, [("cover", 20), ("read", 20), ("cover", 36),
+                ("read", 36), ("cover", 64)]);
+            let snapshot = RootSnapshot::new();
+            snapshot.capture(addr, &bytes[..result.unwrap()]).unwrap();
+            assert_eq!(snapshot.bytes(), Some(bytes.as_slice()));
+        }
+    }
+}
+
+#[test]
+fn staged_a_gap_at_each_stage_refuses_despite_a_later_range() {
+    let bytes = valid_root(64);
+    for ranges in [vec![(0x1000, 1), (0x3000, 1)],
+                   vec![(0x3000, 1), (0x1000, 1)]] {
+        for (available, expected, events) in [
+            (19, Err("RSDP: header is outside readable firmware data RAM"),
+                vec![("cover", 20)]),
+            (35, Err("RSDP: header is outside readable firmware data RAM"),
+                vec![("cover", 20), ("read", 20), ("cover", 36)]),
+            (63, Err("RSDP: declared body is outside readable firmware data RAM"),
+                vec![("cover", 20), ("read", 20), ("cover", 36), ("read", 36), ("cover", 64)]),
+        ] {
+            let actual = staged_with_ranges(&bytes, 0x2000 - available, &ranges);
+            assert_eq!(actual, (expected, events));
+        }
+    }
+}
+
+#[test]
+fn staged_address_overflow_at_each_stage_prevents_the_next_read() {
+    let bytes = valid_root(64);
+    // This synthetic interval has a representable exclusive end of u64::MAX.
+    // It tests checked arithmetic, not firmware descriptor alignment admission.
+    let ranges = [(u64::MAX - 4096, 1)];
+    for (available, expected, events) in [
+        (19, Err("RSDP: header is outside readable firmware data RAM"),
+            vec![("cover", 20)]),
+        (35, Err("RSDP: header is outside readable firmware data RAM"),
+            vec![("cover", 20), ("read", 20), ("cover", 36)]),
+        (63, Err("RSDP: declared body is outside readable firmware data RAM"),
+            vec![("cover", 20), ("read", 20), ("cover", 36), ("read", 36), ("cover", 64)]),
+    ] {
+        let actual = staged_with_ranges(&bytes, u64::MAX - available, &ranges);
+        assert_eq!(actual, (expected, events));
+    }
+    for ranges in [vec![(0x1000, u64::MAX)], vec![(u64::MAX - 4095, 1)]] {
+        let (result, events) = staged_with_ranges(&bytes, 0x1000, &ranges);
+        assert_eq!(result, Err("RSDP: header is outside readable firmware data RAM"));
+        assert_eq!(events, [("cover", 20)]);
+    }
+}
+
+#[test]
+fn staged_short_reader_stops_before_any_later_stage() {
+    let bytes = valid_root(64);
+    for short_at in [20, 36] {
+        let events = std::cell::RefCell::new(Vec::new());
+        let result = root::capture_length(
+            |len| {
+                events.borrow_mut().push(("cover", len));
+                root::span_covered(0x1000, len, [(0x1000, 1)].into_iter())
+            },
+            |len| {
+                events.borrow_mut().push(("read", len));
+                &bytes[..if len == short_at { len - 1 } else { len }]
+            },
+        );
+        let expected = if short_at == 20 {
+            (Err("RSDP: ACPI 1.0 header is truncated"), vec![("cover", 20), ("read", 20)])
+        } else {
+            (Err("RSDP: ACPI 2.0 header is truncated"),
+                vec![("cover", 20), ("read", 20), ("cover", 36), ("read", 36)])
+        };
+        assert_eq!((result, events.into_inner()), expected);
+    }
+}
+
+#[test]
+fn staged_maximum_declared_length_requires_its_last_byte() {
+    let bytes = valid_root(MAX_RSDP_BYTES);
+    let expected_events = [("cover", 20), ("read", 20), ("cover", 36),
+        ("read", 36), ("cover", MAX_RSDP_BYTES)];
+    let (result, events) = staged_at_range_end(&bytes, MAX_RSDP_BYTES - 1);
+    assert_eq!(result, Err("RSDP: declared body is outside readable firmware data RAM"));
+    assert_eq!(events, expected_events);
+    let (result, events) = staged_at_range_end(&bytes, MAX_RSDP_BYTES);
+    assert_eq!(result, Ok(MAX_RSDP_BYTES));
+    assert_eq!(events, expected_events);
+    let snapshot = RootSnapshot::new();
+    snapshot.capture(0x1000, &bytes[..result.unwrap()]).unwrap();
+    assert_eq!(snapshot.bytes(), Some(bytes.as_slice()));
+}
