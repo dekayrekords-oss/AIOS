@@ -1503,6 +1503,1386 @@ fn i8042_service_delegates_reclaim_to_the_shared_port_owner() {
     assert!(!restore.contains("nostack"), "popfq uses the stack");
 }
 
+#[derive(Clone, Copy)]
+enum FakeMouseReply {
+    Ack,
+    AckAndMotion([u8; 2]),
+    ErrorByteThenStream(u8),
+    TimeoutThenLateStream,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FakeF5Reply {
+    Ack,
+    /// Aux device never answers `0xF5`, triggering `aux obf timeout` during cleanup.
+    Timeout,
+    /// Aux device floods `count` non-ACK bytes without `0xFA`.
+    NonAckFlood { byte: u8, count: usize },
+    /// Controller status floats to `0xFF` while polling for the `0xF5` response.
+    FloatingStatus,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupFault {
+    None,
+    /// Wedge IBF as soon as pre-unmask `prepare_irq12` refuses, so `0xD4` and `0xA7` time out.
+    IbfOnEntry,
+    /// Wedge IBF after `0xD4 0xF5`, so `0xA7` (`CMD_DISABLE_MOUSE`) times out.
+    IbfBeforeDisableMouse,
+    /// Wedge IBF after `0xA7`, so `CMD_WRITE_MODE(safe_mode)` times out.
+    IbfBeforeWriteSafeMode,
+    /// Wedge IBF after writing `safe_mode`, so `CMD_ENABLE_KBD` (`0xAE`) times out.
+    IbfBeforeReenableKbd,
+    /// Omit the cleanup `CMD_READ_MODE` reply, so cleanup readback hits `obf timeout`.
+    ObfTimeoutOnReadback,
+    /// Corrupt the restored cleanup command byte (`set_bits`, `clear_bits`).
+    UnsafeReadback { set_bits: u8, clear_bits: u8 },
+}
+
+#[derive(Clone, Copy)]
+struct FakeIoapicGsi12 {
+    gate_present: bool,
+    lo: u32,
+    route_writes: u32,
+    unmask_calls: u32,
+    route_leaves_unmasked: bool,
+    route_writes_wrong_vector: Option<u8>,
+    route_writes_mode_bits: u32,
+    unmask_leaves_masked: bool,
+    unmask_corrupts_vector: Option<u8>,
+    unmask_corrupts_mode_bits: u32,
+    remask_clears_mask: bool,
+    remask_ignores_write: bool,
+}
+
+impl FakeIoapicGsi12 {
+    fn healthy() -> Self {
+        Self {
+            gate_present: true,
+            lo: aios_ps2kbd::IOAPIC_REDIR_MASKED,
+            route_writes: 0,
+            unmask_calls: 0,
+            route_leaves_unmasked: false,
+            route_writes_wrong_vector: None,
+            route_writes_mode_bits: 0,
+            unmask_leaves_masked: false,
+            unmask_corrupts_vector: None,
+            unmask_corrupts_mode_bits: 0,
+            remask_clears_mask: false,
+            remask_ignores_write: false,
+        }
+    }
+
+    fn wrong_vector() -> Self {
+        Self {
+            route_writes_wrong_vector: Some(0x00),
+            ..Self::healthy()
+        }
+    }
+}
+
+struct FakeI8042State {
+    mode: u8,
+    pending_cmd: Option<u8>,
+    ctrl_out: std::collections::VecDeque<u8>,
+    kbd_out: std::collections::VecDeque<u8>,
+    aux_out: std::collections::VecDeque<u8>,
+    out_latch: Option<OutByte>,
+    aux_port_absent: bool,
+    forced_mode_set_bits: u8,
+    rejected_mode_bits: u8,
+    kbd_reply: u8,
+    mouse_reply: FakeMouseReply,
+    f5_reply: FakeF5Reply,
+    cleanup_fault: CleanupFault,
+    ioapic: FakeIoapicGsi12,
+    in_bring_up: bool,
+    irq_mask_depth: u32,
+    mask_transitions: u32,
+    port_ops_before_unmask: u32,
+    port_ops_after_unmask: u32,
+    in_aux_phase: bool,
+    in_aux_cleanup: bool,
+    ibf_stuck: bool,
+    status_floating: bool,
+    kbd_scanning: bool,
+    mouse_streaming: bool,
+    mouse_disable_cmds: u32,
+    late_aux_countdown: Option<u32>,
+    ever_armed_mouse_int: bool,
+    ever_asserted_irq12: bool,
+}
+
+impl FakeI8042State {
+    fn new(mouse_reply: FakeMouseReply, route_ok: bool) -> Self {
+        Self {
+            // Reset state matching QEMU pckbd.c / PC AT i8042: IRQ1+IRQ12 on, translation off.
+            mode: aios_ps2kbd::MODE_KBD_INT | aios_ps2kbd::MODE_MOUSE_INT,
+            pending_cmd: None,
+            ctrl_out: std::collections::VecDeque::new(),
+            kbd_out: std::collections::VecDeque::new(),
+            aux_out: std::collections::VecDeque::new(),
+            out_latch: None,
+            aux_port_absent: false,
+            forced_mode_set_bits: 0,
+            rejected_mode_bits: 0,
+            kbd_reply: aios_ps2kbd::PS2_ACK,
+            mouse_reply,
+            f5_reply: FakeF5Reply::Ack,
+            cleanup_fault: CleanupFault::None,
+            ioapic: if route_ok {
+                FakeIoapicGsi12::healthy()
+            } else {
+                FakeIoapicGsi12::wrong_vector()
+            },
+            in_bring_up: false,
+            irq_mask_depth: 0,
+            mask_transitions: 0,
+            port_ops_before_unmask: 0,
+            port_ops_after_unmask: 0,
+            in_aux_phase: false,
+            in_aux_cleanup: false,
+            ibf_stuck: false,
+            status_floating: false,
+            kbd_scanning: false,
+            mouse_streaming: false,
+            mouse_disable_cmds: 0,
+            late_aux_countdown: None,
+            ever_armed_mouse_int: false,
+            ever_asserted_irq12: false,
+        }
+    }
+
+    fn note_bring_up_port_op(&mut self) {
+        if !self.in_bring_up {
+            return;
+        }
+        if self.ioapic.unmask_calls == 0 {
+            self.port_ops_before_unmask += 1;
+        } else {
+            self.port_ops_after_unmask += 1;
+        }
+        assert!(
+            aios_ps2kbd::aux_port_held(),
+            "every bring-up/cleanup port op must hold the shared A25-367 OWNER"
+        );
+        assert_eq!(
+            self.irq_mask_depth, 1,
+            "local interrupts must be masked across every bring-up/cleanup port transaction"
+        );
+        assert_eq!(
+            self.ioapic.unmask_calls, 0,
+            "controller port I/O (including AUX cleanup) must never run during or after unmask"
+        );
+    }
+
+    fn irq12_asserted_now(&self) -> bool {
+        self.mode & aios_ps2kbd::MODE_MOUSE_INT != 0
+            && matches!(self.out_latch, Some(OutByte { aux: true, .. }))
+    }
+
+    fn pump_latch(&mut self) {
+        if self.out_latch.is_none() {
+            if let Some(byte) = self.ctrl_out.pop_front() {
+                self.out_latch = Some(OutByte {
+                    aux: false,
+                    data: byte,
+                });
+            } else if self.mode & aios_ps2kbd::MODE_DISABLE_KBD == 0
+                && !self.kbd_out.is_empty()
+            {
+                let byte = self.kbd_out.pop_front().expect("kbd byte");
+                self.out_latch = Some(OutByte {
+                    aux: false,
+                    data: byte,
+                });
+            } else if self.mode & aios_ps2kbd::MODE_DISABLE_MOUSE == 0
+                && !self.aux_out.is_empty()
+            {
+                let byte = self.aux_out.pop_front().expect("aux byte");
+                self.out_latch = Some(OutByte {
+                    aux: true,
+                    data: byte,
+                });
+            }
+        }
+        if self.irq12_asserted_now() {
+            self.ever_asserted_irq12 = true;
+        }
+    }
+}
+
+struct FakeI8042 {
+    state: std::cell::RefCell<FakeI8042State>,
+}
+
+impl FakeI8042 {
+    const SPINS: u32 = 16;
+    const MOUSE_VECTOR: u8 = 0x43;
+    const SAVED_FLAGS: u64 = 0x202;
+
+    fn new(mouse_reply: FakeMouseReply, route_ok: bool) -> Self {
+        Self {
+            state: std::cell::RefCell::new(FakeI8042State::new(mouse_reply, route_ok)),
+        }
+    }
+
+    fn mask_irqs(&self) -> u64 {
+        assert!(
+            !aios_ps2kbd::aux_port_held(),
+            "local interrupts must be masked before claiming OWNER"
+        );
+        let mut s = self.state.borrow_mut();
+        assert_eq!(s.irq_mask_depth, 0);
+        s.irq_mask_depth = 1;
+        s.mask_transitions += 1;
+        Self::SAVED_FLAGS
+    }
+
+    fn restore_irqs(&self, flags: u64) {
+        assert_eq!(flags, Self::SAVED_FLAGS);
+        assert!(
+            !aios_ps2kbd::aux_port_held(),
+            "OWNER must be released before restoring local interrupts"
+        );
+        let mut s = self.state.borrow_mut();
+        assert_eq!(s.irq_mask_depth, 1);
+        s.irq_mask_depth = 0;
+    }
+
+    fn read_status(&self) -> u8 {
+        let mut s = self.state.borrow_mut();
+        s.note_bring_up_port_op();
+        if s.status_floating {
+            return 0xFF;
+        }
+        if let Some(rem) = s.late_aux_countdown.as_mut() {
+            if *rem == 0 {
+                s.late_aux_countdown = None;
+                // Late ACK + 3-byte packet arriving right after the host's `0xF4` poll window.
+                s.mouse_streaming = true;
+                s.aux_out.extend([aios_ps2kbd::PS2_ACK, 0x08, 0x04, 0x00]);
+                s.pump_latch();
+            } else {
+                *rem -= 1;
+            }
+        }
+        let mut status = out_status(s.out_latch.as_ref());
+        if s.ibf_stuck {
+            status |= aios_ps2kbd::STATUS_IBF;
+        }
+        status
+    }
+
+    fn read_data(&self) -> u8 {
+        let mut s = self.state.borrow_mut();
+        s.note_bring_up_port_op();
+        let byte = s
+            .out_latch
+            .take()
+            .expect("i8042 data port read with OBF clear")
+            .data;
+        s.pump_latch();
+        byte
+    }
+
+    fn write_cmd(&self, cmd: u8) {
+        let mut s = self.state.borrow_mut();
+        s.note_bring_up_port_op();
+        s.pending_cmd = None;
+        match cmd {
+            aios_ps2kbd::CMD_DISABLE_KBD => {
+                s.mode |= aios_ps2kbd::MODE_DISABLE_KBD;
+            }
+            aios_ps2kbd::CMD_ENABLE_KBD => {
+                let keep_kbd_disabled = matches!(
+                    s.cleanup_fault,
+                    CleanupFault::UnsafeReadback { set_bits, .. }
+                        if s.in_aux_cleanup && set_bits & aios_ps2kbd::MODE_DISABLE_KBD != 0
+                );
+                if !keep_kbd_disabled {
+                    s.mode &= !aios_ps2kbd::MODE_DISABLE_KBD;
+                }
+                s.pump_latch();
+            }
+            aios_ps2kbd::CMD_DISABLE_MOUSE => {
+                if s.in_aux_phase {
+                    s.in_aux_cleanup = true;
+                    if s.cleanup_fault == CleanupFault::IbfBeforeWriteSafeMode {
+                        s.ibf_stuck = true;
+                    }
+                }
+                s.mode |= aios_ps2kbd::MODE_DISABLE_MOUSE;
+            }
+            aios_ps2kbd::CMD_ENABLE_MOUSE => {
+                s.in_aux_phase = true;
+                if !s.aux_port_absent {
+                    s.mode &= !aios_ps2kbd::MODE_DISABLE_MOUSE;
+                }
+                s.pump_latch();
+            }
+            aios_ps2kbd::CMD_IFACE_TEST => {
+                s.ctrl_out.push_back(0x00);
+                s.pump_latch();
+            }
+            aios_ps2kbd::CMD_READ_MODE => {
+                if !(s.in_aux_cleanup && s.cleanup_fault == CleanupFault::ObfTimeoutOnReadback) {
+                    let mode = s.mode;
+                    s.ctrl_out.push_back(mode);
+                    s.pump_latch();
+                }
+            }
+            aios_ps2kbd::CMD_WRITE_MODE | aios_ps2kbd::CMD_WRITE_AUX => {
+                s.pending_cmd = Some(cmd);
+            }
+            other => panic!("unexpected i8042 command {other:#04x}"),
+        }
+    }
+
+    fn write_data(&self, byte: u8) {
+        let mut s = self.state.borrow_mut();
+        s.note_bring_up_port_op();
+        match s.pending_cmd.take() {
+            Some(aios_ps2kbd::CMD_WRITE_MODE) => {
+                let mut next = (byte | s.forced_mode_set_bits) & !s.rejected_mode_bits;
+                if s.aux_port_absent {
+                    next |= aios_ps2kbd::MODE_DISABLE_MOUSE;
+                }
+                if s.in_aux_cleanup {
+                    if let CleanupFault::UnsafeReadback {
+                        set_bits,
+                        clear_bits,
+                    } = s.cleanup_fault
+                    {
+                        next = (next | set_bits) & !clear_bits;
+                    }
+                    if s.cleanup_fault == CleanupFault::IbfBeforeReenableKbd {
+                        s.ibf_stuck = true;
+                    }
+                }
+                s.mode = next;
+                if s.mode & aios_ps2kbd::MODE_MOUSE_INT != 0 {
+                    s.ever_armed_mouse_int = true;
+                }
+                s.pump_latch();
+            }
+            Some(aios_ps2kbd::CMD_WRITE_AUX) => {
+                if s.mode & aios_ps2kbd::MODE_DISABLE_MOUSE == 0 {
+                    match byte {
+                        aios_ps2kbd::MOUSE_ENABLE_SCAN => match s.mouse_reply {
+                            FakeMouseReply::Ack => {
+                                s.mouse_streaming = true;
+                                s.aux_out.push_back(aios_ps2kbd::PS2_ACK);
+                            }
+                            FakeMouseReply::AckAndMotion([b0, b1]) => {
+                                s.mouse_streaming = true;
+                                s.aux_out.extend([aios_ps2kbd::PS2_ACK, b0, b1]);
+                            }
+                            FakeMouseReply::ErrorByteThenStream(err) => {
+                                s.mouse_streaming = true;
+                                s.aux_out.extend([err, 0x08]);
+                            }
+                            FakeMouseReply::TimeoutThenLateStream => {
+                                // Trigger late aux arrival right after `read_aux_response` exhausts
+                                // `Self::SPINS`, before `CMD_DISABLE_MOUSE` inhibits the aux clock.
+                                s.late_aux_countdown = Some(Self::SPINS);
+                            }
+                        },
+                        aios_ps2kbd::MOUSE_DISABLE_SCAN => {
+                            s.in_aux_cleanup = true;
+                            s.mouse_disable_cmds += 1;
+                            match s.f5_reply {
+                                FakeF5Reply::Ack => {
+                                    s.mouse_streaming = false;
+                                    s.aux_out.push_back(aios_ps2kbd::PS2_ACK);
+                                }
+                                FakeF5Reply::Timeout => {}
+                                FakeF5Reply::NonAckFlood { byte: b, count } => {
+                                    for _ in 0..count {
+                                        s.aux_out.push_back(b);
+                                    }
+                                }
+                                FakeF5Reply::FloatingStatus => {
+                                    s.status_floating = true;
+                                }
+                            }
+                            if s.cleanup_fault == CleanupFault::IbfBeforeDisableMouse {
+                                s.ibf_stuck = true;
+                            }
+                        }
+                        other => panic!("unexpected aux device command {other:#04x}"),
+                    }
+                }
+                s.pump_latch();
+            }
+            Some(other) => panic!("unhandled data command {other:#04x}"),
+            None => {
+                assert_eq!(byte, aios_ps2kbd::KBD_ENABLE_SCAN);
+                let reply = s.kbd_reply;
+                if reply == aios_ps2kbd::PS2_ACK {
+                    s.kbd_scanning = true;
+                }
+                s.kbd_out.push_back(reply);
+                s.pump_latch();
+            }
+        }
+    }
+
+    fn apply_route_masked(&self, vector: u8) {
+        let mut s = self.state.borrow_mut();
+        let is_remask = s.ioapic.route_writes > 0 || !s.ioapic.gate_present;
+        s.ioapic.route_writes += 1;
+        if is_remask && s.ioapic.remask_ignores_write {
+            return;
+        }
+        let vec_byte = s.ioapic.route_writes_wrong_vector.unwrap_or(vector) as u32;
+        let mode_bits = if !is_remask {
+            s.ioapic.route_writes_mode_bits
+        } else {
+            0
+        };
+        let mask = if !is_remask {
+            if s.ioapic.route_leaves_unmasked {
+                0
+            } else {
+                aios_ps2kbd::IOAPIC_REDIR_MASKED
+            }
+        } else if s.ioapic.remask_clears_mask {
+            0
+        } else {
+            aios_ps2kbd::IOAPIC_REDIR_MASKED
+        };
+        s.ioapic.lo = vec_byte | mode_bits | mask;
+    }
+
+    fn prepare_irq12(&self) -> aios_ps2kbd::MaskedIrq12Outcome {
+        assert!(!aios_ps2kbd::aux_port_held());
+        assert_eq!(self.state.borrow().irq_mask_depth, 0);
+        let outcome = aios_ps2kbd::verify_masked_irq12_route(
+            Self::MOUSE_VECTOR,
+            |_| self.state.borrow().ioapic.gate_present,
+            |vector| self.apply_route_masked(vector),
+            || self.state.borrow().ioapic.lo,
+        );
+        if matches!(outcome, aios_ps2kbd::MaskedIrq12Outcome::Refused { .. }) {
+            let mut s = self.state.borrow_mut();
+            s.in_aux_cleanup = true;
+            if s.cleanup_fault == CleanupFault::IbfOnEntry {
+                s.ibf_stuck = true;
+            }
+        }
+        outcome
+    }
+
+    fn unmask_irq12(&self) -> aios_ps2kbd::UnmaskIrq12Outcome {
+        assert!(!aios_ps2kbd::aux_port_held());
+        assert_eq!(self.state.borrow().irq_mask_depth, 0);
+        aios_ps2kbd::unmask_irq12_route(
+            Self::MOUSE_VECTOR,
+            |vector| self.apply_route_masked(vector),
+            || self.state.borrow().ioapic.lo,
+            || {
+                let mut s = self.state.borrow_mut();
+                s.ioapic.unmask_calls += 1;
+                if !s.ioapic.unmask_leaves_masked {
+                    s.ioapic.lo &= !aios_ps2kbd::IOAPIC_REDIR_MASKED;
+                }
+                if let Some(bad) = s.ioapic.unmask_corrupts_vector {
+                    s.ioapic.lo = (s.ioapic.lo & !0xFF) | bad as u32;
+                }
+                s.ioapic.lo |= s.ioapic.unmask_corrupts_mode_bits;
+            },
+        )
+    }
+
+    fn run_bring_up(&self) -> aios_ps2kbd::I8042InitReport {
+        self.state.borrow_mut().in_bring_up = true;
+        let report = aios_ps2kbd::bring_up_i8042(
+            Self::SPINS,
+            || self.read_status(),
+            || self.read_data(),
+            |cmd| self.write_cmd(cmd),
+            |byte| self.write_data(byte),
+            || self.mask_irqs(),
+            |flags| self.restore_irqs(flags),
+            || self.prepare_irq12(),
+            || self.unmask_irq12(),
+        );
+        {
+            let mut s = self.state.borrow_mut();
+            s.in_bring_up = false;
+            assert_eq!(s.irq_mask_depth, 0, "bring-up must restore local interrupt state");
+            assert_eq!(s.port_ops_after_unmask, 0, "zero port I/O may run after unmask");
+        }
+        assert!(
+            !aios_ps2kbd::aux_port_held(),
+            "bring-up must release the shared port owner before returning"
+        );
+        report
+    }
+
+    fn push_kbd_bytes(&self, bytes: &[u8]) {
+        let mut s = self.state.borrow_mut();
+        assert!(s.kbd_scanning, "keyboard scan must be enabled");
+        s.kbd_out.extend(bytes.iter().copied());
+        s.pump_latch();
+    }
+
+    fn scan_into(&self, mouse_ready: bool, queue: &mut aios_ps2kbd::InputQueue) {
+        let mut held = 0u32;
+        let mut class = aios_ps2kbd::Classifier::new();
+        let mut dec = aios_ps2kbd::Decoder::new();
+        aios_ps2kbd::scan_controller(
+            16,
+            mouse_ready,
+            &mut held,
+            &mut class,
+            &mut dec,
+            queue,
+            || self.read_status(),
+            || self.read_data(),
+            || {},
+            |_| panic!("disarmed aux port must not publish irq12 aux bytes"),
+            || 1,
+            |_| {},
+        );
+    }
+}
+
+#[test]
+fn failed_mouse_enable_timeout_or_0xfc_disarms_aux_and_keeps_keyboard_live() {
+    // 1. Mouse self-test / enable failure byte `0xFC` followed by stray aux byte;
+    //    device acknowledges `0xF5` with `0xFA`, so cleanup verifies and keyboard lives.
+    let fc = FakeI8042::new(FakeMouseReply::ErrorByteThenStream(0xFC), true);
+    let report = fc.run_bring_up();
+    assert!(report.ready);
+    assert_eq!(report.reason, "ok");
+    assert!(!report.mouse_ready);
+    assert!(report.controller_isolated);
+    assert_eq!(report.mouse_ack, 0xFC);
+    assert_eq!(report.mouse_reason, "aux enable ack");
+    assert_eq!(report.irq12_state, aios_ps2kbd::Irq12RouteState::Untouched);
+    assert_eq!(report.post_unmask_fault, None);
+    {
+        let s = fc.state.borrow();
+        assert!(!s.mouse_streaming, "0xF5 stopped the aux device");
+        assert_eq!(s.mouse_disable_cmds, 1);
+        assert_eq!(s.ioapic.unmask_calls, 0);
+        assert!(!s.ever_armed_mouse_int, "MODE_MOUSE_INT stays clear before 0xFA");
+        assert!(!s.ever_asserted_irq12, "failed 0xF4 probe never asserts IRQ12");
+        assert!(aios_ps2kbd::kbd_only_mode_verified(s.mode));
+        assert_eq!(report.mode_out, s.mode);
+        assert!(s.out_latch.is_none(), "shared 0x60 output latch is drained");
+    }
+    fc.push_kbd_bytes(&[0x1E]);
+    let mut queue = aios_ps2kbd::InputQueue::new();
+    fc.scan_into(report.mouse_ready, &mut queue);
+    let key = only_key(&mut queue);
+    assert_eq!(key.key, Key::A);
+    assert_eq!(key.action, Action::Press);
+
+    // 2. Slow touchpad / empty jack: `0xF4` times out (`aux obf timeout`), and a
+    // late `0xFA` + 3-byte motion packet arrives before `0xA7` inhibits the clock.
+    let slow = FakeI8042::new(FakeMouseReply::TimeoutThenLateStream, true);
+    let report = slow.run_bring_up();
+    assert!(report.ready);
+    assert!(!report.mouse_ready);
+    assert!(report.controller_isolated);
+    assert_eq!(report.mouse_ack, 0x00);
+    assert_eq!(report.mouse_reason, "aux obf timeout");
+    assert_eq!(report.post_unmask_fault, None);
+    {
+        let s = slow.state.borrow();
+        assert_eq!(
+            s.mouse_disable_cmds, 0,
+            "timed-out port is inhibited at the controller without a second device spin"
+        );
+        assert_eq!(s.ioapic.unmask_calls, 0);
+        assert!(!s.ever_armed_mouse_int);
+        assert!(!s.ever_asserted_irq12);
+        assert!(aios_ps2kbd::kbd_only_mode_verified(s.mode));
+        assert_eq!(report.mode_out, s.mode);
+        assert!(
+            s.out_latch.is_none(),
+            "late aux byte is drained and further motion stays inhibited behind MODE_DISABLE_MOUSE"
+        );
+        assert_eq!(
+            s.aux_out.len(),
+            3,
+            "late 0xFA was drained from 0x60 while the 3 motion bytes stayed inhibited"
+        );
+    }
+    slow.push_kbd_bytes(&[0x1E]);
+    let mut queue = aios_ps2kbd::InputQueue::new();
+    slow.scan_into(report.mouse_ready, &mut queue);
+    let key = only_key(&mut queue);
+    assert_eq!(key.key, Key::A);
+    assert_eq!(key.action, Action::Press);
+}
+
+#[test]
+fn failed_irq12_route_stops_streaming_mouse_and_disarms_controller_irq12() {
+    // Masked redirection readback mismatches (`vector == 0x00` instead of `0x43`):
+    // GSI 12 stays masked (`unmask_calls == 0`), AUX is disarmed under `OWNER`
+    // while still masked, and bring-up fails closed to serial (`!report.ready`).
+    let ctrl = FakeI8042::new(FakeMouseReply::AckAndMotion([0x08, 0x05]), false);
+    let report = ctrl.run_bring_up();
+    assert!(!report.ready, "masked IOAPIC mismatch must fail closed to serial");
+    assert_eq!(report.reason, "irq12 route");
+    assert!(!report.mouse_ready);
+    assert!(report.controller_isolated);
+    assert_eq!(report.mouse_ack, aios_ps2kbd::PS2_ACK);
+    assert_eq!(report.mouse_reason, "irq12 route");
+    assert_eq!(report.post_unmask_fault, None);
+    {
+        let s = ctrl.state.borrow();
+        assert!(!s.mouse_streaming, "already-ACKed mouse is sent 0xF5 before leaving");
+        assert_eq!(s.mouse_disable_cmds, 1);
+        assert_eq!(s.mask_transitions, 3, "kbd init, aux enable, and pre-unmask disarm");
+        assert!(!s.irq12_asserted_now(), "IRQ12 is disarmed before returning");
+        assert!(aios_ps2kbd::kbd_only_mode_verified(s.mode));
+        assert_eq!(report.mode_out, s.mode);
+        assert!(s.out_latch.is_none(), "in-flight motion bytes are drained");
+        assert_eq!(s.ioapic.unmask_calls, 0, "GSI 12 was never unmasked");
+        assert_ne!(s.ioapic.lo & aios_ps2kbd::IOAPIC_REDIR_MASKED, 0);
+        assert_eq!(
+            report.irq12_state,
+            aios_ps2kbd::Irq12RouteState::VerifiedMasked { lo: s.ioapic.lo }
+        );
+    }
+}
+
+#[test]
+fn aux_mode_rejection_and_keyboard_init_failure_never_leave_aux_armed() {
+    // Healthy dual-channel baseline: keyboard + mouse both come up with 0x4E,
+    // and unmask runs once as the very last step after all port transactions.
+    let ok = FakeI8042::new(FakeMouseReply::Ack, true);
+    let ok_report = ok.run_bring_up();
+    assert!(ok_report.ready);
+    assert!(ok_report.mouse_ready);
+    assert_eq!(ok_report.mouse_reason, "ok");
+    assert_eq!(ok_report.post_unmask_fault, None);
+    assert!(aios_ps2kbd::aux_enabled_mode_verified(ok_report.mode_out));
+    assert_eq!(
+        ok_report.irq12_state,
+        aios_ps2kbd::Irq12RouteState::Active {
+            lo: FakeI8042::MOUSE_VECTOR as u32
+        }
+    );
+    {
+        let s = ok.state.borrow();
+        assert!(s.port_ops_before_unmask > 0);
+        assert_eq!(s.port_ops_after_unmask, 0);
+        assert_eq!(s.ioapic.route_writes, 1);
+        assert_eq!(s.ioapic.unmask_calls, 1);
+    }
+
+    // Single-port controller that hardwires MODE_DISABLE_MOUSE = 1.
+    let single_port = FakeI8042::new(FakeMouseReply::Ack, true);
+    single_port.state.borrow_mut().aux_port_absent = true;
+    let sp_report = single_port.run_bring_up();
+    assert!(sp_report.ready);
+    assert!(!sp_report.mouse_ready);
+    assert!(sp_report.controller_isolated);
+    assert_eq!(sp_report.mouse_reason, "aux mode");
+    {
+        let s = single_port.state.borrow();
+        assert!(!s.mouse_streaming);
+        assert!(!s.ever_armed_mouse_int);
+        assert_eq!(s.ioapic.unmask_calls, 0);
+        assert!(aios_ps2kbd::kbd_only_mode_verified(s.mode));
+        assert_eq!(sp_report.mode_out, s.mode);
+    }
+
+    // Controller that enables the aux clock for `0xF4` -> `0xFA`, but refuses
+    // `MODE_MOUSE_INT` in the command byte: must send `0xF5` and re-disable aux.
+    let no_irq_bit = FakeI8042::new(FakeMouseReply::Ack, true);
+    no_irq_bit.state.borrow_mut().rejected_mode_bits = aios_ps2kbd::MODE_MOUSE_INT;
+    let nib_report = no_irq_bit.run_bring_up();
+    assert!(nib_report.ready);
+    assert!(!nib_report.mouse_ready);
+    assert!(nib_report.controller_isolated);
+    assert_eq!(nib_report.mouse_reason, "aux mode");
+    {
+        let s = no_irq_bit.state.borrow();
+        assert!(!s.mouse_streaming);
+        assert_eq!(s.mouse_disable_cmds, 1);
+        assert_eq!(s.ioapic.unmask_calls, 0);
+        assert!(aios_ps2kbd::kbd_only_mode_verified(s.mode));
+        assert_eq!(nib_report.mode_out, s.mode);
+    }
+
+    // Keyboard `0xF4` self-test/reset failure (`0xFC`): aux was never armed and
+    // keyboard clock is re-disabled before falling back to serial COM1.
+    let kbd_fc = FakeI8042::new(FakeMouseReply::Ack, true);
+    kbd_fc.state.borrow_mut().kbd_reply = 0xFC;
+    let kbd_report = kbd_fc.run_bring_up();
+    assert!(!kbd_report.ready);
+    assert!(!kbd_report.mouse_ready);
+    assert_eq!(kbd_report.ack, 0xFC);
+    assert_eq!(kbd_report.reason, "enable ack");
+    {
+        let s = kbd_fc.state.borrow();
+        assert!(!s.ever_armed_mouse_int);
+        assert!(!s.mouse_streaming);
+        assert_eq!(s.ioapic.unmask_calls, 0);
+        assert_eq!(s.mode & aios_ps2kbd::MODE_MOUSE_INT, 0);
+        assert_ne!(s.mode & aios_ps2kbd::MODE_DISABLE_MOUSE, 0);
+        assert_ne!(s.mode & aios_ps2kbd::MODE_DISABLE_KBD, 0);
+    }
+}
+
+#[test]
+fn aux_cleanup_timeout_or_command_failure_fails_closed_without_fake_safe_mode() {
+    for (fault, expected_reason) in [
+        (CleanupFault::IbfOnEntry, "aux disarm ibf timeout"),
+        (CleanupFault::IbfBeforeDisableMouse, "aux disarm ibf timeout"),
+        (CleanupFault::IbfBeforeWriteSafeMode, "aux disarm ibf timeout"),
+        (CleanupFault::IbfBeforeReenableKbd, "aux disarm ibf timeout"),
+        (CleanupFault::ObfTimeoutOnReadback, "aux disarm obf timeout"),
+    ] {
+        let ctrl = FakeI8042::new(FakeMouseReply::Ack, false);
+        ctrl.state.borrow_mut().cleanup_fault = fault;
+        let report = ctrl.run_bring_up();
+        assert!(
+            !report.ready,
+            "unconfirmed cleanup must fail closed to serial fallback ({expected_reason})"
+        );
+        assert!(!report.mouse_ready);
+        assert!(!report.controller_isolated);
+        assert_eq!(report.mouse_ack, aios_ps2kbd::PS2_ACK);
+        assert_eq!(report.mouse_reason, "irq12 route");
+        assert_eq!(report.reason, expected_reason);
+        assert_eq!(ctrl.state.borrow().ioapic.unmask_calls, 0);
+        assert!(
+            aios_ps2kbd::aux_enabled_mode_verified(report.mode_out),
+            "mode_out must retain the last confirmed armed byte rather than an unverified safe byte"
+        );
+    }
+}
+
+#[test]
+fn aux_disable_f5_timeout_or_non_ack_isolates_controller_and_fails_closed() {
+    // 1. `0xD4 0xF5` response timeout during pre-unmask AUX cleanup: controller
+    //    isolation (`0xA7` + verified `kbd_only_mode`) still completes,
+    //    `controller_isolated` is true, and bring-up fails closed (`ready = false`)
+    //    with `"aux disarm f5 timeout"`.
+    let f5_timeout = FakeI8042::new(FakeMouseReply::Ack, false);
+    f5_timeout.state.borrow_mut().f5_reply = FakeF5Reply::Timeout;
+    let ft_report = f5_timeout.run_bring_up();
+    assert!(!ft_report.ready);
+    assert!(!ft_report.mouse_ready);
+    assert!(ft_report.controller_isolated);
+    assert_eq!(ft_report.mouse_reason, "irq12 route");
+    assert_eq!(ft_report.reason, "aux disarm f5 timeout");
+    {
+        let s = f5_timeout.state.borrow();
+        assert_eq!(s.mouse_disable_cmds, 1);
+        assert_eq!(s.ioapic.unmask_calls, 0);
+        assert!(s.mouse_streaming, "device itself never acknowledged 0xF5");
+        assert!(aios_ps2kbd::kbd_only_mode_verified(s.mode));
+        assert_eq!(ft_report.mode_out, s.mode);
+    }
+
+    // 2. Eight non-ACK bytes (`0xFE` NACKs and `0x08` motion flood) without `0xFA`:
+    //    controller isolation still verifies, and bring-up fails closed with
+    //    `"aux disarm f5 ack"`.
+    for non_ack in [0xFEu8, 0x08] {
+        let flood = FakeI8042::new(FakeMouseReply::Ack, false);
+        flood.state.borrow_mut().f5_reply = FakeF5Reply::NonAckFlood {
+            byte: non_ack,
+            count: 10,
+        };
+        let fl_report = flood.run_bring_up();
+        assert!(!fl_report.ready);
+        assert!(!fl_report.mouse_ready);
+        assert!(fl_report.controller_isolated);
+        assert_eq!(fl_report.mouse_reason, "irq12 route");
+        assert_eq!(fl_report.reason, "aux disarm f5 ack");
+        {
+            let s = flood.state.borrow();
+            assert_eq!(s.mouse_disable_cmds, 1);
+            assert_eq!(s.ioapic.unmask_calls, 0);
+            assert!(aios_ps2kbd::kbd_only_mode_verified(s.mode));
+            assert_eq!(fl_report.mode_out, s.mode);
+            assert!(s.out_latch.is_none(), "trailing aux flood bytes were drained");
+        }
+    }
+
+    // 3. Status floats to `0xFF` while polling for the `0xF5` ACK: controller
+    //    isolation cannot be verified, failing closed with `"aux disarm status 0xff"`.
+    let float_bus = FakeI8042::new(FakeMouseReply::Ack, false);
+    float_bus.state.borrow_mut().f5_reply = FakeF5Reply::FloatingStatus;
+    let fb_report = float_bus.run_bring_up();
+    assert!(!fb_report.ready);
+    assert!(!fb_report.mouse_ready);
+    assert!(!fb_report.controller_isolated);
+    assert_eq!(fb_report.reason, "aux disarm status 0xff");
+
+    // 4. `0xF5` timeout compounded with unsafe controller restore readback:
+    //    `controller_isolated` stays false and `"aux disarm mode"` is reported.
+    let compound = FakeI8042::new(FakeMouseReply::Ack, false);
+    {
+        let mut s = compound.state.borrow_mut();
+        s.f5_reply = FakeF5Reply::Timeout;
+        s.cleanup_fault = CleanupFault::UnsafeReadback {
+            set_bits: aios_ps2kbd::MODE_MOUSE_INT,
+            clear_bits: 0,
+        };
+    }
+    let cp_report = compound.run_bring_up();
+    assert!(!cp_report.ready);
+    assert!(!cp_report.controller_isolated);
+    assert_eq!(cp_report.reason, "aux disarm mode");
+}
+
+#[test]
+fn unsafe_cleanup_or_initial_mode_readback_is_rejected_and_fails_closed() {
+    // 1. Restore readback after pre-unmask mouse refusal leaves an unsafe mode bit:
+    //    - MODE_MOUSE_INT still armed,
+    //    - MODE_DISABLE_MOUSE still clear (aux clock still live),
+    //    - MODE_TRANSLATE dropped,
+    //    - MODE_DISABLE_KBD stuck set (`0xAE` failed to re-enable keyboard clock),
+    //    - MODE_KBD_INT unexpectedly armed.
+    for (set_bits, clear_bits) in [
+        (aios_ps2kbd::MODE_MOUSE_INT, 0u8),
+        (0, aios_ps2kbd::MODE_DISABLE_MOUSE),
+        (0, aios_ps2kbd::MODE_TRANSLATE),
+        (aios_ps2kbd::MODE_DISABLE_KBD, 0),
+        (aios_ps2kbd::MODE_KBD_INT, 0),
+    ] {
+        let ctrl = FakeI8042::new(FakeMouseReply::Ack, false);
+        ctrl.state.borrow_mut().cleanup_fault = CleanupFault::UnsafeReadback {
+            set_bits,
+            clear_bits,
+        };
+        let report = ctrl.run_bring_up();
+        assert!(!report.ready, "unsafe restore readback must not report keyboard ready");
+        assert!(!report.mouse_ready);
+        assert!(!report.controller_isolated);
+        assert_eq!(report.mouse_reason, "irq12 route");
+        assert_eq!(report.reason, "aux disarm mode");
+        assert!(
+            !aios_ps2kbd::kbd_only_mode_verified(report.mode_out),
+            "mode_out must expose the actual rejected readback byte"
+        );
+    }
+
+    // 2. Initial keyboard-only mode readback: translation is checked first
+    //    (`translation off`), and every other required keyboard-only bit
+    //    (`MODE_KBD_INT == 0`, `MODE_MOUSE_INT == 0`, `MODE_DISABLE_KBD == 0`,
+    //    `MODE_DISABLE_MOUSE != 0`) must also hold (`kbd mode`) before `0xF4`
+    //    or any aux probe runs.
+    let no_translate = FakeI8042::new(FakeMouseReply::Ack, true);
+    no_translate.state.borrow_mut().rejected_mode_bits = aios_ps2kbd::MODE_TRANSLATE;
+    let nt_report = no_translate.run_bring_up();
+    assert!(!nt_report.ready);
+    assert_eq!(nt_report.reason, "translation off");
+    assert_eq!(nt_report.mouse_reason, "not probed");
+
+    for (forced_set, rejected_clear) in [
+        (aios_ps2kbd::MODE_MOUSE_INT, 0u8),
+        (aios_ps2kbd::MODE_KBD_INT, 0),
+        (aios_ps2kbd::MODE_DISABLE_KBD, 0),
+        (0, aios_ps2kbd::MODE_DISABLE_MOUSE),
+    ] {
+        let ctrl = FakeI8042::new(FakeMouseReply::Ack, true);
+        {
+            let mut s = ctrl.state.borrow_mut();
+            s.forced_mode_set_bits = forced_set;
+            s.rejected_mode_bits = rejected_clear;
+        }
+        let report = ctrl.run_bring_up();
+        assert!(!report.ready, "initial keyboard-only readback mismatch must fail closed");
+        assert!(!report.mouse_ready);
+        assert_eq!(report.ack, 0x00, "keyboard 0xF4 must not run after mode mismatch");
+        assert_eq!(report.reason, "kbd mode");
+        assert_eq!(report.mouse_reason, "not probed");
+        assert!(!ctrl.state.borrow().kbd_scanning);
+        assert!(!ctrl.state.borrow().mouse_streaming);
+    }
+}
+
+#[test]
+fn irq12_route_admission_verifies_initial_mask_and_reports_failed_remask() {
+    // 1a. Missing IDT gate with boot mask set: refused while masked (`irq12 gate`)
+    //     without touching the redirection register; AUX is disarmed before unmask
+    //     and bring-up fails closed to serial.
+    let no_gate = FakeI8042::new(FakeMouseReply::Ack, true);
+    no_gate.state.borrow_mut().ioapic.gate_present = false;
+    let ng_report = no_gate.run_bring_up();
+    assert!(!ng_report.ready);
+    assert!(!ng_report.mouse_ready);
+    assert!(ng_report.controller_isolated);
+    assert_eq!(ng_report.mouse_reason, "irq12 gate");
+    assert_eq!(ng_report.reason, "irq12 gate");
+    assert_eq!(ng_report.post_unmask_fault, None);
+    {
+        let s = no_gate.state.borrow();
+        assert_eq!(s.ioapic.route_writes, 0);
+        assert_eq!(s.ioapic.unmask_calls, 0);
+        assert_eq!(s.mouse_disable_cmds, 1);
+        assert_ne!(s.ioapic.lo & aios_ps2kbd::IOAPIC_REDIR_MASKED, 0);
+        assert_eq!(
+            ng_report.irq12_state,
+            aios_ps2kbd::Irq12RouteState::VerifiedMasked { lo: s.ioapic.lo }
+        );
+        assert!(aios_ps2kbd::kbd_only_mode_verified(s.mode));
+    }
+
+    // 1b. Missing IDT gate AND boot mask was clear: attempts one masked write,
+    //     disarms AUX before unmask, and fails closed to serial, classifying
+    //     `VerifiedMasked` vs `RemaskFailed` from actual IOAPIC readback.
+    let ungated_remasked = FakeI8042::new(FakeMouseReply::Ack, true);
+    {
+        let mut s = ungated_remasked.state.borrow_mut();
+        s.ioapic.gate_present = false;
+        s.ioapic.lo = 0x20;
+    }
+    let ur_report = ungated_remasked.run_bring_up();
+    assert!(!ur_report.ready);
+    assert!(ur_report.controller_isolated);
+    assert_eq!(ur_report.mouse_reason, "irq12 gate");
+    assert_eq!(ur_report.reason, "irq12 gate");
+    assert_eq!(ur_report.post_unmask_fault, None);
+    assert_eq!(
+        ur_report.irq12_state,
+        aios_ps2kbd::Irq12RouteState::VerifiedMasked {
+            lo: ungated_remasked.state.borrow().ioapic.lo
+        }
+    );
+
+    let ungated_stuck = FakeI8042::new(FakeMouseReply::Ack, true);
+    {
+        let mut s = ungated_stuck.state.borrow_mut();
+        s.ioapic.gate_present = false;
+        s.ioapic.lo = 0x20;
+        s.ioapic.remask_ignores_write = true;
+    }
+    let us_report = ungated_stuck.run_bring_up();
+    assert!(!us_report.ready);
+    assert!(us_report.controller_isolated);
+    assert_eq!(us_report.mouse_reason, "irq12 gate");
+    assert_eq!(us_report.reason, "irq12 gate");
+    assert_eq!(us_report.post_unmask_fault, None);
+    assert_eq!(
+        us_report.irq12_state,
+        aios_ps2kbd::Irq12RouteState::RemaskFailed { lo: 0x20 }
+    );
+
+    // 2a. Masked redirection readback has non-Fixed delivery mode (`0x0400` NMI):
+    //     detected while still masked (`unmask_calls == 0`), left masked, AUX
+    //     disarmed under `OWNER`, and fails closed to serial (`irq12 route`).
+    let bad_masked_mode = FakeI8042::new(FakeMouseReply::Ack, true);
+    bad_masked_mode.state.borrow_mut().ioapic.route_writes_mode_bits = 0x0400;
+    let bm_report = bad_masked_mode.run_bring_up();
+    assert!(!bm_report.ready);
+    assert!(bm_report.controller_isolated);
+    assert_eq!(bm_report.mouse_reason, "irq12 route");
+    assert_eq!(bm_report.reason, "irq12 route");
+    assert_eq!(bm_report.post_unmask_fault, None);
+    {
+        let s = bad_masked_mode.state.borrow();
+        assert_eq!(s.ioapic.unmask_calls, 0);
+        assert_eq!(s.ioapic.route_writes, 1);
+        assert_eq!(s.mouse_disable_cmds, 1);
+        assert_eq!(
+            bm_report.irq12_state,
+            aios_ps2kbd::Irq12RouteState::VerifiedMasked { lo: s.ioapic.lo }
+        );
+    }
+
+    // 2b. Pre-unmask redirection readback has bit 16 clear (`irq12 mask`):
+    //     refused before `unmask()` runs, attempts one re-mask, disarms AUX, and
+    //     fails closed to serial (`VerifiedMasked` vs `RemaskFailed`).
+    let unmasked_early = FakeI8042::new(FakeMouseReply::Ack, true);
+    unmasked_early.state.borrow_mut().ioapic.route_leaves_unmasked = true;
+    let ue_report = unmasked_early.run_bring_up();
+    assert!(!ue_report.ready);
+    assert!(ue_report.controller_isolated);
+    assert_eq!(ue_report.mouse_reason, "irq12 mask");
+    assert_eq!(ue_report.reason, "irq12 mask");
+    assert_eq!(ue_report.post_unmask_fault, None);
+    {
+        let s = unmasked_early.state.borrow();
+        assert_eq!(s.ioapic.unmask_calls, 0, "must not unmask an unverified route");
+        assert_eq!(s.ioapic.route_writes, 2, "initial route plus single re-mask");
+        assert_eq!(s.mouse_disable_cmds, 1);
+        assert_eq!(
+            ue_report.irq12_state,
+            aios_ps2kbd::Irq12RouteState::VerifiedMasked { lo: s.ioapic.lo }
+        );
+        assert!(aios_ps2kbd::kbd_only_mode_verified(s.mode));
+    }
+
+    let early_remask_failed = FakeI8042::new(FakeMouseReply::Ack, true);
+    {
+        let mut s = early_remask_failed.state.borrow_mut();
+        s.ioapic.route_leaves_unmasked = true;
+        s.ioapic.remask_clears_mask = true;
+    }
+    let erf_report = early_remask_failed.run_bring_up();
+    assert!(!erf_report.ready);
+    assert!(erf_report.controller_isolated);
+    assert_eq!(erf_report.mouse_reason, "irq12 mask");
+    assert_eq!(erf_report.reason, "irq12 mask");
+    assert_eq!(
+        erf_report.irq12_state,
+        aios_ps2kbd::Irq12RouteState::RemaskFailed {
+            lo: FakeI8042::MOUSE_VECTOR as u32
+        }
+    );
+
+    // 3a. Post-unmask readback mismatch where the single re-mask succeeds
+    //     (`unmask_leaves_masked = true`): fails closed to serial (`irq12 unmask`),
+    //     records `PostUnmaskIrq12Fault`, and never touches port cleanup after unmask.
+    let stuck_masked = FakeI8042::new(FakeMouseReply::Ack, true);
+    stuck_masked.state.borrow_mut().ioapic.unmask_leaves_masked = true;
+    let sm_report = stuck_masked.run_bring_up();
+    assert!(!sm_report.ready);
+    assert!(!sm_report.mouse_ready);
+    assert!(!sm_report.controller_isolated);
+    assert_eq!(sm_report.mouse_reason, "irq12 unmask");
+    assert_eq!(sm_report.reason, "irq12 unmask");
+    {
+        let s = stuck_masked.state.borrow();
+        let expected_lo = aios_ps2kbd::IOAPIC_REDIR_MASKED | FakeI8042::MOUSE_VECTOR as u32;
+        assert_eq!(s.ioapic.unmask_calls, 1);
+        assert_eq!(s.ioapic.route_writes, 2);
+        assert_eq!(s.mouse_disable_cmds, 0, "cleanup never runs after unmask");
+        assert_eq!(s.port_ops_after_unmask, 0);
+        assert_eq!(
+            sm_report.irq12_state,
+            aios_ps2kbd::Irq12RouteState::VerifiedMasked { lo: expected_lo }
+        );
+        assert_eq!(
+            sm_report.post_unmask_fault,
+            Some(aios_ps2kbd::PostUnmaskIrq12Fault {
+                unmasked_lo: expected_lo,
+                remasked_lo: expected_lo,
+            })
+        );
+    }
+
+    // 3b. Post-unmask readback mismatch where the single re-mask write fails to
+    //     set bit 16 (`unmask_corrupts_vector` or `unmask_corrupts_mode_bits` +
+    //     `remask_ignores_write`): records `RemaskFailed { lo }` and
+    //     `PostUnmaskIrq12Fault`, skips post-unmask port cleanup, and fails closed
+    //     to serial (`irq12 remask`) without halting.
+    let post_vec_fault = FakeI8042::new(FakeMouseReply::Ack, true);
+    {
+        let mut s = post_vec_fault.state.borrow_mut();
+        s.ioapic.unmask_corrupts_vector = Some(0x21);
+        s.ioapic.remask_ignores_write = true;
+    }
+    let pv_report = post_vec_fault.run_bring_up();
+    assert!(!pv_report.ready);
+    assert!(!pv_report.mouse_ready);
+    assert!(!pv_report.controller_isolated);
+    assert_eq!(pv_report.mouse_reason, "irq12 remask");
+    assert_eq!(pv_report.reason, "irq12 remask");
+    {
+        let s = post_vec_fault.state.borrow();
+        assert_eq!(s.ioapic.lo, 0x21);
+        assert_eq!(s.ioapic.route_writes, 2);
+        assert_eq!(s.ioapic.unmask_calls, 1);
+        assert_eq!(s.mouse_disable_cmds, 0, "cleanup never runs after unmask");
+        assert_eq!(s.port_ops_after_unmask, 0);
+        assert_eq!(
+            pv_report.irq12_state,
+            aios_ps2kbd::Irq12RouteState::RemaskFailed { lo: 0x21 }
+        );
+        assert_eq!(
+            pv_report.post_unmask_fault,
+            Some(aios_ps2kbd::PostUnmaskIrq12Fault {
+                unmasked_lo: 0x21,
+                remasked_lo: 0x21,
+            })
+        );
+    }
+
+    let post_mode_fault = FakeI8042::new(FakeMouseReply::Ack, true);
+    {
+        let mut s = post_mode_fault.state.borrow_mut();
+        s.ioapic.unmask_corrupts_mode_bits = 0x0400;
+        s.ioapic.remask_ignores_write = true;
+    }
+    let pm_report = post_mode_fault.run_bring_up();
+    let expected_pm_lo = 0x0400 | FakeI8042::MOUSE_VECTOR as u32;
+    assert!(!pm_report.ready);
+    assert!(!pm_report.controller_isolated);
+    assert_eq!(pm_report.reason, "irq12 remask");
+    assert_eq!(
+        pm_report.irq12_state,
+        aios_ps2kbd::Irq12RouteState::RemaskFailed { lo: expected_pm_lo }
+    );
+    assert_eq!(
+        pm_report.post_unmask_fault,
+        Some(aios_ps2kbd::PostUnmaskIrq12Fault {
+            unmasked_lo: expected_pm_lo,
+            remasked_lo: expected_pm_lo,
+        })
+    );
+}
+
+#[test]
+fn port_transactions_hold_shared_owner_with_irqs_masked_and_never_run_after_unmask() {
+    // 1. Pre-unmask route refusal after `0xF4 -> 0xFA`: trace every transaction
+    //    single-threaded with non-blocking `aux_port_held()` checks, proving:
+    //    - `mask_irqs` runs before `OWNER` is claimed (`!aux_port_held()`),
+    //    - every port op (including `0xF4` and `0xF5` ACKs) runs with `OWNER`
+    //      held and `irq_mask_depth == 1`,
+    //    - `OWNER` is already released (`!aux_port_held()`) upon entering
+    //      `restore_irqs` while `irq_mask_depth` is still `1`, and an immediate
+    //      `take_aux_irq` probe at that boundary sees `0x60` already drained.
+    let ctrl = FakeI8042::new(FakeMouseReply::Ack, false);
+    let trace = std::cell::RefCell::new(Vec::<&'static str>::new());
+    ctrl.state.borrow_mut().in_bring_up = true;
+    let report = aios_ps2kbd::bring_up_i8042(
+        FakeI8042::SPINS,
+        || {
+            assert!(aios_ps2kbd::aux_port_held());
+            assert_eq!(ctrl.state.borrow().irq_mask_depth, 1);
+            let status = ctrl.read_status();
+            if status & (aios_ps2kbd::STATUS_OBF | aios_ps2kbd::STATUS_AUX)
+                == (aios_ps2kbd::STATUS_OBF | aios_ps2kbd::STATUS_AUX)
+            {
+                assert!(
+                    aios_ps2kbd::aux_port_held(),
+                    "OWNER must stay held across STATUS_AUX observation and DATA read"
+                );
+            }
+            status
+        },
+        || {
+            assert!(aios_ps2kbd::aux_port_held());
+            assert_eq!(ctrl.state.borrow().irq_mask_depth, 1);
+            let was_aux = matches!(ctrl.state.borrow().out_latch, Some(OutByte { aux: true, .. }));
+            let in_cleanup = ctrl.state.borrow().in_aux_cleanup;
+            let in_aux = ctrl.state.borrow().in_aux_phase;
+            let byte = ctrl.read_data();
+            if was_aux && byte == aios_ps2kbd::PS2_ACK {
+                if in_cleanup {
+                    trace.borrow_mut().push("f5_ack_under_owner");
+                } else if in_aux {
+                    trace.borrow_mut().push("f4_ack_under_owner");
+                }
+            }
+            byte
+        },
+        |cmd| {
+            assert!(aios_ps2kbd::aux_port_held());
+            assert_eq!(ctrl.state.borrow().irq_mask_depth, 1);
+            ctrl.write_cmd(cmd);
+        },
+        |byte| {
+            assert!(aios_ps2kbd::aux_port_held());
+            assert_eq!(ctrl.state.borrow().irq_mask_depth, 1);
+            ctrl.write_data(byte);
+        },
+        || {
+            assert!(
+                !aios_ps2kbd::aux_port_held(),
+                "local interrupts must be masked before claiming OWNER"
+            );
+            trace.borrow_mut().push("mask");
+            ctrl.mask_irqs()
+        },
+        |flags| {
+            assert_eq!(
+                ctrl.state.borrow().irq_mask_depth, 1,
+                "local interrupts must remain masked until restore_irqs runs"
+            );
+            assert!(
+                !aios_ps2kbd::aux_port_held(),
+                "OWNER must already be released before restore_irqs restores local interrupts"
+            );
+            if ctrl.state.borrow().in_aux_cleanup {
+                // Non-blocking `aux_port_held() == false` above guarantees
+                // `OWNER` is free on this single thread; verify `take_aux_irq`
+                // claims `OWNER`, observes `0x60` already drained after `0xF5`,
+                // and releases `OWNER` cleanly.
+                let took = aios_ps2kbd::take_aux_irq(
+                    || {
+                        assert!(aios_ps2kbd::aux_port_held());
+                        out_status(ctrl.state.borrow().out_latch.as_ref())
+                    },
+                    || panic!("disarm_aux must drain 0x60 before releasing OWNER"),
+                    |_| panic!("no aux byte may remain for IRQ12 after disarm_aux"),
+                );
+                assert!(!took);
+                assert!(!aios_ps2kbd::aux_port_held());
+                trace.borrow_mut().push("irq_probe_after_owner_release");
+            }
+            ctrl.restore_irqs(flags);
+            trace.borrow_mut().push("restore");
+        },
+        || {
+            assert!(!aios_ps2kbd::aux_port_held());
+            assert_eq!(ctrl.state.borrow().irq_mask_depth, 0);
+            trace.borrow_mut().push("prepare_masked");
+            ctrl.prepare_irq12()
+        },
+        || panic!("unmask must never run after a masked route refusal"),
+    );
+    ctrl.state.borrow_mut().in_bring_up = false;
+
+    assert!(!report.ready, "pre-unmask route mismatch fails closed to serial");
+    assert!(report.controller_isolated);
+    assert_eq!(report.reason, "irq12 route");
+    assert_eq!(
+        trace.borrow().as_slice(),
+        &[
+            "mask",
+            "restore",
+            "mask",
+            "f4_ack_under_owner",
+            "restore",
+            "prepare_masked",
+            "mask",
+            "f5_ack_under_owner",
+            "irq_probe_after_owner_release",
+            "restore",
+        ]
+    );
+
+    // 2. Healthy dual-channel unmask: `OWNER` is already released and local
+    //    interrupts are restored when `unmask` runs as the final step, and zero
+    //    port operations follow `unmask`.
+    let ok = FakeI8042::new(FakeMouseReply::Ack, true);
+    let ok_trace = std::cell::RefCell::new(Vec::<&'static str>::new());
+    ok.state.borrow_mut().in_bring_up = true;
+    let ok_report = aios_ps2kbd::bring_up_i8042(
+        FakeI8042::SPINS,
+        || ok.read_status(),
+        || ok.read_data(),
+        |cmd| ok.write_cmd(cmd),
+        |byte| ok.write_data(byte),
+        || {
+            assert!(!aios_ps2kbd::aux_port_held());
+            ok_trace.borrow_mut().push("mask");
+            ok.mask_irqs()
+        },
+        |flags| {
+            assert!(!aios_ps2kbd::aux_port_held());
+            ok.restore_irqs(flags);
+            ok_trace.borrow_mut().push("restore");
+        },
+        || {
+            assert!(!aios_ps2kbd::aux_port_held());
+            ok_trace.borrow_mut().push("prepare_masked");
+            ok.prepare_irq12()
+        },
+        || {
+            assert!(
+                !aios_ps2kbd::aux_port_held(),
+                "OWNER must be released before GSI 12 is unmasked"
+            );
+            assert_eq!(ok.state.borrow().irq_mask_depth, 0);
+            ok_trace.borrow_mut().push("unmask");
+            let out = ok.unmask_irq12();
+            assert!(!aios_ps2kbd::aux_port_held());
+            out
+        },
+    );
+    ok.state.borrow_mut().in_bring_up = false;
+
+    assert!(ok_report.ready && ok_report.mouse_ready);
+    assert_eq!(
+        ok_trace.borrow().as_slice(),
+        &["mask", "restore", "mask", "restore", "prepare_masked", "unmask"]
+    );
+    assert!(ok.state.borrow().port_ops_before_unmask > 0);
+    assert_eq!(ok.state.borrow().port_ops_after_unmask, 0);
+
+    // 3. Streaming mouse (`AckAndMotion`) with verified masked route, followed
+    //    by post-unmask readback failure: proves ALL port operations ran before
+    //    `unmask()` and ZERO port cleanup operations run after `unmask()`.
+    for remask_ignores_write in [false, true] {
+        let post = FakeI8042::new(FakeMouseReply::AckAndMotion([0x08, 0x05]), true);
+        {
+            let mut s = post.state.borrow_mut();
+            s.ioapic.unmask_corrupts_vector = Some(0x21);
+            s.ioapic.remask_ignores_write = remask_ignores_write;
+        }
+        let post_report = post.run_bring_up();
+        assert!(!post_report.ready);
+        assert!(!post_report.mouse_ready);
+        assert!(!post_report.controller_isolated);
+        let s = post.state.borrow();
+        assert!(s.port_ops_before_unmask > 0);
+        assert_eq!(s.port_ops_after_unmask, 0, "no port access after unmask");
+        assert_eq!(s.mouse_disable_cmds, 0, "0xF5 cleanup never runs after unmask");
+        assert_eq!(s.mask_transitions, 2, "only kbd init and pre-unmask aux enable ran");
+        assert_eq!(s.ioapic.unmask_calls, 1);
+        assert_eq!(s.ioapic.route_writes, 2, "masked setup plus one post-unmask re-mask");
+    }
+}
+
+#[test]
+fn i8042_bring_up_wires_transactional_aux_init_and_verified_irq12_unmask() {
+    fn body<'a>(source: &'a str, signature: &str) -> &'a str {
+        source
+            .split_once(signature)
+            .unwrap_or_else(|| panic!("missing {signature}"))
+            .1
+            .split_once("\n}")
+            .unwrap_or_else(|| panic!("unclosed {signature}"))
+            .0
+    }
+    fn compact(source: &str) -> String {
+        source.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    let i8042 = include_str!("../../kernel/src/input/i8042.rs");
+    assert!(
+        !i8042.contains("halt_unsafe_irq12") && !i8042.contains("asm!(\"hlt\""),
+        "r4 removes the boot-CPU halt path in favour of masked verification + serial fallback"
+    );
+
+    let init = compact(body(i8042, "pub fn init() {"));
+    assert!(init.contains(&compact("if let Some(fault) = d.post_unmask_fault { log_irq12_unmask_fault(fault); }")));
+    assert!(init.contains(&compact("post-unmask readback failed ({reason}) aux_cleanup=skipped_after_unmask")));
+    assert!(init.contains(&compact("fail-closed ({reason}) controller_isolated=true")));
+    assert!(init.contains(&compact("aux cleanup failed ({reason}) controller_isolated=false")));
+
+    let bring_up = compact(body(i8042, "fn bring_up(d: &mut Driver) -> Result<(), &'static str> {"));
+    assert!(bring_up.contains(&compact("bring_up_i8042(IO_SPINS,")));
+    assert!(bring_up.contains(&compact("|| in_port(STATUS),")));
+    assert!(bring_up.contains(&compact("|| in_port(DATA),")));
+    assert!(bring_up.contains(&compact("mask_for_aux_reclaim,")));
+    assert!(bring_up.contains(&compact("restore_after_aux_reclaim,")));
+    assert!(bring_up.contains(&compact("prepare_mouse_irq12,")));
+    assert!(bring_up.contains(&compact("unmask_mouse_irq12,")));
+    assert!(bring_up.contains(&compact("d.post_unmask_fault = report.post_unmask_fault;")));
+
+    let prepare = compact(body(i8042, "fn prepare_mouse_irq12() -> MaskedIrq12Outcome {"));
+    assert!(prepare.contains(&compact("verify_masked_irq12_route(")));
+    assert!(prepare.contains(&compact("idt_gate_present,")));
+    assert!(prepare.contains(&compact("route_redirection(MOUSE_GSI, vector)")));
+    assert!(prepare.contains(&compact("read_redirection(MOUSE_GSI).0")));
+    assert!(!prepare.contains(&compact("unmask(MOUSE_GSI)")));
+
+    let unmask = compact(body(i8042, "fn unmask_mouse_irq12() -> UnmaskIrq12Outcome {"));
+    assert!(unmask.contains(&compact("unmask_irq12_route(")));
+    assert!(unmask.contains(&compact("unmask(MOUSE_GSI)")));
+
+    let log_fault = compact(body(i8042, "fn log_irq12_unmask_fault(fault: PostUnmaskIrq12Fault) {"));
+    let cli_pos = log_fault
+        .find(&compact("let flags = mask_for_aux_reclaim();"))
+        .expect("mask interrupts before fatal raw serial output");
+    let raw_pos = log_fault
+        .find(&compact("write_raw_serial_bounded("))
+        .expect("emit bounded raw fatal serial output");
+    let restore_pos = log_fault
+        .find(&compact("restore_after_aux_reclaim(flags);"))
+        .expect("restore flags after raw serial output");
+    assert!(cli_pos < raw_pos && raw_pos < restore_pos);
+
+    let out_port = body(i8042, "fn out_u8(port: u16, val: u8) {");
+    assert!(!out_port.contains("nomem"), "port writes must stay ordered with OWNER and cli");
+}
+
 struct SessionCleanup;
 
 impl Drop for SessionCleanup {

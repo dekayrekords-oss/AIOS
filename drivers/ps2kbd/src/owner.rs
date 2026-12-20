@@ -41,7 +41,36 @@ fn claim() -> Owner {
     Owner
 }
 
-/// `true` while the shell reclaim or the mouse IRQ holds the output byte.
+struct RestoreIrqs<U: FnOnce(u64)> {
+    flags: u64,
+    restore: Option<U>,
+}
+
+impl<U: FnOnce(u64)> Drop for RestoreIrqs<U> {
+    fn drop(&mut self) {
+        if let Some(restore) = self.restore.take() {
+            restore(self.flags);
+        }
+    }
+}
+
+/// Execute one port transaction while holding [`OWNER`] with local interrupts
+/// masked on the calling CPU (`mask` runs before [`claim`], and `restore` runs
+/// only after [`OWNER`] is released).
+pub(crate) fn with_port_owner<T>(
+    mask: impl FnOnce() -> u64,
+    restore: impl FnOnce(u64),
+    f: impl FnOnce() -> T,
+) -> T {
+    let _restore = RestoreIrqs {
+        flags: mask(),
+        restore: Some(restore),
+    };
+    let _owner = claim();
+    f()
+}
+
+/// `true` while bring-up, the shell reclaim, or the mouse IRQ holds the port.
 pub fn aux_port_held() -> bool {
     OWNER.load(Ordering::Acquire)
 }

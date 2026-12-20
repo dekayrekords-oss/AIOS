@@ -21,31 +21,15 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use aios_ps2kbd::{
-    scan_controller, shell_byte, take_aux_irq, Classifier, Decoder, InputEvent, InputQueue,
-    MouseButton, MouseDecoder, MousePacket, STATUS_AUX, STATUS_IBF, STATUS_OBF,
+    bring_up_i8042, scan_controller, shell_byte, take_aux_irq, unmask_irq12_route,
+    verify_masked_irq12_route, Classifier, Decoder, InputEvent, InputQueue, MaskedIrq12Outcome,
+    MouseButton, MouseDecoder, MousePacket, PostUnmaskIrq12Fault, UnmaskIrq12Outcome,
+    IOAPIC_REDIR_MASKED, STATUS_AUX, STATUS_OBF,
 };
 
 const DATA: u16 = 0x60;
 const STATUS: u16 = 0x64;
-const CMD_READ_MODE: u8 = 0x20;
-const CMD_WRITE_MODE: u8 = 0x60;
-const CMD_DISABLE_MOUSE: u8 = 0xA7;
-const CMD_ENABLE_MOUSE: u8 = 0xA8;
-const CMD_IFACE_TEST: u8 = 0xAB;
-const CMD_DISABLE_KBD: u8 = 0xAD;
-const CMD_ENABLE_KBD: u8 = 0xAE;
-const CMD_WRITE_AUX: u8 = 0xD4;
-const KBD_ENABLE_SCAN: u8 = 0xF4;
-const MOUSE_ENABLE_SCAN: u8 = 0xF4;
 const MOUSE_GSI: u32 = 12;
-
-const MODE_KBD_INT: u8 = 0x01;
-const MODE_MOUSE_INT: u8 = 0x02;
-const MODE_SYS: u8 = 0x04;
-const MODE_NO_KEYLOCK: u8 = 0x08;
-const MODE_DISABLE_KBD: u8 = 0x10;
-const MODE_DISABLE_MOUSE: u8 = 0x20;
-const MODE_TRANSLATE: u8 = 0x40;
 
 /// Same order of magnitude as the UART transmitter bound: a present i8042
 /// answers in a handful of reads on QEMU, and a wedged port must not sit here
@@ -87,6 +71,8 @@ struct Driver {
     buttons: u8,
     ready: bool,
     mouse_ready: bool,
+    controller_isolated: bool,
+    post_unmask_fault: Option<PostUnmaskIrq12Fault>,
     /// Consecutive polls that have seen a live aux byte and left it for IRQ12.
     aux_held: u32,
     mode_in: u8,
@@ -113,6 +99,8 @@ static DRIVER: DriverCell = DriverCell(UnsafeCell::new(Driver {
     buttons: 0,
     ready: false,
     mouse_ready: false,
+    controller_isolated: false,
+    post_unmask_fault: None,
     aux_held: 0,
     mode_in: 0,
     mode_out: 0,
@@ -200,6 +188,33 @@ pub fn init() {
             d.ready = false;
             d.reason = reason;
             d.class.cancel();
+            if let Some(fault) = d.post_unmask_fault {
+                log_irq12_unmask_fault(fault);
+            }
+            if d.mouse_reason != "not probed" {
+                if d.post_unmask_fault.is_some() {
+                    crate::kprintln!(
+                        "[MOUSE] unavailable ({}); post-unmask readback failed ({reason}) aux_cleanup=skipped_after_unmask mode_out={:#04x} ack={:#04x}",
+                        d.mouse_reason,
+                        d.mode_out,
+                        d.mouse_ack
+                    );
+                } else if d.controller_isolated {
+                    crate::kprintln!(
+                        "[MOUSE] unavailable ({}); fail-closed ({reason}) controller_isolated=true mode_out={:#04x} ack={:#04x}",
+                        d.mouse_reason,
+                        d.mode_out,
+                        d.mouse_ack
+                    );
+                } else {
+                    crate::kprintln!(
+                        "[MOUSE] unavailable ({}); aux cleanup failed ({reason}) controller_isolated=false mode_out={:#04x} ack={:#04x}",
+                        d.mouse_reason,
+                        d.mode_out,
+                        d.mouse_ack
+                    );
+                }
+            }
             crate::kprintln!(
                 "[KBD] unavailable ({reason}) mode_in={:#04x} mode_out={:#04x} iface={:#04x} ack={:#04x}; serial fallback",
                 d.mode_in,
@@ -405,88 +420,90 @@ fn aux_clear() {
 }
 
 fn bring_up(d: &mut Driver) -> Result<(), &'static str> {
-    let first = in_u8(STATUS);
-    if first == 0xFF {
-        return Err("status 0xff");
+    let report = bring_up_i8042(
+        IO_SPINS,
+        || in_port(STATUS),
+        || in_port(DATA),
+        |cmd| {
+            out_u8(STATUS, cmd);
+            io_pause();
+        },
+        |byte| {
+            out_u8(DATA, byte);
+            io_pause();
+        },
+        mask_for_aux_reclaim,
+        restore_after_aux_reclaim,
+        prepare_mouse_irq12,
+        unmask_mouse_irq12,
+    );
+    d.mouse_ready = report.mouse_ready;
+    d.controller_isolated = report.controller_isolated;
+    d.post_unmask_fault = report.post_unmask_fault;
+    d.mode_in = report.mode_in;
+    d.mode_out = report.mode_out;
+    d.iface = report.iface;
+    d.ack = report.ack;
+    d.mouse_ack = report.mouse_ack;
+    d.mouse_reason = report.mouse_reason;
+    if report.ready {
+        Ok(())
+    } else {
+        Err(report.reason)
     }
-    discard_output(16);
-    write_cmd(CMD_DISABLE_KBD)?;
-    write_cmd(CMD_DISABLE_MOUSE)?;
-    discard_output(16);
-
-    // Replies below are read with `read_response` and never passed to the
-    // decoder. The classifier stays idle so the first real scan code is a key.
-    write_cmd(CMD_IFACE_TEST)?;
-    let iface = read_response()?;
-    d.iface = iface;
-    if iface != 0x00 {
-        return Err("iface test");
-    }
-
-    write_cmd(CMD_READ_MODE)?;
-    let mode_in = read_response()?;
-    d.mode_in = mode_in;
-
-    let mode_out = (mode_in | MODE_SYS | MODE_NO_KEYLOCK | MODE_MOUSE_INT | MODE_TRANSLATE)
-        & !MODE_KBD_INT
-        & !MODE_DISABLE_KBD
-        & !MODE_DISABLE_MOUSE;
-    write_cmd(CMD_WRITE_MODE)?;
-    write_data(mode_out)?;
-
-    write_cmd(CMD_READ_MODE)?;
-    let mode_back = read_response()?;
-    d.mode_out = mode_back;
-    if mode_back & MODE_TRANSLATE == 0 {
-        return Err("translation off");
-    }
-
-    write_cmd(CMD_ENABLE_KBD)?;
-    write_data(KBD_ENABLE_SCAN)?;
-    let ack = read_response()?;
-    d.ack = ack;
-    if ack != 0xFA {
-        return Err("enable ack");
-    }
-    // Anything that landed beside the keyboard ACK is not a key from this
-    // session. Mouse setup is independent: an aux failure must not take the
-    // already-working keyboard away from the shell.
-    discard_output(8);
-    match enable_mouse(d) {
-        Ok(()) => {
-            crate::arch::x86_64::ioapic::route_redirection(
-                MOUSE_GSI,
-                crate::arch::x86_64::ioapic::PS2_MOUSE_VECTOR,
-            );
-            let (lo, _) = crate::arch::x86_64::ioapic::read_redirection(MOUSE_GSI);
-            if lo & 0xFF == crate::arch::x86_64::ioapic::PS2_MOUSE_VECTOR as u32 {
-                d.mouse_ready = true;
-                d.mouse_reason = "ok";
-                crate::arch::x86_64::ioapic::unmask(MOUSE_GSI);
-            } else {
-                d.mouse_reason = "irq12 route";
-            }
-        }
-        Err(reason) => {
-            d.mouse_reason = reason;
-        }
-    }
-    Ok(())
 }
 
-fn enable_mouse(d: &mut Driver) -> Result<(), &'static str> {
-    if d.mode_out & MODE_MOUSE_INT == 0 || d.mode_out & MODE_DISABLE_MOUSE != 0 {
-        return Err("aux mode");
+fn prepare_mouse_irq12() -> MaskedIrq12Outcome {
+    verify_masked_irq12_route(
+        crate::arch::x86_64::ioapic::PS2_MOUSE_VECTOR,
+        crate::arch::x86_64::smp::idt_gate_present,
+        |vector| crate::arch::x86_64::ioapic::route_redirection(MOUSE_GSI, vector),
+        || crate::arch::x86_64::ioapic::read_redirection(MOUSE_GSI).0,
+    )
+}
+
+fn unmask_mouse_irq12() -> UnmaskIrq12Outcome {
+    unmask_irq12_route(
+        crate::arch::x86_64::ioapic::PS2_MOUSE_VECTOR,
+        |vector| crate::arch::x86_64::ioapic::route_redirection(MOUSE_GSI, vector),
+        || crate::arch::x86_64::ioapic::read_redirection(MOUSE_GSI).0,
+        || crate::arch::x86_64::ioapic::unmask(MOUSE_GSI),
+    )
+}
+
+fn write_raw_serial_bounded(bytes: &[u8]) -> bool {
+    for &byte in bytes {
+        if !crate::arch::x86_64::serial::write_byte_raw_bounded(byte) {
+            return false;
+        }
     }
-    write_cmd(CMD_ENABLE_MOUSE)?;
-    write_cmd(CMD_WRITE_AUX)?;
-    write_data(MOUSE_ENABLE_SCAN)?;
-    let ack = read_aux_response()?;
-    d.mouse_ack = ack;
-    if ack != 0xFA {
-        return Err("aux enable ack");
+    true
+}
+
+fn write_raw_hex_u32(val: u32) -> bool {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [b'0', b'x', 0, 0, 0, 0, 0, 0, 0, 0];
+    for i in 0..8 {
+        let nibble = ((val >> ((7 - i) * 4)) & 0xF) as usize;
+        buf[2 + i] = HEX[nibble];
     }
-    Ok(())
+    write_raw_serial_bounded(&buf)
+}
+
+fn log_irq12_unmask_fault(fault: PostUnmaskIrq12Fault) {
+    let flags = mask_for_aux_reclaim();
+    let remasked = fault.remasked_lo & IOAPIC_REDIR_MASKED != 0;
+    let _ = write_raw_serial_bounded(
+        b"\r\n[BOOT] ERROR: IOAPIC GSI 12 unmask readback mismatch unmasked_lo=",
+    ) && write_raw_hex_u32(fault.unmasked_lo)
+        && write_raw_serial_bounded(b" remasked_lo=")
+        && write_raw_hex_u32(fault.remasked_lo)
+        && write_raw_serial_bounded(if remasked {
+            b" remasked=true; serial fallback\r\n"
+        } else {
+            b" remasked=false; serial fallback\r\n"
+        });
+    restore_after_aux_reclaim(flags);
 }
 
 fn discard_output(limit: u32) {
@@ -509,77 +526,6 @@ fn discard_keyboard_output(limit: u32) {
     }
 }
 
-fn write_cmd(cmd: u8) -> Result<(), &'static str> {
-    wait_ibf_clear()?;
-    out_u8(STATUS, cmd);
-    io_pause();
-    Ok(())
-}
-
-fn write_data(byte: u8) -> Result<(), &'static str> {
-    wait_ibf_clear()?;
-    out_u8(DATA, byte);
-    io_pause();
-    Ok(())
-}
-
-fn read_response() -> Result<u8, &'static str> {
-    wait_obf()?;
-    Ok(in_u8(DATA))
-}
-
-fn read_aux_response() -> Result<u8, &'static str> {
-    for _ in 0..IO_SPINS {
-        let status = in_u8(STATUS);
-        if status == 0xFF {
-            return Err("status 0xff");
-        }
-        if status & STATUS_OBF != 0 {
-            let data = in_u8(DATA);
-            if status & STATUS_AUX != 0 {
-                return Ok(data);
-            }
-            // A key arriving during init is not a controller response. Drop it
-            // here just as the existing keyboard init drains stray bytes.
-            continue;
-        }
-        core::hint::spin_loop();
-    }
-    Err("aux obf timeout")
-}
-
-fn wait_ibf_clear() -> Result<(), &'static str> {
-    for _ in 0..IO_SPINS {
-        let status = in_u8(STATUS);
-        if status == 0xFF {
-            return Err("status 0xff");
-        }
-        if status & STATUS_IBF == 0 {
-            return Ok(());
-        }
-        core::hint::spin_loop();
-    }
-    Err("ibf timeout")
-}
-
-fn wait_obf() -> Result<(), &'static str> {
-    for _ in 0..IO_SPINS {
-        let status = in_u8(STATUS);
-        if status == 0xFF {
-            return Err("status 0xff");
-        }
-        if status & STATUS_OBF != 0 {
-            if status & STATUS_AUX != 0 {
-                let _ = in_u8(DATA);
-                continue;
-            }
-            return Ok(());
-        }
-        core::hint::spin_loop();
-    }
-    Err("obf timeout")
-}
-
 fn io_pause() {
     for _ in 0..4 {
         let _ = in_u8(0x80);
@@ -592,7 +538,7 @@ fn out_u8(port: u16, val: u8) {
             "out dx, al",
             in("dx") port,
             in("al") val,
-            options(nomem, nostack, preserves_flags)
+            options(nostack, preserves_flags)
         );
     }
 }
