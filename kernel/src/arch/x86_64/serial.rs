@@ -13,6 +13,9 @@ use core::arch::asm;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 
+#[path = "serial_rx.rs"]
+mod serial_rx;
+
 const COM1: u16 = 0x3F8;
 
 const THR: u16 = COM1; // Transmitter Holding Register
@@ -24,9 +27,6 @@ const LSR: u16 = COM1 + 5; // Line Status Register
 
 /// Transmitter Holding Register Empty.
 const LSR_THRE: u8 = 0x20;
-
-/// Data Available.
-const LSR_DR: u8 = 0x01;
 
 /// Spin bound for the transmitter to come round, in status reads.
 ///
@@ -228,10 +228,7 @@ fn write_notice_if_owed() {
 
 /// Non-blocking read of a received byte.
 pub fn read_byte() -> Option<u8> {
-    if read_lsr() & LSR_DR == 0 {
-        return None;
-    }
-    Some(in_u8(COM1))
+    serial_rx::poll_byte(read_lsr, || in_u8(COM1))
 }
 
 /// Characters the transmitter refused since this boot.

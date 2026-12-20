@@ -36,6 +36,8 @@ mod assistant;
 mod assistant_window;
 #[path = "../../kernel/src/desktop/session.rs"]
 mod session;
+#[path = "../../kernel/src/arch/x86_64/serial_rx.rs"]
+mod serial_rx;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1077,6 +1079,97 @@ fn a_key_that_makes_no_byte_does_not_hide_the_key_behind_it() {
         None,
         "and the queue is really empty afterwards"
     );
+}
+
+#[test]
+fn serial_rx_floating_bus_returns_none_without_reading_data_port() {
+    let mut lsr_reads = 0usize;
+    let mut rbr_reads = 0usize;
+    let polled = serial_rx::poll_byte(
+        || {
+            lsr_reads += 1;
+            serial_rx::LSR_FLOATING
+        },
+        || {
+            rbr_reads += 1;
+            0xFF
+        },
+    );
+    assert_eq!(polled, None, "floating COM1 LSR=0xFF must not report a received byte");
+    assert_eq!(lsr_reads, 1);
+    assert_eq!(rbr_reads, 0, "floating COM1 must not read the unclaimed RBR port");
+}
+
+#[test]
+fn serial_rx_drains_line_errors_and_preserves_valid_bytes_including_0xff() {
+    for lsr in 0u8..=u8::MAX {
+        for payload in [0x00u8, b'a', b'\n', 0xFF] {
+            let mut lsr_reads = 0usize;
+            let mut rbr_reads = 0usize;
+            let got = serial_rx::poll_byte(
+                || {
+                    lsr_reads += 1;
+                    lsr
+                },
+                || {
+                    rbr_reads += 1;
+                    payload
+                },
+            );
+            assert_eq!(lsr_reads, 1, "lsr={lsr:#04x} must read status once");
+            if lsr == serial_rx::LSR_FLOATING || lsr & serial_rx::LSR_DR == 0 {
+                assert_eq!(got, None, "lsr={lsr:#04x} payload={payload:#04x}");
+                assert_eq!(rbr_reads, 0, "lsr={lsr:#04x} must not touch RBR");
+            } else if lsr & serial_rx::LSR_RX_LINE_ERR != 0 {
+                assert_eq!(got, None, "errored frame lsr={lsr:#04x} must be dropped");
+                assert_eq!(
+                    rbr_reads, 1,
+                    "errored frame lsr={lsr:#04x} must pop RBR once so DR clears"
+                );
+            } else {
+                assert_eq!(
+                    got,
+                    Some(payload),
+                    "clean frame lsr={lsr:#04x} must deliver payload={payload:#04x}"
+                );
+                assert_eq!(rbr_reads, 1, "clean frame lsr={lsr:#04x} reads RBR once");
+            }
+        }
+    }
+}
+
+#[test]
+fn serial_read_byte_routes_through_shared_rx_policy() {
+    fn fn_body<'a>(source: &'a str, signature: &str) -> &'a str {
+        source
+            .split_once(signature)
+            .expect("function exists")
+            .1
+            .split_once("\n}")
+            .expect("function closes")
+            .0
+    }
+    fn compact(source: &str) -> String {
+        source.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    let serial = include_str!("../../kernel/src/arch/x86_64/serial.rs");
+    assert!(compact(serial).contains(compact("#[path = \"serial_rx.rs\"] mod serial_rx;").as_str()));
+    assert_eq!(
+        compact(fn_body(serial, "pub fn read_byte() -> Option<u8> {")),
+        compact("serial_rx::poll_byte(read_lsr, || in_u8(COM1))"),
+        "serial::read_byte must delegate exclusively to serial_rx::poll_byte"
+    );
+
+    let shell = include_str!("../../kernel/src/shell.rs");
+    let read_line = fn_body(shell, "fn read_line(buf: &mut [u8; LINE_MAX]) -> usize {");
+    let poll_pos = read_line
+        .find("keyboard.or_else(|| arch::serial_read_byte())")
+        .expect("shell::read_line falls back to arch::serial_read_byte");
+    let service_pos = read_line
+        .find("crate::input::fb_service();")
+        .expect("shell::read_line runs desktop/fb service when idle");
+    assert!(poll_pos < service_pos);
 }
 
 /// `session` asks the compositor glue to boot and to present. These tests
