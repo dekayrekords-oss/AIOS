@@ -811,7 +811,7 @@ fn close_menu(s: &mut Session) {
     if !s.menu.is_valid() {
         return;
     }
-    if super::window_owner::may_drop_id(wm::destroy_window(s.menu)) {
+    if wm::destroy_window(s.menu) {
         s.menu = WinId::INVALID;
         return;
     }
@@ -825,7 +825,7 @@ fn close_menu(s: &mut Session) {
 /// is repainted when the window comes back.
 fn toggle_terminal(s: &mut Session) {
     if s.term.is_valid() {
-        if !super::window_owner::may_drop_id(wm::destroy_window(s.term)) {
+        if !wm::destroy_window(s.term) {
             crate::kprintln!("[DESKTOP] launcher: terminal close refused; the window stays");
             return;
         }
@@ -909,4 +909,125 @@ pub fn route_key(byte: u8) -> Option<u8> {
     }
     compositor::present();
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::wm::{self, WinId};
+
+    struct Cleanup;
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            release_session();
+        }
+    }
+
+    fn release_session() {
+        let _ = wm::dispose_owned();
+        let s = super::session();
+        s.running = false;
+        s.bar = WinId::INVALID;
+        s.term = WinId::INVALID;
+        s.info = WinId::INVALID;
+        s.menu = WinId::INVALID;
+    }
+
+    fn screen() -> wm::ScreenInfo {
+        wm::ScreenInfo::new(1280, 800, aios_text_render::PixelFormat::GOP_BGR)
+    }
+
+    fn install() {
+        release_session();
+        wm::init(screen()).expect("compositor");
+    }
+
+    #[test]
+    fn menu_close_keeps_the_id_until_destroy_succeeds() {
+        // Lock first, cleanup second, so a panic still disposes while the lock is held.
+        let lock = super::super::host_lock();
+        let cleanup = Cleanup;
+        install();
+        super::open_menu(super::session());
+        let menu = super::session().menu;
+        assert!(menu.is_valid(), "open_menu creates the menu");
+        assert_eq!(wm::window_count(), 1);
+        assert!(wm::window_rect(menu).is_some());
+
+        let mut ran = false;
+        wm::compose_and_present(|_, _, _| {
+            ran = true;
+            super::close_menu(super::session());
+            0
+        });
+        assert!(ran, "the blit ran while the compositor borrow was held");
+        assert_eq!(super::session().menu, menu, "a refused destroy keeps the id");
+        assert_eq!(wm::window_count(), 1, "the refused window is still the only one");
+        assert!(wm::window_rect(menu).is_some());
+
+        super::open_menu(super::session());
+        assert_eq!(super::session().menu, menu, "open_menu does not add a second menu");
+        assert_eq!(wm::window_count(), 1);
+
+        super::close_menu(super::session());
+        assert!(!super::session().menu.is_valid(), "a successful destroy clears the id");
+        assert_eq!(wm::window_count(), 0);
+        assert!(wm::window_rect(menu).is_none());
+
+        super::open_menu(super::session());
+        let again = super::session().menu;
+        assert!(again.is_valid());
+        assert_ne!(again, menu, "reopen creates a new window");
+        assert_eq!(wm::window_count(), 1);
+        assert!(wm::window_rect(again).is_some());
+        drop(cleanup);
+        drop(lock);
+    }
+
+    #[test]
+    fn terminal_toggle_keeps_the_id_until_destroy_succeeds() {
+        let lock = super::super::host_lock();
+        let cleanup = Cleanup;
+        install();
+        super::toggle_terminal(super::session());
+        let term = super::session().term;
+        assert!(term.is_valid(), "the first toggle opens the terminal");
+        assert_eq!(wm::window_count(), 1);
+        assert!(wm::window_rect(term).is_some());
+
+        let mut ran = false;
+        let mut after_first = WinId::INVALID;
+        wm::compose_and_present(|_, _, _| {
+            ran = true;
+            super::toggle_terminal(super::session());
+            after_first = super::session().term;
+            super::toggle_terminal(super::session());
+            0
+        });
+        assert!(ran, "the blit ran while the compositor borrow was held");
+        assert_eq!(after_first, term, "the first refused toggle keeps the id");
+        assert_eq!(
+            super::session().term, term,
+            "the second toggle is still the close arm and keeps the id"
+        );
+        assert_eq!(wm::window_count(), 1, "neither refusal opens a second terminal");
+        assert!(wm::window_rect(term).is_some());
+
+        super::toggle_terminal(super::session());
+        assert!(
+            !super::session().term.is_valid(),
+            "a successful destroy clears the id and does not reopen"
+        );
+        assert_eq!(wm::window_count(), 0);
+        assert!(wm::window_rect(term).is_none());
+
+        super::toggle_terminal(super::session());
+        let again = super::session().term;
+        assert!(again.is_valid());
+        assert_ne!(again, term, "the next toggle creates one new terminal");
+        assert_eq!(wm::window_count(), 1);
+        assert!(wm::window_rect(again).is_some());
+        drop(cleanup);
+        drop(lock);
+    }
 }
