@@ -3,8 +3,8 @@
 mod boot_policy;
 
 use boot_policy::{
-    calibration_frequencies, interrupt_override, ioapic_covers_fixed_gsis, madt_bytes,
-    wait_for_pit, Refusal,
+    calibration_frequencies, interrupt_override, ioapic_covers_fixed_gsis, lapic_address_override,
+    madt_bytes, madt_lapic_base, wait_for_pit, Refusal,
 };
 
 fn checksum(bytes: &mut [u8]) {
@@ -89,7 +89,76 @@ fn unsupported_or_invalid_controller_addresses_are_refused() {
         io.extend_from_slice(&0u32.to_le_bytes());
         assert_eq!(madt_bytes(Some(&madt(&io))), Err(Refusal::BadMadt));
     }
-    assert_eq!(madt_bytes(Some(&routed_madt(&[5, 12, 0, 0, 0, 0, 0xe0, 0xfe, 0, 0, 0, 0]))), Err(Refusal::BadMadt));
+    // A type-5 record shorter than the spec-defined 12 bytes is refused.
+    assert_eq!(madt_bytes(Some(&routed_madt(&[5, 11, 0, 0, 0, 0, 0xe0, 0xfe, 0, 0, 0]))), Err(Refusal::BadMadt));
+}
+
+fn lapic_override_record(addr: u64) -> [u8; 12] {
+    let mut record = [5u8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    record[4..12].copy_from_slice(&addr.to_le_bytes());
+    record
+}
+
+#[test]
+fn lapic_address_override_record_is_decoded_and_validated() {
+    let record = lapic_override_record(0xfee0_0000);
+    assert_eq!(lapic_address_override(&record), Some(0xfee0_0000));
+    assert_eq!(lapic_address_override(&record[..11]), None);
+    let mut bad_len = record;
+    bad_len[1] = 11;
+    assert_eq!(lapic_address_override(&bad_len), None);
+}
+
+#[test]
+fn madt_without_override_uses_header_lapic_base() {
+    let bytes = routed_madt(&[]);
+    assert_eq!(madt_bytes(Some(&bytes)), Ok(bytes.as_slice()));
+    assert_eq!(madt_lapic_base(&bytes), Ok(0xfee0_0000));
+}
+
+#[test]
+fn valid_lapic_address_override_is_honoured() {
+    let bytes = routed_madt(&lapic_override_record(0xfee0_1000));
+    assert_eq!(madt_bytes(Some(&bytes)), Ok(bytes.as_slice()));
+    assert_eq!(madt_lapic_base(&bytes), Ok(0xfee0_1000));
+}
+
+#[test]
+fn invalid_lapic_address_override_is_refused() {
+    for addr in [0u64, 0xfee0_0001, 0x1_0000_0000] {
+        let bytes = routed_madt(&lapic_override_record(addr));
+        assert_eq!(madt_bytes(Some(&bytes)), Err(Refusal::BadMadt));
+        assert_eq!(madt_lapic_base(&bytes), Err(Refusal::BadMadt));
+    }
+    // Wrong record length for type 5 is also refused (spec defines exactly 12).
+    let mut short = routed_madt(&lapic_override_record(0xfee0_0000));
+    // patch the type-5 record length (last record) down to 11: find it.
+    let n = short.len();
+    short[n - 12 + 1] = 11;
+    checksum(&mut short);
+    assert_eq!(madt_bytes(Some(&short)), Err(Refusal::BadMadt));
+
+    // Oversized type-5 record (length 16) is also refused.
+    let mut over = [0u8; 16];
+    over[0] = 5;
+    over[1] = 16;
+    over[4..12].copy_from_slice(&0xfee0_0000u64.to_le_bytes());
+    let bytes = routed_madt(&over);
+    assert_eq!(madt_bytes(Some(&bytes)), Err(Refusal::BadMadt));
+    assert_eq!(madt_lapic_base(&bytes), Err(Refusal::BadMadt));
+}
+
+#[test]
+fn duplicate_lapic_overrides_must_agree() {
+    let same = [lapic_override_record(0xfee0_1000), lapic_override_record(0xfee0_1000)].concat();
+    let bytes = routed_madt(&same);
+    assert_eq!(madt_bytes(Some(&bytes)), Ok(bytes.as_slice()));
+    assert_eq!(madt_lapic_base(&bytes), Ok(0xfee0_1000));
+
+    let disagree = [lapic_override_record(0xfee0_1000), lapic_override_record(0xfee0_2000)].concat();
+    let bytes = routed_madt(&disagree);
+    assert_eq!(madt_bytes(Some(&bytes)), Err(Refusal::BadMadt));
+    assert_eq!(madt_lapic_base(&bytes), Err(Refusal::BadMadt));
 }
 
 fn rates(pit: Result<(), Refusal>) -> Result<(u64, u64), Refusal> {

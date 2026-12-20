@@ -25,9 +25,60 @@ impl Refusal {
     }
 }
 
+/// Validate a LAPIC base address (header field or type-5 override).
+/// The kernel LAPIC plumbing programs a 32-bit physical base, so the address
+/// must be non-zero, 4 KiB-aligned, and representable as a u32 physical
+/// address (no truncation to a wrong APIC).
+pub fn lapic_base_valid(addr: u64) -> bool {
+    addr != 0
+        && addr & 0xfff == 0
+        && addr <= u32::MAX as u64
+        && addr.checked_add(0xfff).is_some()
+}
+
+/// Decode a MADT type-5 Local APIC Address Override record (exactly 12 bytes).
+/// Returns the 64-bit LAPIC physical address.
+pub fn lapic_address_override(record: &[u8]) -> Option<u64> {
+    if record.len() != 12 || record[0] != 5 || record[1] != 12 {
+        return None;
+    }
+    Some(u64::from_le_bytes([
+        record[4], record[5], record[6], record[7],
+        record[8], record[9], record[10], record[11],
+    ]))
+}
+
+/// Return the effective LAPIC base for a validated MADT: the single validated
+/// type-5 override when present, otherwise the validated 32-bit header field.
+/// Duplicates that agree are accepted; disagreeing or invalid overrides refuse.
+pub fn madt_lapic_base(table: &[u8]) -> Result<u64, Refusal> {
+    let bytes = madt_bytes(Some(table))?;
+    let header = u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]) as u64;
+    let mut chosen: Option<u64> = None;
+    let mut at = 44usize;
+    while at < bytes.len() {
+        let len = bytes[at + 1] as usize;
+        let end = at + len;
+        if bytes[at] == 5 {
+            let addr = lapic_address_override(&bytes[at..end]).ok_or(Refusal::BadMadt)?;
+            if !lapic_base_valid(addr) {
+                return Err(Refusal::BadMadt);
+            }
+            match chosen {
+                Some(prev) if prev != addr => return Err(Refusal::BadMadt),
+                Some(_) => {}
+                None => chosen = Some(addr),
+            }
+        }
+        at = end;
+    }
+    Ok(chosen.unwrap_or(header))
+}
+
 /// Validate the consumed MADT subset before decoding topology records.
 /// The current topology representation supports a 32-bit LAPIC base only;
-/// reject address overrides rather than silently program the wrong controller.
+/// a type-5 Local APIC Address Override is accepted only when it is valid and
+/// (if repeated) consistent, and it becomes the effective LAPIC base.
 pub fn madt_bytes(table: Option<&[u8]>) -> Result<&[u8], Refusal> {
     let bytes = table.ok_or(Refusal::NoMadt)?;
     if bytes.len() < 44 || bytes.len() > 1024 * 1024 || &bytes[..4] != b"APIC" {
@@ -37,11 +88,12 @@ pub fn madt_bytes(table: Option<&[u8]>) -> Result<&[u8], Refusal> {
     if declared != bytes.len() || bytes.iter().fold(0u8, |s, &b| s.wrapping_add(b)) != 0 {
         return Err(Refusal::BadMadt);
     }
-    let lapic = u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]);
-    if lapic == 0 || lapic & 0xfff != 0 {
+    let lapic = u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]) as u64;
+    if !lapic_base_valid(lapic) {
         return Err(Refusal::BadMadt);
     }
     let mut first_io_base = None;
+    let mut lapic_override: Option<u64> = None;
     let mut at = 44usize;
     while at < bytes.len() {
         if bytes.len() - at < 2 {
@@ -49,10 +101,21 @@ pub fn madt_bytes(table: Option<&[u8]>) -> Result<&[u8], Refusal> {
         }
         let kind = bytes[at];
         let len = bytes[at + 1] as usize;
-        let minimum = match kind { 0 => 8, 1 => 12, 2 => 10, _ => 2 };
+        let minimum = match kind { 0 => 8, 1 => 12, 2 => 10, 5 => 12, _ => 2 };
         let end = at.checked_add(len).ok_or(Refusal::BadMadt)?;
-        if len < minimum || end > bytes.len() || kind == 5 {
+        if len < minimum || end > bytes.len() || (kind == 5 && len != 12) {
             return Err(Refusal::BadMadt);
+        }
+        if kind == 5 {
+            let addr = lapic_address_override(&bytes[at..end]).ok_or(Refusal::BadMadt)?;
+            if !lapic_base_valid(addr) {
+                return Err(Refusal::BadMadt);
+            }
+            match lapic_override {
+                Some(prev) if prev != addr => return Err(Refusal::BadMadt),
+                Some(_) => {}
+                None => lapic_override = Some(addr),
+            }
         }
         if kind == 1 {
             let io = u32::from_le_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]]);

@@ -327,13 +327,15 @@ pub fn parse_madt() -> Option<MadtInfo> {
         Some(unsafe { core::slice::from_raw_parts(madt_addr as *const u8, len) })
     };
     let madt = crate::arch::x86_64::boot_policy::madt_bytes(mapped).ok()?;
+    // Effective LAPIC base: validated type-5 override when present, else the
+    // validated 32-bit header field. This is the address actually consumed.
+    let local_apic_addr = crate::arch::x86_64::boot_policy::madt_lapic_base(madt).ok()?;
     let table_data = &madt[core::mem::size_of::<AcpiHeader>()..];
 
     // Parse the first 8 bytes: LocalInterruptControllerAddress + Flags.
     if table_data.len() < 8 {
         return None;
     }
-    let local_apic_addr = u32::from_le_bytes(table_data[0..4].try_into().unwrap()) as u64;
     let flags = u32::from_le_bytes(table_data[4..8].try_into().unwrap());
     let pc_at_mode = flags & (1 << 0) != 0;
 
