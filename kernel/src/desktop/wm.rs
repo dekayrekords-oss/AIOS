@@ -689,11 +689,15 @@ pub trait PixelAllocator {
 
 /// The default allocator: heap memory. The host tests use it, and it is what
 /// [`Compositor::new`] and [`init`] reach for when no allocator is named.
+/// The UEFI kernel passes a page allocator to [`Compositor::new_with`] instead.
+#[cfg(not(target_os = "uefi"))]
 pub struct HeapPixels;
 
 /// The heap allocator as a `'static` value, which is what the compositor holds.
+#[cfg(not(target_os = "uefi"))]
 pub static HEAP_PIXELS: HeapPixels = HeapPixels;
 
+#[cfg(not(target_os = "uefi"))]
 impl PixelAllocator for HeapPixels {
     fn alloc(&self, words: usize) -> Option<PixelBuf> {
         let mut pixels = alloc::vec![0u32; words];
@@ -953,6 +957,9 @@ impl Compositor {
     ///
     /// Refuses a zero-sized or oversized screen with
     /// [`WmError::ScreenTooLarge`].
+    ///
+    /// Host preview and host tests only. The UEFI kernel calls [`new_with`].
+    #[cfg(not(target_os = "uefi"))]
     pub fn new(screen: ScreenInfo) -> Result<Self, WmError> {
         Self::new_with(screen, &HEAP_PIXELS)
     }
@@ -1077,12 +1084,12 @@ impl Compositor {
             handler: None,
         };
         self.windows.push(window);
-        self.damage.push(rect);
+        self.damage_rect(rect);
         if kind == WindowKind::Frame {
             let previous = self.focus.replace(id);
             if let Some(prev) = previous {
                 if let Some(idx) = self.index_of(prev) {
-                    self.damage.push(self.windows[idx].frame);
+                    self.damage_rect(self.windows[idx].frame);
                 }
             }
         }
@@ -1106,7 +1113,7 @@ impl Compositor {
         // SAFETY: the surface came from this compositor's allocator, nothing
         // else references it now that the window is out of the table.
         unsafe { self.alloc.free(window.client) };
-        self.damage.push(frame);
+        self.damage_rect(frame);
         if self.focus == Some(win) {
             self.focus = self
                 .windows
@@ -1116,7 +1123,7 @@ impl Compositor {
                 .map(|w| w.id);
             if let Some(new) = self.focus {
                 if let Some(i) = self.index_of(new) {
-                    self.damage.push(self.windows[i].frame);
+                    self.damage_rect(self.windows[i].frame);
                 }
             }
         }
@@ -1186,7 +1193,7 @@ impl Compositor {
             return false;
         };
         self.windows[idx].title = truncate_title(title);
-        self.damage.push(self.windows[idx].frame);
+        self.damage_rect(self.windows[idx].frame);
         true
     }
 
@@ -1200,7 +1207,7 @@ impl Compositor {
             return true;
         }
         let window = self.windows.remove(idx);
-        self.damage.push(window.frame);
+        self.damage_rect(window.frame);
         self.windows.push(window);
         true
     }
@@ -1218,7 +1225,7 @@ impl Compositor {
         if self.focus != Some(win) {
             if let Some(prev) = self.focus {
                 if let Some(i) = self.index_of(prev) {
-                    self.damage.push(self.windows[i].frame);
+                    self.damage_rect(self.windows[i].frame);
                 }
             }
             self.focus = Some(win);
@@ -1280,7 +1287,7 @@ impl Compositor {
     pub fn damage_window(&mut self, win: WinId) -> bool {
         match self.index_of(win) {
             Some(idx) => {
-                self.damage.push(self.windows[idx].frame);
+                self.damage_rect(self.windows[idx].frame);
                 true
             }
             None => false,
@@ -1297,7 +1304,7 @@ impl Compositor {
         let client = self.windows[idx].client_rect();
         let local = Rect::new(client.x + rect.x, client.y + rect.y, rect.w, rect.h);
         if let Some(clipped) = local.intersect(&client) {
-            self.damage.push(clipped);
+            self.damage_rect(clipped);
         }
         true
     }
@@ -1560,8 +1567,8 @@ impl Compositor {
         self.pointer.buttons = buttons;
         let hot = self.cursor_hot;
         if self.cursor_visible {
-            self.damage.push(Self::cursor_rect(before.x, before.y, hot));
-            self.damage.push(Self::cursor_rect(x, y, hot));
+            self.damage_rect(Self::cursor_rect(before.x, before.y, hot));
+            self.damage_rect(Self::cursor_rect(x, y, hot));
         }
 
         match before.drag {
@@ -1585,8 +1592,8 @@ impl Compositor {
                     );
                     if new != old {
                         self.windows[idx].frame = new;
-                        self.damage.push(old);
-                        self.damage.push(new);
+                        self.damage_rect(old);
+                        self.damage_rect(new);
                     }
                 }
             }
@@ -1624,8 +1631,8 @@ impl Compositor {
         self.pointer.y = y;
         let hot = self.cursor_hot;
         if self.cursor_visible {
-            self.damage.push(Self::cursor_rect(before.x, before.y, hot));
-            self.damage.push(Self::cursor_rect(x, y, hot));
+            self.damage_rect(Self::cursor_rect(before.x, before.y, hot));
+            self.damage_rect(Self::cursor_rect(x, y, hot));
         }
         self.pointer.hover = self.window_at(x, y);
         self.pointer
@@ -1643,7 +1650,7 @@ impl Compositor {
             return;
         }
         self.cursor_visible = visible;
-        self.damage.push(Self::cursor_rect(
+        self.damage_rect(Self::cursor_rect(
             self.pointer.x,
             self.pointer.y,
             self.cursor_hot,
@@ -1684,7 +1691,9 @@ impl Compositor {
     /// On an owned [`Compositor`] the handler runs after [`route_key`] has
     /// returned, still inside this method's `&mut self`; a handler has no
     /// reference to the compositor, so it can only reach the *global* one, and
-    /// the global wrapper never routes through this method.
+    /// the global wrapper never routes through this method. Host tests call
+    /// this on an owned compositor; the kernel free function does not.
+    #[cfg(test)]
     pub fn handle_key(&mut self, ev: &KeyEvent) -> Option<WinId> {
         match self.route_key(ev) {
             KeyRoute::Handler(id, handler) => {
@@ -1804,10 +1813,10 @@ impl Compositor {
         self.theme = theme;
         let frames: Vec<Rect> = self.windows.iter().map(|w| w.frame).collect();
         for frame in frames {
-            self.damage.push(frame);
+            self.damage_rect(frame);
         }
         if self.cursor_visible {
-            self.damage.push(Self::cursor_rect(
+            self.damage_rect(Self::cursor_rect(
                 self.pointer.x,
                 self.pointer.y,
                 self.cursor_hot,
@@ -1850,7 +1859,7 @@ impl Compositor {
         }
         self.cursor_sprite = *rows;
         if self.cursor_visible {
-            self.damage.push(Self::cursor_rect(
+            self.damage_rect(Self::cursor_rect(
                 self.pointer.x,
                 self.pointer.y,
                 self.cursor_hot,
@@ -1876,8 +1885,8 @@ impl Compositor {
             let before = Self::cursor_rect(self.pointer.x, self.pointer.y, self.cursor_hot);
             self.cursor_hot = (x, y);
             if self.cursor_visible {
-                self.damage.push(before);
-                self.damage.push(Self::cursor_rect(
+                self.damage_rect(before);
+                self.damage_rect(Self::cursor_rect(
                     self.pointer.x,
                     self.pointer.y,
                     self.cursor_hot,
@@ -1967,7 +1976,7 @@ fn with<R>(f: impl FnOnce(&mut Compositor) -> R) -> Option<R> {
 /// Initialise the global compositor for `screen`. Allocates the back buffer.
 /// A second call with a different screen is refused; with the same screen it
 /// is a no-op, so a re-entrant boot path cannot leak a buffer.
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "uefi")))]
 pub fn init(screen: ScreenInfo) -> Result<(), WmError> {
     init_with_ownership(screen, &HEAP_PIXELS).map(|_| ())
 }
@@ -2158,8 +2167,12 @@ pub fn compose_and_present(
     with(|c| c.compose_and_present(present)).unwrap_or(0)
 }
 
-/// The back buffer and the screen it belongs to, for the glue's blit.
+/// The back buffer and the screen it belongs to.
+///
+/// Host tests read the buffer while this borrow is held. The kernel blit is
+/// [`compose_and_present`], which keeps the same borrow across the transfer.
 /// Allocates nothing and takes no framebuffer lock.
+#[cfg(test)]
 pub fn with_back_buffer<R>(f: impl FnOnce(&[u32], ScreenInfo) -> R) -> Option<R> {
     with(|c| {
         let screen = c.screen();

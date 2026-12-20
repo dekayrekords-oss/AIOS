@@ -331,6 +331,10 @@ pub fn status(region: &BridgeRegion) -> BridgeStatus {
 }
 
 /// The prompt bytes of a request, clamped to what it claims.
+///
+/// The helper binary (`x86_64-unknown-none`) reads these bytes. The UEFI
+/// kernel writes the prompt in [`raw::submit`] and does not call this.
+#[cfg(not(target_os = "uefi"))]
 pub fn request_prompt(request: &BridgeRequest) -> &[u8] {
     let len = (request.prompt_len as usize).min(PROMPT_CAP);
     &request.prompt[..len]
@@ -410,9 +414,12 @@ pub mod raw {
 
     /// Whether the other side has asked this one to exit.
     ///
+    /// The helper polls this. The UEFI kernel sets the flag with `set_stop`.
+    ///
     /// # Safety
     ///
     /// `region` must point to a live `BridgeRegion`.
+    #[cfg(not(target_os = "uefi"))]
     pub unsafe fn stop_requested(region: *const BridgeRegion) -> bool {
         core::ptr::read_volatile(core::ptr::addr_of!((*region).header.stop)) != 0
     }
@@ -503,10 +510,13 @@ pub mod raw {
 
     /// Take the oldest queued request. The helper's half of the request ring.
     ///
+    /// The helper is that consumer. The UEFI kernel is the producer.
+    ///
     /// # Safety
     ///
     /// `region` must point to a live `BridgeRegion`, and the caller must be the
     /// request ring's only consumer.
+    #[cfg(not(target_os = "uefi"))]
     pub unsafe fn take_request(region: *mut BridgeRegion) -> Option<BridgeRequest> {
         if !is_ready(region) {
             return None;
@@ -529,10 +539,14 @@ pub mod raw {
     /// Queue a chunk for the kernel. `false` when the response ring is full;
     /// the caller keeps the chunk and retries.
     ///
+    /// The helper is that producer. The UEFI kernel drains the ring with
+    /// `poll_response`.
+    ///
     /// # Safety
     ///
     /// `region` must point to a live `BridgeRegion`, and the caller must be the
     /// response ring's only producer.
+    #[cfg(not(target_os = "uefi"))]
     pub unsafe fn push_response(region: *mut BridgeRegion, response: &BridgeResponse) -> bool {
         if !is_ready(region) {
             return false;
