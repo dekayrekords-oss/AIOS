@@ -51,6 +51,7 @@ mod edit;
 mod events;
 mod key;
 mod mouse;
+mod owner;
 mod queue;
 mod timing;
 mod translate;
@@ -62,6 +63,7 @@ pub use edit::{Damage, LineEdit, MARK_CAP};
 pub use events::{InputEvent, InputQueue, INPUT_QUEUE_CAPACITY};
 pub use key::{Action, Key, KeyEvent, Modifiers};
 pub use mouse::{MouseButton, MouseDecoder, MousePacket};
+pub use owner::{aux_port_held, scan_controller, take_aux_irq};
 pub use queue::{EventQueue, QUEUE_CAPACITY};
 pub use timing::{
     collect_spans, next_span, Record, SpanError, SpanStep, Stage, TimingLog, FLAG_EMPTY_DAMAGE,

@@ -1172,6 +1172,337 @@ fn serial_read_byte_routes_through_shared_rx_policy() {
     assert!(poll_pos < service_pos);
 }
 
+#[derive(Clone, Copy)]
+struct OutByte {
+    aux: bool,
+    data: u8,
+}
+
+fn out_status(front: Option<&OutByte>) -> u8 {
+    match front {
+        None => 0,
+        Some(byte) if byte.aux => aios_ps2kbd::STATUS_OBF | aios_ps2kbd::STATUS_AUX,
+        Some(_) => aios_ps2kbd::STATUS_OBF,
+    }
+}
+
+struct PortScan {
+    bytes: std::cell::RefCell<std::collections::VecDeque<OutByte>>,
+    data_reads: std::cell::Cell<usize>,
+    depth: std::cell::Cell<u32>,
+    in_irq: std::cell::Cell<bool>,
+    pushed: std::cell::RefCell<Vec<u8>>,
+    mouse_ready: bool,
+}
+
+impl PortScan {
+    fn new(mouse_ready: bool, bytes: &[OutByte]) -> Self {
+        Self {
+            bytes: std::cell::RefCell::new(bytes.iter().copied().collect()),
+            data_reads: std::cell::Cell::new(0),
+            depth: std::cell::Cell::new(0),
+            in_irq: std::cell::Cell::new(false),
+            pushed: std::cell::RefCell::new(Vec::new()),
+            mouse_ready,
+        }
+    }
+
+    fn status(&self) -> u8 {
+        let bytes = self.bytes.borrow();
+        out_status(bytes.front())
+    }
+
+    fn pop_data(&self) -> u8 {
+        let aux = self.bytes.borrow().front().map(|byte| byte.aux).unwrap_or(false);
+        if self.mouse_ready && aux {
+            assert!(
+                aios_ps2kbd::aux_port_held(),
+                "a live aux byte is read only while the shared owner is held"
+            );
+            if self.in_irq.get() {
+                assert_eq!(self.depth.get(), 0, "IRQ12 already runs with IF clear");
+            } else {
+                assert_eq!(self.depth.get(), 1, "the shell masks IF before the aux read");
+            }
+        }
+        self.data_reads.set(self.data_reads.get() + 1);
+        self.bytes.borrow_mut().pop_front().expect("data byte").data
+    }
+}
+
+fn scan_port(port: &PortScan, held: &mut u32, queue: &mut aios_ps2kbd::InputQueue) {
+    let mut class = aios_ps2kbd::Classifier::new();
+    let mut dec = aios_ps2kbd::Decoder::new();
+    aios_ps2kbd::scan_controller(
+        16,
+        port.mouse_ready,
+        held,
+        &mut class,
+        &mut dec,
+        queue,
+        || port.status(),
+        || port.pop_data(),
+        || {},
+        |byte| port.pushed.borrow_mut().push(byte),
+        || {
+            port.depth.set(port.depth.get() + 1);
+            1
+        },
+        |flags| {
+            assert_eq!(flags, 1);
+            port.depth.set(port.depth.get() - 1);
+        },
+    );
+    assert_eq!(port.depth.get(), 0, "IF is restored before the poll returns");
+}
+
+fn only_key(queue: &mut aios_ps2kbd::InputQueue) -> aios_ps2kbd::KeyEvent {
+    let event = match queue.pop() {
+        Some(aios_ps2kbd::InputEvent::Key(event)) => event,
+        other => panic!("expected one key, got {other:?}"),
+    };
+    assert!(queue.pop().is_none(), "the key is the only event");
+    event
+}
+
+#[test]
+fn stuck_aux_byte_is_reclaimed_so_the_keyboard_behind_it_is_read() {
+    let port = PortScan::new(
+        true,
+        &[
+            OutByte { aux: true, data: 0x08 },
+            OutByte { aux: false, data: 0x1E },
+        ],
+    );
+    let mut held = 0u32;
+    let mut queue = aios_ps2kbd::InputQueue::new();
+    scan_port(&port, &mut held, &mut queue);
+    assert_eq!(held, 1, "the first aux sample is left for IRQ12");
+    assert_eq!(port.data_reads.get(), 0);
+    assert!(port.pushed.borrow().is_empty());
+    assert!(queue.pop().is_none());
+
+    scan_port(&port, &mut held, &mut queue);
+    assert_eq!(held, 0);
+    assert_eq!(port.pushed.borrow().as_slice(), &[0x08]);
+    assert_eq!(port.data_reads.get(), 2, "aux byte, then the keyboard byte");
+    let key = only_key(&mut queue);
+    assert_eq!(key.key, Key::A);
+    assert_eq!(key.action, Action::Press);
+
+    let mut held = 7u32;
+    let mut queue = aios_ps2kbd::InputQueue::new();
+    // Status 0xFF is an absent controller, not a data byte of 0xFF.
+    let mut class = aios_ps2kbd::Classifier::new();
+    let mut dec = aios_ps2kbd::Decoder::new();
+    let mut reads = 0u32;
+    aios_ps2kbd::scan_controller(
+        16,
+        true,
+        &mut held,
+        &mut class,
+        &mut dec,
+        &mut queue,
+        || 0xFF,
+        || {
+            reads += 1;
+            0xFF
+        },
+        || {},
+        |_| panic!("absent status must not publish"),
+        || 1,
+        |_| {},
+    );
+    assert_eq!(reads, 0);
+    assert_eq!(held, 0);
+    assert!(queue.pop().is_none());
+
+    let typed = PortScan::new(true, &[OutByte { aux: false, data: 0xFF }]);
+    let mut held = 4u32;
+    let mut queue = aios_ps2kbd::InputQueue::new();
+    scan_port(&typed, &mut held, &mut queue);
+    assert_eq!(typed.data_reads.get(), 1, "a real 0xFF data byte is consumed");
+    assert!(typed.pushed.borrow().is_empty());
+    assert_eq!(held, 0);
+    assert!(queue.pop().is_none(), "the decoder rejects a bare 0xFF scan byte");
+
+    let early = PortScan::new(
+        false,
+        &[
+            OutByte { aux: true, data: 0x08 },
+            OutByte { aux: false, data: 0x1E },
+        ],
+    );
+    let mut held = 3u32;
+    let mut queue = aios_ps2kbd::InputQueue::new();
+    scan_port(&early, &mut held, &mut queue);
+    assert_eq!(early.data_reads.get(), 2);
+    assert!(early.pushed.borrow().is_empty(), "no mouse IRQ means no aux hold");
+    assert_eq!(held, 0);
+    let key = only_key(&mut queue);
+    assert_eq!(key.key, Key::A);
+
+    let burst = PortScan::new(
+        true,
+        &[
+            OutByte { aux: true, data: 0x08 },
+            OutByte { aux: true, data: 0x09 },
+            OutByte { aux: false, data: 0x1E },
+        ],
+    );
+    let mut held = 0u32;
+    let mut queue = aios_ps2kbd::InputQueue::new();
+    scan_port(&burst, &mut held, &mut queue);
+    scan_port(&burst, &mut held, &mut queue);
+    assert_eq!(burst.pushed.borrow().as_slice(), &[0x08]);
+    assert_eq!(burst.data_reads.get(), 1, "one poll reclaims one aux byte");
+    assert_eq!(held, 1);
+    assert!(queue.pop().is_none());
+    scan_port(&burst, &mut held, &mut queue);
+    assert_eq!(burst.pushed.borrow().as_slice(), &[0x08, 0x09]);
+    let key = only_key(&mut queue);
+    assert_eq!(key.key, Key::A);
+}
+
+#[test]
+fn irq_between_polls_leaves_the_keyboard_byte_for_the_shell() {
+    let port = PortScan::new(
+        true,
+        &[
+            OutByte { aux: true, data: 0x08 },
+            OutByte { aux: false, data: 0x1E },
+        ],
+    );
+    let mut held = 0u32;
+    let mut queue = aios_ps2kbd::InputQueue::new();
+    scan_port(&port, &mut held, &mut queue);
+    assert_eq!(held, 1);
+
+    port.in_irq.set(true);
+    let took = aios_ps2kbd::take_aux_irq(|| port.status(), || port.pop_data(), |byte| {
+        port.pushed.borrow_mut().push(byte)
+    });
+    port.in_irq.set(false);
+    assert!(took);
+    assert_eq!(port.pushed.borrow().as_slice(), &[0x08]);
+
+    let before = port.pushed.borrow().len();
+    scan_port(&port, &mut held, &mut queue);
+    assert_eq!(port.pushed.borrow().len(), before, "the shell does not publish it again");
+    assert_eq!(held, 0);
+    let key = only_key(&mut queue);
+    assert_eq!(key.key, Key::A);
+    assert_eq!(key.action, Action::Press);
+}
+
+#[test]
+fn stale_aux_sample_does_not_publish_the_keyboard_byte() {
+    let port = PortScan::new(
+        true,
+        &[
+            OutByte { aux: true, data: 0x08 },
+            OutByte { aux: false, data: 0x1E },
+        ],
+    );
+    let mut held = 0u32;
+    let mut queue = aios_ps2kbd::InputQueue::new();
+    scan_port(&port, &mut held, &mut queue);
+    assert_eq!(held, 1);
+    assert_eq!(port.data_reads.get(), 0);
+
+    let inject = std::cell::Cell::new(true);
+    let mut class = aios_ps2kbd::Classifier::new();
+    let mut dec = aios_ps2kbd::Decoder::new();
+    aios_ps2kbd::scan_controller(
+        16,
+        true,
+        &mut held,
+        &mut class,
+        &mut dec,
+        &mut queue,
+        || {
+            if inject.get() && !port.in_irq.get() && !aios_ps2kbd::aux_port_held() {
+                inject.set(false);
+                let stale = port.status();
+                port.in_irq.set(true);
+                let took = aios_ps2kbd::take_aux_irq(
+                    || port.status(),
+                    || port.pop_data(),
+                    |byte| port.pushed.borrow_mut().push(byte),
+                );
+                port.in_irq.set(false);
+                assert!(took, "the other CPU took the aux byte the shell had sampled");
+                return stale;
+            }
+            if aios_ps2kbd::aux_port_held() && !port.in_irq.get() {
+                assert_eq!(port.depth.get(), 1, "the recheck runs with IF clear");
+            }
+            port.status()
+        },
+        || port.pop_data(),
+        || {},
+        |_| panic!("the keyboard byte behind a stolen aux byte is not aux traffic"),
+        || {
+            port.depth.set(port.depth.get() + 1);
+            1
+        },
+        |flags| {
+            assert_eq!(flags, 1);
+            port.depth.set(port.depth.get() - 1);
+        },
+    );
+    assert_eq!(port.depth.get(), 0);
+    assert_eq!(port.pushed.borrow().as_slice(), &[0x08]);
+    assert_eq!(held, 0);
+    let key = only_key(&mut queue);
+    assert_eq!(key.key, Key::A);
+    assert_eq!(key.action, Action::Press);
+}
+
+#[test]
+fn i8042_service_delegates_reclaim_to_the_shared_port_owner() {
+    fn body<'a>(source: &'a str, signature: &str) -> &'a str {
+        source
+            .split_once(signature)
+            .unwrap_or_else(|| panic!("missing {signature}"))
+            .1
+            .split_once("\n}")
+            .unwrap_or_else(|| panic!("unclosed {signature}"))
+            .0
+    }
+    fn compact(source: &str) -> String {
+        source.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    let i8042 = include_str!("../../kernel/src/input/i8042.rs");
+    let service = compact(body(i8042, "fn service(d: &mut Driver, budget: u32) {"));
+    assert!(service.contains(&compact("scan_controller(")));
+    assert!(service.contains(&compact("aux_push,")));
+    assert!(service.contains(&compact("mask_for_aux_reclaim")));
+    assert!(service.contains(&compact("in_port(STATUS)")));
+    assert!(service.contains(&compact("in_port(DATA)")));
+    assert!(service.contains(&compact("aux_pop()")));
+    assert!(
+        !service.contains(&compact("status & STATUS_AUX != 0 && d.mouse_ready")),
+        "the keyboard scan no longer stops on a live aux status"
+    );
+
+    let irq = compact(body(i8042, "pub fn on_mouse_irq() {"));
+    assert!(irq.contains(&compact("take_aux_irq(")));
+    assert!(irq.contains(&compact("aux_push")));
+    assert!(irq.contains(&compact("in_port(STATUS)")));
+    assert!(!irq.contains(&compact("flags_and_cli")));
+
+    let mask = body(i8042, "fn mask_for_aux_reclaim() -> u64 {");
+    let restore = body(i8042, "fn restore_after_aux_reclaim(flags: u64) {");
+    let port = body(i8042, "fn in_port(port: u16) -> u8 {");
+    for (name, text) in [("mask", mask), ("restore", restore), ("in_port", port)] {
+        assert!(!text.contains("nomem"), "{name} must stay ordered with the owner");
+    }
+    assert!(!mask.contains("nostack"), "pushfq uses the stack");
+    assert!(!restore.contains("nostack"), "popfq uses the stack");
+}
+
 /// `session` asks the compositor glue to boot and to present. These tests
 /// install the window manager themselves and never call `boot`.
 mod compositor {

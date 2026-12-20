@@ -4,10 +4,12 @@
 //! QEMU 10.0.12: `-machine pc` exposes `i8042` (property `i8042=<bool>`,
 //! default on), IRQ 1 keyboard, IRQ 12 mouse. Reset leaves translation off.
 //! Keyboard setup forces set-1 translation and leaves IRQ1 disabled. Mouse
-//! setup enables the aux port and IRQ12; its handler only publishes bytes to
-//! an SPSC ring, which the BSP shell/desktop thread drains into one event
-//! queue. Any keyboard timeout fails that source and the shell keeps COM1;
-//! an aux failure leaves the keyboard working.
+//! setup enables the aux port and IRQ12. The I/O APIC delivers IRQ12 to
+//! physical APIC ID 0, which is not required to be the CPU that polls the
+//! keyboard. The handler and that poll share one owner around the output
+//! byte and the aux publish; the shell thread drains the ring into one
+//! event queue. Any keyboard timeout fails that source and the shell keeps
+//! COM1; an aux failure leaves the keyboard working.
 //!
 //! Every wait is a bounded status poll ([`IO_SPINS`] iterations). A missing
 //! device reads as `0xFF` and fails immediately. Data is read only while
@@ -19,8 +21,8 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use aios_ps2kbd::{
-    scan_byte, shell_byte, Class, Classifier, Decoder, InputEvent, InputQueue, MouseButton,
-    MouseDecoder, MousePacket, STATUS_AUX, STATUS_IBF, STATUS_OBF,
+    scan_controller, shell_byte, take_aux_irq, Classifier, Decoder, InputEvent, InputQueue,
+    MouseButton, MouseDecoder, MousePacket, STATUS_AUX, STATUS_IBF, STATUS_OBF,
 };
 
 const DATA: u16 = 0x60;
@@ -60,9 +62,10 @@ const SERVICE_BUDGET: u32 = 16;
 
 static KBD_BYTES: AtomicU32 = AtomicU32::new(0);
 
-/// IRQ12 produces aux bytes; the BSP input consumer parses them. The ring is
-/// SPSC, so the interrupt handler never touches the keyboard decoder, the event
-/// queue, the framebuffer, the window manager, or the heap.
+/// Aux bytes have one producer at a time: IRQ12, or the shell when a byte
+/// is still in the output buffer on a later poll. Both claim the same owner
+/// before `aux_push`. The handler never touches the keyboard decoder, the
+/// event queue, the framebuffer, the window manager, or the heap.
 const AUX_QUEUE_CAPACITY: usize = 64;
 static AUX_BUF: [AtomicU8; AUX_QUEUE_CAPACITY] = [const { AtomicU8::new(0) }; AUX_QUEUE_CAPACITY];
 // A full-ring drop marks the currently empty write slot. The next byte
@@ -84,6 +87,8 @@ struct Driver {
     buttons: u8,
     ready: bool,
     mouse_ready: bool,
+    /// Consecutive polls that have seen a live aux byte and left it for IRQ12.
+    aux_held: u32,
     mode_in: u8,
     mode_out: u8,
     iface: u8,
@@ -95,8 +100,9 @@ struct Driver {
 
 struct DriverCell(UnsafeCell<Driver>);
 
-// The BSP shell/desktop thread is the only caller. IRQ12 is confined to the
-// atomic aux-byte ring above and never accesses this cell.
+// The shell thread is the only caller. IRQ12 may run on another CPU. It
+// publishes through the aux ring under the shared port owner and never
+// accesses this cell.
 unsafe impl Sync for DriverCell {}
 
 static DRIVER: DriverCell = DriverCell(UnsafeCell::new(Driver {
@@ -107,6 +113,7 @@ static DRIVER: DriverCell = DriverCell(UnsafeCell::new(Driver {
     buttons: 0,
     ready: false,
     mouse_ready: false,
+    aux_held: 0,
     mode_in: 0,
     mode_out: 0,
     iface: 0xFF,
@@ -219,6 +226,7 @@ pub fn arm_shell() {
     d.buttons = 0;
     d.queue.clear();
     d.class.cancel();
+    d.aux_held = 0;
     KBD_BYTES.store(0, Ordering::Relaxed);
 }
 
@@ -284,33 +292,20 @@ pub fn take_line_kbd_bytes() -> u32 {
 }
 
 fn service(d: &mut Driver, budget: u32) {
-    for _ in 0..budget {
-        let status = in_u8(STATUS);
-        if status == 0xFF || status & STATUS_OBF == 0 {
-            break;
-        }
-        if status & STATUS_AUX != 0 && d.mouse_ready {
-            // IRQ12 owns aux reads once streaming is live. Leaving this byte
-            // for the handler keeps its position ahead of later aux bytes.
-            break;
-        }
-        let data = in_u8(DATA);
-        // After the port read, before decode. This is the guest's view of
-        // delivery. It does not log, allocate, or take the console lock.
-        super::telemetry::controller_read();
-        match d.class.classify(status, data) {
-            Class::Aux(_) => {
-                // A failed mouse probe must never turn an aux byte into a key.
-            }
-            other => {
-                if let Some(byte) = scan_byte(other) {
-                    if let Some(event) = d.dec.push(byte) {
-                        d.queue.push(InputEvent::Key(event));
-                    }
-                }
-            }
-        }
-    }
+    scan_controller(
+        budget,
+        d.mouse_ready,
+        &mut d.aux_held,
+        &mut d.class,
+        &mut d.dec,
+        &mut d.queue,
+        || in_port(STATUS),
+        || in_port(DATA),
+        || super::telemetry::controller_read(),
+        aux_push,
+        mask_for_aux_reclaim,
+        restore_after_aux_reclaim,
+    );
     for _ in 0..budget {
         let Some((byte, resync)) = aux_pop() else {
             break;
@@ -345,18 +340,34 @@ fn push_mouse_packet(d: &mut Driver, packet: MousePacket) {
     d.buttons = packet.buttons;
 }
 
-/// IRQ12 entry, called only from the APIC dispatcher on the BSP.
+/// IRQ12 entry. The I/O APIC sends this vector to physical APIC ID 0, which
+/// may be a parked AP rather than the shell CPU. The shared owner, not a
+/// local interrupt mask, keeps this read exclusive with the shell reclaim.
 ///
-/// This reads at most one aux byte and performs one SPSC push. It deliberately
-/// does not call `driver()`: the interrupted shell/desktop thread may own it.
+/// This reads at most one aux byte and performs one publish. It deliberately
+/// does not call `driver()`: the shell thread may own that cell.
 pub fn on_mouse_irq() {
     MOUSE_IRQS.fetch_add(1, Ordering::Relaxed);
-    let status = in_u8(STATUS);
-    if status == 0xFF || status & STATUS_OBF == 0 || status & STATUS_AUX == 0 {
+    if !take_aux_irq(|| in_port(STATUS), || in_port(DATA), aux_push) {
         MOUSE_SPURIOUS.fetch_add(1, Ordering::Relaxed);
-        return;
     }
-    aux_push(in_u8(DATA));
+}
+
+/// Clear IF around an aux reclaim without `nomem`, so the port read cannot
+/// move ahead of `cli`. `pushfq` writes the stack, so this asm is not
+/// `nostack` either.
+fn mask_for_aux_reclaim() -> u64 {
+    let flags: u64;
+    unsafe {
+        asm!("pushfq", "pop {}", "cli", out(reg) flags);
+    }
+    flags
+}
+
+fn restore_after_aux_reclaim(flags: u64) {
+    unsafe {
+        asm!("push {}", "popfq", in(reg) flags);
+    }
 }
 
 fn aux_push(byte: u8) {
@@ -584,6 +595,21 @@ fn out_u8(port: u16, val: u8) {
             options(nomem, nostack, preserves_flags)
         );
     }
+}
+
+/// Status and data reads on the shell/IRQ path. Not `nomem`: the shared
+/// owner and `cli` are memory orderings this instruction must not pass.
+fn in_port(port: u16) -> u8 {
+    let value: u8;
+    unsafe {
+        asm!(
+            "in al, dx",
+            out("al") value,
+            in("dx") port,
+            options(nostack, preserves_flags)
+        );
+    }
+    value
 }
 
 fn in_u8(port: u16) -> u8 {
