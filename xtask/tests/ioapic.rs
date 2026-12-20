@@ -166,6 +166,10 @@ fn x2apic_refusal_precedes_lapic_mmio_and_mode_writes() {
     let enable = body(source, "enable");
     before(enable, "let base = rdmsr(IA32_APIC_BASE_MSR);", "require_xapic(base);");
     before(enable, "require_xapic(base);", "wrmsr(IA32_APIC_BASE_MSR, new_val);");
+    before(enable, "require_xapic(base);",
+        "let new_val = apic_handoff::xapic_enable_value(base);");
+    before(enable, "let new_val = apic_handoff::xapic_enable_value(base);",
+        "wrmsr(IA32_APIC_BASE_MSR, new_val);");
     let refusal = body(source, "require_xapic");
     before(refusal, "if let Err(message) = apic_handoff::xapic_handoff(apic_base)",
         "asm!(\"cli\"");
@@ -217,5 +221,42 @@ fn x2apic_refusal_precedes_lapic_mmio_and_mode_writes() {
         "const TX_SPINS: u32 = 100_000;",
     ] {
         assert!(serial.contains(constant), "raw UART contract changed: {constant}");
+    }
+}
+
+#[test]
+fn xapic_enable_value_preserves_bsp_and_complete_base_address() {
+    // Independent expected words pin BSP vs AP, already enabled vs disabled,
+    // a relocated low page, and high address bits discarded by the old mask.
+    for (readback, expected) in [
+        (0xfee0_0000u64, 0xfee0_0800u64),
+        (0xfee0_0100, 0xfee0_0900),
+        (0xfee0_0800, 0xfee0_0800),
+        (0xfee0_0900, 0xfee0_0900),
+        (0xfee1_2000, 0xfee1_2800),
+        (0xfee1_2100, 0xfee1_2900),
+        (0x0008_0000_fee1_2100, 0x0008_0000_fee1_2900),
+    ] {
+        assert_eq!(apic_handoff::xapic_handoff(readback), Ok(()));
+        let value = apic_handoff::xapic_enable_value(readback);
+        assert_eq!(value, expected, "readback {readback:#x}");
+        assert_eq!(value & 0x100, readback & 0x100, "BSP/BSC changed");
+        assert_eq!(value & 0x400, 0, "EXTD must remain clear after admission");
+    }
+}
+
+#[test]
+fn xapic_enable_value_changes_only_bit_eleven_and_is_idempotent() {
+    // Synthetic words exercise the read/modify/write bit property, not the
+    // hardware validity of every address/reserved-bit pattern on every CPU.
+    for bit in (0..64).filter(|&bit| bit != 10) {
+        for readback in [1u64 << bit, (1u64 << bit) | 0x100 | 0x800] {
+            assert_eq!(apic_handoff::xapic_handoff(readback), Ok(()));
+            let value = apic_handoff::xapic_enable_value(readback);
+            assert_eq!(value & 0x800, 0x800);
+            assert_eq!(value & !0x800, readback & !0x800);
+            assert_eq!(value ^ readback, if readback & 0x800 == 0 { 0x800 } else { 0 });
+            assert_eq!(apic_handoff::xapic_enable_value(value), value);
+        }
     }
 }

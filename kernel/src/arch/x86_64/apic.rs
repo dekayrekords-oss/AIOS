@@ -495,10 +495,9 @@ fn require_xapic(apic_base: u64) {
 pub fn enable() {
     let base = rdmsr(IA32_APIC_BASE_MSR);
     require_xapic(base);
-    // Keep the existing xAPIC enable value. The handoff check above has
-    // refused bit 10 before this write; no APIC mode transition is attempted.
-    let keep_bsd = base & 0x400;
-    let new_val = (base & 0xFFFF_FFF0_0000) | keep_bsd | 0x800;
+    // Admission above leaves EXTD clear. Preserve the entire readback (BSP,
+    // base address and other bits); set only global enable, without relocation.
+    let new_val = apic_handoff::xapic_enable_value(base);
     wrmsr(IA32_APIC_BASE_MSR, new_val);
 }
 
