@@ -520,8 +520,17 @@ fn assert_named_refusal(
         fallback::REASON_STRIDE_TOO_SMALL,
         fallback::REASON_SIZE_OVERFLOW,
         fallback::REASON_LAYOUT_NONE,
+        fallback::REASON_BUFFER_TOO_SMALL,
+        fallback::REASON_NULL_BASE,
+        fallback::REASON_ADDRESS_OVERFLOW,
     ];
     assert_eq!(sentences.iter().filter(|item| **item == reason).count(), 1);
+    for sentence in sentences {
+        if sentence == reason {
+            continue;
+        }
+        assert!(!reason.contains(sentence), "{reason} contains {sentence}");
+    }
 }
 
 /// Width 0 and height 0 each fail the zero check before the cap, stride, or layout.
@@ -602,6 +611,50 @@ fn layout_none_names_that_check() {
         framebuffer::FramebufferError::LayoutNone,
         fallback::AcquireMiss::LayoutNone,
         fallback::REASON_LAYOUT_NONE,
+    );
+}
+
+/// The byte size is checked after geometry. A short current buffer does not hide a listed keeper.
+#[test]
+fn framebuffer_byte_size_names_that_check() {
+    let mut short = mode(1024, 768, 0x1000);
+    short.2 = 0;
+    assert_named_refusal(
+        short.clone(),
+        framebuffer::FramebufferError::BufferSizeTooSmall {
+            required: 1024 * 768 * 4,
+            actual: 0,
+        },
+        fallback::AcquireMiss::BufferTooSmall,
+        fallback::REASON_BUFFER_TOO_SMALL,
+    );
+    let desc = run(short, vec![mode(1280, 800, 0x2000)], false, 1)
+        .expect("a short current buffer does not hide a listed keeper");
+    assert_eq!(
+        (desc.width, desc.height, desc.phys_addr),
+        (1280, 800, 0x2000)
+    );
+}
+
+/// A null base is named before the byte-size check, even when the size would cover the mode.
+#[test]
+fn framebuffer_null_base_names_that_check() {
+    assert_named_refusal(
+        mode(1024, 768, 0),
+        framebuffer::FramebufferError::NullAddress,
+        fallback::AcquireMiss::NullBase,
+        fallback::REASON_NULL_BASE,
+    );
+}
+
+/// `base + size` overflows `u64` after geometry has passed.
+#[test]
+fn framebuffer_address_overflow_names_that_check() {
+    assert_named_refusal(
+        mode(1024, 768, usize::MAX - 200),
+        framebuffer::FramebufferError::AddressOverflow,
+        fallback::AcquireMiss::AddressOverflow,
+        fallback::REASON_ADDRESS_OVERFLOW,
     );
 }
 

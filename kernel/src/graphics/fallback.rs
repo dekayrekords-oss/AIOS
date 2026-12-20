@@ -2,9 +2,9 @@
 //!
 //! `boot` asks `miss_for` which acquisition miss happened. The graphics
 //! state stores that answer. `fallback_reason` is the sentence for it.
-//! A quiet miss (no GOP device, or an unclassified descriptor error) has no
-//! sentence, so it stays distinct from a mode the desktop refused and from an
-//! exclusive open the firmware refused.
+//! A quiet miss (no GOP device, or a device error that is not a named buffer
+//! check) has no sentence, so it stays distinct from a mode the desktop
+//! refused and from an exclusive open the firmware refused.
 
 use super::framebuffer::FramebufferError;
 
@@ -33,12 +33,21 @@ pub const STATE_STRIDE_TOO_SMALL: u8 = 12;
 pub const STATE_SIZE_OVERFLOW: u8 = 13;
 /// The RGB/BGR mode is inside the ceiling, but `layout::compute` returned none.
 pub const STATE_LAYOUT_NONE: u8 = 14;
+/// The RGB/BGR mode fits, but the firmware byte size is below the mode. Nothing was stored.
+pub const STATE_BUFFER_TOO_SMALL: u8 = 15;
+/// The RGB/BGR mode fits, but the firmware base is null. Nothing was stored.
+pub const STATE_NULL_BASE: u8 = 16;
+/// The RGB/BGR mode fits, but the firmware base plus size overflows. Nothing was stored.
+pub const STATE_ADDRESS_OVERFLOW: u8 = 17;
 
 pub const REASON_ZERO_SIZE: &str = "mode width or height is zero";
 pub const REASON_ABOVE_CAP: &str = "mode is above the 1280x800 desktop cap";
 pub const REASON_STRIDE_TOO_SMALL: &str = "mode stride is smaller than its width";
 pub const REASON_SIZE_OVERFLOW: &str = "mode stride times 4 times height overflows";
 pub const REASON_LAYOUT_NONE: &str = "mode has no desktop layout";
+pub const REASON_BUFFER_TOO_SMALL: &str = "framebuffer byte size is below the mode";
+pub const REASON_NULL_BASE: &str = "framebuffer base is null";
+pub const REASON_ADDRESS_OVERFLOW: &str = "framebuffer base plus size overflows";
 pub const REASON_MAP_FAILED: &str = "framebuffer map failed";
 pub const REASON_SET_MODE_FAILED: &str =
     "set mode failed; firmware left a mode the desktop cannot use";
@@ -56,7 +65,13 @@ pub enum LiveReject {
     StrideTooSmall,
     SizeOverflow,
     LayoutNone,
-    /// A buffer, address, or device error. Not one of the geometry checks.
+    /// Firmware byte size is below the mode. Geometry already passed.
+    BufferTooSmall,
+    /// Firmware base is null. Geometry already passed.
+    NullBase,
+    /// Firmware base plus size overflows `u64`. Geometry already passed.
+    AddressOverflow,
+    /// A device error that is not a named buffer check.
     Other,
 }
 
@@ -70,11 +85,10 @@ impl LiveReject {
             FramebufferError::StrideSmallerThanWidth => Self::StrideTooSmall,
             FramebufferError::ArithmeticOverflow => Self::SizeOverflow,
             FramebufferError::LayoutNone => Self::LayoutNone,
-            FramebufferError::BufferSizeTooSmall { .. }
-            | FramebufferError::NullAddress
-            | FramebufferError::AddressOverflow
-            | FramebufferError::DeviceNotFound
-            | FramebufferError::ProtocolOpenFailed => Self::Other,
+            FramebufferError::BufferSizeTooSmall { .. } => Self::BufferTooSmall,
+            FramebufferError::NullAddress => Self::NullBase,
+            FramebufferError::AddressOverflow => Self::AddressOverflow,
+            FramebufferError::DeviceNotFound | FramebufferError::ProtocolOpenFailed => Self::Other,
         }
     }
 }
@@ -97,6 +111,9 @@ pub enum AcquireMiss {
     StrideTooSmall,
     SizeOverflow,
     LayoutNone,
+    BufferTooSmall,
+    NullBase,
+    AddressOverflow,
     UnsupportedFormat,
     SetModeFailed,
     LeftUnusable,
@@ -117,7 +134,9 @@ pub struct AcquireFailure {
 /// when the mode left current fails a geometry check. Each geometry check has
 /// its own miss, and that miss is used only when no listed mode fits. An
 /// unsupported current mode with no fitting offer is `UnsupportedFormat`, not
-/// a quiet absence.
+/// a quiet absence. A buffer check is named the same way, and only then: a
+/// fitting offer whose set fails or reports ok stays `SetModeFailed` or
+/// `LeftUnusable`.
 pub fn miss_for(current: LiveReject, offered_fit: bool, set: ModeSet) -> AcquireMiss {
     match (offered_fit, set) {
         (true, ModeSet::Failed) => AcquireMiss::SetModeFailed,
@@ -128,6 +147,9 @@ pub fn miss_for(current: LiveReject, offered_fit: bool, set: ModeSet) -> Acquire
             LiveReject::StrideTooSmall => AcquireMiss::StrideTooSmall,
             LiveReject::SizeOverflow => AcquireMiss::SizeOverflow,
             LiveReject::LayoutNone => AcquireMiss::LayoutNone,
+            LiveReject::BufferTooSmall => AcquireMiss::BufferTooSmall,
+            LiveReject::NullBase => AcquireMiss::NullBase,
+            LiveReject::AddressOverflow => AcquireMiss::AddressOverflow,
             LiveReject::UnsupportedFormat => AcquireMiss::UnsupportedFormat,
             LiveReject::Other => AcquireMiss::Quiet,
         },
@@ -143,6 +165,9 @@ pub fn state_for_miss(miss: AcquireMiss) -> u8 {
         AcquireMiss::StrideTooSmall => STATE_STRIDE_TOO_SMALL,
         AcquireMiss::SizeOverflow => STATE_SIZE_OVERFLOW,
         AcquireMiss::LayoutNone => STATE_LAYOUT_NONE,
+        AcquireMiss::BufferTooSmall => STATE_BUFFER_TOO_SMALL,
+        AcquireMiss::NullBase => STATE_NULL_BASE,
+        AcquireMiss::AddressOverflow => STATE_ADDRESS_OVERFLOW,
         AcquireMiss::UnsupportedFormat => STATE_UNSUPPORTED_FORMAT,
         AcquireMiss::SetModeFailed => STATE_SET_MODE_FAILED,
         AcquireMiss::LeftUnusable => STATE_LEFT_UNUSABLE,
@@ -163,6 +188,9 @@ pub fn fallback_reason(state: u8) -> Option<&'static str> {
         STATE_STRIDE_TOO_SMALL => Some(REASON_STRIDE_TOO_SMALL),
         STATE_SIZE_OVERFLOW => Some(REASON_SIZE_OVERFLOW),
         STATE_LAYOUT_NONE => Some(REASON_LAYOUT_NONE),
+        STATE_BUFFER_TOO_SMALL => Some(REASON_BUFFER_TOO_SMALL),
+        STATE_NULL_BASE => Some(REASON_NULL_BASE),
+        STATE_ADDRESS_OVERFLOW => Some(REASON_ADDRESS_OVERFLOW),
         STATE_MAP_FAILED => Some(REASON_MAP_FAILED),
         STATE_SET_MODE_FAILED => Some(REASON_SET_MODE_FAILED),
         STATE_UNSUPPORTED_FORMAT => Some(REASON_UNSUPPORTED_FORMAT),

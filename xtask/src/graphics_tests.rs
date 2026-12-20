@@ -1906,11 +1906,13 @@ fn test_stage_timing_and_responsiveness_distributions() {
 fn acquire_miss_names_set_failure_apart_from_an_empty_list_and_a_bad_format() {
     use fallback::{
         descriptor_visible, fallback_reason, miss_for, state_after_map_failure, state_for_miss,
-        AcquireMiss, LiveReject, ModeSet, STATE_ABOVE_CAP, STATE_ABSENT, STATE_LAYOUT_NONE,
-        STATE_READY, STATE_SET_MODE_FAILED, STATE_SIZE_OVERFLOW, STATE_STRIDE_TOO_SMALL,
-        STATE_UNSUPPORTED_FORMAT, STATE_ZERO_SIZE, REASON_ABOVE_CAP, REASON_LAYOUT_NONE,
-        REASON_LEFT_UNUSABLE, REASON_MAP_FAILED, REASON_SET_MODE_FAILED, REASON_SIZE_OVERFLOW,
-        REASON_STRIDE_TOO_SMALL, REASON_UNSUPPORTED_FORMAT, REASON_ZERO_SIZE,
+        AcquireMiss, LiveReject, ModeSet, STATE_ABOVE_CAP, STATE_ABSENT, STATE_ADDRESS_OVERFLOW,
+        STATE_BUFFER_TOO_SMALL, STATE_LAYOUT_NONE, STATE_NULL_BASE, STATE_READY,
+        STATE_SET_MODE_FAILED, STATE_SIZE_OVERFLOW, STATE_STRIDE_TOO_SMALL,
+        STATE_UNSUPPORTED_FORMAT, STATE_ZERO_SIZE, REASON_ABOVE_CAP, REASON_ADDRESS_OVERFLOW,
+        REASON_BUFFER_TOO_SMALL, REASON_LAYOUT_NONE, REASON_LEFT_UNUSABLE, REASON_MAP_FAILED,
+        REASON_NULL_BASE, REASON_SET_MODE_FAILED, REASON_SIZE_OVERFLOW, REASON_STRIDE_TOO_SMALL,
+        REASON_UNSUPPORTED_FORMAT, REASON_ZERO_SIZE,
     };
 
     // A fitting mode was offered, set_mode failed, and the mode left current
@@ -2009,15 +2011,63 @@ fn acquire_miss_names_set_failure_apart_from_an_empty_list_and_a_bad_format() {
         AcquireMiss::LeftUnusable
     );
 
+    // A fitting offer still wins when the leftover error is a buffer check.
     for error in [
-        FramebufferError::DeviceNotFound,
-        FramebufferError::ProtocolOpenFailed,
         FramebufferError::BufferSizeTooSmall {
             required: 4,
             actual: 0,
         },
         FramebufferError::NullAddress,
         FramebufferError::AddressOverflow,
+    ] {
+        assert_eq!(
+            miss_for(LiveReject::from_error(error), true, ModeSet::Failed),
+            AcquireMiss::SetModeFailed,
+            "{error:?}"
+        );
+        assert_eq!(
+            miss_for(LiveReject::from_error(error), true, ModeSet::ReportedOk),
+            AcquireMiss::LeftUnusable,
+            "{error:?}"
+        );
+    }
+
+    for (error, miss, state, reason) in [
+        (
+            FramebufferError::BufferSizeTooSmall {
+                required: 4,
+                actual: 0,
+            },
+            AcquireMiss::BufferTooSmall,
+            STATE_BUFFER_TOO_SMALL,
+            REASON_BUFFER_TOO_SMALL,
+        ),
+        (
+            FramebufferError::NullAddress,
+            AcquireMiss::NullBase,
+            STATE_NULL_BASE,
+            REASON_NULL_BASE,
+        ),
+        (
+            FramebufferError::AddressOverflow,
+            AcquireMiss::AddressOverflow,
+            STATE_ADDRESS_OVERFLOW,
+            REASON_ADDRESS_OVERFLOW,
+        ),
+    ] {
+        let got = miss_for(LiveReject::from_error(error), false, ModeSet::NotCalled);
+        assert_eq!(got, miss, "{error:?}");
+        assert_eq!(state_for_miss(got), state);
+        assert_eq!(fallback_reason(state), Some(reason));
+        assert!(!reason.contains(REASON_ABOVE_CAP));
+        assert!(!reason.contains("set mode failed"));
+        assert!(!descriptor_visible(state));
+        assert_ne!(state, STATE_ABSENT);
+    }
+
+    for error in [
+        FramebufferError::DeviceNotFound,
+        FramebufferError::ProtocolOpenFailed,
     ] {
         let miss = miss_for(LiveReject::from_error(error), false, ModeSet::NotCalled);
         assert_eq!(
@@ -2042,6 +2092,9 @@ fn acquire_miss_names_set_failure_apart_from_an_empty_list_and_a_bad_format() {
     assert_ne!(mapped, STATE_LAYOUT_NONE);
     assert_ne!(mapped, STATE_SET_MODE_FAILED);
     assert_ne!(mapped, STATE_UNSUPPORTED_FORMAT);
+    assert_ne!(mapped, STATE_BUFFER_TOO_SMALL);
+    assert_ne!(mapped, STATE_NULL_BASE);
+    assert_ne!(mapped, STATE_ADDRESS_OVERFLOW);
 }
 
 #[test]
