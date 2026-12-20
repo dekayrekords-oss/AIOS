@@ -1036,6 +1036,62 @@ mod tests {
     }
 
     #[test]
+    fn menu_reconciliation_defers_while_compositor_is_borrowed_and_recovers() {
+        let lock = super::super::host_lock();
+        let cleanup = Cleanup;
+        install();
+        let frame = wm::create_window("frame", wm::Rect::new(12, 40, 500, 300))
+            .expect("frame");
+        super::session().running = true;
+        assert_eq!(super::route_key(b'\t'), None);
+        let menu = super::session().menu;
+        assert!(menu.is_valid());
+        assert_eq!(wm::popup_active(menu), Some(true));
+
+        // The window surface callback holds the real global compositor borrow.
+        // An unavailable query must not be mistaken for a dismissed menu.
+        assert!(wm::with_window_surface(menu, |_| {
+            assert_eq!(wm::popup_active(menu), None);
+            let refusals_before = wm::reentrancy_refusals();
+            super::reconcile_menu(super::session());
+            assert_eq!(
+                wm::reentrancy_refusals(),
+                refusals_before.wrapping_add(1),
+                "reconciliation must only query, not attempt a teardown"
+            );
+            assert_eq!(super::session().menu, menu);
+            assert!(super::session().launcher.is_open());
+        }).is_some());
+        assert_eq!(wm::popup_active(menu), Some(true));
+        assert_eq!(super::route_key(b'x'), None, "the active menu still owns keys");
+
+        // Raising a frame makes the menu stale. A second busy reconciliation
+        // preserves its state, and the next routed key retries after release.
+        assert!(wm::focus(frame));
+        assert_eq!(wm::popup_active(menu), Some(false));
+        assert!(wm::with_window_surface(menu, |_| {
+            assert_eq!(wm::popup_active(menu), None);
+            let refusals_before = wm::reentrancy_refusals();
+            super::reconcile_menu(super::session());
+            assert_eq!(
+                wm::reentrancy_refusals(),
+                refusals_before.wrapping_add(1),
+                "reconciliation must only query, not attempt a teardown"
+            );
+            assert_eq!(super::session().menu, menu);
+            assert!(super::session().launcher.is_open());
+        }).is_some());
+        assert!(wm::window_rect(menu).is_some());
+        assert_eq!(super::route_key(b'x'), Some(b'x'));
+        assert!(!super::session().menu.is_valid());
+        assert!(!super::session().launcher.is_open());
+        assert!(wm::window_rect(menu).is_none());
+        assert_eq!(wm::focused(), Some(frame));
+        drop(cleanup);
+        drop(lock);
+    }
+
+    #[test]
     fn menu_close_keeps_the_id_until_destroy_succeeds() {
         // Lock first, cleanup second, so a panic still disposes while the lock is held.
         let lock = super::super::host_lock();

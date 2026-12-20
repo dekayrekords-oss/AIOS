@@ -5,10 +5,9 @@
 //! fixture is a different crate and keeps its own stubs. None of this is linked
 //! into the kernel.
 //!
-//! `boot`, `step_scheduler`, and `session::service` are compiled with those
-//! files and are not called by the host tests. The items only they name stay
-//! so those functions typecheck: `rdtsc`, `tsc_hz`, `peak_used_bytes`,
-//! `sched_step`, `pop`, and `take_truncated`.
+//! Host session tests call `boot` and `service`. The stand-ins below provide
+//! deterministic clock, heap, scheduler and input services for those paths;
+//! they do not exercise the corresponding kernel devices or scheduler.
 
 // `session.rs` and `assistant_window.rs` call `crate::kprintln!`. Exporting
 // the macro puts that path at this crate's root for the unit tests. The body
