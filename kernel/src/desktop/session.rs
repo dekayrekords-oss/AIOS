@@ -893,6 +893,10 @@ pub fn route_key(byte: u8) -> Option<u8> {
     let want = s.launcher.is_open();
     if want && !s.menu.is_valid() {
         open_menu(s);
+        if !s.menu.is_valid() {
+            // Without a visible menu, ordinary keys must reach the shell.
+            s.launcher = launcher::Launcher::new();
+        }
     } else if !want && s.menu.is_valid() {
         close_menu(s);
     }
@@ -913,6 +917,7 @@ pub fn route_key(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
     use super::super::wm::{self, WinId};
 
     struct Cleanup;
@@ -931,6 +936,7 @@ mod tests {
         s.term = WinId::INVALID;
         s.info = WinId::INVALID;
         s.menu = WinId::INVALID;
+        s.launcher = super::launcher::Launcher::new();
     }
 
     fn screen() -> wm::ScreenInfo {
@@ -940,6 +946,30 @@ mod tests {
     fn install() {
         release_session();
         wm::init(screen()).expect("compositor");
+    }
+
+    #[test]
+    fn refused_menu_open_does_not_consume_shell_input_and_can_retry() {
+        let lock = super::super::host_lock();
+        let cleanup = Cleanup;
+        install();
+        let mut windows = Vec::new();
+        for _ in 0..wm::MAX_WINDOWS {
+            windows.push(wm::create_window("capacity", wm::Rect::new(0, 0, 100, 80))
+                .expect("fill the window table"));
+        }
+        super::session().running = true;
+
+        assert_eq!(super::route_key(b'\t'), None);
+        assert!(!super::session().menu.is_valid());
+        assert_eq!(super::route_key(b'x'), Some(b'x'), "no invisible menu may swallow input");
+
+        assert!(wm::destroy_window(windows[0]));
+        assert_eq!(super::route_key(b'\t'), None);
+        assert!(super::session().menu.is_valid(), "opening can be retried");
+        assert_eq!(super::route_key(b'x'), None, "the visible menu owns input");
+        drop(cleanup);
+        drop(lock);
     }
 
     #[test]
