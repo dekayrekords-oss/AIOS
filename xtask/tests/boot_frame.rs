@@ -200,7 +200,7 @@ fn failed_set_with_unusable_current_is_refused() {
     let reason = fallback::fallback_reason(fallback::state_for_miss(failure.miss))
         .expect("a failed set names a serial owner");
     assert_eq!(reason, fallback::REASON_SET_MODE_FAILED);
-    assert!(!reason.contains(fallback::REASON_NOTHING_FITS));
+    assert!(!reason.contains(fallback::REASON_ABOVE_CAP));
 }
 #[test]
 fn post_set_bad_read_rechecks_current_once() {
@@ -364,7 +364,7 @@ fn first_unusable_handle_keeps_the_second() {
     assert_eq!(SETS.with(|s| s.get()), 0);
 }
 
-/// Both handles open and neither has a desktop mode. The existing sentence stays.
+/// Both handles open and neither has a desktop mode. The last handle is above the cap.
 #[test]
 fn every_unusable_handle_names_the_exhausted_list() {
     prepare(vec![
@@ -372,11 +372,11 @@ fn every_unusable_handle_names_the_exhausted_list() {
         (gop(mode(1600, 1200, 0x2000), vec![]), false),
     ]);
     let failure = acquire::acquire_gop().err().expect("no desktop mode was stored");
-    assert_eq!(failure.error, framebuffer::FramebufferError::DoesNotFitDesktop);
-    assert_eq!(failure.miss, fallback::AcquireMiss::NothingFits);
+    assert_eq!(failure.error, framebuffer::FramebufferError::AboveDesktopCap);
+    assert_eq!(failure.miss, fallback::AcquireMiss::AboveCap);
     assert_eq!(
         fallback::fallback_reason(fallback::state_for_miss(failure.miss)),
-        Some(fallback::REASON_NOTHING_FITS)
+        Some(fallback::REASON_ABOVE_CAP)
     );
     assert_eq!(OPENS.with(|n| n.get()), 2);
     assert_eq!(SETS.with(|s| s.get()), 0);
@@ -420,16 +420,16 @@ fn refused_set_of_a_fitting_mode_does_not_claim_the_list_was_empty() {
     .expect_err("the leftover mode is not a desktop mode");
     assert_eq!(
         failure.error,
-        framebuffer::FramebufferError::DoesNotFitDesktop
+        framebuffer::FramebufferError::AboveDesktopCap
     );
     assert_eq!(failure.miss, fallback::AcquireMiss::SetModeFailed);
     let state = fallback::state_for_miss(failure.miss);
     assert!(!fallback::descriptor_visible(state));
     assert_ne!(state, fallback::STATE_ABSENT);
-    assert_ne!(state, fallback::STATE_NOTHING_FITS);
+    assert_ne!(state, fallback::STATE_ABOVE_CAP);
     let reason = fallback::fallback_reason(state).expect("a failed set names a serial owner");
     assert_eq!(reason, fallback::REASON_SET_MODE_FAILED);
-    assert!(!reason.contains(fallback::REASON_NOTHING_FITS));
+    assert!(!reason.contains(fallback::REASON_ABOVE_CAP));
 }
 
 /// The current mode is not RGB/BGR and no offered mode fits. That used to
@@ -483,14 +483,125 @@ fn no_fitting_offered_mode_names_the_exhausted_list() {
     .err().expect("no desktop mode was stored");
     assert_eq!(
         failure.error,
-        framebuffer::FramebufferError::DoesNotFitDesktop
+        framebuffer::FramebufferError::AboveDesktopCap
     );
-    assert_eq!(failure.miss, fallback::AcquireMiss::NothingFits);
+    assert_eq!(failure.miss, fallback::AcquireMiss::AboveCap);
     let state = fallback::state_for_miss(failure.miss);
     assert!(!fallback::descriptor_visible(state));
     assert_eq!(
         fallback::fallback_reason(state),
-        Some(fallback::REASON_NOTHING_FITS)
+        Some(fallback::REASON_ABOVE_CAP)
+    );
+}
+
+fn with_stride(mut current: Mode, stride: usize) -> Mode {
+    current.0.2 = stride;
+    current
+}
+
+/// The mode is refused, nothing is stored, and the serial sentence names one check.
+fn assert_named_refusal(
+    current: Mode,
+    error: framebuffer::FramebufferError,
+    miss: fallback::AcquireMiss,
+    reason: &'static str,
+) {
+    let failure = run(current, vec![], false, 0).expect_err("the mode is not stored");
+    assert_eq!(failure.error, error);
+    assert_eq!(failure.miss, miss);
+    let state = fallback::state_for_miss(failure.miss);
+    assert!(!fallback::descriptor_visible(state));
+    assert_ne!(state, fallback::STATE_READY);
+    assert_ne!(state, fallback::STATE_ABSENT);
+    assert_eq!(fallback::fallback_reason(state), Some(reason));
+    let sentences = [
+        fallback::REASON_ZERO_SIZE,
+        fallback::REASON_ABOVE_CAP,
+        fallback::REASON_STRIDE_TOO_SMALL,
+        fallback::REASON_SIZE_OVERFLOW,
+        fallback::REASON_LAYOUT_NONE,
+    ];
+    assert_eq!(sentences.iter().filter(|item| **item == reason).count(), 1);
+}
+
+/// Width 0 and height 0 each fail the zero check before the cap, stride, or layout.
+#[test]
+fn zero_size_names_that_check() {
+    for (width, height) in [(0, 600), (800, 0)] {
+        assert_named_refusal(
+            mode(width, height, 0x1000),
+            framebuffer::FramebufferError::ZeroDimension,
+            fallback::AcquireMiss::ZeroSize,
+            fallback::REASON_ZERO_SIZE,
+        );
+    }
+}
+
+/// Over the 1280x800 ceiling, including a mode that would also fail layout.
+/// The ceiling itself is still stored, and a larger offer is not selected.
+#[test]
+fn above_desktop_cap_names_that_check() {
+    for (width, height) in [(1281, 800), (1280, 801), (1281, 32)] {
+        assert_named_refusal(
+            mode(width, height, 0x1000),
+            framebuffer::FramebufferError::AboveDesktopCap,
+            fallback::AcquireMiss::AboveCap,
+            fallback::REASON_ABOVE_CAP,
+        );
+    }
+    let acquired = run_acquired(
+        GraphicsOutput {
+            current: mode(1280, 800, 0x2000),
+            choices: vec![mode(1920, 1080, 0x3000)],
+            refuse: false,
+            after_set: std::cell::RefCell::new(vec![]),
+        },
+        0,
+    )
+    .expect("1280x800 is still the desktop ceiling");
+    assert_eq!(acquired.reason, "current mode fits");
+    assert_eq!((acquired.desc.width, acquired.desc.height), (1280, 800));
+}
+
+/// Stride is checked before layout, so a tiny mode with a short stride is not "no layout".
+/// A listed keeper is still set.
+#[test]
+fn stride_smaller_than_width_names_that_check() {
+    assert_named_refusal(
+        with_stride(mode(32, 32, 0x1000), 31),
+        framebuffer::FramebufferError::StrideSmallerThanWidth,
+        fallback::AcquireMiss::StrideTooSmall,
+        fallback::REASON_STRIDE_TOO_SMALL,
+    );
+    let desc = run(
+        with_stride(mode(800, 600, 0x1000), 100),
+        vec![mode(1024, 768, 0x2000)],
+        false,
+        1,
+    )
+    .expect("a short stride does not hide a listed keeper");
+    assert_eq!((desc.width, desc.height, desc.phys_addr), (1024, 768, 0x2000));
+}
+
+/// `stride * 4 * height` overflows before layout is consulted.
+#[test]
+fn mode_byte_size_overflow_names_that_check() {
+    assert_named_refusal(
+        with_stride(mode(32, 32, 0x1000), usize::MAX),
+        framebuffer::FramebufferError::ArithmeticOverflow,
+        fallback::AcquireMiss::SizeOverflow,
+        fallback::REASON_SIZE_OVERFLOW,
+    );
+}
+
+/// Inside the ceiling, with a stride that covers the width, but no desktop layout.
+#[test]
+fn layout_none_names_that_check() {
+    assert_named_refusal(
+        mode(32, 32, 0x1000),
+        framebuffer::FramebufferError::LayoutNone,
+        fallback::AcquireMiss::LayoutNone,
+        fallback::REASON_LAYOUT_NONE,
     );
 }
 
@@ -513,7 +624,7 @@ fn a_reported_set_that_leaves_a_bad_buffer_is_not_an_empty_list() {
     let reason = fallback::fallback_reason(fallback::state_for_miss(failure.miss))
         .expect("a bad read-back names a serial owner");
     assert_eq!(reason, fallback::REASON_LEFT_UNUSABLE);
-    assert!(!reason.contains(fallback::REASON_NOTHING_FITS));
+    assert!(!reason.contains(fallback::REASON_ABOVE_CAP));
     assert!(!reason.contains("set mode failed"));
 }
 

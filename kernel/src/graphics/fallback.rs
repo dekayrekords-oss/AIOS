@@ -12,8 +12,6 @@ use super::framebuffer::FramebufferError;
 pub const STATE_READY: u8 = 2;
 /// No GOP, or an error that is not one of the named desktop misses.
 pub const STATE_ABSENT: u8 = 3;
-/// No listed RGB or BGR mode fits, and the current mode is RGB or BGR.
-pub const STATE_NOTHING_FITS: u8 = 4;
 /// The kernel could not map a descriptor it had stored.
 pub const STATE_MAP_FAILED: u8 = 5;
 /// A fitting mode was selected, `set_mode` failed, and the mode left current is not a keeper.
@@ -24,8 +22,23 @@ pub const STATE_UNSUPPORTED_FORMAT: u8 = 7;
 pub const STATE_LEFT_UNUSABLE: u8 = 8;
 /// Exclusive open of a GOP handle was refused. No descriptor was stored.
 pub const STATE_OPEN_REFUSED: u8 = 9;
+// State 4 was one sentence for every geometry miss. It is not stored.
+/// The RGB/BGR mode has a zero width or height. Nothing was stored.
+pub const STATE_ZERO_SIZE: u8 = 10;
+/// The RGB/BGR mode is wider than 1280 or taller than 800. Nothing was stored.
+pub const STATE_ABOVE_CAP: u8 = 11;
+/// The RGB/BGR mode's stride is smaller than its width. Nothing was stored.
+pub const STATE_STRIDE_TOO_SMALL: u8 = 12;
+/// `stride * 4 * height` does not fit in `usize`. Nothing was stored.
+pub const STATE_SIZE_OVERFLOW: u8 = 13;
+/// The RGB/BGR mode is inside the ceiling, but `layout::compute` returned none.
+pub const STATE_LAYOUT_NONE: u8 = 14;
 
-pub const REASON_NOTHING_FITS: &str = "no RGB/BGR mode fits the desktop";
+pub const REASON_ZERO_SIZE: &str = "mode width or height is zero";
+pub const REASON_ABOVE_CAP: &str = "mode is above the 1280x800 desktop cap";
+pub const REASON_STRIDE_TOO_SMALL: &str = "mode stride is smaller than its width";
+pub const REASON_SIZE_OVERFLOW: &str = "mode stride times 4 times height overflows";
+pub const REASON_LAYOUT_NONE: &str = "mode has no desktop layout";
 pub const REASON_MAP_FAILED: &str = "framebuffer map failed";
 pub const REASON_SET_MODE_FAILED: &str =
     "set mode failed; firmware left a mode the desktop cannot use";
@@ -38,8 +51,12 @@ pub const REASON_OPEN_REFUSED: &str = "the GOP exclusive open was refused";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiveReject {
     UnsupportedFormat,
-    DoesNotFitDesktop,
-    /// A validation error, or any other framebuffer error.
+    ZeroSize,
+    AboveCap,
+    StrideTooSmall,
+    SizeOverflow,
+    LayoutNone,
+    /// A buffer, address, or device error. Not one of the geometry checks.
     Other,
 }
 
@@ -48,11 +65,12 @@ impl LiveReject {
     pub fn from_error(error: FramebufferError) -> Self {
         match error {
             FramebufferError::UnsupportedFormat => Self::UnsupportedFormat,
-            FramebufferError::DoesNotFitDesktop => Self::DoesNotFitDesktop,
-            FramebufferError::ZeroDimension
-            | FramebufferError::StrideSmallerThanWidth
-            | FramebufferError::ArithmeticOverflow
-            | FramebufferError::BufferSizeTooSmall { .. }
+            FramebufferError::ZeroDimension => Self::ZeroSize,
+            FramebufferError::AboveDesktopCap => Self::AboveCap,
+            FramebufferError::StrideSmallerThanWidth => Self::StrideTooSmall,
+            FramebufferError::ArithmeticOverflow => Self::SizeOverflow,
+            FramebufferError::LayoutNone => Self::LayoutNone,
+            FramebufferError::BufferSizeTooSmall { .. }
             | FramebufferError::NullAddress
             | FramebufferError::AddressOverflow
             | FramebufferError::DeviceNotFound
@@ -74,7 +92,11 @@ pub enum ModeSet {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcquireMiss {
     Quiet,
-    NothingFits,
+    ZeroSize,
+    AboveCap,
+    StrideTooSmall,
+    SizeOverflow,
+    LayoutNone,
     UnsupportedFormat,
     SetModeFailed,
     LeftUnusable,
@@ -92,15 +114,20 @@ pub struct AcquireFailure {
 /// Classify a refused acquire.
 ///
 /// A fitting advertised mode whose `set_mode` fails is `SetModeFailed` even
-/// when the mode left current is `DoesNotFitDesktop`. `NothingFits` is only
-/// the path where no listed mode fits. An unsupported current mode with no
-/// fitting offer is `UnsupportedFormat`, not a quiet absence.
+/// when the mode left current fails a geometry check. Each geometry check has
+/// its own miss, and that miss is used only when no listed mode fits. An
+/// unsupported current mode with no fitting offer is `UnsupportedFormat`, not
+/// a quiet absence.
 pub fn miss_for(current: LiveReject, offered_fit: bool, set: ModeSet) -> AcquireMiss {
     match (offered_fit, set) {
         (true, ModeSet::Failed) => AcquireMiss::SetModeFailed,
         (true, ModeSet::ReportedOk) => AcquireMiss::LeftUnusable,
         (true, ModeSet::NotCalled) | (false, _) => match current {
-            LiveReject::DoesNotFitDesktop => AcquireMiss::NothingFits,
+            LiveReject::ZeroSize => AcquireMiss::ZeroSize,
+            LiveReject::AboveCap => AcquireMiss::AboveCap,
+            LiveReject::StrideTooSmall => AcquireMiss::StrideTooSmall,
+            LiveReject::SizeOverflow => AcquireMiss::SizeOverflow,
+            LiveReject::LayoutNone => AcquireMiss::LayoutNone,
             LiveReject::UnsupportedFormat => AcquireMiss::UnsupportedFormat,
             LiveReject::Other => AcquireMiss::Quiet,
         },
@@ -111,7 +138,11 @@ pub fn miss_for(current: LiveReject, offered_fit: bool, set: ModeSet) -> Acquire
 pub fn state_for_miss(miss: AcquireMiss) -> u8 {
     match miss {
         AcquireMiss::Quiet => STATE_ABSENT,
-        AcquireMiss::NothingFits => STATE_NOTHING_FITS,
+        AcquireMiss::ZeroSize => STATE_ZERO_SIZE,
+        AcquireMiss::AboveCap => STATE_ABOVE_CAP,
+        AcquireMiss::StrideTooSmall => STATE_STRIDE_TOO_SMALL,
+        AcquireMiss::SizeOverflow => STATE_SIZE_OVERFLOW,
+        AcquireMiss::LayoutNone => STATE_LAYOUT_NONE,
         AcquireMiss::UnsupportedFormat => STATE_UNSUPPORTED_FORMAT,
         AcquireMiss::SetModeFailed => STATE_SET_MODE_FAILED,
         AcquireMiss::LeftUnusable => STATE_LEFT_UNUSABLE,
@@ -127,7 +158,11 @@ pub fn state_after_map_failure() -> u8 {
 /// The serial sentence for `state`, or `None` when that state stays quiet.
 pub fn fallback_reason(state: u8) -> Option<&'static str> {
     match state {
-        STATE_NOTHING_FITS => Some(REASON_NOTHING_FITS),
+        STATE_ZERO_SIZE => Some(REASON_ZERO_SIZE),
+        STATE_ABOVE_CAP => Some(REASON_ABOVE_CAP),
+        STATE_STRIDE_TOO_SMALL => Some(REASON_STRIDE_TOO_SMALL),
+        STATE_SIZE_OVERFLOW => Some(REASON_SIZE_OVERFLOW),
+        STATE_LAYOUT_NONE => Some(REASON_LAYOUT_NONE),
         STATE_MAP_FAILED => Some(REASON_MAP_FAILED),
         STATE_SET_MODE_FAILED => Some(REASON_SET_MODE_FAILED),
         STATE_UNSUPPORTED_FORMAT => Some(REASON_UNSUPPORTED_FORMAT),

@@ -1906,21 +1906,32 @@ fn test_stage_timing_and_responsiveness_distributions() {
 fn acquire_miss_names_set_failure_apart_from_an_empty_list_and_a_bad_format() {
     use fallback::{
         descriptor_visible, fallback_reason, miss_for, state_after_map_failure, state_for_miss,
-        AcquireMiss, LiveReject, ModeSet, STATE_ABSENT, STATE_NOTHING_FITS, STATE_READY,
-        STATE_SET_MODE_FAILED, STATE_UNSUPPORTED_FORMAT, REASON_LEFT_UNUSABLE, REASON_MAP_FAILED,
-        REASON_NOTHING_FITS, REASON_SET_MODE_FAILED, REASON_UNSUPPORTED_FORMAT,
+        AcquireMiss, LiveReject, ModeSet, STATE_ABOVE_CAP, STATE_ABSENT, STATE_LAYOUT_NONE,
+        STATE_READY, STATE_SET_MODE_FAILED, STATE_SIZE_OVERFLOW, STATE_STRIDE_TOO_SMALL,
+        STATE_UNSUPPORTED_FORMAT, STATE_ZERO_SIZE, REASON_ABOVE_CAP, REASON_LAYOUT_NONE,
+        REASON_LEFT_UNUSABLE, REASON_MAP_FAILED, REASON_SET_MODE_FAILED, REASON_SIZE_OVERFLOW,
+        REASON_STRIDE_TOO_SMALL, REASON_UNSUPPORTED_FORMAT, REASON_ZERO_SIZE,
     };
 
     // A fitting mode was offered, set_mode failed, and the mode left current
-    // does not fit. That is not "no mode fits".
-    let set_failed = miss_for(LiveReject::DoesNotFitDesktop, true, ModeSet::Failed);
+    // is above the cap. That is not the cap sentence.
+    let set_failed = miss_for(LiveReject::AboveCap, true, ModeSet::Failed);
     assert_eq!(set_failed, AcquireMiss::SetModeFailed);
     let set_state = state_for_miss(set_failed);
     assert_eq!(set_state, STATE_SET_MODE_FAILED);
     let set_reason = fallback_reason(set_state).expect("a failed set has a sentence");
     assert_eq!(set_reason, REASON_SET_MODE_FAILED);
-    assert!(!set_reason.contains(REASON_NOTHING_FITS));
+    assert!(!set_reason.contains(REASON_ABOVE_CAP));
     assert!(!descriptor_visible(set_state));
+    // A geometry error on the leftover mode does not relabel the failed set.
+    assert_eq!(
+        miss_for(
+            LiveReject::from_error(FramebufferError::StrideSmallerThanWidth),
+            true,
+            ModeSet::Failed
+        ),
+        AcquireMiss::SetModeFailed
+    );
 
     // The leftover format does not relabel a failed set as an empty list.
     assert_eq!(
@@ -1940,26 +1951,67 @@ fn acquire_miss_names_set_failure_apart_from_an_empty_list_and_a_bad_format() {
     );
     assert!(!descriptor_visible(unsupported_state));
 
-    let nothing = miss_for(LiveReject::DoesNotFitDesktop, false, ModeSet::NotCalled);
-    assert_eq!(nothing, AcquireMiss::NothingFits);
-    assert_eq!(state_for_miss(nothing), STATE_NOTHING_FITS);
-    assert_eq!(fallback_reason(STATE_NOTHING_FITS), Some(REASON_NOTHING_FITS));
-    assert!(!descriptor_visible(STATE_NOTHING_FITS));
+    // Each geometry check has its own sentence. These used to share one.
+    for (error, miss, state, reason) in [
+        (
+            FramebufferError::ZeroDimension,
+            AcquireMiss::ZeroSize,
+            STATE_ZERO_SIZE,
+            REASON_ZERO_SIZE,
+        ),
+        (
+            FramebufferError::AboveDesktopCap,
+            AcquireMiss::AboveCap,
+            STATE_ABOVE_CAP,
+            REASON_ABOVE_CAP,
+        ),
+        (
+            FramebufferError::StrideSmallerThanWidth,
+            AcquireMiss::StrideTooSmall,
+            STATE_STRIDE_TOO_SMALL,
+            REASON_STRIDE_TOO_SMALL,
+        ),
+        (
+            FramebufferError::ArithmeticOverflow,
+            AcquireMiss::SizeOverflow,
+            STATE_SIZE_OVERFLOW,
+            REASON_SIZE_OVERFLOW,
+        ),
+        (
+            FramebufferError::LayoutNone,
+            AcquireMiss::LayoutNone,
+            STATE_LAYOUT_NONE,
+            REASON_LAYOUT_NONE,
+        ),
+    ] {
+        let got = miss_for(LiveReject::from_error(error), false, ModeSet::NotCalled);
+        assert_eq!(got, miss, "{error:?}");
+        assert_eq!(state_for_miss(got), state);
+        assert_eq!(fallback_reason(state), Some(reason));
+        assert!(!descriptor_visible(state));
+        assert_ne!(state, STATE_ABSENT);
+        assert_ne!(reason, REASON_SET_MODE_FAILED);
+    }
 
-    let left = miss_for(LiveReject::DoesNotFitDesktop, true, ModeSet::ReportedOk);
+    let left = miss_for(LiveReject::AboveCap, true, ModeSet::ReportedOk);
     assert_eq!(left, AcquireMiss::LeftUnusable);
     let left_reason = fallback_reason(state_for_miss(left)).expect("a bad read-back has a sentence");
     assert_eq!(left_reason, REASON_LEFT_UNUSABLE);
-    assert!(!left_reason.contains(REASON_NOTHING_FITS));
+    assert!(!left_reason.contains(REASON_ABOVE_CAP));
     assert!(!left_reason.contains("set mode failed"));
     assert!(!descriptor_visible(state_for_miss(left)));
+    assert_eq!(
+        miss_for(
+            LiveReject::from_error(FramebufferError::ZeroDimension),
+            true,
+            ModeSet::ReportedOk
+        ),
+        AcquireMiss::LeftUnusable
+    );
 
     for error in [
         FramebufferError::DeviceNotFound,
         FramebufferError::ProtocolOpenFailed,
-        FramebufferError::ZeroDimension,
-        FramebufferError::StrideSmallerThanWidth,
-        FramebufferError::ArithmeticOverflow,
         FramebufferError::BufferSizeTooSmall {
             required: 4,
             actual: 0,
@@ -1983,7 +2035,11 @@ fn acquire_miss_names_set_failure_apart_from_an_empty_list_and_a_bad_format() {
     assert_eq!(fallback_reason(mapped), Some(REASON_MAP_FAILED));
     assert!(!descriptor_visible(mapped));
     assert_ne!(mapped, STATE_ABSENT);
-    assert_ne!(mapped, STATE_NOTHING_FITS);
+    assert_ne!(mapped, STATE_ZERO_SIZE);
+    assert_ne!(mapped, STATE_ABOVE_CAP);
+    assert_ne!(mapped, STATE_STRIDE_TOO_SMALL);
+    assert_ne!(mapped, STATE_SIZE_OVERFLOW);
+    assert_ne!(mapped, STATE_LAYOUT_NONE);
     assert_ne!(mapped, STATE_SET_MODE_FAILED);
     assert_ne!(mapped, STATE_UNSUPPORTED_FORMAT);
 }

@@ -82,13 +82,13 @@ fn acquire_opened(gop: &mut GraphicsOutput) -> Result<AcquiredGop, AcquireFailur
     let Some(pick) = pick_mode(gop) else {
         // Nothing to set. The live mode is not a keeper, so store nothing.
         // The miss follows the live error: an unsupported format is not the
-        // same sentence as an RGB/BGR mode that does not fit.
+        // same sentence as a geometry miss, and each geometry check is named.
         return Err(reject(rejected, false, ModeSet::NotCalled));
     };
 
     if gop.set_mode(&pick).is_err() {
         // Do not assume the mode from before the call is still current.
-        // A fitting mode was advertised, so a leftover `DoesNotFitDesktop`
+        // A fitting mode was advertised, so a leftover geometry error
         // is a failed set, not an empty mode list.
         return accept_current(
             gop,
@@ -195,18 +195,34 @@ fn mode_info_fits(info: &ModeInfo) -> bool {
     rgb_or_bgr && geometry_fits(width, height, stride)
 }
 
+/// First failing check: zero, then the 1280x800 cap, then stride, then
+/// `stride * 4 * height`, then layout. A later check is not reported.
+fn geometry_error(width: usize, height: usize, stride: usize) -> Option<FramebufferError> {
+    if width == 0 || height == 0 {
+        return Some(FramebufferError::ZeroDimension);
+    }
+    if width > MAX_SCREEN_W || height > MAX_SCREEN_H {
+        return Some(FramebufferError::AboveDesktopCap);
+    }
+    if stride < width {
+        return Some(FramebufferError::StrideSmallerThanWidth);
+    }
+    if stride
+        .checked_mul(4)
+        .and_then(|row| row.checked_mul(height))
+        .is_none()
+    {
+        return Some(FramebufferError::ArithmeticOverflow);
+    }
+    if layout::compute(width, height).is_none() {
+        return Some(FramebufferError::LayoutNone);
+    }
+    None
+}
+
 /// Resolution, stride, and desktop fit. The framebuffer base is not known yet.
 fn geometry_fits(width: usize, height: usize, stride: usize) -> bool {
-    width > 0
-        && height > 0
-        && width <= MAX_SCREEN_W
-        && height <= MAX_SCREEN_H
-        && stride >= width
-        && stride
-            .checked_mul(4)
-            .and_then(|row| row.checked_mul(height))
-            .is_some()
-        && layout::compute(width, height).is_some()
+    geometry_error(width, height, stride).is_none()
 }
 
 /// Read the mode that is current now and accept it only when it is a keeper.
@@ -222,8 +238,8 @@ fn read_keeper(gop: &mut GraphicsOutput) -> Result<FramebufferDescriptor, Frameb
         uefi::proto::console::gop::PixelFormat::Bgr => PixelFormat::Bgr,
         _ => return Err(FramebufferError::UnsupportedFormat),
     };
-    if !geometry_fits(width, height, stride) {
-        return Err(FramebufferError::DoesNotFitDesktop);
+    if let Some(error) = geometry_error(width, height, stride) {
+        return Err(error);
     }
     let mut fb = gop.frame_buffer();
     let phys_addr = fb.as_mut_ptr() as u64;

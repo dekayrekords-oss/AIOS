@@ -47,9 +47,10 @@ pub enum FramebufferError {
     AddressOverflow,
     /// The firmware mode uses an unsupported pixel format (e.g. Bitmask or BltOnly).
     UnsupportedFormat,
-    /// RGB or BGR, but wider or taller than the desktop ceiling, or
-    /// `layout::compute` returned no arrangement for this resolution.
-    DoesNotFitDesktop,
+    /// RGB or BGR, wider than 1280 or taller than 800.
+    AboveDesktopCap,
+    /// RGB or BGR inside that ceiling, but `layout::compute` returned none.
+    LayoutNone,
     /// No GOP device protocol was located in the UEFI environment.
     DeviceNotFound,
     /// Failed to open the GOP protocol exclusively.
