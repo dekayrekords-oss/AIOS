@@ -549,11 +549,16 @@ static TRANSPORT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 struct TransportFixture(std::sync::MutexGuard<'static, ()>);
 impl TransportFixture {
     fn open() -> Self {
+        let fixture = Self::open_without_heartbeat();
+        llm_bridge_test_support::heartbeat();
+        fixture
+    }
+
+    fn open_without_heartbeat() -> Self {
         let lock = TRANSPORT_TEST_LOCK.lock().unwrap();
         llm_bridge_glue::stop();
         llm_bridge_test_support::reset();
         assert!(llm_bridge_glue::start_transport());
-        llm_bridge_test_support::heartbeat();
         Self(lock)
     }
 }
@@ -888,6 +893,130 @@ mod window_service {
         assert_eq!(reply.next_chunk, chunks, "each chunk was delivered once");
         assert_eq!(s.panel.dropped_events(), 0, "no duplicate or refused event");
         assert_eq!(s.panel.reordered_chunks(), 0);
+    }
+
+    #[test]
+    fn helper_readiness_wait_ignores_idle_time_and_accepts_slow_healthy_start() {
+        let _transport = TransportFixture::open_without_heartbeat();
+        let _window = WindowFixture::open();
+        os::exit("world_projector", 0);
+        let idle = 10 * super::recovery::PROJECTOR_WAIT_NS;
+        os::set_time(idle);
+        service();
+        assert_eq!(llm_bridge_glue::failure_reason(), None);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 0);
+        let id = queue("slow helper");
+        service();
+        for _ in 0..5000 { service(); }
+        os::set_time(idle + super::recovery::PROJECTOR_WAIT_NS - 1);
+        service();
+        assert_eq!(state().unwrap().panel.pending(), 1);
+        assert_eq!(llm_bridge_glue::failure_reason(), None);
+        os::set_time(idle + super::recovery::PROJECTOR_WAIT_NS);
+        os::heartbeat(); // Readiness wins when observed at the deadline.
+        service();
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+        os::reply(&chunk(id, 0, STATUS_DONE, "ready"));
+        service();
+        assert_reply(id, Role::Assistant, "ready", 1);
+        assert_eq!(state().unwrap().panel.pending(), 0);
+        assert_eq!(llm_bridge_glue::stats().completed, 1);
+    }
+
+    #[test]
+    fn helper_readiness_timeout_drains_success_and_fails_full_backlog_once() {
+        let _transport = TransportFixture::open_without_heartbeat();
+        let _window = WindowFixture::open();
+        os::exit("world_projector", 0);
+        let ids: Vec<_> = (0..super::REQ_SLOTS).map(|_| queue("waiting")).collect();
+        service();
+        assert_eq!(state().unwrap().pending.len(), 0);
+        assert_eq!(llm_bridge_glue::stats().submitted, super::REQ_SLOTS as u64);
+        let unsubmitted = queue("still window owned");
+        os::reply(&chunk(ids[0], 0, STATUS_DONE, "buffered"));
+        os::set_time(super::recovery::PROJECTOR_WAIT_NS);
+        service();
+        assert_reply(ids[0], Role::Assistant, "buffered", 1);
+        for &id in ids.iter().skip(1).chain(core::iter::once(&unsubmitted)) {
+            assert_reply(id, Role::Error, llm_bridge_glue::HELPER_NOT_READY_REASON, 0);
+        }
+        assert_eq!(state().unwrap().panel.pending(), 0);
+        assert_eq!(state().unwrap().pending.len(), 0);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 0);
+        assert_eq!(llm_bridge_glue::stats().completed, super::REQ_SLOTS as u64);
+        assert_eq!(llm_bridge_glue::failure_reason(), Some(llm_bridge_glue::HELPER_NOT_READY_REASON));
+        os::reply(&chunk(ids[0], 0, STATUS_DONE, "duplicate"));
+        service();
+        assert_reply(ids[0], Role::Assistant, "buffered", 1);
+        assert_eq!(llm_bridge_glue::stats().completed, super::REQ_SLOTS as u64);
+        assert_eq!(state().unwrap().panel.dropped_events(), 0);
+        llm_bridge_glue::stop();
+        assert_eq!(os::live_regions(), 0);
+        let events = os::events();
+        let last_wait = events.iter().rposition(|e| e.starts_with("wait:")).unwrap();
+        let first_free = events.iter().position(|e| e.starts_with("release:")).unwrap();
+        assert!(last_wait < first_free, "children leave before region release");
+        assert_eq!(llm_bridge_glue::failure_reason(), None);
+        assert!(llm_bridge_glue::start_transport());
+        os::heartbeat();
+        os::exit("world_projector", 0);
+        let reopened = queue("after close and reopen");
+        service();
+        os::reply(&chunk(reopened, 0, STATUS_DONE, "reopened"));
+        service();
+        assert_reply(reopened, Role::Assistant, "reopened", 1);
+        assert_eq!(llm_bridge_glue::stats().submitted, 1);
+        assert_eq!(llm_bridge_glue::stats().completed, 1);
+    }
+
+    #[test]
+    fn late_helper_readiness_recovers_without_reopen_or_duplicate_completion() {
+        let _transport = TransportFixture::open_without_heartbeat();
+        let _window = WindowFixture::open();
+        os::exit("world_projector", 0);
+        let old = queue("timeout");
+        service();
+        os::set_time(super::recovery::PROJECTOR_WAIT_NS);
+        service();
+        assert_reply(old, Role::Error, llm_bridge_glue::HELPER_NOT_READY_REASON, 0);
+        assert_eq!(llm_bridge_glue::stats().completed, 1);
+        os::heartbeat();
+        service();
+        assert_eq!(llm_bridge_glue::failure_reason(), None);
+        let fresh = queue("late ready");
+        assert!(fresh > old);
+        service();
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+        os::reply(&chunk(old, 0, STATUS_DONE, "stale"));
+        os::exit("m2_llm_worker", 0);
+        os::set_time(super::recovery::PROJECTOR_WAIT_NS + 250_000_000);
+        service();
+        assert_reply(old, Role::Error, llm_bridge_glue::HELPER_NOT_READY_REASON, 0);
+        assert_eq!(llm_bridge_glue::stats().completed, 1);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 2);
+        os::reply(&chunk(fresh, 0, STATUS_DONE, "recovered"));
+        service();
+        assert_reply(fresh, Role::Assistant, "recovered", 1);
+        assert_eq!(state().unwrap().panel.pending(), 0);
+        assert_eq!(llm_bridge_glue::stats().submitted, 2);
+        assert_eq!(llm_bridge_glue::stats().completed, 2);
+    }
+
+    #[test]
+    fn helper_exit_before_first_heartbeat_wins_over_readiness_deadline() {
+        let _transport = TransportFixture::open_without_heartbeat();
+        let _window = WindowFixture::open();
+        os::exit("world_projector", 0);
+        let id = queue("helper exited");
+        service();
+        os::exit("llm_bridge", -1);
+        os::set_time(super::recovery::PROJECTOR_WAIT_NS);
+        service();
+        assert_reply(id, Role::Error, super::recovery::HELPER_EXITED_REASON, 0);
+        assert_eq!(llm_bridge_glue::stats().completed, 1);
+        service();
+        assert_eq!(llm_bridge_glue::stats().completed, 1);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 0);
     }
 
     #[test]

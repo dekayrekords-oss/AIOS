@@ -101,6 +101,9 @@ pub const START_FAILED_REASON: &str = "the assistant transport could not start";
 /// No calibrated time source means neither startup nor worker deadlines work.
 pub const CLOCK_UNAVAILABLE_REASON: &str = "the assistant monotonic clock is unavailable";
 
+/// The helper was spawned but never opened its request publisher.
+pub const HELPER_NOT_READY_REASON: &str = "the assistant transport helper did not become ready";
+
 /// Requests the glue remembers as outstanding, so a worker that dies can fail
 /// them. One shuttle ring's worth plus the window's own backlog.
 const OUTSTANDING_CAP: usize = 16;
@@ -147,6 +150,8 @@ struct Glue {
     /// The context topics are initialised, so a worker may be spawned.
     projector_done: bool,
     projector_wait: recovery::ProjectorWait,
+    // Reuse the elapsed startup wait policy, with a helper-specific reason.
+    helper_wait: recovery::ProjectorWait,
     helper_pid: u16,
     /// A reaped helper cannot deliver replies. Keep its regions until stop.
     helper_failed: bool,
@@ -192,6 +197,7 @@ impl Glue {
             projector_pid: 0,
             projector_done: false,
             projector_wait: recovery::ProjectorWait::new(),
+            helper_wait: recovery::ProjectorWait::new(),
             helper_pid: 0,
             helper_failed: false,
             clock_failed: false,
@@ -262,7 +268,7 @@ pub fn start_transport() -> bool {
 /// The one start path: already up, given up, or worth one more attempt.
 fn ensure_started(g: &mut Glue) -> bool {
     g.clock_failed = !clock_available();
-    if g.helper_failed || g.clock_failed || g.projector_wait.expired() {
+    if g.helper_failed || g.clock_failed || g.projector_wait.expired() || g.helper_wait.expired() {
         return false;
     }
     if g.start.is_started() {
@@ -285,9 +291,10 @@ fn ensure_started(g: &mut Glue) -> bool {
 }
 
 /// Whether startup or helper exit is terminal, the clock is unavailable,
-/// or projector wait has expired.
-/// A late projector completion clears its timeout during service. Closing and
-/// reopening resets every failure and starts a fresh transport.
+/// or a projector/helper readiness wait has expired.
+/// A late projector completion or helper heartbeat clears its own timeout
+/// during service. Closing and reopening resets every failure and starts a
+/// fresh transport.
 ///
 /// The window uses this to replace a queued prompt's `ai> ...` with a visible
 /// `err>` line: nothing will ever answer that prompt, and leaving the ellipsis
@@ -295,6 +302,7 @@ fn ensure_started(g: &mut Glue) -> bool {
 pub fn gave_up() -> bool {
     let g = glue();
     g.start.gave_up() || g.helper_failed || g.clock_failed || g.projector_wait.expired()
+        || g.helper_wait.expired()
 }
 
 /// Why a prompt still owned by the window cannot be accepted now.
@@ -311,6 +319,8 @@ pub fn failure_reason() -> Option<&'static str> {
         CLOCK_UNAVAILABLE_REASON
     } else if g.projector_wait.expired() {
         recovery::PROJECTOR_STALLED_REASON
+    } else if g.helper_wait.expired() {
+        HELPER_NOT_READY_REASON
     } else {
         START_FAILED_REASON
     })
@@ -388,6 +398,7 @@ pub fn service<F: FnMut(LlmEvent<'_>)>(apply: &mut F) {
     if g.clock_failed {
         fail_outstanding(g, apply, CLOCK_UNAVAILABLE_REASON);
         g.projector_wait = recovery::ProjectorWait::new();
+        g.helper_wait = recovery::ProjectorWait::new();
         g.fail_armed = false;
         return;
     }
@@ -400,6 +411,24 @@ pub fn service<F: FnMut(LlmEvent<'_>)>(apply: &mut F) {
         &mut g.outstanding,
         &mut g.outstanding_len,
         |req_id, reason| apply(LlmEvent::Error { req_id, reason }),
+    ) {
+        g.completed = g.completed.saturating_add(failed as u64);
+        g.fail_armed = false;
+        g.spawns_since_progress = 0;
+        return;
+    }
+    // Opening the helper's request publisher is also a startup prerequisite.
+    // Like projector init, it maps shared memory and opens bus endpoints, with
+    // no model load or external I/O. Use the same 30-second accepted-request
+    // budget, in clock_ns_now nanoseconds; a live process is not readiness.
+    // Draining above preserves buffered successes, and a late first heartbeat
+    // clears expiry so fresh requests can proceed without reopening the panel.
+    if let Some(failed) = g.helper_wait.service(
+        env::syscall::clock_ns_now(),
+        header.helper_alive != 0,
+        &mut g.outstanding,
+        &mut g.outstanding_len,
+        |req_id, _| apply(LlmEvent::Error { req_id, reason: HELPER_NOT_READY_REASON }),
     ) {
         g.completed = g.completed.saturating_add(failed as u64);
         g.fail_armed = false;
@@ -781,7 +810,8 @@ fn drain<F: FnMut(LlmEvent<'_>)>(g: &mut Glue, apply: &mut F) -> u32 {
 /// failure. A reaped helper is terminal even before its first heartbeat;
 /// `service` fails its requests directly, and no new worker is spawned.
 fn supervise(g: &mut Glue, header: &BridgeHeader) -> bool {
-    if g.helper_failed || g.clock_failed || g.projector_wait.expired() || g.fail_armed {
+    if g.helper_failed || g.clock_failed || g.projector_wait.expired()
+        || g.helper_wait.expired() || g.fail_armed {
         return false;
     }
     if g.worker_pid != 0 || !g.projector_done {
