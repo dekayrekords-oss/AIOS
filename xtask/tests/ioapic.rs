@@ -103,3 +103,119 @@ fn unaddressable_pin_index_refuses_before_redirection_access() {
         assert!(writes.borrow().is_empty());
     }
 }
+
+
+// Compile the exact production admission policy without the IRQ driver or MSRs.
+#[path = "../../kernel/src/arch/x86_64/apic_handoff.rs"]
+mod apic_handoff;
+
+#[test]
+fn xapic_handoff_accepts_disabled_and_enabled_legacy_modes() {
+    for address in [0, 0xfee0_0000, 0x0000_abcd_fee0_0000u64] {
+        for flags in [0, 1 << 8, 1 << 11, (1 << 8) | (1 << 11)] {
+            assert_eq!(apic_handoff::xapic_handoff(address | flags), Ok(()));
+        }
+    }
+}
+
+#[test]
+fn x2apic_handoff_is_refused_even_without_global_enable() {
+    let reason = &b"[BOOT] ERROR: x2APIC firmware handoff unsupported; xAPIC MMIO unavailable; halting\n"[..];
+    for address in [0, 0xfee0_0000, 0x0000_abcd_fee0_0000u64] {
+        for flags in [0, 1 << 8, 1 << 11, (1 << 8) | (1 << 11)] {
+            assert_eq!(
+                apic_handoff::xapic_handoff(address | flags | (1 << 10)),
+                Err(reason),
+            );
+        }
+    }
+}
+
+#[test]
+fn xapic_handoff_distinguishes_bit_ten_from_every_other_bit() {
+    for bit in 0..64 {
+        let result = apic_handoff::xapic_handoff(1u64 << bit);
+        assert_eq!(result.is_err(), bit == 10, "bit {bit}");
+    }
+    assert!(apic_handoff::xapic_handoff(u64::MAX & !(1 << 10)).is_ok());
+    assert!(apic_handoff::xapic_handoff(u64::MAX).is_err());
+}
+
+#[test]
+fn x2apic_refusal_precedes_lapic_mmio_and_mode_writes() {
+    // These are top-level, non-generic functions whose closing braces begin
+    // at column zero. Keep the raw source so quoted text is not truncated.
+    fn body<'a>(source: &'a str, name: &str) -> &'a str {
+        let needle = format!("fn {name}(");
+        source.split_once(needle.as_str()).expect("function exists").1
+            .split_once("\n}").expect("function closes").0
+    }
+    fn before(source: &str, first: &str, second: &str) {
+        assert!(source.find(first).expect(first) < source.find(second).expect(second));
+    }
+    let source = include_str!("../../kernel/src/arch/x86_64/apic.rs");
+    let address = body(source, "lapic_addr");
+    before(address,
+        "require_xapic(rdmsr(IA32_APIC_BASE_MSR));",
+        "LAPIC_BASE.load(Ordering::SeqCst)");
+    assert!(body(source, "lapic_read").contains("mmio_read_u32(lapic_addr(offset))"));
+    assert!(body(source, "lapic_write").contains("mmio_write_u32(lapic_addr(offset), val)"));
+    // The only raw MMIO invocations must stay in these guarded wrappers.
+    assert_eq!(source.matches("mmio_read_u32(").count(), 2);
+    assert_eq!(source.matches("mmio_write_u32(").count(), 2);
+    let enable = body(source, "enable");
+    before(enable, "let base = rdmsr(IA32_APIC_BASE_MSR);", "require_xapic(base);");
+    before(enable, "require_xapic(base);", "wrmsr(IA32_APIC_BASE_MSR, new_val);");
+    let refusal = body(source, "require_xapic");
+    before(refusal, "if let Err(message) = apic_handoff::xapic_handoff(apic_base)",
+        "asm!(\"cli\"");
+    before(refusal, "asm!(\"cli\"", "super::serial::write_byte_raw_bounded(byte)");
+    before(refusal, "super::serial::write_byte_raw_bounded(byte)", "loop {");
+    before(refusal, "loop {", "asm!(\"hlt\"");
+    assert!(refusal.contains("if !super::serial::write_byte_raw_bounded(byte) {"));
+    assert!(refusal.contains("break;"));
+    for forbidden in ["info!", "kprintln!", "format!", "lapic_read(", "lapic_write(", "wrmsr(", "serial::write_byte("] {
+        assert!(!refusal.contains(forbidden), "refusal must not use {forbidden}");
+    }
+
+    // Pin every local function on the raw refusal's output call graph. Exact
+    // bodies prevent a logger/notice/witness call hiding in a helper.
+    fn compact(source: &str) -> String {
+        source.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+    let serial = include_str!("../../kernel/src/arch/x86_64/serial.rs");
+    assert_eq!(compact(body(serial, "write_byte_raw_bounded")), compact(r#"
+        byte: u8) -> bool {
+            for _ in 0..TX_SPINS {
+                if in_u8(LSR) & LSR_THRE != 0 {
+                    out_u8(THR, byte);
+                    return true;
+                }
+                core::hint::spin_loop();
+            }
+            false
+    "#));
+    assert_eq!(compact(body(serial, "in_u8")), compact(r#"
+        port: u16) -> u8 {
+            let v: u8;
+            unsafe {
+                asm!("in al, dx", out("al") v, in("dx") port,
+                    options(nomem, nostack, preserves_flags));
+            }
+            v
+    "#));
+    assert_eq!(compact(body(serial, "out_u8")), compact(r#"
+        port: u16, val: u8) {
+            unsafe {
+                asm!("out dx, al", in("dx") port, in("al") val,
+                    options(nomem, nostack, preserves_flags));
+            }
+    "#));
+    for constant in [
+        "const COM1: u16 = 0x3F8;", "const THR: u16 = COM1;",
+        "const LSR: u16 = COM1 + 5;", "const LSR_THRE: u8 = 0x20;",
+        "const TX_SPINS: u32 = 100_000;",
+    ] {
+        assert!(serial.contains(constant), "raw UART contract changed: {constant}");
+    }
+}

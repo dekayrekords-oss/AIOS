@@ -158,6 +158,21 @@ fn record_refusal() {
     TX_NOTICE.store(true, Ordering::Relaxed);
 }
 
+/// Fatal-path UART output, independent of the console and logger.
+/// Poll the real LSR at most TX_SPINS times; never update notices, injection
+/// state or splice witnesses. The caller can stop its message on a timeout.
+/// This best-effort path deliberately does not serialize with other CPUs.
+pub fn write_byte_raw_bounded(byte: u8) -> bool {
+    for _ in 0..TX_SPINS {
+        if in_u8(LSR) & LSR_THRE != 0 {
+            out_u8(THR, byte);
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
 /// Send one byte, or refuse it.
 ///
 /// A refused byte is not handed to the port: a holding register that never

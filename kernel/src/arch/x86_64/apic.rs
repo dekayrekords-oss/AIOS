@@ -45,6 +45,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use crate::arch::x86_64::idt;
 use crate::percpu;
 
+#[path = "apic_handoff.rs"]
+mod apic_handoff;
+
 /// MSR index for IA32_APIC_BASE.
 const IA32_APIC_BASE_MSR: u32 = 0x0000_001B;
 /// MSR index for IA32_TSC_DEADLINE (write an absolute TSC value).
@@ -142,6 +145,8 @@ pub enum TimerMode {
 /// Map an 8-byte LAPIC MMIO register read/write offset to a physical address
 /// guard (offset must be within 0xFFC).
 fn lapic_addr(offset: u32) -> u64 {
+    // Check this CPU even for diagnostic/IRQ accesses that bypass enable().
+    require_xapic(rdmsr(IA32_APIC_BASE_MSR));
     LAPIC_BASE.load(Ordering::SeqCst) + (offset & 0xFFC) as u64
 }
 
@@ -471,11 +476,27 @@ fn lapic_vector_bit(base: u32, vector: u8) -> u32 {
 
 // ── LAPIC enable / EOI / spurious ───────────────────────────────────────────
 
+/// Refuse unsupported handoff without logging locks or any LAPIC access.
+fn require_xapic(apic_base: u64) {
+    if let Err(message) = apic_handoff::xapic_handoff(apic_base) {
+        unsafe { asm!("cli", options(nomem, nostack)); }
+        for &byte in message {
+            if !super::serial::write_byte_raw_bounded(byte) {
+                break;
+            }
+        }
+        loop {
+            unsafe { asm!("hlt", options(nomem, nostack)); }
+        }
+    }
+}
+
 /// Enable the local APIC: set the global-enable bit in IA32_APIC_BASE.
 pub fn enable() {
     let base = rdmsr(IA32_APIC_BASE_MSR);
-    // Preserve the BSP flag; set the global enable (0x800 per AMD/our target)
-    // so the APIC is present. The (re)computed MMIO base is stored separately.
+    require_xapic(base);
+    // Keep the existing xAPIC enable value. The handoff check above has
+    // refused bit 10 before this write; no APIC mode transition is attempted.
     let keep_bsd = base & 0x400;
     let new_val = (base & 0xFFFF_FFF0_0000) | keep_bsd | 0x800;
     wrmsr(IA32_APIC_BASE_MSR, new_val);
