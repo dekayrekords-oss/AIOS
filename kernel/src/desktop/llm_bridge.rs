@@ -21,33 +21,18 @@
 //! request carries its own `req_id` and chunks are routed by it, so any number
 //! of requests can be in flight at once.
 //!
-//! The module is pure — plain structs, no device, no `crate::` item, no global
-//! — so `xtask` host-tests the exact file through `#[path]`. The kernel side
-//! reaches the region through a raw pointer (see `llm_bridge_glue`), and every
-//! access there is volatile; here the accessors take `&mut`/`&` and the tests
-//! drive both sides in one thread.
+//! This entry compiles only kernel-owned operations and the shared wire layout
+//! in `llm_bridge/protocol.rs`. The helper compiles `llm_bridge/helper.rs`
+//! instead. Host tests import both sides against one instance of the protocol
+//! types and retain the safe, single-owner reference operations below.
+//! Live-region accesses use raw pointers and volatile reads/writes.
 
-/// `"LLMB"` — a region that was not initialised by this module fails the check.
-pub const BRIDGE_MAGIC: u32 = 0x4C4C_4D42;
-
-/// Layout version. A helper built against another version refuses the region.
-pub const BRIDGE_VERSION: u32 = 1;
-
-/// Requests that can be queued for the helper at once.
-pub const REQ_SLOTS: usize = 8;
-
-/// Streamed chunks that can be queued for the kernel at once. Larger than the
-/// request ring because several requests stream at the same time.
-pub const RESP_SLOTS: usize = 32;
-
-/// Prompt bytes carried per request. Matches `LlmRequest::prompt`.
-pub const PROMPT_CAP: usize = 192;
-
-/// Text bytes carried per chunk. Matches `LlmResponse::text`.
-pub const TEXT_CAP: usize = 160;
-
-/// Bytes the region occupies, including the struct's own tail padding.
-pub const REGION_BYTES: usize = core::mem::size_of::<BridgeRegion>();
+#[path = "llm_bridge/protocol.rs"]
+pub mod protocol;
+pub use protocol::{
+    BridgeHeader, BridgeRegion, BridgeRequest, BridgeResponse, BRIDGE_MAGIC, BRIDGE_VERSION,
+    PROMPT_CAP, REGION_BYTES, REQ_SLOTS, RESP_SLOTS, TEXT_CAP,
+};
 
 /// 4 KiB pages the region needs.
 pub const REGION_PAGES: u64 = (REGION_BYTES as u64).div_ceil(4096);
@@ -64,114 +49,6 @@ pub const STATUS_ABORTED: u32 = 4;
 /// context. `text` names the requirement and the limit, so the panel can show
 /// why instead of a generic failure. Never reported as [`STATUS_ERROR`].
 pub const STATUS_PROMPT_TOO_LONG: u32 = 5;
-
-/// The region's counters and ring positions.
-///
-/// `req_head`/`resp_tail` are written by the kernel, `req_tail`/`resp_head` by
-/// the helper. Every counter is monotonic and never reset, so a reader can
-/// tell "nothing happened" from "the ring wrapped".
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BridgeHeader {
-    /// [`BRIDGE_MAGIC`] once initialised.
-    pub magic: u32,
-    /// [`BRIDGE_VERSION`].
-    pub version: u32,
-    /// The kernel sets this to ask the helper to exit.
-    pub stop: u32,
-    /// Requests written by the kernel.
-    pub req_head: u32,
-    /// Requests consumed by the helper.
-    pub req_tail: u32,
-    /// Chunks written by the helper.
-    pub resp_head: u32,
-    /// Chunks consumed by the kernel.
-    pub resp_tail: u32,
-    /// Submissions refused because the request ring was full.
-    pub req_full_refusals: u32,
-    /// Chunks the helper could not queue because the response ring was full.
-    pub resp_full_refusals: u32,
-    /// Requests the helper forwarded to the bus.
-    pub requests_published: u32,
-    /// Chunks the helper forwarded from the bus.
-    pub responses_forwarded: u32,
-    /// Bumped by the helper every loop, so the kernel can see it is alive.
-    pub helper_alive: u32,
-    /// Padding to a multiple of 8 so the rings start aligned.
-    pub _pad: u32,
-}
-
-/// One request travelling kernel → helper.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BridgeRequest {
-    /// The id the panel allocated; the reply comes back under it.
-    pub req_id: u64,
-    /// Generation budget.
-    pub max_tokens: u32,
-    /// Mirrors `LlmRequest::flags`.
-    pub flags: u32,
-    /// Bytes used in `prompt`.
-    pub prompt_len: u32,
-    /// Padding, always zero.
-    pub _pad: u32,
-    /// The prompt, UTF-8, not NUL-terminated.
-    pub prompt: [u8; PROMPT_CAP],
-}
-
-impl BridgeRequest {
-    /// An empty request with every byte defined.
-    pub const EMPTY: BridgeRequest = BridgeRequest {
-        req_id: 0,
-        max_tokens: 0,
-        flags: 0,
-        prompt_len: 0,
-        _pad: 0,
-        prompt: [0; PROMPT_CAP],
-    };
-}
-
-/// One streamed chunk travelling helper → kernel.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BridgeResponse {
-    /// Which request this belongs to.
-    pub req_id: u64,
-    /// Position in that request's stream.
-    pub chunk_index: u32,
-    /// One of the `STATUS_*` values.
-    pub status: u32,
-    /// Tokens generated so far, when the worker reports it.
-    pub tokens: u32,
-    /// Bytes used in `text`.
-    pub text_len: u32,
-    /// The chunk text.
-    pub text: [u8; TEXT_CAP],
-}
-
-impl BridgeResponse {
-    /// An empty chunk with every byte defined.
-    pub const EMPTY: BridgeResponse = BridgeResponse {
-        req_id: 0,
-        chunk_index: 0,
-        status: 0,
-        tokens: 0,
-        text_len: 0,
-        text: [0; TEXT_CAP],
-    };
-}
-
-/// The whole shared region.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BridgeRegion {
-    /// Counters and ring positions.
-    pub header: BridgeHeader,
-    /// Kernel → helper.
-    pub reqs: [BridgeRequest; REQ_SLOTS],
-    /// Helper → kernel.
-    pub resps: [BridgeResponse; RESP_SLOTS],
-}
 
 /// Why a bridge call refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,16 +207,6 @@ pub fn status(region: &BridgeRegion) -> BridgeStatus {
     }
 }
 
-/// The prompt bytes of a request, clamped to what it claims.
-///
-/// The helper binary (`x86_64-unknown-none`) reads these bytes. The UEFI
-/// kernel writes the prompt in [`raw::submit`] and does not call this.
-#[cfg(not(target_os = "uefi"))]
-pub fn request_prompt(request: &BridgeRequest) -> &[u8] {
-    let len = (request.prompt_len as usize).min(PROMPT_CAP);
-    &request.prompt[..len]
-}
-
 /// The text bytes of a chunk, clamped to what it claims.
 pub fn response_text(response: &BridgeResponse) -> &[u8] {
     let len = (response.text_len as usize).min(TEXT_CAP);
@@ -370,12 +237,12 @@ pub fn response_text(response: &BridgeResponse) -> &[u8] {
 /// `responses_forwarded`, `resp_full_refusals`, `helper_alive` and `resps[]`.
 pub mod raw {
     use super::{
-        BridgeError, BridgeHeader, BridgeRegion, BridgeRequest, BridgeResponse, BRIDGE_MAGIC,
-        BRIDGE_VERSION, PROMPT_CAP, REQ_SLOTS, RESP_SLOTS, TEXT_CAP,
+        BridgeError, BridgeHeader, BridgeRegion, BridgeRequest, BridgeResponse, PROMPT_CAP,
+        REQ_SLOTS, RESP_SLOTS,
     };
     // `raw::status` (below) is test-only, and so is `BridgeStatus` itself: a
-    // non-test build compiles this module (kernel `desktop::llm_bridge` and the
-    // helper through `#[path]`), so the import is gated to match.
+    // kernel build compiles this module without the host-only snapshot type,
+    // so the import is gated to match.
     #[cfg(test)]
     use super::BridgeStatus;
 
@@ -389,16 +256,7 @@ pub mod raw {
         core::ptr::read_volatile(core::ptr::addr_of!((*region).header))
     }
 
-    /// Whether the region was initialised by this version of the module.
-    ///
-    /// # Safety
-    ///
-    /// `region` must point to a live `BridgeRegion`.
-    pub unsafe fn is_ready(region: *const BridgeRegion) -> bool {
-        core::ptr::read_volatile(core::ptr::addr_of!((*region).header.magic)) == BRIDGE_MAGIC
-            && core::ptr::read_volatile(core::ptr::addr_of!((*region).header.version))
-                == BRIDGE_VERSION
-    }
+    pub use super::protocol::raw::is_ready;
 
     /// Ask the other side to exit, or clear the request.
     ///
@@ -412,32 +270,11 @@ pub mod raw {
         );
     }
 
-    /// Whether the other side has asked this one to exit.
-    ///
-    /// The helper polls this. The UEFI kernel sets the flag with `set_stop`.
-    ///
-    /// # Safety
-    ///
-    /// `region` must point to a live `BridgeRegion`.
-    #[cfg(not(target_os = "uefi"))]
-    pub unsafe fn stop_requested(region: *const BridgeRegion) -> bool {
-        core::ptr::read_volatile(core::ptr::addr_of!((*region).header.stop)) != 0
-    }
-
-    /// Which counter [`bump`] increments. The kernel owns `ReqFullRefusals`;
-    /// the helper owns the other four.
+    /// Which kernel-owned counter [`bump`] increments.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Counter {
         /// Submissions refused because the request ring was full.
         ReqFullRefusals,
-        /// Requests the helper forwarded to the bus.
-        RequestsPublished,
-        /// Chunks the helper forwarded from the bus.
-        ResponsesForwarded,
-        /// Chunks the helper could not queue.
-        RespFullRefusals,
-        /// The helper's liveness counter.
-        HelperAlive,
     }
 
     /// Increment one counter as a volatile read-modify-write.
@@ -451,23 +288,13 @@ pub mod raw {
             Counter::ReqFullRefusals => {
                 core::ptr::addr_of_mut!((*region).header.req_full_refusals)
             }
-            Counter::RequestsPublished => {
-                core::ptr::addr_of_mut!((*region).header.requests_published)
-            }
-            Counter::ResponsesForwarded => {
-                core::ptr::addr_of_mut!((*region).header.responses_forwarded)
-            }
-            Counter::RespFullRefusals => {
-                core::ptr::addr_of_mut!((*region).header.resp_full_refusals)
-            }
-            Counter::HelperAlive => core::ptr::addr_of_mut!((*region).header.helper_alive),
         };
         let value = core::ptr::read_volatile(field);
         core::ptr::write_volatile(field, value.wrapping_add(1));
     }
 
-    /// Queue a request for the helper. Same contract as [`super::submit`]: a
-    /// full ring is [`BridgeError::RequestsFull`] and counts a refusal.
+    /// Queue a request for the helper. A full ring is
+    /// [`BridgeError::RequestsFull`] and counts a refusal.
     ///
     /// # Safety
     ///
@@ -506,69 +333,6 @@ pub mod raw {
             head.wrapping_add(1),
         );
         Ok(())
-    }
-
-    /// Take the oldest queued request. The helper's half of the request ring.
-    ///
-    /// The helper is that consumer. The UEFI kernel is the producer.
-    ///
-    /// # Safety
-    ///
-    /// `region` must point to a live `BridgeRegion`, and the caller must be the
-    /// request ring's only consumer.
-    #[cfg(not(target_os = "uefi"))]
-    pub unsafe fn take_request(region: *mut BridgeRegion) -> Option<BridgeRequest> {
-        if !is_ready(region) {
-            return None;
-        }
-        let head = core::ptr::read_volatile(core::ptr::addr_of!((*region).header.req_head));
-        let tail = core::ptr::read_volatile(core::ptr::addr_of!((*region).header.req_tail));
-        if head == tail {
-            return None;
-        }
-        let slot = (tail as usize) % REQ_SLOTS;
-        let slots = core::ptr::addr_of!((*region).reqs) as *const BridgeRequest;
-        let request = core::ptr::read_volatile(slots.add(slot));
-        core::ptr::write_volatile(
-            core::ptr::addr_of_mut!((*region).header.req_tail),
-            tail.wrapping_add(1),
-        );
-        Some(request)
-    }
-
-    /// Queue a chunk for the kernel. `false` when the response ring is full;
-    /// the caller keeps the chunk and retries.
-    ///
-    /// The helper is that producer. The UEFI kernel drains the ring with
-    /// `poll_response`.
-    ///
-    /// # Safety
-    ///
-    /// `region` must point to a live `BridgeRegion`, and the caller must be the
-    /// response ring's only producer.
-    #[cfg(not(target_os = "uefi"))]
-    pub unsafe fn push_response(region: *mut BridgeRegion, response: &BridgeResponse) -> bool {
-        if !is_ready(region) {
-            return false;
-        }
-        let head = core::ptr::read_volatile(core::ptr::addr_of!((*region).header.resp_head));
-        let tail = core::ptr::read_volatile(core::ptr::addr_of!((*region).header.resp_tail));
-        if head.wrapping_sub(tail) as usize >= RESP_SLOTS {
-            bump(region, Counter::RespFullRefusals);
-            return false;
-        }
-        let slot = (head as usize) % RESP_SLOTS;
-        let mut record = *response;
-        if record.text_len as usize > TEXT_CAP {
-            record.text_len = TEXT_CAP as u32;
-        }
-        let slots = core::ptr::addr_of_mut!((*region).resps) as *mut BridgeResponse;
-        core::ptr::write_volatile(slots.add(slot), record);
-        core::ptr::write_volatile(
-            core::ptr::addr_of_mut!((*region).header.resp_head),
-            head.wrapping_add(1),
-        );
-        true
     }
 
     /// Take the oldest queued chunk. The kernel's half of the response ring.

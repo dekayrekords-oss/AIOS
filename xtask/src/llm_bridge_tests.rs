@@ -13,8 +13,14 @@
 #[path = "../../kernel/src/desktop/llm_bridge.rs"]
 pub mod llm_bridge;
 
+// Both production halves share the kernel entry's exact wire types here.
+use llm_bridge::protocol as llm_bridge_protocol;
+#[path = "../../kernel/src/desktop/llm_bridge/helper.rs"]
+mod llm_bridge_helper;
+use llm_bridge_helper::request_prompt;
+
 use llm_bridge::{
-    init, is_ready, poll_response, push_response, request_prompt, response_text, status, submit,
+    init, is_ready, poll_response, push_response, response_text, status, submit,
     take_request, BridgeError, BridgeRegion, BridgeRequest, BridgeResponse, PROMPT_CAP,
     REGION_BYTES, REGION_PAGES, REQ_SLOTS, RESP_SLOTS, STATUS_DONE, STATUS_RUNNING, TEXT_CAP,
 };
@@ -265,13 +271,13 @@ fn the_raw_half_behaves_like_the_single_owner_half() {
         }
         for (id, prompt) in [(1u64, "first"), (2, "second"), (3, "third")] {
             let a = take_request(&mut owned).expect("queued");
-            let b = raw::take_request(shared_ptr).expect("queued");
+            let b = llm_bridge_helper::raw::take_request(shared_ptr).expect("queued");
             assert_eq!(a, b, "the two halves must hand back the same record");
             assert_eq!(a.req_id, id);
             assert_eq!(request_prompt(&a), prompt.as_bytes());
         }
         assert!(take_request(&mut owned).is_none());
-        assert!(raw::take_request(shared_ptr).is_none());
+        assert!(llm_bridge_helper::raw::take_request(shared_ptr).is_none());
 
         // A full ring refuses and counts on both halves.
         for id in 0..REQ_SLOTS as u64 {
@@ -291,7 +297,7 @@ fn the_raw_half_behaves_like_the_single_owner_half() {
         for index in 0..3u32 {
             let c = chunk(7, index, STATUS_RUNNING, "tok");
             assert!(push_response(&mut owned, &c));
-            assert!(raw::push_response(shared_ptr, &c));
+            assert!(llm_bridge_helper::raw::push_response(shared_ptr, &c));
         }
         for index in 0..3u32 {
             let a = poll_response(&mut owned).expect("chunk");
@@ -316,15 +322,17 @@ fn the_raw_half_owns_its_counters_and_the_stop_flag() {
     let ptr: *mut BridgeRegion = &mut r;
     // SAFETY: a live region in this thread.
     unsafe {
+        raw::bump(ptr, Counter::ReqFullRefusals);
+        raw::bump(ptr, Counter::ReqFullRefusals);
+        use llm_bridge_helper::raw::{bump as helper_bump, Counter as HelperCounter};
         for counter in [
-            Counter::ReqFullRefusals,
-            Counter::RequestsPublished,
-            Counter::ResponsesForwarded,
-            Counter::RespFullRefusals,
-            Counter::HelperAlive,
+            HelperCounter::RequestsPublished,
+            HelperCounter::ResponsesForwarded,
+            HelperCounter::RespFullRefusals,
+            HelperCounter::HelperAlive,
         ] {
-            raw::bump(ptr, counter);
-            raw::bump(ptr, counter);
+            helper_bump(ptr, counter);
+            helper_bump(ptr, counter);
         }
         let s = raw::status(ptr);
         assert_eq!(s.req_full_refusals, 2);
@@ -333,15 +341,15 @@ fn the_raw_half_owns_its_counters_and_the_stop_flag() {
         assert_eq!(s.resp_full_refusals, 2);
         assert_eq!(s.helper_alive, 2);
 
-        assert!(!raw::stop_requested(ptr));
+        assert!(!llm_bridge_helper::raw::stop_requested(ptr));
         raw::set_stop(ptr, true);
         assert!(
-            raw::stop_requested(ptr),
+            llm_bridge_helper::raw::stop_requested(ptr),
             "the kernel asks the helper to exit"
         );
         assert!(raw::status(ptr).stop);
         raw::set_stop(ptr, false);
-        assert!(!raw::stop_requested(ptr));
+        assert!(!llm_bridge_helper::raw::stop_requested(ptr));
     }
 
     // A region this module did not initialise is refused by the raw half too.
@@ -354,9 +362,9 @@ fn the_raw_half_owns_its_counters_and_the_stop_flag() {
             raw::submit(blank_ptr, 1, "p", 1, 0),
             Err(BridgeError::BadRegion)
         );
-        assert!(raw::take_request(blank_ptr).is_none());
+        assert!(llm_bridge_helper::raw::take_request(blank_ptr).is_none());
         assert!(raw::poll_response(blank_ptr).is_none());
-        assert!(!raw::push_response(
+        assert!(!llm_bridge_helper::raw::push_response(
             blank_ptr,
             &chunk(1, 0, STATUS_DONE, "t")
         ));
@@ -954,4 +962,44 @@ mod window_service {
         assert_eq!(llm_bridge_glue::stats().completed, 0);
         assert_eq!(llm_bridge_glue::failure_reason(), None);
     }
+}
+
+#[test]
+fn split_protocol_preserves_wire_layout_and_values() {
+    use core::mem::{align_of, offset_of, size_of};
+    use llm_bridge::{BridgeHeader, BRIDGE_MAGIC, BRIDGE_VERSION};
+
+    assert_eq!((BRIDGE_MAGIC, BRIDGE_VERSION), (0x4C4C_4D42, 1));
+    assert_eq!((REQ_SLOTS, RESP_SLOTS, PROMPT_CAP, TEXT_CAP), (8, 32, 192, 160));
+    assert_eq!((size_of::<BridgeHeader>(), align_of::<BridgeHeader>()), (52, 4));
+    assert_eq!([
+        offset_of!(BridgeHeader, magic), offset_of!(BridgeHeader, version),
+        offset_of!(BridgeHeader, stop), offset_of!(BridgeHeader, req_head),
+        offset_of!(BridgeHeader, req_tail), offset_of!(BridgeHeader, resp_head),
+        offset_of!(BridgeHeader, resp_tail), offset_of!(BridgeHeader, req_full_refusals),
+        offset_of!(BridgeHeader, resp_full_refusals), offset_of!(BridgeHeader, requests_published),
+        offset_of!(BridgeHeader, responses_forwarded), offset_of!(BridgeHeader, helper_alive),
+        offset_of!(BridgeHeader, _pad),
+    ], [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48]);
+    assert_eq!((size_of::<BridgeRequest>(), align_of::<BridgeRequest>()), (216, 8));
+    assert_eq!([
+        offset_of!(BridgeRequest, req_id), offset_of!(BridgeRequest, max_tokens),
+        offset_of!(BridgeRequest, flags), offset_of!(BridgeRequest, prompt_len),
+        offset_of!(BridgeRequest, _pad), offset_of!(BridgeRequest, prompt),
+    ], [0, 8, 12, 16, 20, 24]);
+    assert_eq!((size_of::<BridgeResponse>(), align_of::<BridgeResponse>()), (184, 8));
+    assert_eq!([
+        offset_of!(BridgeResponse, req_id), offset_of!(BridgeResponse, chunk_index),
+        offset_of!(BridgeResponse, status), offset_of!(BridgeResponse, tokens),
+        offset_of!(BridgeResponse, text_len), offset_of!(BridgeResponse, text),
+    ], [0, 8, 12, 16, 20, 24]);
+    assert_eq!((size_of::<BridgeRegion>(), align_of::<BridgeRegion>()), (7672, 8));
+    assert_eq!([
+        offset_of!(BridgeRegion, header), offset_of!(BridgeRegion, reqs),
+        offset_of!(BridgeRegion, resps),
+    ], [0, 56, 1784]);
+    assert_eq!([
+        STATUS_RUNNING, STATUS_DONE, llm_bridge::STATUS_ERROR,
+        llm_bridge::STATUS_ABORTED, llm_bridge::STATUS_PROMPT_TOO_LONG,
+    ], [1, 2, 3, 4, 5]);
 }

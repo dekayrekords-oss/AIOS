@@ -3,8 +3,9 @@
 
 //! DESKTOP-7 — the assistant's LLM bridge helper.
 //!
-//! The kernel owns a bounded shuttle region ([`llm_bridge`], the same file the
-//! kernel compiles) and this process owns the two bus topics:
+//! The kernel owns a bounded shuttle region (the shared `llm_bridge_protocol`
+//! layout and the helper operations in [`llm_bridge`]). This process owns
+//! the two bus topics:
 //!
 //! ```text
 //!   kernel  --BridgeRequest-->  helper  --> agent/llm/request
@@ -35,12 +36,15 @@ use aios_bus::schema::SchemaExpectation;
 use aios_bus::sys::{RingPublisher, RingSubscriber};
 use userlib::{clock_ns, out, shm_map, yield_, SHM_PROT_RW};
 
-#[path = "../../../kernel/src/desktop/llm_bridge.rs"]
+#[path = "../../../kernel/src/desktop/llm_bridge/protocol.rs"]
+mod llm_bridge_protocol;
+#[path = "../../../kernel/src/desktop/llm_bridge/helper.rs"]
 mod llm_bridge;
 
 use llm_bridge::raw::{self, Counter};
-use llm_bridge::{
-    request_prompt, BridgeRegion, BridgeRequest, BridgeResponse, PROMPT_CAP, REGION_BYTES, TEXT_CAP,
+use llm_bridge::request_prompt;
+use llm_bridge_protocol::{
+    BridgeRegion, BridgeRequest, BridgeResponse, PROMPT_CAP, REGION_BYTES, TEXT_CAP,
 };
 
 /// Requests held because the bus ring refused them. Small on purpose: a held
