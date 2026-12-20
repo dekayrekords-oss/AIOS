@@ -122,6 +122,9 @@ use crate::sync_diag::{
     nonreturning_exit_policy, rank_of, LockSource, NonreturningExitPolicy, MAX_TRACKED_LOCKS,
 };
 use crate::syscall;
+#[path = "spawn_refs.rs"]
+mod spawn_refs;
+
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -5225,6 +5228,15 @@ fn spawn_with_grants_affinity(
         return Err("more startup grants than a fresh handle table can hold");
     }
     let blob = embedded::find(name).ok_or("unknown program")?;
+    // Reserve before creating an image or taking any shared-memory references.
+    // Every subsequent push corresponds to one memory grant, so it cannot grow.
+    let memory_grants = grants
+        .iter()
+        .filter(|g| g.kind == crate::ipc::ObjectKind::Memory)
+        .count();
+    let mut shm_refs_taken = spawn_refs::reserve(memory_grants, |refs, count| {
+        refs.try_reserve_exact(count).map_err(|_| ())
+    })?;
     let exports: [elf::Export; 1] = [("aios_syscall", syscall::syscall_address())];
     let mut image = elf::load(blob, &exports)?;
 
@@ -5284,7 +5296,6 @@ fn spawn_with_grants_affinity(
     let stack_phys = image.stack_phys();
     let entry = image.entry;
 
-    let mut shm_refs_taken: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     for (idx, g) in grants.iter().enumerate() {
         if g.kind == crate::ipc::ObjectKind::Memory {
             if let Err(why) = crate::mm::shared_channel::add_handle_ref(g.object_id) {

@@ -38,6 +38,8 @@ mod assistant_window;
 mod session;
 #[path = "../../kernel/src/arch/x86_64/serial_rx.rs"]
 mod serial_rx;
+#[path = "../../kernel/src/spawn_refs.rs"]
+mod spawn_refs;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3151,4 +3153,34 @@ mod llm_bridge_glue {
     }
 
     pub fn service<F>(_apply: &mut F) {}
+}
+
+#[test]
+fn startup_grant_reservation_refuses_before_taking_references() {
+    let mut called = false;
+    let result = spawn_refs::reserve(3, |refs, count| {
+        called = true;
+        assert!(refs.is_empty());
+        assert_eq!(count, 3);
+        Err(())
+    });
+    assert!(called);
+    assert_eq!(
+        result.unwrap_err(),
+        "startup grant bookkeeping allocation failed"
+    );
+}
+
+#[test]
+fn startup_grant_reservation_fits_every_memory_reference() {
+    let mut refs = spawn_refs::reserve(3, |refs, count| {
+        refs.try_reserve_exact(count).map_err(|_| ())
+    })
+    .expect("reservation");
+    let capacity = refs.capacity();
+    for id in [11, 22, 33] {
+        refs.push(id);
+    }
+    assert_eq!(refs, [11, 22, 33]);
+    assert_eq!(refs.capacity(), capacity);
 }
