@@ -93,6 +93,46 @@ fn unsupported_or_invalid_controller_addresses_are_refused() {
     assert_eq!(madt_bytes(Some(&routed_madt(&[5, 11, 0, 0, 0, 0, 0xe0, 0xfe, 0, 0, 0]))), Err(Refusal::BadMadt));
 }
 
+#[test]
+fn bad_header_with_valid_lapic_override_is_accepted() {
+    // (a) header=0 but a well-formed valid type-5 override supplies the base.
+    let mut bytes = routed_madt(&lapic_override_record(0xfee0_0000));
+    bytes[36..40].copy_from_slice(&0u32.to_le_bytes());
+    checksum(&mut bytes);
+    assert_eq!(madt_bytes(Some(&bytes)), Ok(bytes.as_slice()));
+    assert_eq!(madt_lapic_base(&bytes), Ok(0xfee0_0000));
+}
+
+#[test]
+fn misaligned_header_with_valid_lapic_override_is_accepted() {
+    // (b) misaligned header field is superseded by a valid type-5 override.
+    let mut bytes = routed_madt(&lapic_override_record(0xfee0_0000));
+    bytes[36..40].copy_from_slice(&0xfee0_0001u32.to_le_bytes());
+    checksum(&mut bytes);
+    assert_eq!(madt_bytes(Some(&bytes)), Ok(bytes.as_slice()));
+    assert_eq!(madt_lapic_base(&bytes), Ok(0xfee0_0000));
+}
+
+#[test]
+fn bad_header_with_no_lapic_override_is_refused() {
+    // (c) invalid header and no valid override -> BadMadt.
+    let mut bytes = routed_madt(&[]);
+    bytes[36..40].copy_from_slice(&0u32.to_le_bytes());
+    checksum(&mut bytes);
+    assert_eq!(madt_bytes(Some(&bytes)), Err(Refusal::BadMadt));
+    assert_eq!(madt_lapic_base(&bytes), Err(Refusal::BadMadt));
+}
+
+#[test]
+fn bad_header_with_invalid_lapic_override_is_refused() {
+    // (d) invalid header + invalid override -> BadMadt (override cannot rescue it).
+    let mut bytes = routed_madt(&lapic_override_record(0xfee0_0001));
+    bytes[36..40].copy_from_slice(&0u32.to_le_bytes());
+    checksum(&mut bytes);
+    assert_eq!(madt_bytes(Some(&bytes)), Err(Refusal::BadMadt));
+    assert_eq!(madt_lapic_base(&bytes), Err(Refusal::BadMadt));
+}
+
 fn lapic_override_record(addr: u64) -> [u8; 12] {
     let mut record = [5u8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     record[4..12].copy_from_slice(&addr.to_le_bytes());

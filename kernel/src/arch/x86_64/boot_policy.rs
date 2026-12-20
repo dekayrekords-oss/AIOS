@@ -50,7 +50,10 @@ pub fn lapic_address_override(record: &[u8]) -> Option<u64> {
 
 /// Return the effective LAPIC base for a validated MADT: the single validated
 /// type-5 override when present, otherwise the validated 32-bit header field.
-/// Duplicates that agree are accepted; disagreeing or invalid overrides refuse.
+/// A valid type-5 override supersedes the header field, so an invalid header is
+/// accepted when a valid override is present; with no valid override the header
+/// must be valid. Duplicates that agree are accepted; disagreeing or invalid
+/// overrides refuse.
 pub fn madt_lapic_base(table: &[u8]) -> Result<u64, Refusal> {
     let bytes = madt_bytes(Some(table))?;
     let header = u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]) as u64;
@@ -72,13 +75,20 @@ pub fn madt_lapic_base(table: &[u8]) -> Result<u64, Refusal> {
         }
         at = end;
     }
-    Ok(chosen.unwrap_or(header))
+    match chosen {
+        Some(addr) => Ok(addr),
+        None if lapic_base_valid(header) => Ok(header),
+        None => Err(Refusal::BadMadt),
+    }
 }
 
 /// Validate the consumed MADT subset before decoding topology records.
 /// The current topology representation supports a 32-bit LAPIC base only;
 /// a type-5 Local APIC Address Override is accepted only when it is valid and
-/// (if repeated) consistent, and it becomes the effective LAPIC base.
+/// (if repeated) consistent, and it becomes the effective LAPIC base. A valid
+/// type-5 override supersedes the 32-bit header field, so the header may be
+/// invalid when such an override is present; with no valid override the header
+/// field must itself be valid.
 pub fn madt_bytes(table: Option<&[u8]>) -> Result<&[u8], Refusal> {
     let bytes = table.ok_or(Refusal::NoMadt)?;
     if bytes.len() < 44 || bytes.len() > 1024 * 1024 || &bytes[..4] != b"APIC" {
@@ -89,9 +99,6 @@ pub fn madt_bytes(table: Option<&[u8]>) -> Result<&[u8], Refusal> {
         return Err(Refusal::BadMadt);
     }
     let lapic = u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]) as u64;
-    if !lapic_base_valid(lapic) {
-        return Err(Refusal::BadMadt);
-    }
     let mut first_io_base = None;
     let mut lapic_override: Option<u64> = None;
     let mut at = 44usize;
@@ -160,6 +167,9 @@ pub fn madt_bytes(table: Option<&[u8]>) -> Result<&[u8], Refusal> {
         at = end;
     }
     if first_io_base.is_none() {
+        return Err(Refusal::BadMadt);
+    }
+    if lapic_override.is_none() && !lapic_base_valid(lapic) {
         return Err(Refusal::BadMadt);
     }
     Ok(bytes)
