@@ -631,6 +631,7 @@ pub fn service() {
     if !s.running {
         return;
     }
+    reconcile_menu(s);
 
     // DESKTOP-12: user-space processes run first, so anything the windows below
     // wait on has already had its chance — the assistant's transport settles a
@@ -818,6 +819,27 @@ fn close_menu(s: &mut Session) {
     crate::kprintln!("[DESKTOP] launcher: menu close refused; the window stays");
 }
 
+/// Drop the launcher menu once focus/z-order or an outside left press has
+/// dismissed it, keeping the launcher model aligned with the live window.
+fn reconcile_menu(s: &mut Session) {
+    if !s.menu.is_valid() {
+        if s.launcher.is_open() {
+            s.launcher = launcher::Launcher::new();
+        }
+        return;
+    }
+    if !s.launcher.is_open() {
+        close_menu(s);
+        return;
+    }
+    if wm::popup_active(s.menu) == Some(false) {
+        close_menu(s);
+        if !s.menu.is_valid() {
+            s.launcher = launcher::Launcher::new();
+        }
+    }
+}
+
 /// Close the terminal window, or put it back where the layout had it.
 ///
 /// The grid the shell writes into lives in the session, not in the window, so
@@ -883,8 +905,15 @@ pub fn route_key(byte: u8) -> Option<u8> {
     if !s.running {
         return Some(byte);
     }
+    let closed_stale_menu = s.menu.is_valid() && {
+        reconcile_menu(s);
+        !s.menu.is_valid()
+    };
     let action = s.launcher.key(byte);
     if action == Action::Pass {
+        if closed_stale_menu {
+            compositor::present();
+        }
         return Some(byte);
     }
 
@@ -913,6 +942,40 @@ pub fn route_key(byte: u8) -> Option<u8> {
     }
     compositor::present();
     None
+}
+
+#[cfg(test)]
+pub(super) fn reset_for_test() {
+    let _ = super::assistant_window::close();
+    let _ = wm::dispose_owned();
+    let s = session();
+    s.running = false;
+    s.bar = WinId::INVALID;
+    s.term = WinId::INVALID;
+    s.info = WinId::INVALID;
+    s.menu = WinId::INVALID;
+    s.win.reset();
+    s.launcher = launcher::Launcher::new();
+    s.last_refresh = 0;
+    s.last_data = BarData::UNAVAILABLE;
+    s.last_cursor = (0, 0);
+    s.rollback_incomplete = false;
+    s.fb_takeover = true;
+}
+
+#[cfg(test)]
+pub(super) fn menu_window() -> WinId {
+    session().menu
+}
+
+#[cfg(test)]
+pub(super) fn terminal_window() -> WinId {
+    session().term
+}
+
+#[cfg(test)]
+pub(super) fn bar_window() -> WinId {
+    session().bar
 }
 
 #[cfg(test)]

@@ -730,6 +730,9 @@ struct Window {
     client_h: usize,
     keys: EventQueue,
     handler: Option<KeyHandler>,
+    /// Set once a left-button press since creation landed anywhere other than
+    /// this window.
+    outside_pressed: bool,
 }
 
 impl Window {
@@ -1083,6 +1086,7 @@ impl Compositor {
             client_h: client.h as usize,
             keys: EventQueue::new(),
             handler: None,
+            outside_pressed: false,
         };
         self.windows.push(window);
         self.damage_rect(rect);
@@ -1248,6 +1252,15 @@ impl Compositor {
             .rev()
             .find(|w| w.frame.contains(x, y))
             .map(|w| w.id)
+    }
+
+    /// Whether a transient overlay panel `win` still sits at the top of the
+    /// z-order with no left-button press outside it since it opened.
+    pub fn popup_active(&self, win: WinId) -> bool {
+        match self.windows.last() {
+            Some(top) => top.id == win && !top.outside_pressed,
+            None => false,
+        }
     }
 
     // ------------------------------------------------------------- drawing
@@ -1605,7 +1618,13 @@ impl Compositor {
             }
             None => {
                 if left_now && !left_was {
-                    if let Some(id) = self.window_at(x, y) {
+                    let hit = self.window_at(x, y);
+                    for window in &mut self.windows {
+                        if Some(window.id) != hit {
+                            window.outside_pressed = true;
+                        }
+                    }
+                    if let Some(id) = hit {
                         if self.window_kind(id) == Some(WindowKind::Frame) {
                             self.focus(id);
                             if let Some(idx) = self.index_of(id) {
@@ -2135,6 +2154,12 @@ pub fn focus(win: WinId) -> bool {
 /// See [`Compositor::focused`].
 pub fn focused() -> Option<WinId> {
     with(|c| c.focused()).flatten()
+}
+
+/// See [`Compositor::popup_active`]. `None` when no compositor is installed or
+/// another entry holds the compositor borrow.
+pub fn popup_active(win: WinId) -> Option<bool> {
+    with(|c| c.popup_active(win))
 }
 
 

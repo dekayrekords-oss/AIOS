@@ -1503,17 +1503,202 @@ fn i8042_service_delegates_reclaim_to_the_shared_port_owner() {
     assert!(!restore.contains("nostack"), "popfq uses the stack");
 }
 
-/// `session` asks the compositor glue to boot and to present. These tests
-/// install the window manager themselves and never call `boot`.
+struct SessionCleanup;
+
+impl Drop for SessionCleanup {
+    fn drop(&mut self) {
+        session::reset_for_test();
+        llm_bridge_glue::reset();
+    }
+}
+
+fn boot_test_session() {
+    session::reset_for_test();
+    llm_bridge_glue::reset();
+    assert!(session::boot(), "host desktop session must boot at 1280x800");
+}
+
+fn left_click_at(x: i32, y: i32) {
+    wm::set_pointer(x, y);
+    wm::handle_pointer(0, 0, BUTTON_LEFT);
+    wm::handle_pointer(0, 0, 0);
+}
+
+#[test]
+fn clicking_a_window_dismisses_launcher_menu_and_delivers_keys_to_focused_window() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    let term = session::terminal_window();
+    let assistant = assistant_window::win().expect("assistant window opens at 1280x800");
+    assert_eq!(wm::focused(), Some(term));
+
+    // Open the launcher menu over the top-left of the terminal.
+    assert_eq!(session::route_key(b'\t'), None);
+    let menu = session::menu_window();
+    assert!(menu.is_valid(), "Tab opens the launcher menu");
+    assert_eq!(wm::popup_active(menu), Some(true));
+    assert_eq!(
+        session::route_key(b'x'),
+        None,
+        "a visible topmost menu owns keyboard bytes"
+    );
+
+    // Clicking the exposed terminal raises it over the menu's rectangle; the
+    // session tick must tear the occluded menu down so subsequent typing (even
+    // digit '1') reaches the terminal instead of being swallowed or closing it.
+    left_click_at(600, 200);
+    assert_eq!(wm::focused(), Some(term));
+    assert_eq!(wm::popup_active(menu), Some(false));
+    session::service();
+    assert!(!session::menu_window().is_valid());
+    assert!(wm::window_rect(menu).is_none());
+
+    assert_eq!(session::route_key(b'h'), Some(b'h'));
+    assert_eq!(wm::handle_key(&key(Key::H, Action::Press, false)), Some(term));
+    assert_eq!(
+        session::route_key(b'1'),
+        Some(b'1'),
+        "digit '1' must not toggle-close the terminal once the menu was dismissed"
+    );
+    assert_eq!(
+        wm::handle_key(&key(Key::Digit1, Action::Press, false)),
+        Some(term)
+    );
+    assert_eq!(session::terminal_window(), term);
+    assert_eq!(session::poll_key(), Some(b'h'));
+    assert_eq!(session::poll_key(), Some(b'1'));
+    assert_eq!(session::poll_key(), None);
+
+    // Same-drain batch: clicking the assistant window and typing '2' before the
+    // next `session::service()` tick must dismiss the menu inside `route_key`
+    // and deliver '2' to the newly focused assistant without closing it.
+    assert_eq!(session::route_key(b'\t'), None);
+    let second_menu = session::menu_window();
+    assert!(second_menu.is_valid());
+    left_click_at(1100, 200);
+    assert_eq!(wm::focused(), Some(assistant));
+    assert_eq!(
+        session::route_key(b'2'),
+        Some(b'2'),
+        "digit '2' after focusing Assistant must reach Assistant rather than closing it"
+    );
+    assert!(!session::menu_window().is_valid());
+    assert_eq!(assistant_window::win(), Some(assistant));
+    assert_eq!(
+        wm::handle_key(&key(Key::Digit2, Action::Press, false)),
+        Some(assistant)
+    );
+    assert_eq!(wm::poll_key_byte(assistant), Some(b'2'));
+
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn focus_chord_dismisses_launcher_menu_so_newly_focused_window_receives_keys() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    let term = session::terminal_window();
+    assert_eq!(wm::focused(), Some(term));
+
+    assert_eq!(session::route_key(b'\t'), None);
+    let menu = session::menu_window();
+    assert!(menu.is_valid());
+    assert_eq!(wm::popup_active(menu), Some(true));
+
+    // `Alt+Tab` routes directly to `wm::handle_key`, raising the next frame
+    // window above the panel menu. The very next routed key must dismiss the
+    // superseded menu and reach the newly focused window.
+    let chord = key(Key::Tab, Action::Press, true);
+    assert!(wm::is_focus_chord(&chord));
+    let next = wm::handle_key(&chord).expect("focus chord focuses next frame");
+    assert_ne!(next, term);
+    assert_eq!(wm::focused(), Some(next));
+    assert_eq!(wm::popup_active(menu), Some(false));
+
+    assert_eq!(session::route_key(b'a'), Some(b'a'));
+    assert!(!session::menu_window().is_valid());
+    assert!(wm::window_rect(menu).is_none());
+    assert_eq!(wm::handle_key(&key(Key::A, Action::Press, false)), Some(next));
+    assert_eq!(session::route_key(b'1'), Some(b'1'));
+    assert_eq!(
+        wm::handle_key(&key(Key::Digit1, Action::Press, false)),
+        Some(next)
+    );
+    assert_eq!(session::terminal_window(), term);
+    assert_eq!(wm::poll_key_byte(next), Some(b'a'));
+    assert_eq!(wm::poll_key_byte(next), Some(b'1'));
+
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn outside_click_on_bar_or_desktop_dismisses_launcher_menu_while_hover_and_inside_click_keep_it() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    // Close the assistant via the launcher so `(1100, 200)` exposes wallpaper.
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'2'), None);
+    assert!(assistant_window::win().is_none());
+    assert_eq!(wm::set_pointer(1100, 200).hover, None);
+
+    // Reopen the launcher menu; mere pointer motion outside it and a left-click
+    // inside the menu panel itself must both leave the menu active.
+    assert_eq!(session::route_key(b'\t'), None);
+    let menu = session::menu_window();
+    assert!(menu.is_valid());
+    assert_eq!(wm::set_pointer(100, 80).hover, Some(menu));
+
+    wm::set_pointer(600, 200);
+    wm::handle_pointer(15, 10, 0);
+    wm::set_pointer(1100, 200);
+    wm::handle_pointer(-5, 5, 0);
+    left_click_at(100, 80);
+    session::service();
+    assert_eq!(session::menu_window(), menu);
+    assert_eq!(wm::popup_active(menu), Some(true));
+    assert_eq!(session::route_key(b'x'), None, "active menu still consumes keys");
+
+    // Left-clicking the top bar panel outside the menu dismisses it.
+    let bar = session::bar_window();
+    assert_eq!(wm::set_pointer(200, 10).hover, Some(bar));
+    left_click_at(200, 10);
+    session::service();
+    assert!(!session::menu_window().is_valid());
+    assert_eq!(session::route_key(b'k'), Some(b'k'));
+
+    // Left-clicking empty desktop wallpaper outside the menu also dismisses it.
+    assert_eq!(session::route_key(b'\t'), None);
+    let third_menu = session::menu_window();
+    assert!(third_menu.is_valid());
+    left_click_at(1100, 200);
+    session::service();
+    assert!(!session::menu_window().is_valid());
+    assert_eq!(session::route_key(b'm'), Some(b'm'));
+
+    drop(cleanup);
+    drop(lock);
+}
+
+/// `session` asks the compositor glue to boot and to present. Installing and
+/// presenting against the real window manager lets session tests run `boot`.
 mod compositor {
     use super::wm;
 
     pub fn init_from_graphics() -> Result<wm::Startup, &'static str> {
-        Err("host close tests do not boot the session")
+        wm::init_with_ownership(super::screen(1280, 800), &wm::HEAP_PIXELS)
+            .map_err(|_| "compositor refused host screen")
     }
 
     pub fn present() -> usize {
-        0
+        wm::compose_and_present(|report, _, _| report.pixels)
     }
 }
 
