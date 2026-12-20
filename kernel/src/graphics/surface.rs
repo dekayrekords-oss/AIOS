@@ -103,6 +103,7 @@ impl<'a> FramebufferSurface<'a> {
     }
 
     /// Write a single pixel with strict bounds checking.
+    #[cfg(test)]
     #[inline]
     pub fn put_pixel(&mut self, x: usize, y: usize, color: Color) {
         if x >= self.desc.width || y >= self.desc.height {
@@ -158,6 +159,7 @@ impl<'a> FramebufferSurface<'a> {
     }
 
     /// Read a single pixel from the linear framebuffer using volatile reads.
+    #[cfg(test)]
     #[inline]
     pub fn get_pixel(&self, x: usize, y: usize) -> Option<Color> {
         if x >= self.desc.width || y >= self.desc.height {

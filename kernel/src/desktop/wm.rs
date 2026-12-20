@@ -1944,7 +1944,7 @@ static BORROWED: AtomicBool = AtomicBool::new(false);
 static REENTRANCY_REFUSALS: AtomicU32 = AtomicU32::new(0);
 
 /// Set for the whole life of an installed compositor, from inside the
-/// borrow-protected transitions. [`is_ready`] cannot answer an ownership
+/// borrow-protected transitions. `is_ready` cannot answer an ownership
 /// question: it is false both for "nothing installed" and for "a borrow is
 /// live", and a caller deciding who owns the screen must not conflate the
 /// two. This flag is maintained exactly where the compositor enters and
@@ -2059,13 +2059,14 @@ pub fn dispose_owned() -> Result<(), WmError> {
 }
 
 /// Whether [`init_with_ownership`] has succeeded.
+#[cfg(test)]
 pub fn is_ready() -> bool {
     with(|_| true).unwrap_or(false)
 }
 
 /// Whether a compositor is installed right now, exactly — including while
 /// another entry holds the borrow. The ownership question ("does somebody
-/// already own the screen?") cannot be answered by [`is_ready`], which also
+/// already own the screen?") cannot be answered by `is_ready`, which also
 /// answers false for a live borrow; see [`INSTALLED`].
 pub fn compositor_installed() -> bool {
     INSTALLED.load(Ordering::Acquire)
@@ -2156,6 +2157,7 @@ pub fn damage_all() {
 }
 
 /// See [`Compositor::compose`].
+#[cfg(test)]
 pub fn compose() -> ComposeReport {
     with(|c| c.compose()).unwrap_or(ComposeReport::EMPTY)
 }
