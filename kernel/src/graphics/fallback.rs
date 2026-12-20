@@ -2,8 +2,9 @@
 //!
 //! `boot` asks `miss_for` which acquisition miss happened. The graphics
 //! state stores that answer. `fallback_reason` is the sentence for it.
-//! A quiet miss (no GOP, or an unclassified descriptor error) has no sentence,
-//! so it stays distinct from a mode the desktop refused.
+//! A quiet miss (no GOP device, or an unclassified descriptor error) has no
+//! sentence, so it stays distinct from a mode the desktop refused and from an
+//! exclusive open the firmware refused.
 
 use super::framebuffer::FramebufferError;
 
@@ -21,6 +22,8 @@ pub const STATE_SET_MODE_FAILED: u8 = 6;
 pub const STATE_UNSUPPORTED_FORMAT: u8 = 7;
 /// `set_mode` reported success and the mode read back is still not a keeper.
 pub const STATE_LEFT_UNUSABLE: u8 = 8;
+/// Exclusive open of a GOP handle was refused. No descriptor was stored.
+pub const STATE_OPEN_REFUSED: u8 = 9;
 
 pub const REASON_NOTHING_FITS: &str = "no RGB/BGR mode fits the desktop";
 pub const REASON_MAP_FAILED: &str = "framebuffer map failed";
@@ -29,6 +32,7 @@ pub const REASON_SET_MODE_FAILED: &str =
 pub const REASON_UNSUPPORTED_FORMAT: &str =
     "the current mode is not RGB/BGR and no offered mode fits the desktop";
 pub const REASON_LEFT_UNUSABLE: &str = "the mode firmware left current is not a desktop mode";
+pub const REASON_OPEN_REFUSED: &str = "the GOP exclusive open was refused";
 
 /// Why a live mode was not stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +78,8 @@ pub enum AcquireMiss {
     UnsupportedFormat,
     SetModeFailed,
     LeftUnusable,
+    /// `open_protocol_exclusive` failed. Not a missing device and not a mode miss.
+    OpenRefused,
 }
 
 /// A refused acquire: the miss the desktop names, plus the firmware error.
@@ -109,6 +115,7 @@ pub fn state_for_miss(miss: AcquireMiss) -> u8 {
         AcquireMiss::UnsupportedFormat => STATE_UNSUPPORTED_FORMAT,
         AcquireMiss::SetModeFailed => STATE_SET_MODE_FAILED,
         AcquireMiss::LeftUnusable => STATE_LEFT_UNUSABLE,
+        AcquireMiss::OpenRefused => STATE_OPEN_REFUSED,
     }
 }
 
@@ -125,6 +132,7 @@ pub fn fallback_reason(state: u8) -> Option<&'static str> {
         STATE_SET_MODE_FAILED => Some(REASON_SET_MODE_FAILED),
         STATE_UNSUPPORTED_FORMAT => Some(REASON_UNSUPPORTED_FORMAT),
         STATE_LEFT_UNUSABLE => Some(REASON_LEFT_UNUSABLE),
+        STATE_OPEN_REFUSED => Some(REASON_OPEN_REFUSED),
         _ => None,
     }
 }

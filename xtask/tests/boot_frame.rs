@@ -63,36 +63,81 @@ pub mod proto {
         }
     }
 }
+struct Slot {
+    gop: Option<GraphicsOutput>,
+    open_refused: bool,
+}
 thread_local! {
-    static DEVICE: RefCell<Option<GraphicsOutput>> = const { RefCell::new(None) };
+    static SLOTS: RefCell<Vec<Slot>> = RefCell::new(Vec::new());
     static SETS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     static READS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    static OPENS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     /// 0 = both protocol steps succeed, 1 = no handle, 2 = open refused.
     static PROTOCOL_FAULT: std::cell::Cell<u8> = const {std::cell::Cell::new(0)};
 }
 pub mod boot {
-    pub fn get_handle_for_protocol<T>() -> Result<(), ()> {
+    pub struct SearchType;
+    impl SearchType {
+        pub const fn from_proto<T>() -> Self {
+            Self
+        }
+    }
+    pub fn get_handle_for_protocol<T>() -> Result<usize, ()> {
         if super::PROTOCOL_FAULT.with(|f| f.get()) == 1 {
             Err(())
         } else {
-            Ok(())
+            Ok(0)
         }
     }
-    pub fn open_protocol_exclusive<T>(_: ()) -> Result<super::GraphicsOutput, ()> {
+    pub fn locate_handle_buffer(_: SearchType) -> Result<Vec<usize>, ()> {
+        super::SLOTS.with(|slots| {
+            let n = slots.borrow().len();
+            if n == 0 {
+                Err(())
+            } else {
+                Ok((0..n).collect())
+            }
+        })
+    }
+    pub fn open_protocol_exclusive<T>(handle: usize) -> Result<super::GraphicsOutput, ()> {
+        super::OPENS.with(|n| n.set(n.get() + 1));
         if super::PROTOCOL_FAULT.with(|f| f.get()) == 2 {
             return Err(());
         }
-        super::DEVICE.with(|g| g.take().ok_or(()))
+        super::SLOTS.with(|slots| {
+            let mut slots = slots.borrow_mut();
+            let slot = slots.get_mut(handle).ok_or(())?;
+            if slot.open_refused {
+                return Err(());
+            }
+            slot.gop.take().ok_or(())
+        })
     }
 }
 fn mode(w:usize, h:usize, addr:usize) -> Mode {
     Mode(ModeInfo(w,h,w,PixelFormat::Bgr), addr, w*h*4)
 }
+fn prepare(devices: Vec<(GraphicsOutput, bool)>) {
+    PROTOCOL_FAULT.with(|f| f.set(0));
+    install(devices);
+}
+fn install(devices: Vec<(GraphicsOutput, bool)>) {
+    SLOTS.with(|slots| {
+        *slots.borrow_mut() = devices
+            .into_iter()
+            .map(|(gop, open_refused)| Slot {
+                gop: Some(gop),
+                open_refused,
+            })
+            .collect();
+    });
+    SETS.with(|s| s.set(0));
+    READS.with(|r| r.set(0));
+    OPENS.with(|n| n.set(0));
+}
 fn run_acquired(device:GraphicsOutput, sets:usize) ->
     Result<acquire::AcquiredGop, fallback::AcquireFailure> {
-    DEVICE.with(|g|g.replace(Some(device)));
-    SETS.with(|s|s.set(0));
-    READS.with(|r|r.set(0));
+    install(vec![(device, false)]);
     let result=acquire::acquire_gop();
     SETS.with(|s|assert_eq!(s.get(),sets));
     result
@@ -228,16 +273,133 @@ fn a_refused_protocol_open_is_reported_not_invented() {
     PROTOCOL_FAULT.with(|f| f.set(0));
     let failure = got.expect_err("a refused open is not a descriptor");
     assert_eq!(failure.error, framebuffer::FramebufferError::ProtocolOpenFailed);
-    assert_eq!(failure.miss, fallback::AcquireMiss::Quiet);
-    assert!(
-        fallback::fallback_reason(fallback::state_for_miss(failure.miss)).is_none(),
-        "a firmware refusal to open GOP is reported, and no descriptor is published"
+    assert_eq!(failure.miss, fallback::AcquireMiss::OpenRefused);
+    assert_eq!(
+        fallback::fallback_reason(fallback::state_for_miss(failure.miss)),
+        Some(fallback::REASON_OPEN_REFUSED),
+        "a firmware refusal to open GOP names a serial owner, and no descriptor is published"
     );
     assert_eq!(
         SETS.with(|s| s.get()),
         0,
         "no mode was set after a refused open"
     );
+}
+
+fn gop(current: Mode, choices: Vec<Mode>) -> GraphicsOutput {
+    GraphicsOutput {
+        current,
+        choices,
+        refuse: false,
+        after_set: std::cell::RefCell::new(vec![]),
+    }
+}
+
+/// The first handle's exclusive open is refused. The second handle's current
+/// mode passes the same keeper checks and is the one stored.
+#[test]
+fn first_refused_handle_keeps_the_second_validated_mode() {
+    let refused = gop(mode(1024, 768, 0x1000), vec![]);
+    let mut second = mode(1024, 768, 0x2000);
+    second.0.2 = 1040;
+    second.2 = 1040 * 768 * 4;
+    prepare(vec![(refused, true), (gop(second, vec![]), false)]);
+    let acquired = acquire::acquire_gop().expect("the second handle is a keeper");
+    assert_eq!(acquired.reason, "current mode fits");
+    assert_eq!(
+        (acquired.desc.phys_addr, acquired.desc.stride),
+        (0x2000, 1040)
+    );
+    assert_eq!(OPENS.with(|n| n.get()), 2);
+    assert_eq!(SETS.with(|s| s.get()), 0, "a fitting current mode is not set");
+    SLOTS.with(|slots| {
+        assert!(slots.borrow()[0].gop.is_some(), "the refused handle was not opened");
+        assert!(slots.borrow()[1].gop.is_none(), "the keeper handle was opened");
+    });
+}
+
+#[test]
+fn refused_middle_handle_still_tries_the_third() {
+    prepare(vec![
+        (gop(mode(1024, 768, 0x1000), vec![]), true),
+        (gop(mode(1024, 768, 0x2000), vec![]), true),
+        (gop(mode(1024, 768, 0x3000), vec![]), false),
+    ]);
+    let acquired = acquire::acquire_gop().expect("third handle has a usable mode");
+    assert_eq!(acquired.desc.phys_addr, 0x3000);
+    assert_eq!(OPENS.with(|n| n.get()), 3);
+    assert_eq!(SETS.with(|s| s.get()), 0);
+}
+
+/// Every exclusive open fails. The desktop gate gets the open-refusal sentence.
+#[test]
+fn every_refused_handle_names_the_open() {
+    prepare(vec![
+        (gop(mode(1024, 768, 0x1000), vec![]), true),
+        (gop(mode(1280, 800, 0x2000), vec![]), true),
+    ]);
+    let failure = acquire::acquire_gop().err().expect("no handle opened");
+    assert_eq!(failure.error, framebuffer::FramebufferError::ProtocolOpenFailed);
+    assert_eq!(failure.miss, fallback::AcquireMiss::OpenRefused);
+    let state = fallback::state_for_miss(failure.miss);
+    assert!(!fallback::descriptor_visible(state));
+    assert_eq!(
+        fallback::fallback_reason(state),
+        Some(fallback::REASON_OPEN_REFUSED)
+    );
+    assert_eq!(OPENS.with(|n| n.get()), 2);
+    assert_eq!(SETS.with(|s| s.get()), 0);
+}
+
+/// The first handle opens and fails the mode checks. The second is a keeper.
+#[test]
+fn first_unusable_handle_keeps_the_second() {
+    let too_big = gop(mode(1920, 1080, 0x1000), vec![]);
+    let second = gop(mode(1024, 768, 0x3000), vec![]);
+    prepare(vec![(too_big, false), (second, false)]);
+    let acquired = acquire::acquire_gop().expect("the second handle fits");
+    assert_eq!(acquired.reason, "current mode fits");
+    assert_eq!(acquired.desc.phys_addr, 0x3000);
+    assert_eq!(OPENS.with(|n| n.get()), 2);
+    assert_eq!(SETS.with(|s| s.get()), 0);
+}
+
+/// Both handles open and neither has a desktop mode. The existing sentence stays.
+#[test]
+fn every_unusable_handle_names_the_exhausted_list() {
+    prepare(vec![
+        (gop(mode(1920, 1080, 0x1000), vec![]), false),
+        (gop(mode(1600, 1200, 0x2000), vec![]), false),
+    ]);
+    let failure = acquire::acquire_gop().err().expect("no desktop mode was stored");
+    assert_eq!(failure.error, framebuffer::FramebufferError::DoesNotFitDesktop);
+    assert_eq!(failure.miss, fallback::AcquireMiss::NothingFits);
+    assert_eq!(
+        fallback::fallback_reason(fallback::state_for_miss(failure.miss)),
+        Some(fallback::REASON_NOTHING_FITS)
+    );
+    assert_eq!(OPENS.with(|n| n.get()), 2);
+    assert_eq!(SETS.with(|s| s.get()), 0);
+}
+
+/// A keeper on the first handle is stored. The next handle is not opened.
+#[test]
+fn a_valid_first_handle_does_not_open_the_next() {
+    prepare(vec![
+        (gop(mode(1024, 768, 0x1000), vec![]), false),
+        (gop(mode(1280, 800, 0x2000), vec![]), false),
+    ]);
+    let acquired = acquire::acquire_gop().expect("the first handle is a keeper");
+    assert_eq!(acquired.reason, "current mode fits");
+    assert_eq!(acquired.desc.phys_addr, 0x1000);
+    assert_eq!(OPENS.with(|n| n.get()), 1);
+    SLOTS.with(|slots| {
+        assert!(slots.borrow()[0].gop.is_none());
+        assert!(
+            slots.borrow()[1].gop.is_some(),
+            "a working first handle does not open the next"
+        );
+    });
 }
 
 /// A listed mode fits, `set_mode` fails, and the mode firmware left current
