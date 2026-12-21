@@ -79,27 +79,33 @@ pub fn run(db: &MemoryDb) -> ! {
                 });
             }
             "list" => crate::kprintln!("programs: {}", crate::embedded::list_names()),
-            "run" => {
-                let name = words.next().unwrap_or("");
-                if name.is_empty() {
-                    crate::kprintln!("usage: run PROG [args...]");
+            "run" | "spawn" => {
+                let kind = if cmd == "run" {
+                    LaunchKind::Run
                 } else {
-                    let args = words.collect::<Vec<_>>();
-                    match crate::proc::run(name, &args) {
+                    LaunchKind::Spawn
+                };
+                let result = dispatch_launch(
+                    kind,
+                    &mut words,
+                    |name, args| match crate::proc::run(name, args) {
                         Ok(code) => crate::kprintln!("run {name}: exit {code}"),
                         Err(e) => crate::kprintln!("run {name}: {e}"),
-                    }
-                }
-            }
-            "spawn" => {
-                let name = words.next().unwrap_or("");
-                if name.is_empty() {
-                    crate::kprintln!("usage: spawn PROG [args...]");
-                } else {
-                    let args = words.collect::<Vec<_>>();
-                    match crate::proc::spawn(name, &args) {
+                    },
+                    |name, args| match crate::proc::spawn(name, args) {
                         Ok(pid) => crate::kprintln!("spawn {name}: pid {pid}"),
                         Err(e) => crate::kprintln!("spawn {name}: {e}"),
+                    },
+                );
+                match result {
+                    Ok(()) => {}
+                    Err(LaunchError::MissingProgram) => {
+                        crate::kprintln!("usage: {cmd} PROG [args...]");
+                    }
+                    Err(LaunchError::TooManyArguments) => {
+                        crate::kprintln!(
+                            "{cmd}: too many arguments (maximum {LAUNCH_ARGS_MAX}); nothing launched"
+                        );
                     }
                 }
             }
@@ -2482,6 +2488,48 @@ fn read_line(buf: &mut [u8; LINE_MAX]) -> usize {
             _ => crate::input::telemetry_rejected(),
         }
     }
+}
+
+// Command and program consume two of the existing token budget.
+const LAUNCH_ARGS_MAX: usize = WORDS_MAX - 2;
+
+enum LaunchKind {
+    Run,
+    Spawn,
+}
+
+enum LaunchError {
+    MissingProgram,
+    TooManyArguments,
+}
+
+/// Validate all arguments before calling either process operation. The scratch
+/// holds only borrowed slices; an over-budget tail must not launch a shortened
+/// command merely because Words stopped yielding tokens.
+fn dispatch_launch<'a>(
+    kind: LaunchKind,
+    words: &mut Words<'a>,
+    run: impl FnOnce(&'a str, &[&'a str]),
+    spawn: impl FnOnce(&'a str, &[&'a str]),
+) -> Result<(), LaunchError> {
+    let name = words.next().ok_or(LaunchError::MissingProgram)?;
+    let mut args = [""; LAUNCH_ARGS_MAX];
+    let mut count = 0;
+    for arg in words.by_ref() {
+        if count == args.len() {
+            return Err(LaunchError::TooManyArguments);
+        }
+        args[count] = arg;
+        count += 1;
+    }
+    if !words.tail().is_empty() {
+        return Err(LaunchError::TooManyArguments);
+    }
+    match kind {
+        LaunchKind::Run => run(name, &args[..count]),
+        LaunchKind::Spawn => spawn(name, &args[..count]),
+    }
+    Ok(())
 }
 
 /// Whitespace-splitting token iterator over a byte line (no allocation).

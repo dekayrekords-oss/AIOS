@@ -34,6 +34,7 @@
 //! a success.
 
 use aios_vfs::{FileType, VfsError};
+use crate::fileio;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -103,6 +104,8 @@ pub enum FileCmdError {
     QuotaExhausted,
     /// The read itself failed (a device error inside the filesystem).
     ReadFailed,
+    /// The capped cat result could not reserve its next read chunk.
+    ReadBufferRefused,
     /// The write itself failed.
     WriteFailed,
     /// The handle was retired but its flush was not confirmed. Data may not
@@ -142,6 +145,7 @@ impl FileCmdError {
             }
             FileCmdError::QuotaExhausted => "too many files are already open",
             FileCmdError::ReadFailed => "the filesystem reported a read error",
+            FileCmdError::ReadBufferRefused => "cat result buffer allocation was refused",
             FileCmdError::WriteFailed => "the filesystem reported a write error",
             FileCmdError::FlushUnconfirmed => {
                 "the handle was closed but its flush was NOT confirmed; data may not have reached the device"
@@ -277,10 +281,22 @@ pub fn ls(dir: &str) -> Result<Listing, FileCmdError> {
 /// The handle is always closed, including on the error paths, so a `cat`
 /// that fails does not leak one of the `MAX_OPEN_FILES` slots.
 pub fn cat(path: &str) -> Result<CatOut, FileCmdError> {
-    if !crate::fileio::mount_installed() {
+    cat_with_reserve(path, |bytes, additional| {
+        bytes.try_reserve(additional).map_err(|_| ())
+    })
+}
+
+// The reservation operation is shared with host tests, which can refuse it at
+// any read boundary while exercising this same open/read/close control flow.
+// Ok must provide capacity for len + additional, as Vec::try_reserve does.
+fn cat_with_reserve(
+    path: &str,
+    mut reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), ()>,
+) -> Result<CatOut, FileCmdError> {
+    if !fileio::mount_installed() {
         return Err(FileCmdError::NoMount);
     }
-    let slot = crate::fileio::open_for_read(path.as_bytes()).map_err(map_open_error)?;
+    let slot = fileio::open_for_read(path.as_bytes()).map_err(map_open_error)?;
 
     let mut bytes: Vec<u8> = Vec::new();
     let mut truncated = false;
@@ -291,12 +307,16 @@ pub fn cat(path: &str) -> Result<CatOut, FileCmdError> {
     let mut consumed = 0usize;
     loop {
         let mut chunk = [0u8; CHUNK];
-        match crate::fileio::read(slot, &mut chunk) {
+        match fileio::read(slot, &mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 consumed += n;
                 let room = MAX_CAT_BYTES.saturating_sub(bytes.len());
                 let take = core::cmp::min(room, n);
+                if take != 0 && reserve(&mut bytes, take).is_err() {
+                    failed = Some(FileCmdError::ReadBufferRefused);
+                    break;
+                }
                 bytes.extend_from_slice(&chunk[..take]);
                 if consumed > MAX_CAT_BYTES {
                     truncated = true;
@@ -310,7 +330,7 @@ pub fn cat(path: &str) -> Result<CatOut, FileCmdError> {
         }
     }
 
-    let close_confirmed = crate::fileio::close(slot);
+    let close_confirmed = fileio::close(slot);
     if let Some(e) = failed {
         return Err(e);
     }

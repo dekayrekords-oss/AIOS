@@ -13,6 +13,9 @@
 #[path = "../../kernel/src/desktop/wm.rs"]
 pub mod wm;
 
+#[path = "filecmd_cat_tests.rs"]
+mod filecmd_cat_tests;
+
 // Real close paths. The pure siblings are the kernel sources. `compositor`,
 // `info`, and `llm_bridge_glue` stand in for kernel services this crate does
 // not link. `crate::` paths stay in the kernel text and resolve through
@@ -20,6 +23,8 @@ pub mod wm;
 // the real modules.
 #[path = "input_budget_tests.rs"]
 mod input_budget_tests;
+#[path = "shell_launch_tests.rs"]
+mod shell_launch_tests;
 
 #[path = "../../kernel/src/desktop/look.rs"]
 mod look;

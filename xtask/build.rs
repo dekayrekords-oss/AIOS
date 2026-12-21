@@ -33,6 +33,48 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     fs::write(out.join("shell_read_line.rs"), reader).expect("write shell reader include");
 
+    // Build the real cat wrapper, loop and error messages against scripted
+    // host file operations. No runtime compiler or copied read loop is needed.
+    println!("cargo:rerun-if-changed=../kernel/src/filecmd.rs");
+    let filecmd = fs::read_to_string(package.join("../kernel/src/filecmd.rs"))
+        .expect("read production file commands");
+    let lines: Vec<_> = filecmd.split_inclusive('\n').collect();
+    let mut cat = String::new();
+    for prefix in ["pub const MAX_CAT_BYTES:", "const CHUNK:"] {
+        let matches: Vec<_> = lines.iter().filter(|line| line.starts_with(prefix)).collect();
+        assert_eq!(matches.len(), 1, "one cat constant: {prefix}");
+        cat.push_str(matches[0]);
+    }
+    for prefix in [
+        "pub enum FileCmdError {",
+        "impl FileCmdError {",
+        "pub struct CatOut {",
+        "fn map_open_error(",
+        "pub fn cat(",
+        "fn cat_with_reserve(",
+    ] {
+        let starts: Vec<_> = lines.iter().enumerate()
+            .filter(|(_, line)| line.starts_with(prefix)).map(|(i, _)| i).collect();
+        assert_eq!(starts.len(), 1, "one cat block: {prefix}");
+        let start = starts[0];
+        if prefix == "pub enum FileCmdError {" {
+            let derive = lines[start - 1];
+            assert!(derive.starts_with("#[derive("), "keep the production error traits");
+            cat.push_str(derive);
+        }
+        let mut closed = false;
+        for line in &lines[start..] {
+            cat.push_str(line);
+            if line.trim_end_matches(['\r', '\n']) == "}" {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "closed cat block: {prefix}");
+        cat.push('\n');
+    }
+    fs::write(out.join("filecmd_cat.rs"), cat).expect("write cat include");
+
     // Keep the status expression inline in main: the held boot-gate fixture
     // extracts it with only raw_boot_message and a u64-backed Status available.
     let main = fs::read_to_string(package.join("../kernel/src/main.rs")).expect("read boot source");
@@ -48,4 +90,46 @@ fn main() {
         "\n }}; }\n",
     ].concat();
     fs::write(out.join("boot_status_hex.rs"), include).expect("write status expression include");
+
+    // Compile the actual bounded parser and launch admission/dispatch, with
+    // callbacks standing in for process execution in the host tests.
+    let mut launch = String::new();
+    for prefix in ["pub(crate) const WORDS_MAX:", "const LAUNCH_ARGS_MAX:"] {
+        let lines: Vec<_> = source.lines().filter(|line| line.starts_with(prefix)).collect();
+        assert_eq!(lines.len(), 1, "one shell launch constant: {prefix}");
+        launch.push_str(lines[0]);
+        launch.push('\n');
+    }
+    for prefix in [
+        "enum LaunchKind {",
+        "enum LaunchError {",
+        "fn dispatch_launch<",
+        "pub(crate) struct Words<",
+        "impl<'a> Words<'a> {",
+        "impl<'a> Iterator for Words<'a> {",
+    ] {
+        let mut found = 0;
+        let mut active = false;
+        let mut closed = false;
+        for line in source.split_inclusive('\n') {
+            let text = line.trim_end_matches(['\r', '\n']);
+            if text.starts_with(prefix) {
+                found += 1;
+                assert!(!active && !closed, "unique shell launch block: {prefix}");
+                active = true;
+            }
+            if active {
+                launch.push_str(line);
+                if text == "}" {
+                    active = false;
+                    closed = true;
+                }
+            }
+        }
+        assert_eq!(found, 1, "one shell launch block: {prefix}");
+        assert!(closed && !active, "closed shell launch block: {prefix}");
+        launch.push('\n');
+    }
+    fs::write(out.join("shell_launch.rs"), launch).expect("write shell launch include");
+
 }
