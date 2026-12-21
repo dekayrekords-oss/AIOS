@@ -19,6 +19,9 @@ mod elf_region_records;
 #[path = "elf_plan.rs"]
 mod elf_plan;
 use elf_plan::plan_regions;
+#[path = "elf_sections.rs"]
+mod elf_sections;
+use elf_sections::{parse_sections, read_at, Shdr64};
 
 /// Verbose per-spawn ELF-loading trace. Off by default in every build
 /// (including plain release) -- measured cost: ~13-20 unconditional
@@ -38,9 +41,7 @@ const ELF_TRACE: bool = false;
 pub const ET_EXEC: u16 = 2;
 pub const EM_X86_64: u16 = 62;
 
-const SHT_SYMTAB: u32 = 2;
 const SHT_RELA: u32 = 4;
-const SHT_STRTAB: u32 = 3;
 const SHN_UNDEF: u16 = 0;
 
 // x86-64 relocations (ABI 5.9).
@@ -82,21 +83,6 @@ struct Phdr64 {
     p_filesz: u64,
     p_memsz: u64,
     p_align: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-struct Shdr64 {
-    sh_name: u32,
-    sh_type: u32,
-    sh_flags: u64,
-    sh_addr: u64,
-    sh_offset: u64,
-    sh_size: u64,
-    sh_link: u32,
-    sh_info: u32,
-    sh_addralign: u64,
-    sh_entsize: u64,
 }
 
 #[repr(C)]
@@ -623,7 +609,7 @@ fn apply_relocations(
     exports: &[Export],
     regions: &[(u64, u64, u64)],
 ) -> Result<(), &'static str> {
-    let (shdrs, symtab_off, strtab_off) = parse_sections(data, ehdr)?;
+    let (shdrs, symtab_off, strtab_off) = parse_sections(data, ehdr.e_shoff, ehdr.e_shentsize, ehdr.e_shnum)?;
     for sh in shdrs.iter() {
         if sh.sh_type != SHT_RELA || sh.sh_entsize < 24 {
             continue;
@@ -642,50 +628,6 @@ fn apply_relocations(
         }
     }
     Ok(())
-}
-
-/// Returns section headers plus file offsets of symtab and the strtab that the
-/// symtab links to (`.sh_link`, not merely the first STR TAB section).
-fn parse_sections(data: &[u8], ehdr: &Ehdr64) -> Result<(Vec<Shdr64>, usize, usize), &'static str> {
-    let shnum = ehdr.e_shnum as usize;
-    let shentsize = ehdr.e_shentsize as usize;
-    if shentsize < size_of_shdr() {
-        return Err("bad shdrs");
-    }
-    let shoff = ehdr.e_shoff as usize;
-    validate::table_fits(
-        data.len() as u64,
-        ehdr.e_shoff,
-        ehdr.e_shentsize as u64,
-        ehdr.e_shnum as u64,
-        size_of_shdr() as u64,
-    )
-    .map_err(ImageError::as_str)?;
-    if shnum == 0 {
-        return Err("shdrs out of file");
-    }
-    let mut shdrs = Vec::with_capacity(shnum);
-    let mut symtab_off = 0usize;
-    let mut symtab_link = 0usize;
-    for i in 0..shnum {
-        let sh: Shdr64 = read_at(data, shoff + i * shentsize)?;
-        if sh.sh_type == SHT_SYMTAB {
-            symtab_off = sh.sh_offset as usize;
-            symtab_link = sh.sh_link as usize;
-        }
-        shdrs.push(sh);
-    }
-    if symtab_off == 0 {
-        return Err("image has no symtab (was it stripped?)");
-    }
-    let strtab_sh = shdrs
-        .get(symtab_link)
-        .ok_or("symtab has no linked string table")?;
-    let strtab_off = strtab_sh.sh_offset as usize;
-    if strtab_sh.sh_type != SHT_STRTAB {
-        return Err("symtab string table missing");
-    }
-    Ok((shdrs, symtab_off, strtab_off))
 }
 
 /// Resolve symbol `index` from the image symtab: in-image values resolve
@@ -769,22 +711,6 @@ unsafe fn write_u64(p: *mut u8, v: u64) {
 const fn size_of_phdr() -> usize {
     core::mem::size_of::<Phdr64>()
 }
-const fn size_of_shdr() -> usize {
-    core::mem::size_of::<Shdr64>()
-}
 const fn size_of_sym() -> usize {
     core::mem::size_of::<Sym64>()
-}
-
-fn read_at<T: Copy + Default>(data: &[u8], off: usize) -> Result<T, &'static str> {
-    let size = core::mem::size_of::<T>();
-    // Checked: `off + size > data.len()` wrapped for a header field large
-    // enough, and the unchecked `data.as_ptr().add(off)` below then read
-    // wherever the wrap landed. Callers pass offsets taken from the image.
-    if validate::read_fits(off as u64, size as u64, data.len()).is_none() {
-        return Err("read out of image");
-    }
-    // SAFETY: range checked; the image is read-only bytes copied from the
-    // embedded blob (never written by the loader).
-    Ok(unsafe { core::ptr::read_unaligned(data.as_ptr().add(off) as *const T) })
 }
