@@ -34,6 +34,8 @@ mod launcher;
 mod termwin;
 #[path = "../../kernel/src/desktop/topbar.rs"]
 mod topbar;
+#[path = "shell_caps_tests.rs"]
+mod shell_caps_tests;
 #[path = "../../kernel/src/desktop/sysinfo.rs"]
 mod sysinfo;
 #[path = "../../kernel/src/desktop/layout.rs"]
@@ -48,6 +50,8 @@ mod session;
 mod serial_rx;
 #[path = "../../kernel/src/spawn_refs.rs"]
 mod spawn_refs;
+#[path = "filecmd_ls_tests.rs"]
+mod filecmd_ls_tests;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 

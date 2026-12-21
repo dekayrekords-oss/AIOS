@@ -56,6 +56,8 @@ pub enum FileCmdError {
     /// No persistent mount is installed at all (no fixture device, or the
     /// read-only gate never ran). Distinct from `NotFound` on purpose.
     NoMount,
+    /// The capped directory listing could not reserve its names or text.
+    ListingBufferRefused,
     /// The path was not valid UTF-8, or not an absolute normalized path.
     BadPath,
     /// The mount exists but does not hold that path.
@@ -125,6 +127,7 @@ impl FileCmdError {
     pub fn describe(self) -> &'static str {
         match self {
             FileCmdError::NoMount => "no filesystem is mounted",
+            FileCmdError::ListingBufferRefused => "directory listing allocation was refused",
             FileCmdError::BadPath => "invalid path",
             FileCmdError::NotFound => "no such path on the mounted filesystem",
             FileCmdError::NotADirectory => "that path is a file, not a directory",
@@ -156,6 +159,8 @@ impl FileCmdError {
         }
     }
 }
+
+use crate::fileio as listing_io;
 
 /// The result of `ls`: up to [`MAX_LS_ENTRIES`] formatted names, plus the
 /// real number of entries so a caller can say it truncated honestly.
@@ -258,17 +263,41 @@ pub fn rm(path: &str) -> Result<(), FileCmdError> {
 ///
 /// Read-only: no handle is opened and no slot is consumed.
 pub fn ls(dir: &str) -> Result<Listing, FileCmdError> {
-    if !crate::fileio::mount_installed() {
+    ls_with_reserve(
+        dir,
+        |names, additional| names.try_reserve_exact(additional).map_err(|_| ()),
+        |name, additional| name.try_reserve_exact(additional).map_err(|_| ()),
+    )
+}
+
+// Each successful reservation must cover len + additional. The production
+// operations use try_reserve_exact; tests can refuse any stage of this same
+// listing path. Local ownership drops all prepared names on every refusal.
+fn ls_with_reserve(
+    dir: &str,
+    mut reserve_names: impl FnMut(&mut Vec<String>, usize) -> Result<(), ()>,
+    mut reserve_text: impl FnMut(&mut String, usize) -> Result<(), ()>,
+) -> Result<Listing, FileCmdError> {
+    if !listing_io::mount_installed() {
         return Err(FileCmdError::NoMount);
     }
     // Past this point a `NotFound` from the mount means the *path* is
     // missing, not that there is no filesystem.
-    let entries = crate::fileio::list_dir(dir.as_bytes()).map_err(map_open_error)?;
+    let entries = listing_io::list_dir(dir.as_bytes()).map_err(map_open_error)?;
     let total = entries.len();
-    let mut names = Vec::with_capacity(core::cmp::min(total, MAX_LS_ENTRIES));
+    let shown = core::cmp::min(total, MAX_LS_ENTRIES);
+    let mut names = Vec::new();
+    if shown != 0 {
+        reserve_names(&mut names, shown).map_err(|_| FileCmdError::ListingBufferRefused)?;
+    }
     for e in entries.iter().take(MAX_LS_ENTRIES) {
-        let mut name = e.name.clone();
+        let mut name = String::new();
+        if !e.name.is_empty() {
+            reserve_text(&mut name, e.name.len()).map_err(|_| FileCmdError::ListingBufferRefused)?;
+        }
+        name.push_str(&e.name);
         if e.file_type == FileType::Dir {
+            reserve_text(&mut name, 1).map_err(|_| FileCmdError::ListingBufferRefused)?;
             name.push('/');
         }
         names.push(name);

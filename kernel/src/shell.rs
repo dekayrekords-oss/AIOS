@@ -14,6 +14,7 @@ use crate::mm;
 use crate::mm::address_space;
 use crate::mm::audit::{RegionClass, ViolationKind};
 use crate::mm::FrameAllocator;
+use crate::syscall::{CAP_CONSOLE_READ, CAP_CONSOLE_WRITE};
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -337,18 +338,14 @@ fn cmd_caps(words: &mut dyn Iterator<Item = &str>) {
     }
 }
 
-fn cap_names(caps: u64) -> String {
-    let mut s = String::new();
-    if caps & crate::syscall::CAP_CONSOLE_WRITE != 0 {
-        s.push_str("write");
+// Only these two bits have labels; other capability bits stay unnamed.
+fn cap_names(caps: u64) -> &'static str {
+    match (caps & CAP_CONSOLE_WRITE != 0, caps & CAP_CONSOLE_READ != 0) {
+        (false, false) => "",
+        (true, false) => "write",
+        (false, true) => "read",
+        (true, true) => "write|read",
     }
-    if caps & crate::syscall::CAP_CONSOLE_READ != 0 {
-        if !s.is_empty() {
-            s.push('|');
-        }
-        s.push_str("read");
-    }
-    s
 }
 
 /// Violation kinds the kernel still knowingly ships with.

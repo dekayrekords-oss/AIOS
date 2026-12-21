@@ -1,11 +1,57 @@
 //! Compile production source fragments into the host fixtures with Cargo.
 use std::{env, fs, path::PathBuf};
 
+// The same compile-time production-source inclusion approach as the other
+// file-command fixture; only ls needs the directory-listing I/O surface.
+fn write_ls_fixture(package: &PathBuf) {
+    println!("cargo:rerun-if-changed=../kernel/src/filecmd.rs");
+    let source = fs::read_to_string(package.join("../kernel/src/filecmd.rs"))
+        .expect("read production listing commands");
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    let mut listing = String::new();
+    let constants: Vec<_> = lines.iter()
+        .filter(|line| line.starts_with("pub const MAX_LS_ENTRIES:")).collect();
+    assert_eq!(constants.len(), 1, "one listing cap");
+    listing.push_str(constants[0]);
+    for prefix in [
+        "pub enum FileCmdError {",
+        "impl FileCmdError {",
+        "pub struct Listing {",
+        "impl Listing {",
+        "fn map_open_error(",
+        "pub fn ls(",
+        "fn ls_with_reserve(",
+    ] {
+        let starts: Vec<_> = lines.iter().enumerate()
+            .filter(|(_, line)| line.starts_with(prefix)).map(|(i, _)| i).collect();
+        assert_eq!(starts.len(), 1, "one listing block: {prefix}");
+        let start = starts[0];
+        if prefix == "pub enum FileCmdError {" {
+            let derive = lines[start - 1];
+            assert!(derive.starts_with("#[derive("), "keep production error traits");
+            listing.push_str(derive);
+        }
+        let mut closed = false;
+        for line in &lines[start..] {
+            listing.push_str(line);
+            if line.trim_end_matches(['\r', '\n']) == "}" {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "closed listing block: {prefix}");
+        listing.push('\n');
+    }
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    fs::write(out.join("filecmd_ls.rs"), listing).expect("write listing include");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../kernel/src/shell.rs");
     println!("cargo:rerun-if-changed=../kernel/src/main.rs");
     let package = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("package directory"));
+    write_ls_fixture(&package);
     let source = fs::read_to_string(package.join("../kernel/src/shell.rs"))
         .expect("read production shell");
     let mut found = 0;
@@ -30,6 +76,34 @@ fn main() {
     }
     assert_eq!(found, 1, "exactly one production shell reader");
     assert!(complete && !in_reader, "shell reader must close");
+
+    // Compile the real static-label formatter with the real capability bits.
+    println!("cargo:rerun-if-changed=../kernel/src/syscall.rs");
+    let syscall = fs::read_to_string(package.join("../kernel/src/syscall.rs"))
+        .expect("read production capability bits");
+    let mut caps = String::new();
+    for prefix in ["pub const CAP_CONSOLE_WRITE:", "pub const CAP_CONSOLE_READ:"] {
+        let constants: Vec<_> = syscall.split_inclusive('\n')
+            .filter(|line| line.starts_with(prefix)).collect();
+        assert_eq!(constants.len(), 1, "one capability bit: {prefix}");
+        caps.push_str(constants[0]);
+    }
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    let starts: Vec<_> = lines.iter().enumerate()
+        .filter(|(_, line)| line.starts_with("fn cap_names("))
+        .map(|(i, _)| i).collect();
+    assert_eq!(starts.len(), 1, "one capability-name formatter");
+    let mut closed = false;
+    for line in &lines[starts[0]..] {
+        caps.push_str(line);
+        if line.trim_end_matches(['\r', '\n']) == "}" {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "closed capability-name formatter");
+    let caps_out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    fs::write(caps_out.join("shell_caps.rs"), caps).expect("write capability-name include");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     fs::write(out.join("shell_read_line.rs"), reader).expect("write shell reader include");
 
