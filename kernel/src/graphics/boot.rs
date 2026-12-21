@@ -187,12 +187,28 @@ fn pick_mode(gop: &GraphicsOutput) -> Option<Mode> {
 fn mode_info_fits(info: &ModeInfo) -> bool {
     let (width, height) = info.resolution();
     let stride = info.stride();
-    let rgb_or_bgr = matches!(
-        info.pixel_format(),
-        uefi::proto::console::gop::PixelFormat::Rgb
-            | uefi::proto::console::gop::PixelFormat::Bgr
-    );
-    rgb_or_bgr && geometry_fits(width, height, stride)
+    supported_format(info).is_some() && geometry_fits(width, height, stride)
+}
+
+/// Accept only byte layouts the 32-bit framebuffer renderer already supports.
+fn supported_format(info: &ModeInfo) -> Option<PixelFormat> {
+    use uefi::proto::console::gop::PixelFormat as GopFormat;
+
+    match info.pixel_format() {
+        GopFormat::Rgb => Some(PixelFormat::Rgb),
+        GopFormat::Bgr => Some(PixelFormat::Bgr),
+        GopFormat::Bitmask => {
+            let mask = info.pixel_bitmask()?;
+            // The full reserved high byte also establishes a 32-bit element.
+            // A zero or partial reserved mask is not an equivalent layout.
+            match (mask.red, mask.green, mask.blue, mask.reserved) {
+                (0x000000ff, 0x0000ff00, 0x00ff0000, 0xff000000) => Some(PixelFormat::Rgb),
+                (0x00ff0000, 0x0000ff00, 0x000000ff, 0xff000000) => Some(PixelFormat::Bgr),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// First failing check: zero, then the 1280x800 cap, then stride, then
@@ -233,11 +249,7 @@ fn read_keeper(gop: &mut GraphicsOutput) -> Result<FramebufferDescriptor, Frameb
     let info = gop.current_mode_info();
     let (width, height) = info.resolution();
     let stride = info.stride();
-    let format = match info.pixel_format() {
-        uefi::proto::console::gop::PixelFormat::Rgb => PixelFormat::Rgb,
-        uefi::proto::console::gop::PixelFormat::Bgr => PixelFormat::Bgr,
-        _ => return Err(FramebufferError::UnsupportedFormat),
-    };
+    let format = supported_format(&info).ok_or(FramebufferError::UnsupportedFormat)?;
     if let Some(error) = geometry_error(width, height, stride) {
         return Err(error);
     }

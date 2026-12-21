@@ -45,7 +45,7 @@ pub enum FramebufferError {
     NullAddress,
     /// Physical address plus buffer size overflows u64.
     AddressOverflow,
-    /// The firmware mode uses an unsupported pixel format (e.g. Bitmask or BltOnly).
+    /// The firmware mode uses an unsupported pixel format (e.g. a non-equivalent bitmask or BltOnly).
     UnsupportedFormat,
     /// RGB or BGR, wider than 1280 or taller than 800.
     AboveDesktopCap,

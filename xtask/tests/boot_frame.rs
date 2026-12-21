@@ -20,13 +20,32 @@ pub mod proto {
     pub mod console {
         pub mod gop {
             #[derive(Copy, Clone)]
-            pub enum PixelFormat { Rgb, Bgr, BltOnly }
+            pub enum PixelFormat {
+                Rgb, Bgr, Bitmask, BltOnly,
+                // Fixture storage only: pixel_format returns the firmware's unit variant.
+                BitmaskWithMasks(PixelBitmask),
+            }
+            #[derive(Copy, Clone)]
+            pub struct PixelBitmask {
+                pub red: u32, pub green: u32, pub blue: u32, pub reserved: u32,
+            }
             #[derive(Copy, Clone)]
             pub struct ModeInfo(pub usize, pub usize, pub usize, pub PixelFormat);
             impl ModeInfo {
                 pub fn resolution(&self) -> (usize, usize) { (self.0, self.1) }
                 pub fn stride(&self) -> usize { self.2 }
-                pub fn pixel_format(&self) -> PixelFormat { self.3 }
+                pub fn pixel_format(&self) -> PixelFormat {
+                    match self.3 {
+                        PixelFormat::BitmaskWithMasks(_) => PixelFormat::Bitmask,
+                        format => format,
+                    }
+                }
+                pub fn pixel_bitmask(&self) -> Option<PixelBitmask> {
+                    match self.3 {
+                        PixelFormat::BitmaskWithMasks(mask) => Some(mask),
+                        _ => None,
+                    }
+                }
             }
             #[derive(Clone)]
             pub struct Mode(pub ModeInfo, pub usize, pub usize);
@@ -56,6 +75,7 @@ pub mod proto {
                     if self.refuse { Err(()) } else { Ok(()) }
                 }
                 pub fn frame_buffer(&mut self) -> Mode {
+                    super::super::super::FRAME_READS.with(|n| n.set(n.get()+1));
                     assert!(!matches!(self.current.0.3, PixelFormat::BltOnly));
                     self.current.clone()
                 }
@@ -70,6 +90,7 @@ struct Slot {
 thread_local! {
     static SLOTS: RefCell<Vec<Slot>> = RefCell::new(Vec::new());
     static SETS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    static FRAME_READS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     static READS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     static OPENS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     /// 0 = both protocol steps succeed, 1 = no handle, 2 = open refused.
@@ -133,6 +154,7 @@ fn install(devices: Vec<(GraphicsOutput, bool)>) {
     });
     SETS.with(|s| s.set(0));
     READS.with(|r| r.set(0));
+    FRAME_READS.with(|r| r.set(0));
     OPENS.with(|n| n.set(0));
 }
 fn run_acquired(device:GraphicsOutput, sets:usize) ->
@@ -719,5 +741,155 @@ fn owned_compositor_releases_back_and_client_buffers_once() {
         assert!(!wm::is_ready());
         assert!(matches!(wm::dispose_owned(),Err(wm::WmError::NotInitialised)));
         assert_eq!(0,P.0.load(Ordering::Relaxed));
+    }
+}
+
+const RGB_MASK: PixelBitmask = PixelBitmask {
+    red: 0x000000ff, green: 0x0000ff00, blue: 0x00ff0000, reserved: 0xff000000,
+};
+const BGR_MASK: PixelBitmask = PixelBitmask {
+    red: 0x00ff0000, green: 0x0000ff00, blue: 0x000000ff, reserved: 0xff000000,
+};
+
+fn masked_mode(width: usize, height: usize, addr: usize, mask: PixelBitmask) -> Mode {
+    let mut value = mode(width, height, addr);
+    value.0.3 = PixelFormat::BitmaskWithMasks(mask);
+    value
+}
+
+#[test]
+fn equivalent_bitmask_current_modes_keep_native_layout_without_set() {
+    for (mask, format) in [(RGB_MASK, framebuffer::PixelFormat::Rgb),
+                           (BGR_MASK, framebuffer::PixelFormat::Bgr)] {
+        prepare(vec![]);
+        let mut current = masked_mode(1024, 768, 0x1000, mask);
+        current.0.2 = 1040;
+        current.2 = 1040 * 768 * 4;
+        let acquired = run_acquired(GraphicsOutput {
+            current, choices: vec![mode(1280, 800, 0x9000)], refuse: false,
+            after_set: RefCell::new(vec![]),
+        }, 0).unwrap();
+        assert_eq!(acquired.reason, "current mode fits");
+        assert_eq!(acquired.desc, framebuffer::FramebufferDescriptor::new(
+            1024, 768, 1040, format, 0x1000, 1040 * 768 * 4));
+        FRAME_READS.with(|n| assert_eq!(n.get(), 1));
+    }
+}
+
+#[test]
+fn equivalent_bitmask_offers_keep_area_and_first_tie_preference() {
+    for masked_first in [false, true] {
+        prepare(vec![]);
+        let mut initial = mode(1024, 768, 0x1000);
+        initial.0.3 = PixelFormat::BltOnly;
+        let native = mode(1280, 800, 0x2000);
+        let masked = masked_mode(1280, 800, 0x3000, RGB_MASK);
+        let (first, second, addr, format) = if masked_first {
+            (masked, native, 0x3000, framebuffer::PixelFormat::Rgb)
+        } else {
+            (native, masked, 0x2000, framebuffer::PixelFormat::Bgr)
+        };
+        let desc = run(initial, vec![
+            masked_mode(1920, 1080, 0x4000, BGR_MASK),
+            masked_mode(1024, 768, 0x5000, BGR_MASK), first, second,
+        ], false, 1).unwrap();
+        assert_eq!((desc.width, desc.height, desc.phys_addr, desc.format),
+                   (1280, 800, addr, format));
+        FRAME_READS.with(|n| assert_eq!(n.get(), 1));
+    }
+}
+
+#[test]
+fn non_equivalent_bitmasks_keep_named_refusal_before_buffer_access() {
+    let masks = [
+        PixelBitmask { reserved: 0, ..RGB_MASK }, // no 32-bit element guarantee
+        PixelBitmask { reserved: 0x80000000, ..RGB_MASK }, // not the full reserved byte
+        PixelBitmask { reserved: 0xff000001, ..RGB_MASK }, // overlapping reserve
+        PixelBitmask { red: 0x0000ff00, ..RGB_MASK }, // overlapping channels
+        PixelBitmask { red: 0xff000000, blue: 0x000000ff, reserved: 0x00ff0000,
+                       ..RGB_MASK }, // different byte order
+        PixelBitmask { red: 0xf800, green: 0x07e0, blue: 0x001f, reserved: 0 },
+        PixelBitmask { red: 0x3ff00000, green: 0x000ffc00,
+                       blue: 0x000003ff, reserved: 0xc0000000 },
+    ];
+    for mask in masks {
+        prepare(vec![]);
+        let failure = run(masked_mode(1024, 768, 0x1000, mask), vec![], false, 0)
+            .expect_err("non-equivalent masks must not publish a descriptor");
+        assert_eq!(failure.error, framebuffer::FramebufferError::UnsupportedFormat);
+        assert_eq!(failure.miss, fallback::AcquireMiss::UnsupportedFormat);
+        let state = fallback::state_for_miss(failure.miss);
+        assert!(!fallback::descriptor_visible(state));
+        assert_eq!(state, fallback::STATE_UNSUPPORTED_FORMAT);
+        assert_eq!(fallback::fallback_reason(state), Some(fallback::REASON_UNSUPPORTED_FORMAT));
+        FRAME_READS.with(|n| assert_eq!(n.get(), 0));
+    }
+}
+
+#[test]
+fn non_equivalent_bitmask_offers_do_not_displace_fitting_modes() {
+    prepare(vec![]);
+    let bad = PixelBitmask { reserved: 0, ..RGB_MASK };
+    let desc = run(masked_mode(1024, 768, 0x1000, bad), vec![
+        masked_mode(1280, 800, 0x2000, bad), mode(1024, 768, 0x3000),
+    ], false, 1).unwrap();
+    assert_eq!((desc.phys_addr, desc.format), (0x3000, framebuffer::PixelFormat::Bgr));
+    FRAME_READS.with(|n| assert_eq!(n.get(), 1));
+}
+
+#[test]
+fn equivalent_bitmasks_still_obey_geometry_and_buffer_refusals() {
+    use framebuffer::FramebufferError as Error;
+    use fallback::AcquireMiss as Miss;
+    for mask in [RGB_MASK, BGR_MASK] {
+        let mut short = masked_mode(1024, 768, 0x1000, mask);
+        short.2 = 0;
+        let cases = [
+            (masked_mode(0, 768, 0x1000, mask), Error::ZeroDimension,
+             Miss::ZeroSize, fallback::REASON_ZERO_SIZE, 0),
+            (masked_mode(1281, 800, 0x1000, mask), Error::AboveDesktopCap,
+             Miss::AboveCap, fallback::REASON_ABOVE_CAP, 0),
+            (with_stride(masked_mode(1024, 768, 0x1000, mask), 1023),
+             Error::StrideSmallerThanWidth, Miss::StrideTooSmall, fallback::REASON_STRIDE_TOO_SMALL, 0),
+            (with_stride(masked_mode(1024, 768, 0x1000, mask), usize::MAX),
+             Error::ArithmeticOverflow, Miss::SizeOverflow, fallback::REASON_SIZE_OVERFLOW, 0),
+            (masked_mode(32, 32, 0x1000, mask), Error::LayoutNone,
+             Miss::LayoutNone, fallback::REASON_LAYOUT_NONE, 0),
+            (short, Error::BufferSizeTooSmall { required: 1024 * 768 * 4, actual: 0 },
+             Miss::BufferTooSmall, fallback::REASON_BUFFER_TOO_SMALL, 1),
+            (masked_mode(1024, 768, 0, mask), Error::NullAddress,
+             Miss::NullBase, fallback::REASON_NULL_BASE, 1),
+            (masked_mode(1024, 768, usize::MAX - 200, mask), Error::AddressOverflow,
+             Miss::AddressOverflow, fallback::REASON_ADDRESS_OVERFLOW, 1),
+        ];
+        for (current, error, miss, reason, buffer_reads) in cases {
+            prepare(vec![]);
+            assert_named_refusal(current, error, miss, reason);
+            FRAME_READS.with(|n| assert_eq!(n.get(), buffer_reads));
+        }
+    }
+}
+
+#[test]
+fn bitmask_post_set_validation_uses_live_masks_including_recheck() {
+    for refuse in [false, true] {
+        prepare(vec![]);
+        let chosen = masked_mode(1280, 800, 0x9000, RGB_MASK);
+        let bad = masked_mode(1280, 800, 0x9000,
+                              PixelBitmask { reserved: 0, ..RGB_MASK }).0;
+        let failure = run_device(GraphicsOutput {
+            current: mode(1, 1, 0x1000), choices: vec![chosen], refuse,
+            after_set: RefCell::new(vec![bad, bad]),
+        }, 1).expect_err("the listed format cannot authorize a bad live format");
+        assert_eq!(failure.error, framebuffer::FramebufferError::UnsupportedFormat);
+        assert_eq!(failure.miss, if refuse { fallback::AcquireMiss::SetModeFailed }
+                               else { fallback::AcquireMiss::LeftUnusable });
+        let state = fallback::state_for_miss(failure.miss);
+        assert!(!fallback::descriptor_visible(state));
+        assert_eq!(fallback::fallback_reason(state), Some(if refuse {
+            fallback::REASON_SET_MODE_FAILED
+        } else { fallback::REASON_LEFT_UNUSABLE }));
+        FRAME_READS.with(|n| assert_eq!(n.get(), 0));
+        READS.with(|n| assert_eq!(n.get(), if refuse { 2 } else { 3 }));
     }
 }
