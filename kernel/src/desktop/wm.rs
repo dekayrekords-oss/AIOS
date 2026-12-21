@@ -1767,27 +1767,34 @@ impl Compositor {
         }
     }
 
+    /// Select the next frame for a focus snapshot without allocating or changing
+    /// z-order. Skip panels, wrap after the last frame, and choose the last
+    /// frame when the snapshot does not name a frame in this table.
+    pub(super) fn focus_successor(&self, focused: Option<WinId>) -> Option<WinId> {
+        let mut frames = self.windows.iter().filter(|w| w.kind == WindowKind::Frame);
+        let first = frames.next()?.id;
+        let mut previous = first;
+        for frame in frames {
+            if Some(previous) == focused {
+                return Some(frame.id);
+            }
+            previous = frame.id;
+        }
+        Some(if Some(previous) == focused {
+            first
+        } else {
+            previous
+        })
+    }
+
     /// The routing half of [`handle_key`](crate::desktop::wm::handle_key): it decides
     /// where the event goes and performs everything that needs the borrow
     /// (focus cycling, queueing), and returns the [`KeyRoute`] so the caller
     /// can invoke a [`KeyHandler`] after the borrow has ended.
     pub fn route_key(&mut self, ev: &KeyEvent) -> KeyRoute {
         if is_focus_chord(ev) {
-            let frames: Vec<WinId> = self
-                .windows
-                .iter()
-                .filter(|w| w.kind == WindowKind::Frame)
-                .map(|w| w.id)
-                .collect();
-            if frames.is_empty() {
+            let Some(next) = self.focus_successor(self.focus) else {
                 return KeyRoute::Nowhere;
-            }
-            let next = match self
-                .focus
-                .and_then(|f| frames.iter().position(|&id| id == f))
-            {
-                Some(i) => frames[(i + 1) % frames.len()],
-                None => frames[frames.len() - 1],
             };
             self.focus(next);
             return KeyRoute::Consumed(next);

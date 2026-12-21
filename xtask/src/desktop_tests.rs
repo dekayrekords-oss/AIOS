@@ -644,6 +644,92 @@ fn alt_tab_cycles_focus_and_is_not_delivered() {
 }
 
 #[test]
+fn focus_cycle_skips_panels_and_handles_absent_focus() {
+    let mut c = comp(320, 240);
+    let chord = key(Key::Tab, Action::Press, true);
+    assert_eq!(c.focus_successor(None), None);
+    assert_eq!(c.handle_key(&chord), None);
+
+    let panel = c.create_window_with("panel", Rect::new(0, 0, 20, 20), WindowKind::Panel)
+        .expect("panel");
+    assert_eq!(c.focused(), None);
+    assert_eq!(c.focus_successor(None), None);
+    assert_eq!(c.handle_key(&chord), None);
+    assert_eq!(c.pending_keys(panel), 0);
+
+    let a = c.create_window("a", Rect::new(0, 0, 100, 80)).expect("frame a");
+    assert_eq!(c.focus_successor(None), Some(a));
+    assert_eq!(c.focus_successor(Some(panel)), Some(a));
+    assert_eq!(c.handle_key(&chord), Some(a), "a single frame wraps to itself");
+    assert_eq!(c.pending_keys(a), 0);
+
+    let between = c.create_window_with("between", Rect::new(0, 0, 20, 20), WindowKind::Panel)
+        .expect("middle panel");
+    let b = c.create_window("b", Rect::new(0, 0, 100, 80)).expect("frame b");
+    let top = c.create_window_with("top", Rect::new(0, 0, 20, 20), WindowKind::Panel)
+        .expect("top panel");
+    assert_eq!(c.focus_successor(None), Some(b), "absent focus chooses the last frame");
+    assert_eq!(c.focus_successor(Some(WinId::INVALID)), Some(b), "unknown focus chooses the last frame");
+    assert_eq!(c.focus_successor(Some(between)), Some(b), "a panel is not a focused frame");
+    assert_eq!(c.focus_successor(Some(a)), Some(b), "skip the middle panel");
+    assert_eq!(c.focus_successor(Some(b)), Some(a), "wrap past the top panel");
+    assert_eq!(c.handle_key(&chord), Some(a));
+    assert_eq!(c.focused(), Some(a));
+    assert_eq!(c.z_order(), [panel, between, b, top, a]);
+    assert_eq!(c.handle_key(&chord), Some(b));
+    assert_eq!(c.focused(), Some(b));
+    assert_eq!(c.z_order(), [panel, between, top, a, b]);
+    for id in [panel, a, between, b, top] {
+        assert_eq!(c.pending_keys(id), 0, "focus chords must never enter a key queue");
+    }
+}
+
+#[test]
+fn focus_cycle_preserves_full_table_and_key_queues() {
+    let mut c = comp(320, 240);
+    let mut order = [WinId::INVALID; MAX_WINDOWS];
+    let mut frames = [WinId::INVALID; MAX_WINDOWS];
+    let mut frame_count = 0;
+    let typed = key(Key::A, Action::Press, false);
+    for i in 0..MAX_WINDOWS {
+        let kind = if i % 3 == 0 { WindowKind::Panel } else { WindowKind::Frame };
+        let id = c.create_window_with("slot", Rect::new(0, 0, 100, 80), kind)
+            .expect("fill window table");
+        order[i] = id;
+        if kind == WindowKind::Frame {
+            frames[frame_count] = id;
+            frame_count += 1;
+            assert_eq!(c.handle_key(&typed), Some(id));
+        }
+    }
+    assert_eq!(c.window_count(), MAX_WINDOWS);
+    assert_eq!(c.focused(), Some(frames[frame_count - 1]));
+    assert_eq!(c.create_window("overflow", Rect::new(0, 0, 100, 80)), Err(WmError::TooManyWindows));
+    let chord = key(Key::Tab, Action::Press, true);
+    for _ in 0..3 {
+        for &next in &frames[..frame_count] {
+            assert_eq!(c.handle_key(&chord), Some(next));
+            assert_eq!(c.focused(), Some(next));
+            let at = order.iter().position(|&id| id == next).expect("live frame");
+            order[at..].rotate_left(1);
+            assert_eq!(c.z_order().as_slice(), &order);
+            assert_eq!(c.window_count(), MAX_WINDOWS, "cycling neither admits nor removes windows");
+            for &id in &order {
+                let is_frame = c.window_kind(id) == Some(WindowKind::Frame);
+                assert_eq!(c.pending_keys(id), usize::from(is_frame), "the chord leaves every queue intact");
+                assert!(c.window_client_rect(id).is_some(), "every client remains live");
+            }
+        }
+    }
+    assert_eq!(c.create_window("still full", Rect::new(0, 0, 100, 80)), Err(WmError::TooManyWindows));
+    for &id in &frames[..frame_count] {
+        assert_eq!(c.poll_key(id), Some(typed), "preserve the queued event exactly");
+        assert_eq!(c.poll_key(id), None, "no chord was queued");
+    }
+    assert_eq!(c.window_count(), MAX_WINDOWS);
+}
+
+#[test]
 fn cursor_is_painted_and_its_moves_are_damaged() {
     let mut c = comp(200, 200);
     c.set_wallpaper(Wallpaper::Solid(Rgb::BLACK));
