@@ -16,6 +16,10 @@ use alloc::vec::Vec;
 #[path = "elf_region_records.rs"]
 mod elf_region_records;
 
+#[path = "elf_plan.rs"]
+mod elf_plan;
+use elf_plan::plan_regions;
+
 /// Verbose per-spawn ELF-loading trace. Off by default in every build
 /// (including plain release) -- measured cost: ~13-20 unconditional
 /// `kprintln!` calls per process spawn, each a real emulated-serial-port
@@ -34,9 +38,6 @@ const ELF_TRACE: bool = false;
 pub const ET_EXEC: u16 = 2;
 pub const EM_X86_64: u16 = 62;
 
-/// Program-header flags: executable / writable / readable.
-const PF_X: u32 = 1;
-const PF_W: u32 = 2;
 const SHT_SYMTAB: u32 = 2;
 const SHT_RELA: u32 = 4;
 const SHT_STRTAB: u32 = 3;
@@ -434,102 +435,6 @@ pub fn load(data: &[u8], exports: &[Export]) -> Result<Image, &'static str> {
         wx_ambiguous_pages,
         address_space: Some(address_space),
     })
-}
-
-/// One planned, contiguous run of image pages sharing one permission set.
-struct RegionPlan {
-    start: u64,
-    pages: u64,
-    flags: UserPageFlags,
-    /// An executable and a writable segment both cover at least one page of
-    /// this run: no W^X-correct answer exists at 4 KiB granularity.
-    mixed: bool,
-}
-
-/// Turn the validated `PT_LOAD` segments into page-granular, W^X-classified runs.
-///
-/// Permissions come from each segment's own `p_flags` rather than from the
-/// address it happens to be linked at — the previous rule (`vaddr <
-/// 0x500000` means text) mapped `.rodata` executable and `.data`/`.bss`
-/// read-only, which is both wrong and fragile: it held only because no
-/// current user program writes to `.data`.
-///
-/// The user linker script (`user/shared/user.ld`) does not page-align
-/// segments, so a single 4 KiB page routinely holds both `.text` and `.data`.
-/// Such a page is resolved executable-wins — the alternative is a
-/// non-executable text page, which faults on the first instruction — and
-/// counted as `mixed` so the compromise is reported rather than hidden.
-///
-/// `segs` has already been through [`validate::plan`], so every span is
-/// representable and inside the reserved window. That is what makes the loop
-/// below bounded by the window rather than by `p_memsz`, which is the whole
-/// point of validating before planning.
-fn plan_regions(segs: &[Seg]) -> Result<Vec<RegionPlan>, &'static str> {
-    // Per-page union of the flags of every segment covering that page.
-    let mut pages: Vec<(u64, u32)> = Vec::new();
-    for seg in segs {
-        let (start, span_pages) = match seg.mem_span() {
-            Some(sp) => sp,
-            None => return Err(ImageError::RangeOverflow.as_str()),
-        };
-        let end = match span_pages
-            .checked_mul(mm::PAGE_SIZE)
-            .and_then(|b| start.checked_add(b))
-        {
-            Some(e) => e,
-            None => return Err(ImageError::RangeOverflow.as_str()),
-        };
-        let mut vaddr = start;
-        while vaddr < end {
-            match pages.iter_mut().find(|(p, _)| *p == vaddr) {
-                Some((_, flags)) => *flags |= seg.p_flags,
-                None => pages.push((vaddr, seg.p_flags)),
-            }
-            vaddr += mm::PAGE_SIZE;
-        }
-    }
-    pages.sort_unstable_by_key(|&(p, _)| p);
-
-    // Defence in depth for the rule `validate::plan` already applied: if the
-    // page count exceeds the window, the reservation check above was dropped or
-    // rebuilt, and continuing would allocate from a pool that cannot satisfy it.
-    if pages.len() as u64 > mm::USER_IMAGE_WINDOW_PAGES {
-        return Err(ImageError::ImageTooLarge.as_str());
-    }
-
-    let mut out: Vec<RegionPlan> = Vec::new();
-    for (vaddr, flags) in pages {
-        let exec = flags & PF_X != 0;
-        let write = flags & PF_W != 0;
-        let mixed = exec && write;
-        // Executable wins over writable: a text page made non-executable
-        // faults on the first instruction, whereas a data page that shares a
-        // page with text becoming read-only merely constrains the program.
-        let page_flags = if exec {
-            UserPageFlags::RX
-        } else if write {
-            UserPageFlags::RW
-        } else {
-            UserPageFlags::RO
-        };
-        match out.last_mut() {
-            Some(last)
-                if last.flags == page_flags
-                    && last.mixed == mixed
-                    && last.start + last.pages * 4096 == vaddr =>
-            {
-                last.pages += 1;
-            }
-            _ => out.push(RegionPlan {
-                start: vaddr,
-                pages: 1,
-                flags: page_flags,
-                mixed,
-            }),
-        }
-    }
-
-    Ok(out)
 }
 
 /// Read the program-header table and keep every segment the loader maps.

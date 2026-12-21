@@ -13,6 +13,8 @@
 pub mod assistant;
 #[path = "../../kernel/src/elf_region_records.rs"]
 mod elf_region_records;
+#[path = "elf_plan_tests.rs"]
+mod elf_plan_tests;
 
 use aios_text_render::{PixelFormat, Surface};
 
