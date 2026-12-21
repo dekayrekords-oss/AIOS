@@ -45,7 +45,7 @@ struct OpenEntry {
 fn stored_path(entry: &OpenEntry) -> Result<Path, VfsError> {
     let bytes = &entry.path_buf[..entry.path_len as usize];
     let s = core::str::from_utf8(bytes).map_err(|_| VfsError::InvalidPath)?;
-    Path::parse(s).map_err(|_| VfsError::InvalidPath)
+    Path::parse(s)
 }
 
 /// Existing guest-only fault hook: skip the backend close and report an
@@ -399,7 +399,7 @@ pub fn data_mount_tiered() -> bool {
 pub fn flush_data_cache() -> Result<(), VfsError> {
     let mut s = FS.lock();
     let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
-    let r = mount.resolve(&Path::parse("/data").map_err(|_| VfsError::InvalidPath)?)?;
+    let r = mount.resolve(&Path::parse("/data")?)?;
     r.fs.flush_cache()
 }
 
@@ -408,7 +408,7 @@ fn open_common(path_bytes: &[u8], flags: OpenFlags) -> Result<u64, VfsError> {
         return Err(VfsError::InvalidPath);
     }
     let path_str = core::str::from_utf8(path_bytes).map_err(|_| VfsError::InvalidPath)?;
-    let path = Path::parse(path_str).map_err(|_| VfsError::InvalidPath)?;
+    let path = Path::parse(path_str)?;
 
     let mut s = FS.lock();
     let slot = s
@@ -449,7 +449,10 @@ pub fn add_mount(
 ) -> Result<(), &'static str> {
     let mut s = FS.lock();
     let mount = s.mount.as_mut().ok_or("no primary mount installed yet")?;
-    let p = Path::parse(point).map_err(|_| "invalid mount point")?;
+    let p = Path::parse(point).map_err(|error| match error {
+        VfsError::AllocationRefused => "mount path allocation was refused",
+        _ => "invalid mount point",
+    })?;
     mount.mount(&p, fs);
     Ok(())
 }
@@ -475,7 +478,7 @@ pub fn add_mount(
 /// should review this hunk before integration.
 pub fn list_dir(dir_bytes: &[u8]) -> Result<alloc::vec::Vec<aios_vfs::DirEntry>, VfsError> {
     let dir_str = core::str::from_utf8(dir_bytes).map_err(|_| VfsError::InvalidPath)?;
-    let path = Path::parse(dir_str).map_err(|_| VfsError::InvalidPath)?;
+    let path = Path::parse(dir_str)?;
     let mut s = FS.lock();
     let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
     let aios_vfs::Resolved { fs, sub, .. } = mount.resolve(&path)?;
@@ -499,7 +502,7 @@ pub fn list_dir(dir_bytes: &[u8]) -> Result<alloc::vec::Vec<aios_vfs::DirEntry>,
 /// `list_dir`; the storage owner should review this hunk before integration.
 pub fn remove_file(path_bytes: &[u8]) -> Result<(), VfsError> {
     let path_str = core::str::from_utf8(path_bytes).map_err(|_| VfsError::InvalidPath)?;
-    let path = Path::parse(path_str).map_err(|_| VfsError::InvalidPath)?;
+    let path = Path::parse(path_str)?;
     let mut s = FS.lock();
     let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
     let aios_vfs::Resolved { fs, sub, .. } = mount.resolve(&path)?;

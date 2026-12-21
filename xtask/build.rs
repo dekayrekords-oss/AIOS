@@ -52,6 +52,58 @@ fn main() {
     println!("cargo:rerun-if-changed=../kernel/src/main.rs");
     let package = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("package directory"));
     write_ls_fixture(&package);
+
+    println!("cargo:rerun-if-changed=../storage/exfat/src/tier.rs");
+    let tier = fs::read_to_string(package.join("../storage/exfat/src/tier.rs"))
+        .expect("read production tier path policy");
+    let lines: Vec<_> = tier.split_inclusive('\n').collect();
+    let mut policy = String::new();
+    for prefix in ["fn key_of(", "fn cached_parent_matches("] {
+        let starts: Vec<_> = lines.iter().enumerate()
+            .filter(|(_, line)| line.starts_with(prefix)).map(|(i, _)| i).collect();
+        assert_eq!(starts.len(), 1, "one tier path policy: {prefix}");
+        let mut closed = false;
+        for line in &lines[starts[0]..] {
+            policy.push_str(line);
+            if line.trim_end_matches(['\r', '\n']) == "}" {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "closed tier path policy: {prefix}");
+        policy.push('\n');
+    }
+    let policy_out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    fs::write(policy_out.join("tier_path.rs"), policy).expect("write tier path include");
+
+    println!("cargo:rerun-if-changed=../storage/vfs/src/lib.rs");
+    let vfs = fs::read_to_string(package.join("../storage/vfs/src/lib.rs"))
+        .expect("read production mount resolver");
+    let lines: Vec<_> = vfs.split_inclusive('\n').collect();
+    let mut resolver = String::new();
+    let route: Vec<_> = lines.iter().enumerate()
+        .filter(|(_, line)| line.starts_with("pub struct CloseRoute(")).collect();
+    assert_eq!(route.len(), 1, "one close route");
+    let (route_index, route_line) = route[0];
+    assert!(lines[route_index - 1].starts_with("#[derive("), "keep route traits");
+    resolver.push_str(lines[route_index - 1]);
+    resolver.push_str(route_line);
+    for prefix in ["pub struct Resolved<", "pub struct MountTable {", "impl MountTable {"] {
+        let starts: Vec<_> = lines.iter().enumerate()
+            .filter(|(_, line)| line.starts_with(prefix)).map(|(i, _)| i).collect();
+        assert_eq!(starts.len(), 1, "one resolver block: {prefix}");
+        let mut closed = false;
+        for line in &lines[starts[0]..] {
+            resolver.push_str(line);
+            if line.trim_end_matches(['\r', '\n']) == "}" {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "closed resolver block: {prefix}");
+        resolver.push('\n');
+    }
+    fs::write(policy_out.join("mount_resolve.rs"), resolver).expect("write mount resolver include");
     let source = fs::read_to_string(package.join("../kernel/src/shell.rs"))
         .expect("read production shell");
     let mut found = 0;
@@ -124,6 +176,9 @@ fn main() {
         "impl FileCmdError {",
         "pub struct CatOut {",
         "fn map_open_error(",
+        "fn map_io_error(",
+        "fn map_create_error(",
+        "pub(crate) fn map_remove_error(",
         "pub fn cat(",
         "fn cat_with_reserve(",
     ] {

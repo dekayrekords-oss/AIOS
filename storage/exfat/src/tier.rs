@@ -91,6 +91,16 @@ fn key_of(path: &Path) -> String {
     path.as_display().to_string()
 }
 
+// Keep the old invalid-key treatment, but never hide a path storage refusal
+// as an absent cache entry (or as a child of the root directory).
+fn cached_parent_matches(parsed: Result<Path, VfsError>, dir_key: &str) -> Result<bool, VfsError> {
+    match parsed {
+        Ok(path) => Ok(path.parent().map(|p| key_of(&p)).unwrap_or_default() == dir_key),
+        Err(VfsError::AllocationRefused) => Err(VfsError::AllocationRefused),
+        Err(_) => Ok(dir_key.is_empty()),
+    }
+}
+
 impl TieredFs {
     /// Wrap `disk` with a RAM `budget` in bytes; `hot_max` defaults to the
     /// whole budget (model weights are the hot set this tier exists for).
@@ -171,7 +181,7 @@ impl TieredFs {
                 .or_else(|| self.ram.iter().min_by_key(|(_, f)| f.tick).map(|(k, _)| k.clone()));
             let Some(victim) = victim else { break };
             if self.ram[&victim].dirty {
-                let path = Path::parse(&victim).map_err(|_| VfsError::InvalidPath)?;
+                let path = Path::parse(&victim)?;
                 self.write_back(&path)?;
             }
             let f = self.ram.remove(&victim).expect("victim present");
@@ -474,7 +484,7 @@ impl FileSystem for TieredFs {
         match th {
             TierHandle::Ram { key, .. } => {
                 if self.ram.get(&key).map(|f| f.dirty).unwrap_or(false) {
-                    let path = Path::parse(&key).map_err(|_| VfsError::InvalidPath)?;
+                    let path = Path::parse(&key)?;
                     self.write_back(&path)?;
                 }
                 Ok(())
@@ -493,16 +503,12 @@ impl FileSystem for TieredFs {
         let ram_only: Vec<(String, usize)> = self
             .ram
             .iter()
-            .filter(|(k, _)| {
-                let parent = Path::parse(k)
-                    .ok()
-                    .and_then(|p| p.parent())
-                    .map(|p| key_of(&p))
-                    .unwrap_or_default();
-                parent == dir_key
+            .filter_map(|(k, f)| match cached_parent_matches(Path::parse(k), &dir_key) {
+                Ok(true) => Some(Ok((k.clone(), f.data.len()))),
+                Ok(false) => None,
+                Err(error) => Some(Err(error)),
             })
-            .map(|(k, f)| (k.clone(), f.data.len()))
-            .collect();
+            .collect::<Result<Vec<_>, VfsError>>()?;
         for (k, len) in ram_only {
             let name = match k.rfind('/') {
                 Some(i) => k[i + 1..].to_string(),
@@ -544,7 +550,7 @@ impl FileSystem for TieredFs {
         let keys: Vec<String> = self.ram.keys().cloned().collect();
         for k in keys {
             if self.ram[&k].dirty {
-                let path = Path::parse(&k).map_err(|_| VfsError::InvalidPath)?;
+                let path = Path::parse(&k)?;
                 self.write_back(&path)?;
             }
         }

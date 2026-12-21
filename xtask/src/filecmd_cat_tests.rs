@@ -15,6 +15,7 @@ struct FakeFile {
     close_confirmed: bool,
     open_error: Option<VfsError>,
     read_error_on: Option<usize>,
+    read_error: VfsError,
 }
 
 impl FakeFile {
@@ -22,6 +23,7 @@ impl FakeFile {
         Self {
             mounted: true, data, position: 0, opens: 0, reads: 0, closes: 0,
             active: false, close_confirmed: true, open_error: None, read_error_on: None,
+            read_error: VfsError::Io,
         }
     }
 }
@@ -58,7 +60,7 @@ mod fileio {
             assert!(file.active, "read only while the file is open");
             file.reads += 1;
             if file.read_error_on == Some(file.reads) {
-                return Err(VfsError::Io);
+                return Err(file.read_error);
             }
             let n = into.len().min(file.data.len() - file.position);
             into[..n].copy_from_slice(&file.data[file.position..file.position + n]);
@@ -172,4 +174,55 @@ fn cat_mount_open_and_read_failures_preserve_cleanup() {
         assert_eq!((file.opens, file.reads, file.closes), (1, 2, 1));
         assert!(!file.active);
     });
+}
+
+#[test]
+fn cat_path_allocation_refusal_keeps_its_name_and_closes_only_live_handles() {
+    FILE.with(|file| {
+        let mut fake = FakeFile::new(Vec::new());
+        fake.open_error = Some(VfsError::AllocationRefused);
+        *file.borrow_mut() = fake;
+    });
+    assert!(matches!(cat("/data/example"), Err(FileCmdError::PathBufferRefused)));
+    FILE.with(|file| {
+        let file = file.borrow();
+        assert_eq!((file.opens, file.reads, file.closes), (1, 0, 0));
+        assert!(!file.active);
+    });
+    for close_confirmed in [true, false] {
+        FILE.with(|file| {
+            let mut fake = FakeFile::new(vec![b'x'; CHUNK * 2]);
+            fake.read_error_on = Some(2);
+            fake.read_error = VfsError::AllocationRefused;
+            fake.close_confirmed = close_confirmed;
+            *file.borrow_mut() = fake;
+        });
+        assert!(matches!(cat("/data/example"), Err(FileCmdError::PathBufferRefused)));
+        FILE.with(|file| {
+            let file = file.borrow();
+            assert_eq!((file.opens, file.reads, file.closes), (1, 2, 1));
+            assert!(!file.active);
+        });
+    }
+}
+
+#[test]
+fn path_allocation_errors_remain_distinct_from_bad_paths_and_disk_errors() {
+    for mapped in [
+        map_open_error(VfsError::AllocationRefused),
+        map_create_error(VfsError::AllocationRefused),
+        map_remove_error(VfsError::AllocationRefused),
+        map_io_error(VfsError::AllocationRefused, FileCmdError::ReadFailed),
+        map_io_error(VfsError::AllocationRefused, FileCmdError::WriteFailed),
+    ] {
+        assert_eq!(mapped, FileCmdError::PathBufferRefused);
+        assert_eq!(mapped.describe(), "filesystem path allocation was refused");
+    }
+    assert_eq!(map_open_error(VfsError::InvalidPath), FileCmdError::BadPath);
+    assert_eq!(map_create_error(VfsError::NoSpace), FileCmdError::VolumeFull);
+    assert_eq!(map_remove_error(VfsError::Io), FileCmdError::RemoveRefused);
+    for error in [VfsError::Io, VfsError::InvalidPath, VfsError::NotFound] {
+        assert_eq!(map_io_error(error, FileCmdError::ReadFailed), FileCmdError::ReadFailed);
+        assert_eq!(map_io_error(error, FileCmdError::WriteFailed), FileCmdError::WriteFailed);
+    }
 }

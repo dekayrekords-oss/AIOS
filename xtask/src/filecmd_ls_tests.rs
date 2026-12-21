@@ -156,3 +156,16 @@ fn ls_mount_and_directory_failures_keep_existing_error_mapping() {
         DIRECTORY.with(|dir| assert_eq!(dir.borrow().calls, 1));
     }
 }
+
+#[test]
+fn ls_path_allocation_refusal_precedes_name_reservations_and_is_visible() {
+    setup(Vec::new());
+    DIRECTORY.with(|dir| dir.borrow_mut().error = Some(VfsError::AllocationRefused));
+    let result = ls_with_reserve("/data",
+        |_, _| panic!("path refusal precedes listing storage"),
+        |_, _| panic!("path refusal precedes name copies"),
+    );
+    assert!(matches!(result, Err(FileCmdError::PathBufferRefused)));
+    assert_eq!(FileCmdError::PathBufferRefused.describe(), "filesystem path allocation was refused");
+    DIRECTORY.with(|dir| assert_eq!(dir.borrow().calls, 1));
+}

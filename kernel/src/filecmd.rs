@@ -120,6 +120,8 @@ pub enum FileCmdError {
     /// different volume, or accept the risk knowingly) than on a transient
     /// flush failure.
     FlushUnsupported,
+    /// A path or its lookup could not reserve kernel memory.
+    PathBufferRefused,
 }
 
 impl FileCmdError {
@@ -149,6 +151,7 @@ impl FileCmdError {
             FileCmdError::QuotaExhausted => "too many files are already open",
             FileCmdError::ReadFailed => "the filesystem reported a read error",
             FileCmdError::ReadBufferRefused => "cat result buffer allocation was refused",
+            FileCmdError::PathBufferRefused => "filesystem path allocation was refused",
             FileCmdError::WriteFailed => "the filesystem reported a write error",
             FileCmdError::FlushUnconfirmed => {
                 "the handle was closed but its flush was NOT confirmed; data may not have reached the device"
@@ -192,6 +195,7 @@ pub struct CatOut {
 
 fn map_open_error(e: VfsError) -> FileCmdError {
     match e {
+        VfsError::AllocationRefused => FileCmdError::PathBufferRefused,
         VfsError::InvalidPath => FileCmdError::BadPath,
         VfsError::NotFound => FileCmdError::NotFound,
         VfsError::NotDir => FileCmdError::NotADirectory,
@@ -204,8 +208,18 @@ fn map_open_error(e: VfsError) -> FileCmdError {
     }
 }
 
+// Keep existing I/O error classifications, but do not blame the medium for
+// an inability to rebuild an already-open file's path.
+fn map_io_error(error: VfsError, fallback: FileCmdError) -> FileCmdError {
+    match error {
+        VfsError::AllocationRefused => FileCmdError::PathBufferRefused,
+        _ => fallback,
+    }
+}
+
 fn map_create_error(e: VfsError) -> FileCmdError {
     match e {
+        VfsError::AllocationRefused => FileCmdError::PathBufferRefused,
         VfsError::InvalidPath => FileCmdError::BadPath,
         VfsError::NotFound => FileCmdError::NotFound,
         VfsError::ReadOnly => FileCmdError::ReadOnlyMount,
@@ -231,6 +245,7 @@ fn map_create_error(e: VfsError) -> FileCmdError {
 /// produced the error -- that half is `aios-fatfs`'s own delete cases.
 pub(crate) fn map_remove_error(e: VfsError) -> FileCmdError {
     match e {
+        VfsError::AllocationRefused => FileCmdError::PathBufferRefused,
         VfsError::InvalidPath => FileCmdError::BadPath,
         VfsError::NotFound => FileCmdError::NotFound,
         VfsError::IsDir => FileCmdError::IsADirectory,
@@ -352,8 +367,8 @@ fn cat_with_reserve(
                     break;
                 }
             }
-            Err(_) => {
-                failed = Some(FileCmdError::ReadFailed);
+            Err(error) => {
+                failed = Some(map_io_error(error, FileCmdError::ReadFailed));
                 break;
             }
         }
@@ -408,8 +423,8 @@ pub fn save(path: &str, text: &str) -> Result<usize, FileCmdError> {
                 break;
             }
             Ok(n) => written += n,
-            Err(_) => {
-                failed = Some(FileCmdError::WriteFailed);
+            Err(error) => {
+                failed = Some(map_io_error(error, FileCmdError::WriteFailed));
                 break;
             }
         }

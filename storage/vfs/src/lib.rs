@@ -16,6 +16,8 @@
 
 extern crate alloc;
 
+mod path_parse;
+
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -75,6 +77,8 @@ pub enum VfsError {
     /// them (e.g. renaming an open file, whose handle still names the old
     /// directory entry). Refuse instead of mutating under them.
     Busy,
+    /// Kernel memory for path construction or lookup could not be reserved.
+    AllocationRefused,
 }
 
 /// What kind of object a name/entry denotes.
@@ -216,20 +220,8 @@ impl Path {
     /// absolute path, but any input is normalized (relative input matches the
     /// kernel VFS root convention).
     pub fn parse(input: &str) -> Result<Self, VfsError> {
-        let mut parts: Vec<&str> = Vec::new();
-        for comp in input.split('/') {
-            match comp {
-                "" | "." => continue,
-                ".." => {
-                    if parts.pop().is_none() {
-                        return Err(VfsError::InvalidPath);
-                    }
-                }
-                c => parts.push(c),
-            }
-        }
         Ok(Path {
-            inner: parts.join("/"),
+            inner: path_parse::parse(input)?,
         })
     }
 
@@ -386,30 +378,41 @@ impl MountTable {
     }
 
     /// Candidate mounts whose point is a prefix of `path`, deepest first.
-    fn candidates(&self, path: &Path) -> Vec<(usize, String)> {
+    fn candidates(
+        &self,
+        path: &Path,
+        parse: &mut impl FnMut(&str) -> Result<Path, VfsError>,
+    ) -> Result<Vec<(usize, String)>, VfsError> {
         let mut v: Vec<(usize, String)> = self
             .mounts
             .iter()
             .enumerate()
             .filter_map(|(i, (key, _, _))| {
-                let mp = Path::parse(key).unwrap_or_else(|_| Path::root());
+                let mp = match path_parse::root_on_invalid(parse(key), Path::root) {
+                    Ok(path) => path,
+                    Err(error) => return Some(Err(error)),
+                };
                 let fits = key.is_empty() || mp.is_prefix_of(path) || mp == *path;
                 if fits {
-                    Some((i, key.clone()))
+                    Some(Ok((i, key.clone())))
                 } else {
                     None
                 }
             })
-            .collect();
+            .collect::<Result<Vec<_>, VfsError>>()?;
         v.sort_by_key(|a| core::cmp::Reverse(a.1.len()));
-        v
+        Ok(v)
     }
 
-    fn sub_path(path: &Path, key: &str) -> Path {
+    fn sub_path(
+        path: &Path,
+        key: &str,
+        parse: &mut impl FnMut(&str) -> Result<Path, VfsError>,
+    ) -> Result<Path, VfsError> {
         if key.is_empty() {
-            path.clone()
+            Ok(path.clone())
         } else {
-            Path::parse(&path.as_display()[key.len()..]).unwrap_or_else(|_| Path::root())
+            path_parse::root_on_invalid(parse(&path.as_display()[key.len()..]), Path::root)
         }
     }
 
@@ -419,10 +422,20 @@ impl MountTable {
     /// the (sub)path wins. If none can, the deepest prefix mount is used so
     /// that creates land in the most specific filesystem.
     pub fn resolve(&mut self, path: &Path) -> Result<Resolved<'_>, VfsError> {
-        let order = self.candidates(path);
+        self.resolve_with_parse(path, Path::parse)
+    }
+
+    // Public resolution always uses Path::parse. A parser operation lets host
+    // tests refuse storage inside this same candidate/subpath control flow.
+    fn resolve_with_parse(
+        &mut self,
+        path: &Path,
+        mut parse: impl FnMut(&str) -> Result<Path, VfsError>,
+    ) -> Result<Resolved<'_>, VfsError> {
+        let order = self.candidates(path, &mut parse)?;
         let mut default: Option<(usize, Path)> = None;
         for (i, key) in &order {
-            let sub = Self::sub_path(path, key);
+            let sub = Self::sub_path(path, key, &mut parse)?;
             let slot = self.mounts.get_mut(*i).ok_or(VfsError::NotFound)?;
             let fs = &mut slot.1;
             let fs: &mut dyn FileSystem = &mut **fs;

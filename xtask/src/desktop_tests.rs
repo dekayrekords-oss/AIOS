@@ -36,6 +36,8 @@ mod termwin;
 mod topbar;
 #[path = "shell_caps_tests.rs"]
 mod shell_caps_tests;
+#[path = "vfs_path_tests.rs"]
+mod vfs_path_tests;
 #[path = "../../kernel/src/desktop/sysinfo.rs"]
 mod sysinfo;
 #[path = "../../kernel/src/desktop/layout.rs"]
