@@ -57,7 +57,10 @@ mod timing;
 mod translate;
 
 pub use check::{random_recover, self_check};
-pub use classify::{scan_byte, Class, Classifier, STATUS_AUX, STATUS_IBF, STATUS_OBF};
+pub use classify::{
+    scan_byte, Class, Classifier, STATUS_AUX, STATUS_ERROR_MASK, STATUS_IBF, STATUS_OBF,
+    STATUS_PARITY, STATUS_TIMEOUT,
+};
 pub use decode::Decoder;
 pub use edit::{Damage, LineEdit, MARK_CAP};
 pub use events::{InputEvent, InputQueue, INPUT_QUEUE_CAPACITY};

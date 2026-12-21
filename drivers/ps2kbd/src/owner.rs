@@ -154,6 +154,9 @@ pub fn scan_controller(
                 note_read();
                 match class.classify(status, data) {
                     Class::Aux(_) => {}
+                    Class::StatusError { .. } | Class::Protocol(_) => {
+                        dec.resync();
+                    }
                     other => {
                         if let Some(byte) = scan_byte(other) {
                             if let Some(event) = dec.push(byte) {

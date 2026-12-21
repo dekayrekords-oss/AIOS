@@ -3069,6 +3069,310 @@ fn outside_click_on_bar_or_desktop_dismisses_launcher_menu_while_hover_and_insid
     drop(lock);
 }
 
+#[derive(Clone, Copy)]
+struct RuntimeWireSample {
+    status: u8,
+    data: u8,
+}
+
+struct RuntimeWirePort {
+    samples: std::cell::RefCell<std::collections::VecDeque<RuntimeWireSample>>,
+    reads: std::cell::Cell<u32>,
+    aux_published: std::cell::RefCell<Vec<u8>>,
+}
+
+impl RuntimeWirePort {
+    fn new(samples: &[RuntimeWireSample]) -> Self {
+        Self {
+            samples: std::cell::RefCell::new(samples.iter().copied().collect()),
+            reads: std::cell::Cell::new(0),
+            aux_published: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn read_status(&self) -> u8 {
+        self.samples
+            .borrow()
+            .front()
+            .map_or(0x00, |sample| sample.status)
+    }
+
+    fn read_data(&self) -> u8 {
+        self.reads.set(self.reads.get() + 1);
+        self.samples
+            .borrow_mut()
+            .pop_front()
+            .expect("read_data with empty wire queue")
+            .data
+    }
+
+    fn drain(
+        &self,
+        mouse_ready: bool,
+        held: &mut u32,
+        class: &mut aios_ps2kbd::Classifier,
+        dec: &mut aios_ps2kbd::Decoder,
+        queue: &mut aios_ps2kbd::InputQueue,
+    ) {
+        while !self.samples.borrow().is_empty() {
+            let before = self.samples.borrow().len();
+            aios_ps2kbd::scan_controller(
+                16,
+                mouse_ready,
+                held,
+                class,
+                dec,
+                queue,
+                || self.read_status(),
+                || self.read_data(),
+                || {},
+                |aux| self.aux_published.borrow_mut().push(aux),
+                || 1,
+                |_| {},
+            );
+            // When `mouse_ready` holds an aux byte for one poll, a second poll
+            // reclaims it through `TakeAux` so the stream always makes progress.
+            if self.samples.borrow().len() == before {
+                aios_ps2kbd::scan_controller(
+                    16,
+                    mouse_ready,
+                    held,
+                    class,
+                    dec,
+                    queue,
+                    || self.read_status(),
+                    || self.read_data(),
+                    || {},
+                    |aux| self.aux_published.borrow_mut().push(aux),
+                    || 1,
+                    |_| {},
+                );
+            }
+            assert!(
+                self.samples.borrow().len() < before,
+                "scan_controller must drain every queued sample"
+            );
+        }
+    }
+}
+
+const fn kbd_ok(data: u8) -> RuntimeWireSample {
+    RuntimeWireSample {
+        status: aios_ps2kbd::STATUS_OBF,
+        data,
+    }
+}
+
+const fn kbd_err(err_bits: u8, data: u8) -> RuntimeWireSample {
+    RuntimeWireSample {
+        status: aios_ps2kbd::STATUS_OBF | err_bits,
+        data,
+    }
+}
+
+const fn aux_ok(data: u8) -> RuntimeWireSample {
+    RuntimeWireSample {
+        status: aios_ps2kbd::STATUS_OBF | aios_ps2kbd::STATUS_AUX,
+        data,
+    }
+}
+
+fn collect_shell_bytes(queue: &mut aios_ps2kbd::InputQueue) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(ev) = queue.pop() {
+        if let aios_ps2kbd::InputEvent::Key(kev) = ev {
+            if let Some(byte) = aios_ps2kbd::shell_byte(kev) {
+                out.push(byte);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn i8042_parity_and_timeout_status_errors_drop_corrupt_bytes_and_resync_prefixes() {
+    // Guest-shared self-check invariant must remain green unchanged.
+    assert_eq!(aios_ps2kbd::self_check(), Ok(()));
+
+    let mut held = 0u32;
+    let mut class = aios_ps2kbd::Classifier::new();
+    let mut dec = aios_ps2kbd::Decoder::new();
+    let mut queue = aios_ps2kbd::InputQueue::new();
+
+    // 1. Parity (`0x80`), timeout (`0x40`), and combined (`0xC0`) status errors
+    //    carrying dangerous make codes (`Enter`, `LShift`, `LCtrl`, `LAlt`,
+    //    `CapsLock`, `'a'`) must still drain `0x60` (`reads == 6`), emit zero
+    //    phantom events, and leave all modifiers clear.
+    let corrupt_burst = RuntimeWirePort::new(&[
+        kbd_err(aios_ps2kbd::STATUS_PARITY, 0x1C),  // corrupt Enter
+        kbd_err(aios_ps2kbd::STATUS_TIMEOUT, 0x2A), // corrupt LShift make
+        kbd_err(aios_ps2kbd::STATUS_PARITY, 0x1D),  // corrupt LCtrl make
+        kbd_err(aios_ps2kbd::STATUS_TIMEOUT, 0x38), // corrupt LAlt make
+        kbd_err(aios_ps2kbd::STATUS_ERROR_MASK, 0x3A), // corrupt CapsLock make
+        kbd_err(aios_ps2kbd::STATUS_PARITY, 0x1E),  // corrupt 'a' make
+    ]);
+    corrupt_burst.drain(true, &mut held, &mut class, &mut dec, &mut queue);
+    assert_eq!(corrupt_burst.reads.get(), 6, "0x60 latch was drained for every errored byte");
+    assert_eq!(class.status_errors(), 6);
+    assert!(queue.is_empty(), "corrupt bytes must never queue phantom key events");
+    assert_eq!(dec.mods(), Modifiers::default());
+    assert!(!dec.pending_prefix());
+
+    // 2. An `0xE0` or partial `0xE1` Pause prefix whose payload byte suffers a
+    //    parity or timeout error must resync (`!pending_prefix()`) so the next
+    //    valid `'a'` (`0x1E, 0x9E`) decodes as lowercase `'a'` rather than being
+    //    swallowed as `E0 1E` (`Key::Unknown`), whereas an interleaved valid
+    //    mouse byte (`STATUS_AUX`) must NOT clobber an active `0xE0` prefix.
+    let interrupted_prefix = RuntimeWirePort::new(&[
+        kbd_ok(0xE0),
+        kbd_err(aios_ps2kbd::STATUS_PARITY, 0x1D), // lost extended payload; must not stick RCtrl
+        kbd_ok(0x1E),                              // fresh 'a' press
+        kbd_ok(0x9E),                              // 'a' release
+        kbd_ok(0xE1),
+        kbd_ok(0x1D),
+        kbd_err(aios_ps2kbd::STATUS_TIMEOUT, 0x45), // lost Pause byte
+        kbd_ok(0x30),                               // fresh 'b' press
+        kbd_ok(0xB0),                               // 'b' release
+        kbd_ok(0xE0),
+        aux_ok(0x08), // interleaved aux byte must leave keyboard E0 prefix intact
+        kbd_ok(0x48), // Up arrow press
+        kbd_ok(0xE0),
+        kbd_ok(0xC8), // Up arrow release
+    ]);
+    interrupted_prefix.drain(true, &mut held, &mut class, &mut dec, &mut queue);
+    assert_eq!(class.status_errors(), 8);
+    assert_eq!(interrupted_prefix.aux_published.borrow().as_slice(), &[0x08]);
+    assert_eq!(dec.mods(), Modifiers::default());
+    assert!(!dec.pending_prefix());
+
+    let mut events = Vec::new();
+    while let Some(aios_ps2kbd::InputEvent::Key(ev)) = queue.pop() {
+        events.push((ev.key, ev.action, aios_ps2kbd::shell_byte(ev)));
+    }
+    assert_eq!(
+        events,
+        vec![
+            (Key::A, Action::Press, Some(b'a')),
+            (Key::A, Action::Release, None),
+            (Key::B, Action::Press, Some(b'b')),
+            (Key::B, Action::Release, None),
+            (Key::Up, Action::Press, None),
+            (Key::Up, Action::Release, None),
+        ]
+    );
+}
+
+#[test]
+fn runtime_stray_protocol_bytes_and_hot_reset_0xaa_never_emit_phantom_keys_or_stick_modifiers() {
+    let mut held = 0u32;
+    let mut class = aios_ps2kbd::Classifier::new();
+    let mut dec = aios_ps2kbd::Decoder::new();
+    let mut queue = aios_ps2kbd::InputQueue::new();
+
+    // Unsolicited runtime replies:
+    // - `0xAA` BAT self-test complete after a keyboard hot-reset (while LShift is idle),
+    // - `0xFA` unsolicited ACK, `0xFE` Resend, `0xFC`/`0xFD` BAT failure, `0xEE` Echo
+    //   (both idle and interrupting `0xE0` / `0xE1` prefixes),
+    // - `0x00` and `0xFF` overrun bytes (including mid-`0xE1` Pause),
+    // followed by `LShift` + `'k'` (`0x2A, 0x25, 0xA5, 0xAA`) and `'m'` (`0x32, 0xB2`).
+    let port = RuntimeWirePort::new(&[
+        kbd_ok(0xAA), // hot-reset BAT pass while LShift is not down
+        kbd_ok(0xFA), // unsolicited ACK
+        kbd_ok(0xFE), // unsolicited Resend
+        kbd_ok(0xE0),
+        kbd_ok(0xFE), // Resend interrupting E0 prefix
+        kbd_ok(0xFC), // BAT failure
+        kbd_ok(0xFD), // BAT failure
+        kbd_ok(0xE1),
+        kbd_ok(0x1D),
+        kbd_ok(0xFA), // ACK interrupting E1 Pause prefix
+        kbd_ok(0xEE), // Echo
+        kbd_ok(0xE1),
+        kbd_ok(0x1D),
+        kbd_ok(0xFF), // Overrun interrupting E1 Pause prefix (counted once, not twice)
+        kbd_ok(0x00), // Overrun idle
+        kbd_ok(0x2A), // LShift press
+        kbd_ok(0x25), // 'K' press
+        kbd_ok(0xA5), // 'K' release
+        kbd_ok(0xAA), // LShift break (0xAA still releases held LShift!)
+        kbd_ok(0x32), // 'm' press
+        kbd_ok(0xB2), // 'm' release
+    ]);
+    port.drain(false, &mut held, &mut class, &mut dec, &mut queue);
+
+    assert_eq!(
+        class.protocol_dropped(),
+        7,
+        "0xFA, 0xFE, 0xFE, 0xFC, 0xFD, 0xFA, 0xEE are filtered before decoding"
+    );
+    assert_eq!(
+        dec.malformed(),
+        2,
+        "mid-E1 0xFF and idle 0x00 each count once in malformed()"
+    );
+    assert_eq!(
+        dec.spurious_releases(),
+        1,
+        "only the idle 0xAA BAT byte counts as an unmatched LShift break"
+    );
+    assert_eq!(dec.mods(), Modifiers::default());
+    assert!(!dec.pending_prefix());
+    assert_eq!(collect_shell_bytes(&mut queue), b"Km");
+}
+
+#[test]
+fn unmatched_sibling_break_does_not_release_held_control() {
+    let mut dec = aios_ps2kbd::Decoder::new();
+    assert!(dec.push(0xE0).is_none());
+    assert_eq!(dec.push(0x1D).unwrap().key, Key::RCtrl);
+    assert!(dec.push(0x9D).is_none()); // unmatched left-control break
+    assert!(dec.is_down(Key::RCtrl));
+    assert!(dec.push(0xE0).is_none());
+    let release = dec.push(0x9D).unwrap();
+    assert_eq!((release.key, release.action), (Key::RCtrl, Action::Release));
+    assert!(!dec.is_down(Key::RCtrl));
+}
+
+#[test]
+fn stray_f0_does_not_consume_the_next_valid_key() {
+    let mut dec = aios_ps2kbd::Decoder::new();
+    assert!(dec.push(0xF0).is_none());
+    let press = dec.push(0x1E).unwrap();
+    assert_eq!((press.key, press.action), (Key::A, Action::Press));
+    let release = dec.push(0x9E).unwrap();
+    assert_eq!((release.key, release.action), (Key::A, Action::Release));
+}
+
+#[test]
+fn command_reply_waits_take_precedence_over_idle_protocol_filter() {
+    use aios_ps2kbd::{Class, Classifier, STATUS_AUX, STATUS_OBF};
+    let mut class = Classifier::new();
+    class.arm_ack();
+    assert_eq!(class.classify(STATUS_OBF | STATUS_AUX, 0xFA), Class::Aux(0xFA));
+    assert_eq!(class.classify(STATUS_OBF, 0xFA), Class::Ack);
+    class.arm_controller();
+    assert_eq!(class.classify(STATUS_OBF, 0xFE), Class::Controller(0xFE));
+    class.arm_ack();
+    assert_eq!(class.classify(STATUS_OBF, 0xFE), Class::AckMismatch(0xFE));
+    assert_eq!(class.classify(STATUS_OBF, 0xFA), Class::Protocol(0xFA));
+}
+
+#[test]
+fn nonscan_overrun_during_pause_counts_once_and_keeps_held_shift() {
+    for byte in [0x00, 0xFF] {
+        let mut dec = aios_ps2kbd::Decoder::new();
+        assert!(dec.push(0x2A).is_some());
+        assert!(dec.push(0xE1).is_none());
+        assert!(dec.push(0x1D).is_none());
+        let before = dec.malformed();
+        assert!(dec.push(byte).is_none());
+        assert_eq!(dec.malformed(), before + 1);
+        assert!(!dec.pending_prefix());
+        assert!(dec.is_down(Key::LShift));
+        assert_eq!(dec.push(0xAA).unwrap().action, Action::Release);
+    }
+}
+
 /// `session` asks the compositor glue to boot and to present. Installing and
 /// presenting against the real window manager lets session tests run `boot`.
 mod compositor {

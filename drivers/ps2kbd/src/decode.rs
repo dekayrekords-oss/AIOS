@@ -43,6 +43,10 @@ enum Prefix {
     },
 }
 
+const fn is_non_scan_byte(byte: u8) -> bool {
+    matches!(byte, 0x00 | 0xEE | 0xFA | 0xFC | 0xFD | 0xFE | 0xFF)
+}
+
 /// Set-1 state machine.
 #[derive(Clone, Debug)]
 pub struct Decoder {
@@ -121,6 +125,11 @@ impl Decoder {
             self.prefix = Prefix::None;
             return None;
         }
+        if is_non_scan_byte(byte) {
+            self.prefix = Prefix::None;
+            self.bump_malformed();
+            return None;
+        }
         match self.prefix {
             Prefix::E1 { got } => return self.push_pause(byte, got, depth),
             Prefix::E0 => {
@@ -133,10 +142,6 @@ impl Decoder {
                 if byte == 0xE1 {
                     self.prefix_restarts = self.prefix_restarts.saturating_add(1);
                     self.prefix = Prefix::E1 { got: 0 };
-                    return None;
-                }
-                if byte == 0x00 || byte == 0xFF {
-                    self.bump_malformed();
                     return None;
                 }
                 let make = byte & 0x7F;
@@ -154,10 +159,6 @@ impl Decoder {
         }
         if byte == 0xE1 {
             self.prefix = Prefix::E1 { got: 0 };
-            return None;
-        }
-        if byte == 0x00 || byte == 0xFF {
-            self.bump_malformed();
             return None;
         }
         self.emit(false, byte & 0x7F, byte & 0x80 != 0)
