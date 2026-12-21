@@ -2438,15 +2438,24 @@ fn cmd_kbdtime(arg: &str) {
 
 /// Blocking read of one line; echoes input so piped terminals look natural.
 fn read_line(buf: &mut [u8; LINE_MAX]) -> usize {
+    // A busy input source must not prevent the desktop from stepping.
+    const INPUT_SERVICE_BUDGET: u8 = 32;
     let mut n = 0usize;
+    let mut input_since_service = 0u8;
     loop {
         // Keyboard first when it has a character; otherwise COM1. A keyboard
         // that failed init contributes nothing, so serial input is unchanged.
         let keyboard = crate::input::poll_shell_byte();
         let Some(byte) = keyboard.or_else(|| arch::serial_read_byte()) else {
             crate::input::fb_service();
+            input_since_service = 0;
             continue;
         };
+        input_since_service += 1;
+        if input_since_service == INPUT_SERVICE_BUDGET {
+            crate::input::fb_service();
+            input_since_service = 0;
+        }
         crate::input::telemetry_accepted(keyboard.is_some());
         arch::serial_write_byte(byte);
         match byte {

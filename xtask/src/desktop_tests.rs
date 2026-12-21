@@ -18,6 +18,9 @@ pub mod wm;
 // not link. `crate::` paths stay in the kernel text and resolve through
 // `desktop_host`, re-exported from the crate root. The guest build still uses
 // the real modules.
+#[path = "input_budget_tests.rs"]
+mod input_budget_tests;
+
 #[path = "../../kernel/src/desktop/look.rs"]
 mod look;
 #[path = "../../kernel/src/desktop/launcher.rs"]

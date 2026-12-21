@@ -20,6 +20,16 @@ macro_rules! kprintln {
 }
 
 pub mod arch {
+    pub fn serial_read_byte() -> Option<u8> {
+        super::shell_reader::poll(false)
+    }
+    pub fn serial_write_byte(byte: u8) {
+        super::shell_reader::record(|model| model.echo.push(byte));
+    }
+    pub fn serial_write(text: &str) {
+        super::shell_reader::record(|model| model.echo.extend_from_slice(text.as_bytes()));
+    }
+
     pub mod x86_64 {
         pub mod apic {
             pub fn rdtsc() -> u64 {
@@ -70,6 +80,28 @@ pub mod proc {
 }
 
 pub mod input {
+    pub fn poll_shell_byte() -> Option<u8> {
+        super::shell_reader::poll(true)
+    }
+    pub fn fb_service() {
+        super::shell_reader::edit(super::shell_reader::Edit::Service);
+    }
+    pub fn telemetry_accepted(_: bool) {
+        super::shell_reader::record(|model| model.accepted += 1);
+    }
+    pub fn telemetry_rejected() {
+        super::shell_reader::record(|model| model.rejected += 1);
+    }
+    pub fn fb_newline() {
+        super::shell_reader::edit(super::shell_reader::Edit::Newline);
+    }
+    pub fn fb_backspace() {
+        super::shell_reader::edit(super::shell_reader::Edit::Backspace);
+    }
+    pub fn fb_insert(byte: u8) {
+        super::shell_reader::edit(super::shell_reader::Edit::Insert(byte));
+    }
+
     pub mod mirror {
         pub fn pop() -> Option<u8> {
             None
@@ -78,5 +110,79 @@ pub mod input {
         pub fn take_truncated() -> bool {
             false
         }
+    }
+}
+
+/// Thread-local scripted endpoints for the included production shell reader.
+/// No script means inert input/output, as in the other host stand-ins.
+pub(crate) mod shell_reader {
+    use std::{cell::RefCell, collections::VecDeque};
+
+    #[derive(Clone, Copy)]
+    pub enum Edit { Service, Newline, Backspace, Insert(u8) }
+
+    #[derive(Default)]
+    pub struct Model {
+        pub keyboard: bool,
+        pub bytes: VecDeque<Option<u8>>,
+        pub consumed: usize,
+        pub services: Vec<usize>,
+        pub echo: Vec<u8>,
+        pub edits: Vec<&'static str>,
+        pub accepted: usize,
+        pub rejected: usize,
+        pub on_edit: Option<fn(Edit)>,
+    }
+
+    thread_local! {
+        static MODEL: RefCell<Option<Model>> = const { RefCell::new(None) };
+    }
+
+    pub struct Script;
+    pub fn install(model: Model) -> Script {
+        MODEL.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            assert!(slot.is_none(), "one shell script per thread");
+            *slot = Some(model);
+        });
+        Script
+    }
+    impl Drop for Script {
+        fn drop(&mut self) {
+            MODEL.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    pub fn update<T>(f: impl FnOnce(&mut Model) -> T) -> T {
+        MODEL.with(|slot| f(slot.borrow_mut().as_mut().expect("active shell script")))
+    }
+    pub(super) fn record(f: impl FnOnce(&mut Model)) {
+        MODEL.with(|slot| {
+            if let Some(model) = slot.borrow_mut().as_mut() { f(model); }
+        });
+    }
+    pub(super) fn poll(keyboard: bool) -> Option<u8> {
+        MODEL.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let model = slot.as_mut()?;
+            if model.keyboard != keyboard { return None; }
+            let byte = model.bytes.pop_front().expect("script exhausted");
+            if byte.is_some() { model.consumed += 1; }
+            byte
+        })
+    }
+    pub(super) fn edit(event: Edit) {
+        let mut callback = None;
+        record(|model| {
+            match event {
+                Edit::Service => model.services.push(model.consumed),
+                Edit::Newline => model.edits.push("newline"),
+                Edit::Backspace => model.edits.push("backspace"),
+                Edit::Insert(_) => model.edits.push("insert"),
+            }
+            callback = model.on_edit;
+        });
+        // The script borrow ends before any real session/compositor call.
+        if let Some(callback) = callback { callback(event); }
     }
 }
