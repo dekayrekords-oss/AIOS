@@ -358,3 +358,131 @@ fn first_ioapic_hardware_window_must_cover_all_fixed_routes() {
     assert!(!ioapic_covers_fixed_gsis(0, 256));
     assert!(!ioapic_covers_fixed_gsis(u32::MAX, 1));
 }
+
+
+#[path = "../../kernel/src/boot_refusal.rs"]
+mod boot_refusal;
+
+fn firmware_text(chunks: &[Vec<u16>]) -> String {
+    let mut units = Vec::new();
+    for chunk in chunks {
+        assert!(chunk.len() <= 128);
+        assert_eq!(chunk.last(), Some(&0));
+        assert!(!chunk[..chunk.len() - 1].contains(&0));
+        units.extend_from_slice(&chunk[..chunk.len() - 1]);
+    }
+    String::from_utf16(&units).unwrap()
+}
+
+#[test]
+fn pre_exit_refusals_preserve_serial_bytes_and_emit_console_text() {
+    let reasons: &[&[u8]] = &[
+        b"Boot: ERROR entry stack canary damaged; halting\n",
+        b"Memory: ERROR LoadedImage extent unavailable; halting\n",
+        b"Boot: ERROR entry stack outside LoadedImage; halting\n",
+        b"Memory: ERROR map exceeds the kernel buffer; halting\n",
+        b"Memory: ERROR frame bitmap allocation failed; halting\n",
+    ];
+    for &reason in reasons {
+        let serial = std::cell::RefCell::new(Vec::new());
+        let mut chunks = Vec::new();
+        boot_refusal::message(reason, true, |byte| serial.borrow_mut().push(byte), |text| {
+            assert_eq!(serial.borrow().as_slice(), reason, "serial completes before firmware output");
+            chunks.push(text.to_vec());
+            true
+        });
+        assert_eq!(serial.into_inner(), reason);
+        assert_eq!(firmware_text(&chunks), std::str::from_utf8(reason).unwrap().replace('\n', "\r\n"));
+    }
+    // The ACPI refusal is three real message calls, including a dynamic reason.
+    let parts: &[&[u8]] = &[b"ACPI: ERROR root snapshot: ", b"RSDP: bad checksum", b"; halting\n"];
+    let mut serial = Vec::new();
+    let mut chunks = Vec::new();
+    for part in parts {
+        boot_refusal::message(part, true, |byte| serial.push(byte), |text| {
+            chunks.push(text.to_vec()); true
+        });
+    }
+    assert_eq!(serial, b"ACPI: ERROR root snapshot: RSDP: bad checksum; halting\n");
+    assert_eq!(firmware_text(&chunks), "ACPI: ERROR root snapshot: RSDP: bad checksum; halting\r\n");
+}
+
+#[test]
+fn pre_exit_console_failure_or_expired_services_never_changes_serial() {
+    let bytes = [b'x'; 400];
+    for fail_at in [1, 2] {
+        let mut serial = Vec::new();
+        let mut attempts = 0;
+        boot_refusal::message(&bytes, true, |byte| serial.push(byte), |_| {
+            attempts += 1;
+            attempts < fail_at
+        });
+        assert_eq!(serial, bytes);
+        assert_eq!(attempts, fail_at, "a failed console chunk is not retried");
+    }
+    let mut serial = Vec::new();
+    boot_refusal::message(&bytes, false, |byte| serial.push(byte), |_| {
+        panic!("post-exit output must not touch firmware")
+    });
+    assert_eq!(serial, bytes);
+}
+
+#[test]
+fn pre_exit_console_chunks_and_panic_format_keep_the_complete_reason() {
+    // Split a CR/LF pair over a chunk, retain UTF-16 text and replace interior
+    // NUL instead of silently truncating the rest of the reason.
+    let bytes = format!("{}\r\nreason: café\0tail\n", "x".repeat(126));
+    let mut chunks = Vec::new();
+    assert!(boot_refusal::console_bytes(bytes.as_bytes(), |text| {
+        chunks.push(text.to_vec()); true
+    }));
+    assert!(chunks.len() > 1);
+    assert_eq!(firmware_text(&chunks), format!("{}\r\nreason: café\u{fffd}tail\r\n", "x".repeat(126)));
+    chunks.clear();
+    boot_refusal::console_format(format_args!("!! KERNEL PANIC: {} at {}:{}\n", "boot refusal", "main.rs", 123), |text| {
+        chunks.push(text.to_vec()); true
+    });
+    assert_eq!(firmware_text(&chunks), "!! KERNEL PANIC: boot refusal at main.rs:123\r\n");
+    struct SplitCrLf;
+    impl core::fmt::Display for SplitCrLf {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("split\r")?;
+            f.write_str("\nreason\n")
+        }
+    }
+    chunks.clear();
+    boot_refusal::console_format(format_args!("{SplitCrLf}"), |text| {
+        chunks.push(text.to_vec()); true
+    });
+    assert_eq!(firmware_text(&chunks), "split\r\nreason\r\n");
+    let mut calls = 0;
+    boot_refusal::console_format(format_args!("{} {}", "first", "later"), |_| {
+        calls += 1; false
+    });
+    assert_eq!(calls, 1, "formatting stops when the firmware console fails");
+}
+
+// Verbatim production expression, compiled for both the kernel and held
+// fixture Status field types; no copied status-conversion algorithm.
+include!(concat!(env!("OUT_DIR"), "/boot_status_hex.rs"));
+
+#[test]
+fn pre_exit_memory_status_keeps_full_width_lowercase_hex() {
+    struct Status<T>(T);
+    for status in [0usize, 9, 0xabcdef, (1usize << (usize::BITS - 1)) | 9, usize::MAX] {
+        let mut serial = Vec::new();
+        let mut chunks = Vec::new();
+        let digits = boot_status_hex!(Status(status));
+        assert_eq!(digits, boot_status_hex!(Status(status as u64)));
+        for part in [b"Memory: ERROR capturing UEFI memory map: 0x".as_slice(),
+                     digits.as_slice(), b"\n".as_slice()] {
+            boot_refusal::message(part, true, |byte| serial.push(byte), |text| {
+                chunks.push(text.to_vec()); true
+            });
+        }
+        let expected = format!("Memory: ERROR capturing UEFI memory map: 0x{:0width$x}\n", status,
+                               width = std::mem::size_of::<usize>() * 2);
+        assert_eq!(serial, expected.as_bytes());
+        assert_eq!(firmware_text(&chunks), expected.replace('\n', "\r\n"));
+    }
+}

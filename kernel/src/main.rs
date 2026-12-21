@@ -10,6 +10,7 @@ mod arch;
 // the desktop session straight after init. Pure rules plus the fw_cfg port, and
 // host-tested through `xtask/src/bootcfg_tests.rs` via `#[path]`.
 mod bootcfg;
+mod boot_refusal;
 mod bus_test;
 mod cpu;
 // GPU-7 AMD Raphael iGPU identify + register-window layout (pure rules, also
@@ -209,21 +210,56 @@ fn check_entry_canary() {
     }
 }
 
-/// Emit a fixed boot diagnostic without the formatted logger's stack buffer.
+// ExitBootServices can dismantle ConOut before returning or retrying. This
+// latch closes firmware output before entering that transaction, permanently.
+static CONOUT_CLOSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CONOUT_PANIC_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn console_services_live() -> bool {
+    !CONOUT_CLOSED.load(core::sync::atomic::Ordering::Acquire)
+        && !entry_stack::AIOS_EBS_COMMITTED.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Preserve UART bytes; mirror to firmware text only before the exit begins.
 #[inline(never)]
 fn raw_boot_message(msg: &[u8]) {
-    for &byte in msg {
-        arch::x86_64::serial::write_byte(byte);
+    boot_refusal::message(
+        msg,
+        console_services_live(),
+        arch::x86_64::serial::write_byte,
+        firmware_console_chunk,
+    );
+}
+
+/// Best-effort firmware text. Never dereference the system table after exit.
+/// Called only on the BSP before AP startup; no protocol handle is retained.
+fn firmware_console_chunk(text: &[u16]) -> bool {
+    if !console_services_live() { return false; }
+    let Some(table) = uefi::table::system_table_raw() else { return false; };
+    // SAFETY: the entry installed this firmware table, and boot services have
+    // not begun exiting. Check optional pointers before using ConOut directly;
+    // with_stdout would panic if firmware supplied no text console.
+    unsafe {
+        let table = table.as_ref();
+        if table.boot_services.is_null() || table.stdout.is_null() { return false; }
+        let output = table.stdout;
+        !((*output).output_string)(output, text.as_ptr()).is_error()
+    }
+}
+
+/// The existing panic serial message is unchanged; add its reason to ConOut.
+/// All post-exit calls return before any firmware-table access.
+pub(crate) fn pre_exit_panic(info: &core::panic::PanicInfo<'_>) {
+    if CONOUT_PANIC_SEEN.swap(true, core::sync::atomic::Ordering::AcqRel) { return; }
+    if console_services_live() {
+        boot_refusal::console_format(format_args!("!! KERNEL PANIC: {info}\n"), firmware_console_chunk);
     }
 }
 
 #[inline(never)]
-/// Raw halt: a preformatted string, one raw byte at a time, and nothing else.
-///
-/// Used before formatted logging is available and on boot refusals. The
-/// image-backed entry stack remains live across EBS; failure must not return
-/// to firmware after that boundary or start the shell on an unadopted map.
-/// COM1 uses plain port I/O, without a formatting buffer or firmware service.
+/// Halt after the original UART diagnostic and any still-live firmware text.
+/// The image-backed stack remains live across exit. The output gate closes
+/// before exit begins, so post-exit refusals use only the original UART path.
 fn halt_post_exit(msg: &[u8]) -> ! {
     raw_boot_message(msg);
     loop {}
@@ -259,6 +295,12 @@ fn boot_main() -> Status {
     // read the mode and the framebuffer again, store that descriptor. Headless
     // is a successful result. The exclusive handle drops inside the acquire.
     graphics::init_boot_graphics();
+    if graphics::descriptor().is_none() {
+        let reason = graphics::fallback_reason().unwrap_or("GOP unavailable; continuing headless");
+        boot_refusal::console_bytes(b"[GRAPHICS] ", firmware_console_chunk);
+        boot_refusal::console_bytes(reason.as_bytes(), firmware_console_chunk);
+        boot_refusal::console_bytes(b"\n", firmware_console_chunk);
+    }
 
     // Sizing GetMemoryMap, still boot services. A `Firmware` error keeps the
     // packaged empty-DB fallback — the empty map is not installed, and
@@ -272,15 +314,17 @@ fn boot_main() -> Status {
         }
         Err(memory::CaptureError::Firmware(status)) => {
             raw_boot_message(b"Memory: ERROR capturing UEFI memory map: 0x");
-            for digit in (0..usize::BITS / 4).rev() {
-                let nibble = ((status.0 >> (digit * 4)) & 0xf) as u8;
-                let byte = if nibble < 10 {
-                    b'0' + nibble
-                } else {
-                    b'a' + nibble - 10
-                };
-                arch::x86_64::serial::write_byte(byte);
-            }
+            let hex = {
+                // BEGIN PRE_EXIT_STATUS_HEX
+                let mut hex = [b'0'; 16];
+                for (index, digit) in hex.iter_mut().enumerate() {
+                    let nibble = ((status.0 >> ((15 - index) * 4)) & 0xf) as u8;
+                    *digit = if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 };
+                }
+                hex
+                // END PRE_EXIT_STATUS_HEX
+            };
+            raw_boot_message(&hex);
             raw_boot_message(b"\n");
             // Packaged fallback: an empty DB keeps the capture total (every
             // descriptor refused, none silently dropped). It never reaches the
@@ -313,6 +357,7 @@ fn boot_main() -> Status {
     // no second retry around the call — the failure policy is the crate's
     // COLD reset.
     check_entry_canary();
+    CONOUT_CLOSED.store(true, core::sync::atomic::Ordering::SeqCst);
     let final_map = unsafe { uefi::boot::exit_boot_services(MemoryType::LOADER_DATA) };
     entry_stack::AIOS_EBS_COMMITTED.store(true, core::sync::atomic::Ordering::SeqCst);
 

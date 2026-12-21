@@ -4009,6 +4009,27 @@ fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
         "raw boot output writes serial bytes without the formatted logger"
     );
 
+    // Close ConOut before the first exit attempt, not just after success.
+    assert_ordered(&halt, &["raw_boot_message(msg)", "loop {}"]);
+    assert_ordered(&boot, &[
+        "CONOUT_CLOSED.store(true, core::sync::atomic::Ordering::SeqCst)",
+        "exit_boot_services(", "entry_stack::AIOS_EBS_COMMITTED.store(true,",
+    ]);
+    assert_eq!(boot.matches("CONOUT_CLOSED.store(").count(), 1);
+    let live = rust_body_without_comments(main_raw, "console_services_live");
+    assert_ordered(&live, &["!CONOUT_CLOSED.load(", "&& !entry_stack::AIOS_EBS_COMMITTED.load("]);
+    let firmware = rust_body_without_comments(main_raw, "firmware_console_chunk");
+    assert_ordered(&firmware, &[
+        "if !console_services_live()", "return false", "uefi::table::system_table_raw()",
+        "table.boot_services.is_null() || table.stdout.is_null()", "return false",
+        "(*output).output_string",
+    ]);
+    assert_ordered(&raw, &["boot_refusal::message(", "console_services_live()",
+                          "serial::write_byte", "firmware_console_chunk"]);
+    let panic = rust_body_without_comments(main_raw, "pre_exit_panic");
+    assert_ordered(&panic, &["CONOUT_PANIC_SEEN.swap(true, core::sync::atomic::Ordering::AcqRel)",
+                            "return;", "if console_services_live()", "boot_refusal::console_format("]);
+
     // D2: the post-SetMode aperture is reserved through the record-only path,
     // which is the pool's `reserve_range` with its bounded `mark_free`.
     assert_ordered(

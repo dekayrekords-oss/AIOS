@@ -12,6 +12,7 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     // the bounded wait instead of spinning with the message unsent.
     crate::logger::mark_panicking();
     crate::kprintln!("!! KERNEL PANIC: {info}");
+    crate::pre_exit_panic(info);
     loop {
         core::hint::spin_loop();
     }
