@@ -9,6 +9,9 @@
 #![cfg(test)]
 #![allow(dead_code)]
 
+#[path = "reap_tests.rs"]
+mod reap_tests;
+
 #[path = "../../kernel/src/desktop/assistant.rs"]
 pub mod assistant;
 #[path = "../../kernel/src/elf_region_records.rs"]
@@ -19,6 +22,8 @@ mod elf_sections_tests;
 mod elf_plan_tests;
 #[path = "../../kernel/src/spawn_refs.rs"]
 mod spawn_grant_buffers;
+#[path = "../../kernel/src/spawn_args.rs"]
+mod spawn_argument_buffers;
 
 use aios_text_render::{PixelFormat, Surface};
 
@@ -1226,5 +1231,89 @@ fn borrowed_wrapper_preserves_spaces_newlines_and_unicode_rows() {
         }
         assert!(assistant::wrap_text(text, width).iter().map(String::as_str)
             .eq(expected.iter().copied()), "the public owned wrapper preserves its result");
+    }
+}
+
+#[test]
+fn startup_argument_buffers_refuse_every_reservation() {
+    use std::cell::Cell;
+
+    let args = ["one", "$0", "$1", "€"];
+    for refused in 1..=2 + args.len() {
+        let calls = Cell::new(0usize);
+        let next = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == refused { Err(()) } else { Ok(()) }
+        };
+        let result = spawn_argument_buffers::reserve(
+            &args,
+            2,
+            |v, count| {
+                assert!(v.is_empty());
+                assert_eq!(count, args.len());
+                next()?;
+                v.try_reserve_exact(count).map_err(|_| ())
+            },
+            |v, count| {
+                assert!(v.is_empty());
+                assert_eq!(count, args.len());
+                next()?;
+                v.try_reserve_exact(count).map_err(|_| ())
+            },
+            |s, bytes| {
+                assert!(s.is_empty());
+                let text_index = calls.get() - 2;
+                assert_eq!(bytes, [3, 20, 20, 3][text_index]);
+                next()?;
+                s.try_reserve_exact(bytes).map_err(|_| ())
+            },
+        );
+        assert!(matches!(result, Err("startup argument allocation failed")));
+        assert_eq!(calls.get(), refused, "stop at the first refused reserve");
+    }
+}
+
+#[test]
+fn startup_arguments_preserve_substitution_without_buffer_growth() {
+    let args = [
+        "", "plain", "héllo", "a literal argument longer than twenty bytes",
+        "$0", "$1", "$01", "$+0", "$000000000000000000000000000000001",
+        "$99", "$bad", "$$0", "$", "$-1", "$184467440737095516160",
+    ];
+    let (mut owned, mut refs) = spawn_argument_buffers::reserve(
+        &args,
+        2,
+        |v, n| v.try_reserve_exact(n).map_err(|_| ()),
+        |v, n| v.try_reserve_exact(n).map_err(|_| ()),
+        |s, n| s.try_reserve_exact(n).map_err(|_| ()),
+    ).expect("argument buffers");
+    let owned_capacity = owned.capacity();
+    let refs_capacity = refs.capacity();
+    let text_capacities: Vec<_> = owned.iter().map(String::capacity).collect();
+    spawn_argument_buffers::fill(&args, &[0, u64::MAX], &mut owned, &mut refs);
+    assert_eq!(refs, [
+        "", "plain", "héllo", "a literal argument longer than twenty bytes",
+        "0", "18446744073709551615", "18446744073709551615", "0",
+        "18446744073709551615", "$99", "$bad", "$$0", "$", "$-1",
+        "$184467440737095516160",
+    ]);
+    assert_eq!(refs.capacity(), refs_capacity);
+    drop(refs);
+    assert_eq!(owned.capacity(), owned_capacity);
+    assert_eq!(owned.iter().map(String::capacity).collect::<Vec<_>>(), text_capacities);
+}
+
+#[test]
+fn startup_arguments_with_no_grants_keep_placeholders_literal() {
+    for args in [&[][..], &["$0", "$1", "literal"][..]] {
+        let (mut owned, mut refs) = spawn_argument_buffers::reserve(
+            args,
+            0,
+            |v, n| v.try_reserve_exact(n).map_err(|_| ()),
+            |v, n| v.try_reserve_exact(n).map_err(|_| ()),
+            |s, n| s.try_reserve_exact(n).map_err(|_| ()),
+        ).expect("empty or literal argument buffers");
+        spawn_argument_buffers::fill(args, &[], &mut owned, &mut refs);
+        assert_eq!(refs.as_slice(), args);
     }
 }

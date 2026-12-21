@@ -106,6 +106,9 @@
 //!   it in [`preempt_at_syscall_exit`], at the one point where the frame it
 //!   holds is the frame that would be resumed.
 
+#[path = "reap_storage.rs"]
+mod reap_storage;
+
 use crate::arch;
 use crate::elf;
 use crate::embedded;
@@ -124,6 +127,8 @@ use crate::sync_diag::{
 use crate::syscall;
 #[path = "spawn_refs.rs"]
 mod spawn_refs;
+#[path = "spawn_args.rs"]
+mod spawn_args;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -166,6 +171,8 @@ pub struct Proc {
     exit_code: i64,
     entry: u64,
     regions: Vec<(u64, u64, u64)>,
+    /// Prebuilt before publication, returned to this slot after a refused reap.
+    reap_runs: Vec<shootdown_rt::ReclaimRun>,
     /// First *usable* stack page. The guard page below it is deliberately not
     /// part of this range, so the ownership check never accepts a pointer
     /// into it.
@@ -1025,6 +1032,7 @@ pub fn init() {
                     exit_code: 0,
                     entry: 0,
                     regions: Vec::new(),
+                    reap_runs: Vec::new(),
                     stack_base: 0,
                     stack_pages: 0,
                     stack_run_base: 0,
@@ -5243,6 +5251,15 @@ fn spawn_with_grants_affinity(
         spawn_refs::reserve_grant_buffers(grants.len(), |v, count| {
             v.try_reserve_exact(count).map_err(|_| ())
         })?;
+    // Final handle values are not known yet. Reserve every argument buffer now,
+    // including enough decimal space for substitutions, before taking resources.
+    let (mut owned_args, mut arg_refs) = spawn_args::reserve(
+        args,
+        grants.len(),
+        |v, count| v.try_reserve_exact(count).map_err(|_| ()),
+        |v, count| v.try_reserve_exact(count).map_err(|_| ()),
+        |s, bytes| s.try_reserve_exact(bytes).map_err(|_| ()),
+    )?;
     let exports: [elf::Export; 1] = [("aios_syscall", syscall::syscall_address())];
     let mut image = elf::load(blob, &exports)?;
 
@@ -5256,6 +5273,22 @@ fn spawn_with_grants_affinity(
         map_interrupt_mmio(aspace);
         map_storage_mmio(aspace);
     }
+
+    let (run_base, run_pages) = image.stack_run();
+    let guard_pages = run_pages.saturating_sub(image.stack_pages());
+    let usable_phys = run_base.saturating_add(guard_pages.saturating_mul(4096));
+    let reap_runs = match reap_storage::prepare_runs(
+        &image.regions,
+        (image.stack_base(), usable_phys, image.stack_pages()),
+        |vaddr, phys, pages| shootdown_rt::ReclaimRun { vaddr, pages, phys },
+        |v, count| v.try_reserve_exact(count).map_err(|_| ()),
+    ) {
+        Ok(runs) => runs,
+        Err(e) => {
+            image.release();
+            return Err(e);
+        }
+    };
 
     // Claim the slots under the guard, then drop it before `image.release`.
     // That release frees frames through the PMM lock (rank 2), which is
@@ -5402,6 +5435,7 @@ fn spawn_with_grants_affinity(
         p.stack_run_base = run_base;
         p.stack_run_pages = run_pages;
         p.regions = image.regions;
+        p.reap_runs = reap_runs;
         p.name = fresh_name(name);
         p.state = S_RUNNING;
         // Monotonic per slot: a pid captured before this slot's previous
@@ -5554,20 +5588,7 @@ fn spawn_with_grants_affinity(
     // (fragile: it would depend on HandleTable's internal slot-assignment
     // order staying exactly what it is today) or exposing the underlying
     // raw port id as something the child could use directly instead.
-    let mut owned_args: alloc::vec::Vec<alloc::string::String> =
-        alloc::vec::Vec::with_capacity(args.len());
-    for &a in args {
-        if let Some(idx_str) = a.strip_prefix('$') {
-            if let Ok(idx) = idx_str.parse::<usize>() {
-                if let Some(h) = granted.get(idx) {
-                    owned_args.push(alloc::format!("{}", h));
-                    continue;
-                }
-            }
-        }
-        owned_args.push(alloc::string::String::from(a));
-    }
-    let arg_refs: alloc::vec::Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
+    spawn_args::fill(args, &granted, &mut owned_args, &mut arg_refs);
 
     // Build argv inside the process's own stack *before* it is ever entered,
     // while the kernel is still on its own CR3: once the process is running the
@@ -5830,14 +5851,14 @@ pub fn reap(pid: u16) -> Option<i64> {
     // defined fresh here: proactive reap-time cleanup, not lazy reclaim on
     // pid-slot reuse, is required so the fixed `MAX_OPEN_FILES` pool cannot
     // be exhausted by processes that die without closing what they opened.
-    let open_files: Vec<u64> = {
+    let open_files = {
         let mut sg = lock_sched();
         let p = &table(&mut sg)[pid as usize];
-        p.handles
-            .entries_naming_object_kind(crate::ipc::ObjectKind::File)
-            .collect()
+        reap_storage::snapshot_ids::<{ crate::ipc::MAX_HANDLES }>(
+            p.handles.entries_naming_object_kind(crate::ipc::ObjectKind::File),
+        )
     };
-    for object_id in open_files {
+    for object_id in open_files.iter() {
         if !crate::fileio::close(object_id) {
             crate::kprintln!(
                 "proc::reap: file object_id={object_id} flush failed at reap-time close"
@@ -5889,39 +5910,28 @@ pub fn reap(pid: u16) -> Option<i64> {
         }
     }
 
-    // Copy the runs, then unmap through the production path *before* PMM
-    // reuse. Drain has emptied the active mask, so this is usually NoTargets
-    // plus can_reuse; Incomplete still retains. The unmapped guard page is
-    // not in the page table and is freed only after the usable stack unmap
-    // completes (`process_churn_frames` watches that the guard is not leaked).
-    // Keep the `Proc` borrow inside this snapshot: the helpers below retake
-    // `sched.runq`, and `table` permits only one live accessor at a time.
+    // Move the prebuilt runs out under the scheduler lock. Every refused
+    // teardown restores this exact allocation for retry; reclaim still runs
+    // outside sched.runq and before frame reuse, in image-then-stack order.
     let (code, runs, stack_run_base, guard_pages) = {
         let mut sg = lock_sched();
         if !table(&mut sg)[pid as usize].present {
             return None;
         }
         let code = threads(&mut sg)[tid as usize].exit_code;
-        let p = &table(&mut sg)[pid as usize];
-        let mut runs: alloc::vec::Vec<shootdown_rt::ReclaimRun> = alloc::vec::Vec::new();
-        for &(vaddr, phys, pages) in &p.regions {
-            if pages > 0 {
-                runs.push(shootdown_rt::ReclaimRun { vaddr, pages, phys });
-            }
-        }
-        let stack_run_base = p.stack_run_base;
+        let p = &mut table(&mut sg)[pid as usize];
+        let runs = core::mem::take(&mut p.reap_runs);
         let guard_pages = p.stack_run_pages.saturating_sub(p.stack_pages);
-        if p.stack_pages > 0 {
-            let usable_phys = stack_run_base.saturating_add(guard_pages.saturating_mul(4096));
-            runs.push(shootdown_rt::ReclaimRun {
-                vaddr: p.stack_base,
-                pages: p.stack_pages,
-                phys: usable_phys,
-            });
-        }
-        (code, runs, stack_run_base, guard_pages)
+        (code, runs, p.stack_run_base, guard_pages)
     };
-    if let Err(e) = shootdown_rt::reap_user_memory(pid, &runs) {
+    let runs = reap_storage::TakenRuns::new(runs, |runs| {
+        let mut sg = lock_sched();
+        let p = &mut table(&mut sg)[pid as usize];
+        if p.present && p.generation == generation {
+            p.reap_runs = runs;
+        }
+    });
+    if let Err(e) = shootdown_rt::reap_user_memory(pid, runs.as_slice()) {
         reopen_aspace(pid, generation);
         shootdown_rt::note_destroy_refused();
         crate::kprintln!("shootdown: reap pid={pid} RETAINED: {e}; frames and page tables kept");
@@ -5969,18 +5979,18 @@ pub fn reap(pid: u16) -> Option<i64> {
     }
     shootdown_rt::destroy_space(pid);
 
-    let held_shm: alloc::vec::Vec<u64> = {
+    let held_shm = {
         let mut sg = lock_sched();
-        let held: alloc::vec::Vec<u64> = table(&mut sg)[pid as usize]
-            .handles
-            .entries_naming_object_kind(crate::ipc::ObjectKind::Port)
-            .collect();
-        let held_shm: alloc::vec::Vec<u64> = table(&mut sg)[pid as usize]
-            .handles
-            .entries_naming_object_kind(crate::ipc::ObjectKind::Memory)
-            .collect();
+        let held = reap_storage::snapshot_ids::<{ crate::ipc::MAX_HANDLES }>(
+            table(&mut sg)[pid as usize].handles
+                .entries_naming_object_kind(crate::ipc::ObjectKind::Port),
+        );
+        let held_shm = reap_storage::snapshot_ids::<{ crate::ipc::MAX_HANDLES }>(
+            table(&mut sg)[pid as usize].handles
+                .entries_naming_object_kind(crate::ipc::ObjectKind::Memory),
+        );
         table(&mut sg)[pid as usize].handles = crate::ipc::HandleTable::new();
-        for object_id in held {
+        for object_id in held.iter() {
             crate::ipc::ipc_state().release_ref(object_id);
         }
         {
@@ -6028,9 +6038,10 @@ pub fn reap(pid: u16) -> Option<i64> {
     // strictly outer to `sched` (rank 3). `prepare_cr3_for_destroy` above has
     // already completed every SHM unmap; `forget_cr3` in `destroy` is therefore
     // only a final assertion-by-cleanup, never the first teardown action.
-    for region_id in held_shm {
+    for region_id in held_shm.iter() {
         let _ = crate::mm::shared_channel::release_handle_ref(region_id);
     }
+    runs.commit();
     Some(code)
 }
 

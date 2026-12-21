@@ -27,39 +27,17 @@ use aios_vfs::{MountTable, OpenFlags, Path, SeekFrom, Stat, VfsError};
 /// small so quota exhaustion is a real, reachable, testable condition.
 pub const MAX_OPEN_FILES: usize = 32;
 
-/// Longest path this module remembers per open file, so a later
-/// read/write/close call can re-resolve the exact same mount (there may
-/// now be more than one -- the original read-only fixture at `/data` and
-/// a writable one at a different point) without storing a borrow across
-/// calls. `MountTable::resolve` always re-walks by path, so re-resolving
-/// the *original* open path is the only way to name "the fs this
-/// `vfs::Handle` belongs to" once the `resolve` call that produced it has
-/// returned.
-/// Matches `SYS_FILE_OPEN`/`SYS_FILE_CREATE`'s own path-length cap in
-/// `kernel/src/syscall.rs`, so this is a real bound already enforced one
-/// layer up, not a second, smaller, silently-truncating limit.
+/// Longest remembered path, matching the syscall layer's path-length cap.
+/// Reads/writes still resolve this path; close uses the retained filesystem
+/// identity so teardown does not rebuild paths or allocate candidate lists.
 const MAX_STORED_PATH: usize = 255;
 
-/// One open file: the slot's handle plus the path it was opened through.
-///
-/// `vfs_handle` lives in the *minting filesystem's* id space, not a
-/// system-wide one (see `storage/vfs`'s `MountTable` note), so this pair is
-/// sound only while re-resolving `path_buf` keeps selecting that same
-/// instance. Every mount set this kernel builds satisfies that: `fsprobe`
-/// installs `/data` and adds `/wdata`, neither is a prefix of the other, and
-/// both calls happen during `boot_tail` while no process exists yet. There is
-/// no mount syscall, so the set cannot change while a handle is live.
-///
-/// What would break it is a mount whose point is a prefix of an already-open
-/// path, or `MountTable::mount` replacing a point that live handles came
-/// from. `MountTable::resolve` picks the first candidate whose `stat` succeeds,
-/// so its answer depends on live filesystem state, not on the mount table alone.
-/// The result is bounded rather than unsafe: the foreign instance has no such
-/// handle and refuses with `InvalidPath`, or has one of its own live and
-/// serves the wrong file.
-#[derive(Clone, Copy)]
+/// An open handle and the identity of its minting filesystem. The identity
+/// remains distinct after mount replacement; close then refuses honestly.
+#[derive(Clone)]
 struct OpenEntry {
     vfs_handle: aios_vfs::Handle,
+    close_route: aios_vfs::CloseRoute,
     path_buf: [u8; MAX_STORED_PATH],
     path_len: u8,
 }
@@ -70,24 +48,14 @@ fn stored_path(entry: &OpenEntry) -> Result<Path, VfsError> {
     Path::parse(s).map_err(|_| VfsError::InvalidPath)
 }
 
-/// Test-only fault injection for `close`'s fallback path (see `close`'s own
-/// doc comment). Mirrors the established, always-compiled,
-/// syscall-unreachable injection convention already used elsewhere in this
-/// kernel (`shootdown_rt::inject_missing_ack`,
-/// `shootdown_rt::inject_skip_remote_invlpg`): a plain, no-locking-needed
-/// flag only `kernel/src/ipctest.rs` ever touches, never wired to any
-/// syscall. Forces `close`'s re-resolve step to be skipped exactly the way
-/// a real `MountTable::resolve` failure (a genuine device I/O error inside
-/// `FileSystem::stat`, see `close`'s doc comment) would leave it -- entry
-/// present, resolve step never reached -- without needing a fault-injecting
-/// block device wired into the live mount path just to prove this one
-/// return value is honest.
+/// Existing guest-only fault hook: skip the backend close and report an
+/// unconfirmed flush. Kept under its established name for the checkpoint
+/// tests; close no longer resolves a path or probes filesystem metadata.
 static POISON_RESOLVE_ON_CLOSE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// Guest-test-only: force the next `close()` call to take the
-/// "could not re-resolve" fallback path, as if `MountTable::resolve` had
-/// hit a real device error. Never call this outside `ipctest.rs`.
+/// Guest-test-only: force the next close to report an unconfirmed flush
+/// without calling the backend. Never call this outside `ipctest.rs`.
 pub fn inject_resolve_failure_on_next_close(on: bool) {
     POISON_RESOLVE_ON_CLOSE.store(on, core::sync::atomic::Ordering::SeqCst);
 }
@@ -242,7 +210,7 @@ pub fn inject_open_failure(path: &[u8]) {
 /// Guest-test-only: the next matching close reports an unconfirmed flush and
 /// **skips the flush entirely** -- the same thing
 /// `inject_resolve_failure_on_next_close` models for the kernel-side
-/// re-resolve.
+/// backend close.
 ///
 /// This does **not** model media loss. Every byte written before it is already
 /// device-acknowledged; what changes is whether the flush ran and what was
@@ -397,7 +365,7 @@ static FS: DiagSpinLock<FileState, KernelLock> = DiagSpinLock::new_named(
     "fs.files",
     FileState {
         mount: None,
-        open: [None; MAX_OPEN_FILES],
+        open: [const { None }; MAX_OPEN_FILES],
     },
 );
 
@@ -452,11 +420,13 @@ fn open_common(path_bytes: &[u8], flags: OpenFlags) -> Result<u64, VfsError> {
     let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
     let resolved = mount.resolve(&path)?;
     let vfs_handle = resolved.fs.open(&resolved.sub, flags)?;
+    let close_route = resolved.close_route;
 
     let mut path_buf = [0u8; MAX_STORED_PATH];
     path_buf[..path_bytes.len()].copy_from_slice(path_bytes);
     s.open[slot] = Some(OpenEntry {
         vfs_handle,
+        close_route,
         path_buf,
         path_len: path_bytes.len() as u8,
     });
@@ -488,7 +458,7 @@ pub fn add_mount(
 ///
 /// Read-only, and the only accessor here that mints nothing: it takes the
 /// same `FS` lock every other entry point takes, resolves `dir` through the
-/// same `MountTable::resolve` that `read`/`write`/`close` use, and returns a
+/// same `MountTable::resolve` that `read`/`write` use, and returns a
 /// snapshot. No slot is consumed, no handle is created, and no filesystem
 /// state changes -- so unlike `open_for_read` it cannot exhaust
 /// `MAX_OPEN_FILES` or leave anything behind for a later call to clean up.
@@ -508,7 +478,7 @@ pub fn list_dir(dir_bytes: &[u8]) -> Result<alloc::vec::Vec<aios_vfs::DirEntry>,
     let path = Path::parse(dir_str).map_err(|_| VfsError::InvalidPath)?;
     let mut s = FS.lock();
     let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
-    let aios_vfs::Resolved { fs, sub } = mount.resolve(&path)?;
+    let aios_vfs::Resolved { fs, sub, .. } = mount.resolve(&path)?;
     fs.read_dir(&sub)
 }
 
@@ -532,7 +502,7 @@ pub fn remove_file(path_bytes: &[u8]) -> Result<(), VfsError> {
     let path = Path::parse(path_str).map_err(|_| VfsError::InvalidPath)?;
     let mut s = FS.lock();
     let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
-    let aios_vfs::Resolved { fs, sub } = mount.resolve(&path)?;
+    let aios_vfs::Resolved { fs, sub, .. } = mount.resolve(&path)?;
     fs.remove(&sub)
 }
 
@@ -603,7 +573,7 @@ pub fn write(slot: u64, buf: &[u8]) -> Result<usize, VfsError> {
     if slot >= MAX_OPEN_FILES {
         return Err(VfsError::InvalidPath);
     }
-    let entry = s.open[slot].ok_or(VfsError::NotFound)?;
+    let entry = s.open[slot].clone().ok_or(VfsError::NotFound)?;
     let path = stored_path(&entry)?;
     let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
     let resolved = mount.resolve(&path)?;
@@ -632,7 +602,7 @@ pub fn read(slot: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
     if slot >= MAX_OPEN_FILES {
         return Err(VfsError::InvalidPath);
     }
-    let entry = s.open[slot].ok_or(VfsError::NotFound)?;
+    let entry = s.open[slot].clone().ok_or(VfsError::NotFound)?;
     let path = stored_path(&entry)?;
     let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
     let resolved = mount.resolve(&path)?;
@@ -656,7 +626,7 @@ pub fn stat(slot: u64) -> Result<Stat, VfsError> {
     if slot >= MAX_OPEN_FILES {
         return Err(VfsError::InvalidPath);
     }
-    let entry = s.open[slot].ok_or(VfsError::NotFound)?;
+    let entry = s.open[slot].clone().ok_or(VfsError::NotFound)?;
     let path = stored_path(&entry)?;
     let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
     let resolved = mount.resolve(&path)?;
@@ -674,7 +644,7 @@ pub fn seek(slot: u64, pos: SeekFrom) -> Result<u64, VfsError> {
     if slot >= MAX_OPEN_FILES {
         return Err(VfsError::InvalidPath);
     }
-    let entry = s.open[slot].ok_or(VfsError::NotFound)?;
+    let entry = s.open[slot].clone().ok_or(VfsError::NotFound)?;
     let path = stored_path(&entry)?;
     let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
     let resolved = mount.resolve(&path)?;
@@ -699,24 +669,10 @@ pub fn seek(slot: u64, pos: SeekFrom) -> Result<u64, VfsError> {
 /// pre-existing no-op-is-not-an-error convention above; there is no
 /// flush to have failed).
 ///
-/// Review finding (2026-09-15, design/review pass over the C6
-/// correctness checkpoint): the original version of this function
-/// returned `true` from the fallback path taken when the entry existed
-/// but `s.mount` was absent, `stored_path` failed, or -- the reachable
-/// case -- `mount.resolve` failed. `MountTable::resolve` calls
-/// `FileSystem::stat` on candidate mounts to pick the owning one
-/// (`storage/vfs/src/lib.rs`), which is a real device read and can fail
-/// with `VfsError::Io` on a genuine device hiccup, not just a
-/// theoretical/unreachable condition. In that case the entry was
-/// silently dropped from `FS.open` (correct -- the slot must not leak)
-/// but `FileSystem::close` was **never called at all**, so
-/// `FatFilesystem::close`'s `self.vol.flush()` never ran, yet the
-/// original code reported `true` (success) -- reintroducing, in this
-/// one fallback branch, exactly the silent-flush-failure-swallowing bug
-/// this whole checkpoint exists to close. Fixed by reporting `false`
-/// (flush not confirmed) whenever the entry existed and the fast path
-/// through `resolved.fs.close` was not reached, instead of defaulting
-/// to `true`.
+/// Close uses the filesystem identity retained at open. If that mount has
+/// disappeared or the backend refuses, the slot is still retired and the
+/// flush remains unconfirmed. No path reconstruction or metadata probe is
+/// required to discover the owner of a filesystem-local handle.
 pub fn close(slot: u64) -> bool {
     close_detailed(slot).is_confirmed()
 }
@@ -773,19 +729,15 @@ pub fn close_detailed(slot: u64) -> CloseOutcome {
         let poisoned = POISON_RESOLVE_ON_CLOSE.swap(false, core::sync::atomic::Ordering::SeqCst);
         if !poisoned {
             if let Some(mount) = s.mount.as_mut() {
-                if let Ok(path) = stored_path(&entry) {
-                    if let Ok(resolved) = mount.resolve(&path) {
-                        return match resolved.fs.close(entry.vfs_handle) {
-                            Ok(()) => CloseOutcome::Flushed,
-                            Err(VfsError::Unsupported) => CloseOutcome::Unsupported,
-                            Err(_) => CloseOutcome::Failed,
-                        };
-                    }
-                }
+                return match mount.close_routed(&entry.close_route, entry.vfs_handle) {
+                    Ok(()) => CloseOutcome::Flushed,
+                    Err(VfsError::Unsupported) => CloseOutcome::Unsupported,
+                    Err(_) => CloseOutcome::Failed,
+                };
             }
         }
         // The slot is retired (above), but the underlying object's own
-        // close/flush never ran because it could not be re-resolved --
+        // close/flush never ran because its filesystem was unavailable --
         // report that as an unconfirmed flush, not a success.
         return CloseOutcome::Failed;
     }

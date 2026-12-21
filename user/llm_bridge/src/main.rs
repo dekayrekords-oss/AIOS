@@ -34,12 +34,14 @@ use aios_bus::m2::{
 };
 use aios_bus::schema::SchemaExpectation;
 use aios_bus::sys::{RingPublisher, RingSubscriber};
-use userlib::{clock_ns, out, shm_map, yield_, SHM_PROT_RW};
+use userlib::{clock_ns, out, shm_map, shm_unmap, yield_, SHM_PROT_RW};
 
 #[path = "../../../kernel/src/desktop/llm_bridge/protocol.rs"]
 mod llm_bridge_protocol;
 #[path = "../../../kernel/src/desktop/llm_bridge/helper.rs"]
 mod llm_bridge;
+#[path = "../../../kernel/src/desktop/llm_bridge/stop.rs"]
+mod bridge_stop;
 
 use llm_bridge::raw::{self, Counter};
 use llm_bridge::request_prompt;
@@ -210,8 +212,7 @@ fn run(req_data: u64, req_tail: u64, resp_data: u64, resp_tail: u64, bridge_h: u
         unsafe {
             raw::bump(region, Counter::HelperAlive);
             if raw::stop_requested(region) {
-                out("llm_bridge: stop\n");
-                return 0;
+                return bridge_stop::stop_bridge(bridge_h, shm_unmap, out);
             }
         }
 

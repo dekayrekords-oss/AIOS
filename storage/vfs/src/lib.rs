@@ -20,6 +20,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// Errors every filesystem can raise; backends map their own errors into it.
@@ -313,10 +314,17 @@ impl core::fmt::Display for Path {
     }
 }
 
+/// Identity of the filesystem that minted an open handle. Cloning it does
+/// not allocate. A removed/replaced mount can never alias this identity,
+/// even if its index or allocator address is reused.
+#[derive(Clone)]
+pub struct CloseRoute(Arc<()>);
+
 /// A resolved lookup: the owning FS plus the path relative to its root.
 pub struct Resolved<'a> {
     pub fs: &'a mut dyn FileSystem,
     pub sub: Path,
+    pub close_route: CloseRoute,
 }
 
 /// Maps absolute mount points to filesystems.
@@ -331,7 +339,7 @@ pub struct Resolved<'a> {
 /// instance that minted it, and must not apply it to whichever filesystem
 /// `resolve` happens to name later.
 pub struct MountTable {
-    mounts: Vec<(String, Box<dyn FileSystem>)>,
+    mounts: Vec<(String, Box<dyn FileSystem>, CloseRoute)>,
     next_handle: u64,
 }
 
@@ -346,14 +354,14 @@ impl MountTable {
     /// Mount `fs` at `point` (e.g. `/data`), replacing any previous mount.
     pub fn mount(&mut self, point: &Path, fs: Box<dyn FileSystem>) {
         let key = point.as_display().to_string();
-        self.mounts.retain(|(k, _)| *k != key);
-        self.mounts.push((key, fs));
+        self.mounts.retain(|(k, _, _)| *k != key);
+        self.mounts.push((key, fs, CloseRoute(Arc::new(()))));
     }
 
     pub fn unmount(&mut self, point: &Path) -> bool {
         let key = point.as_display().to_string();
         let before = self.mounts.len();
-        self.mounts.retain(|(k, _)| *k != key);
+        self.mounts.retain(|(k, _, _)| *k != key);
         self.mounts.len() != before
     }
 
@@ -361,7 +369,7 @@ impl MountTable {
     /// it back to the caller instead of dropping it).
     pub fn take(&mut self, point: &Path) -> Option<Box<dyn FileSystem>> {
         let key = point.as_display().to_string();
-        let i = self.mounts.iter().position(|(k, _)| *k == key)?;
+        let i = self.mounts.iter().position(|(k, _, _)| *k == key)?;
         Some(self.mounts.remove(i).1)
     }
 
@@ -383,7 +391,7 @@ impl MountTable {
             .mounts
             .iter()
             .enumerate()
-            .filter_map(|(i, (key, _))| {
+            .filter_map(|(i, (key, _, _))| {
                 let mp = Path::parse(key).unwrap_or_else(|_| Path::root());
                 let fits = key.is_empty() || mp.is_prefix_of(path) || mp == *path;
                 if fits {
@@ -420,18 +428,30 @@ impl MountTable {
             let fs: &mut dyn FileSystem = &mut **fs;
             if fs.stat(&sub).is_ok() {
                 let slot = self.mounts.get_mut(*i).ok_or(VfsError::NotFound)?;
+                let close_route = slot.2.clone();
                 let fs = &mut slot.1;
                 let fs: &mut dyn FileSystem = &mut **fs;
-                return Ok(Resolved { fs, sub });
+                return Ok(Resolved { fs, sub, close_route });
             }
             if default.is_none() {
                 default = Some((*i, sub));
             }
         }
         let (i, sub) = default.ok_or(VfsError::NotFound)?;
-        let fs = &mut self.mounts.get_mut(i).ok_or(VfsError::NotFound)?.1;
-        let fs: &mut dyn FileSystem = &mut **fs;
-        Ok(Resolved { fs, sub })
+        let slot = self.mounts.get_mut(i).ok_or(VfsError::NotFound)?;
+        let close_route = slot.2.clone();
+        let fs: &mut dyn FileSystem = &mut *slot.1;
+        Ok(Resolved { fs, sub, close_route })
+    }
+
+    /// Close on the minting filesystem without parsing a path, probing
+    /// metadata or allocating a candidate list. Backend close/flush may still
+    /// allocate. Missing identities refuse instead of closing a foreign handle.
+    pub fn close_routed(&mut self, route: &CloseRoute, handle: Handle) -> Result<(), VfsError> {
+        let slot = self.mounts.iter_mut()
+            .find(|(_, _, candidate)| Arc::ptr_eq(&candidate.0, &route.0))
+            .ok_or(VfsError::NotFound)?;
+        slot.1.close(handle)
     }
 
     /// Number of mount points (tests).
