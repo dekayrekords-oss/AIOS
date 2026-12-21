@@ -13,6 +13,8 @@
 
 extern crate alloc;
 
+mod read_buffer;
+
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -420,11 +422,9 @@ impl FatVol {
     // ---- raw sector I/O (also used by the FileSystem layer) ----
 
     pub fn read_raw_sector(&mut self, lba: u64) -> Result<Vec<u8>, VfsError> {
-        let mut v = vec![0u8; self.sector_size()];
-        self.dev
-            .read_sector(lba, &mut v)
-            .map_err(|_| VfsError::Io)?;
-        Ok(v)
+        read_buffer::read(self.sector_size(), |data| {
+            self.dev.read_sector(lba, data).map_err(|_| VfsError::Io)
+        })
     }
 
     pub fn write_raw_sector(&mut self, lba: u64, data: &[u8]) -> Result<(), VfsError> {
@@ -716,10 +716,10 @@ impl FatVol {
         if !self.is_data_cluster(cluster) {
             return Err(VfsError::Io);
         }
-        let mut data = vec![0u8; self.bpb.bytes_per_cluster() as usize];
         let start = self.bpb.cluster_to_lba(cluster);
-        self.dev.read(start, &mut data).map_err(|_| VfsError::Io)?;
-        Ok(data)
+        read_buffer::read(self.bpb.bytes_per_cluster() as usize, |data| {
+            self.dev.read(start, data).map_err(|_| VfsError::Io)
+        })
     }
 
     /// Write one cluster (exactly `bytes_per_cluster` bytes).

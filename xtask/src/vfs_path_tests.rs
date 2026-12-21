@@ -195,4 +195,176 @@ mod resolver {
             }
         }
     }
+
+    #[test]
+    fn candidate_storage_refusal_precedes_probes_and_preserves_retry() {
+        for fail_at in 1..=3 {
+            let stats = Arc::new(Mutex::new(Vec::new()));
+            let mut mounts = MountTable::new();
+            for (point, name) in [("/", "root"), ("/data", "data"), ("/data/sub", "sub")] {
+                mounts.mount(&Path::parse(point).unwrap(),
+                    Box::new(ProbeFs { name, stats: stats.clone() }));
+            }
+            let path = Path::parse("/data/sub/item").unwrap();
+            let mut calls = 0;
+            let result = mounts.resolve_with_storage(&path, Path::parse, |indices, additional| {
+                calls += 1;
+                assert_eq!(indices.len(), calls - 1);
+                assert_eq!(additional, 1);
+                if calls == fail_at { Err(VfsError::AllocationRefused) }
+                else { indices.try_reserve(additional).map_err(|_| VfsError::AllocationRefused) }
+            });
+            match result {
+                Err(error) => assert_eq!(error, VfsError::AllocationRefused),
+                Ok(_) => panic!("candidate storage refusal must not resolve"),
+            }
+            assert_eq!(calls, fail_at, "no reservation after refusal");
+            assert!(stats.lock().unwrap().is_empty(), "no stat or open before candidate storage succeeds");
+            assert_eq!(mounts.mounts_len(), 3);
+            let resolved = mounts.resolve(&path).unwrap();
+            assert_eq!(resolved.sub.as_display(), "item");
+            drop(resolved);
+            assert_eq!(*stats.lock().unwrap(), vec![("sub", String::from("item"))]);
+        }
+    }
+
+    #[test]
+    fn candidate_indices_keep_stable_depth_order_without_growth_after_reserve() {
+        let stats = Arc::new(Mutex::new(Vec::new()));
+        let mut mounts = MountTable::new();
+        for point in ["/a", "/", "/a/b", "/else", "/a/bc"] {
+            mounts.mount(&Path::parse(point).unwrap(),
+                Box::new(ProbeFs { name: "unused", stats: stats.clone() }));
+        }
+        let path = Path::parse("/a/b/item").unwrap();
+        let mut capacity_after_reserve = 0;
+        let indices = mounts.candidates(&path, &mut Path::parse, &mut |indices, additional| {
+            if !indices.is_empty() {
+                assert_eq!(indices.capacity(), capacity_after_reserve, "push did not grow storage");
+            }
+            indices.try_reserve_exact(additional).map_err(|_| VfsError::AllocationRefused)?;
+            capacity_after_reserve = indices.capacity();
+            Ok(())
+        }).unwrap();
+        assert_eq!(indices, vec![2, 0, 1], "deepest first; /a/bc is not a prefix of /a/b/item");
+        assert_eq!(indices.capacity(), capacity_after_reserve, "final push and sort do not grow storage");
+        assert!(stats.lock().unwrap().is_empty());
+
+        // Retain the legacy invalid-key fallback too. All normalized mount
+        // prefixes here become root, so equal raw key lengths exercise ties.
+        let order = mounts.candidates(&path, &mut |_| Err(VfsError::InvalidPath),
+            &mut |indices, additional| indices.try_reserve(additional)
+                .map_err(|_| VfsError::AllocationRefused)).unwrap();
+        assert_eq!(order, vec![3, 4, 2, 0, 1], "equal lengths retain table index order");
+
+        let empty = MountTable::new().candidates(&path, &mut Path::parse,
+            &mut |_, _| panic!("no candidate requires no storage")).unwrap();
+        assert!(empty.is_empty());
+        let missing = MountTable::new().resolve(&path).err();
+        assert_eq!(missing, Some(VfsError::NotFound));
+    }
+
+    struct StatPolicyFs {
+        probe: ProbeFs,
+        serves: bool,
+    }
+
+    impl FileSystem for StatPolicyFs {
+        fn stat(&mut self, path: &Path) -> Result<Stat, VfsError> {
+            let stat = self.probe.stat(path)?;
+            if self.serves { Ok(stat) } else { Err(VfsError::NotFound) }
+        }
+        fn open(&mut self, path: &Path, flags: OpenFlags) -> Result<Handle, VfsError> {
+            self.probe.open(path, flags)
+        }
+        fn read(&mut self, handle: Handle, buf: &mut [u8]) -> Result<usize, VfsError> {
+            self.probe.read(handle, buf)
+        }
+        fn write(&mut self, handle: Handle, buf: &[u8]) -> Result<usize, VfsError> {
+            self.probe.write(handle, buf)
+        }
+        fn seek(&mut self, handle: Handle, pos: SeekFrom) -> Result<u64, VfsError> {
+            self.probe.seek(handle, pos)
+        }
+        fn close(&mut self, handle: Handle) -> Result<(), VfsError> {
+            self.probe.close(handle)
+        }
+        fn create_dir(&mut self, path: &Path) -> Result<(), VfsError> {
+            self.probe.create_dir(path)
+        }
+        fn read_dir(&mut self, path: &Path) -> Result<Vec<aios_vfs::DirEntry>, VfsError> {
+            self.probe.read_dir(path)
+        }
+        fn remove(&mut self, path: &Path) -> Result<(), VfsError> {
+            self.probe.remove(path)
+        }
+    }
+
+    #[test]
+    fn resolve_keeps_probe_fallback_order_and_deepest_create_route() {
+        for first_serving in [Some(0), Some(1), Some(2), None] {
+            let stats = Arc::new(Mutex::new(Vec::new()));
+            let mut mounts = MountTable::new();
+            // Deliberately mount shallow before deep: storage order is not
+            // resolution order, and a root fallback must rebuild the full path.
+            for (point, name, depth_order) in [("/", "root", 2), ("/a", "a", 1), ("/a/b", "b", 0)] {
+                mounts.mount(&Path::parse(point).unwrap(), Box::new(StatPolicyFs {
+                    probe: ProbeFs { name, stats: stats.clone() },
+                    serves: first_serving == Some(depth_order),
+                }));
+            }
+            let expected_index = match first_serving { Some(1) => 1, Some(2) => 0, _ => 2 };
+            let expected_route = mounts.mounts[expected_index].2.0.clone();
+            let path = Path::parse("/a/b/item").unwrap();
+            let resolved = mounts.resolve(&path).unwrap();
+            let sub = match first_serving { Some(1) => "b/item", Some(2) => "a/b/item", _ => "item" };
+            assert_eq!(resolved.sub.as_display(), sub);
+            assert!(Arc::ptr_eq(&resolved.close_route.0, &expected_route));
+            drop(resolved);
+            let all = vec![("b", String::from("item")), ("a", String::from("b/item")),
+                ("root", String::from("a/b/item"))];
+            let count = first_serving.map_or(3, |index| index + 1);
+            assert_eq!(*stats.lock().unwrap(), all[..count]);
+        }
+    }
+
+    #[test]
+    fn root_subpath_storage_refusal_is_fallible_before_stat_and_can_retry() {
+        for refuse_components in [true, false] {
+            let stats = Arc::new(Mutex::new(Vec::new()));
+            let mut mounts = MountTable::new();
+            mounts.mount(&Path::root(), Box::new(ProbeFs { name: "root", stats: stats.clone() }));
+            let path = Path::parse("/a/item").unwrap();
+            let mut refused = false;
+            let result = mounts.resolve_with_parse(&path, |text| {
+                if text != path.as_display() { return Path::parse(text); }
+                assert!(!refused);
+                refused = true;
+                path_parse::parse_with_reserve(text,
+                    |parts, additional| {
+                        if refuse_components { Err(()) }
+                        else { parts.try_reserve(additional).map_err(|_| ()) }
+                    }, |_, _| Err(())
+                ).map(|_| panic!("the real root subpath reservation must refuse"))
+            });
+            match result {
+                Err(error) => assert_eq!(error, VfsError::AllocationRefused),
+                Ok(_) => panic!("root subpath must not clone infallibly"),
+            }
+            assert!(refused);
+            assert!(stats.lock().unwrap().is_empty());
+            let resolved = mounts.resolve(&path).unwrap();
+            assert_eq!(resolved.sub, path);
+            drop(resolved);
+            assert_eq!(*stats.lock().unwrap(), vec![("root", String::from("a/item"))]);
+        }
+        let stats = Arc::new(Mutex::new(Vec::new()));
+        let mut mounts = MountTable::new();
+        mounts.mount(&Path::root(), Box::new(ProbeFs { name: "root", stats: stats.clone() }));
+        let path = Path::root();
+        let resolved = mounts.resolve(&path).unwrap();
+        assert!(resolved.sub.is_root());
+        drop(resolved);
+        assert_eq!(*stats.lock().unwrap(), vec![("root", String::new())]);
+    }
 }

@@ -377,31 +377,26 @@ impl MountTable {
         h
     }
 
-    /// Candidate mounts whose point is a prefix of `path`, deepest first.
+    /// Candidate mount indices, deepest first with mount-table order for ties.
     fn candidates(
         &self,
         path: &Path,
         parse: &mut impl FnMut(&str) -> Result<Path, VfsError>,
-    ) -> Result<Vec<(usize, String)>, VfsError> {
-        let mut v: Vec<(usize, String)> = self
-            .mounts
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (key, _, _))| {
-                let mp = match path_parse::root_on_invalid(parse(key), Path::root) {
-                    Ok(path) => path,
-                    Err(error) => return Some(Err(error)),
-                };
-                let fits = key.is_empty() || mp.is_prefix_of(path) || mp == *path;
-                if fits {
-                    Some(Ok((i, key.clone())))
-                } else {
-                    None
-                }
-            })
-            .collect::<Result<Vec<_>, VfsError>>()?;
-        v.sort_by_key(|a| core::cmp::Reverse(a.1.len()));
-        Ok(v)
+        reserve: &mut impl FnMut(&mut Vec<usize>, usize) -> Result<(), VfsError>,
+    ) -> Result<Vec<usize>, VfsError> {
+        let mut indices = Vec::new();
+        for (i, (key, _, _)) in self.mounts.iter().enumerate() {
+            let mp = path_parse::root_on_invalid(parse(key), Path::root)?;
+            let fits = key.is_empty() || mp.is_prefix_of(path) || mp == *path;
+            if fits {
+                reserve(&mut indices, 1)?;
+                indices.push(i);
+            }
+        }
+        // The old stable length sort kept table order for equal lengths.
+        // An explicit index tie-break preserves that order without sort scratch.
+        indices.sort_unstable_by_key(|i| (core::cmp::Reverse(self.mounts[*i].0.len()), *i));
+        Ok(indices)
     }
 
     fn sub_path(
@@ -410,7 +405,7 @@ impl MountTable {
         parse: &mut impl FnMut(&str) -> Result<Path, VfsError>,
     ) -> Result<Path, VfsError> {
         if key.is_empty() {
-            Ok(path.clone())
+            parse(path.as_display())
         } else {
             path_parse::root_on_invalid(parse(&path.as_display()[key.len()..]), Path::root)
         }
@@ -432,9 +427,22 @@ impl MountTable {
         path: &Path,
         mut parse: impl FnMut(&str) -> Result<Path, VfsError>,
     ) -> Result<Resolved<'_>, VfsError> {
-        let order = self.candidates(path, &mut parse)?;
+        self.resolve_with_storage(path, &mut parse, |indices, additional| {
+            indices.try_reserve(additional).map_err(|_| VfsError::AllocationRefused)
+        })
+    }
+
+    // Every successful reservation must cover len + additional before push.
+    fn resolve_with_storage(
+        &mut self,
+        path: &Path,
+        mut parse: impl FnMut(&str) -> Result<Path, VfsError>,
+        mut reserve: impl FnMut(&mut Vec<usize>, usize) -> Result<(), VfsError>,
+    ) -> Result<Resolved<'_>, VfsError> {
+        let order = self.candidates(path, &mut parse, &mut reserve)?;
         let mut default: Option<(usize, Path)> = None;
-        for (i, key) in &order {
+        for i in &order {
+            let key = &self.mounts.get(*i).ok_or(VfsError::NotFound)?.0;
             let sub = Self::sub_path(path, key, &mut parse)?;
             let slot = self.mounts.get_mut(*i).ok_or(VfsError::NotFound)?;
             let fs = &mut slot.1;

@@ -54,6 +54,10 @@ mod serial_rx;
 mod spawn_refs;
 #[path = "filecmd_ls_tests.rs"]
 mod filecmd_ls_tests;
+#[path = "tier_fallible_tests.rs"]
+mod tier_fallible_tests;
+#[path = "fatfs_buffer_tests.rs"]
+mod fatfs_buffer_tests;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
