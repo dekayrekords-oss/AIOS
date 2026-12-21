@@ -17,6 +17,8 @@ mod elf_region_records;
 mod elf_sections_tests;
 #[path = "elf_plan_tests.rs"]
 mod elf_plan_tests;
+#[path = "../../kernel/src/spawn_refs.rs"]
+mod spawn_grant_buffers;
 
 use aios_text_render::{PixelFormat, Surface};
 
@@ -1021,4 +1023,36 @@ fn the_scroll_thumb_shows_the_position_and_never_leaves_the_track() {
 
     // A degenerate panel draws no thumb rather than dividing by zero.
     assert_eq!(scroll_thumb(0, 10, 0), (0, 0));
+}
+
+#[test]
+fn startup_grant_buffers_refuse_each_reservation() {
+    for refused in 1..=3 {
+        let mut calls = 0;
+        let result = spawn_grant_buffers::reserve_grant_buffers(3, |v, count| {
+            calls += 1;
+            assert_eq!(count, 3);
+            assert!(v.is_empty());
+            if calls == refused { Err(()) } else { v.try_reserve_exact(count).map_err(|_| ()) }
+        });
+        assert!(matches!(result, Err("startup grant bookkeeping allocation failed")));
+        assert_eq!(calls, refused);
+    }
+}
+
+#[test]
+fn startup_grant_buffers_hold_each_grant_without_growth() {
+    let (mut handles, mut ports, mut files) =
+        spawn_grant_buffers::reserve_grant_buffers(3, |v, n| v.try_reserve_exact(n).map_err(|_| ()))
+            .expect("reserve all grant ledgers");
+    let capacities = (handles.capacity(), ports.capacity(), files.capacity());
+    for id in 1..=3 {
+        handles.push(id);
+        ports.push(id);
+        files.push(id);
+    }
+    assert_eq!((handles.capacity(), ports.capacity(), files.capacity()), capacities);
+    assert_eq!(handles, [1, 2, 3]);
+    assert_eq!(ports, [1, 2, 3]);
+    assert_eq!(files, [1, 2, 3]);
 }

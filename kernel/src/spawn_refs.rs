@@ -11,3 +11,16 @@ pub(super) fn reserve(
     try_reserve(&mut refs, count).map_err(|_| "startup grant bookkeeping allocation failed")?;
     Ok(refs)
 }
+
+/// Reserve the granted-handle, port rollback and file rollback ledgers before
+/// creating the image or acquiring any process resources. Each grant can add
+/// at most one entry to each ledger.
+pub(super) fn reserve_grant_buffers(
+    count: usize,
+    mut try_reserve: impl FnMut(&mut Vec<u64>, usize) -> Result<(), ()>,
+) -> Result<(Vec<u64>, Vec<u64>, Vec<u64>), &'static str> {
+    let granted = reserve(count, |v, n| try_reserve(v, n))?;
+    let ports = reserve(count, |v, n| try_reserve(v, n))?;
+    let files = reserve(count, |v, n| try_reserve(v, n))?;
+    Ok((granted, ports, files))
+}

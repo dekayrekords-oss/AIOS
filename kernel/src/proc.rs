@@ -5237,6 +5237,12 @@ fn spawn_with_grants_affinity(
     let mut shm_refs_taken = spawn_refs::reserve(memory_grants, |refs, count| {
         refs.try_reserve_exact(count).map_err(|_| ())
     })?;
+    // All three ledgers are bounded by the number of startup grants. Reserve
+    // before loading or publishing a process and before taking references.
+    let (mut granted, mut refs_taken, mut files) =
+        spawn_refs::reserve_grant_buffers(grants.len(), |v, count| {
+            v.try_reserve_exact(count).map_err(|_| ())
+        })?;
     let exports: [elf::Export; 1] = [("aios_syscall", syscall::syscall_address())];
     let mut image = elf::load(blob, &exports)?;
 
@@ -5330,9 +5336,8 @@ fn spawn_with_grants_affinity(
         // that is not the only reason the lock is taken here: `p.present` is set
         // true at the top of this block, so without it a concurrent
         // `handles_naming_port` or `reap` on another CPU would be writing this
-        // same slot through its own `&mut`. No allocation-heavy or freeing work
-        // happens under it beyond the two `Vec`s below, which is the same scope
-        // `reap`'s reference-release block already takes.
+        // same slot through its own `&mut`. The grant ledgers were reserved
+        // before loading, so their pushes do not allocate under this lock.
         let mut sg = lock_sched();
         {
             let t = &mut threads(&mut sg)[tid as usize];
@@ -5430,10 +5435,8 @@ fn spawn_with_grants_affinity(
         p.shm_frames = shm_model::ShmFrameUsage::EMPTY;
         p.shm_regions_created = 0;
         p.open_files = 0;
-        let mut granted = alloc::vec::Vec::with_capacity(grants.len());
-        // The port ids this loop has already taken a reference for. Only the
-        // rollback needs them; on success the references belong to the handles.
-        let mut refs_taken: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        // The port ledger is only needed for rollback; on success the
+        // references belong to the installed handles.
         let mut grant_failed = false;
         for (idx, g) in grants.iter().enumerate() {
             if g.kind == crate::ipc::ObjectKind::File {
@@ -5497,10 +5500,9 @@ fn spawn_with_grants_affinity(
             for port in refs_taken {
                 crate::ipc::ipc_state().release_ref(port);
             }
-            let files: alloc::vec::Vec<u64> = p
-                .handles
-                .entries_naming_object_kind(crate::ipc::ObjectKind::File)
-                .collect();
+            for object_id in p.handles.entries_naming_object_kind(crate::ipc::ObjectKind::File) {
+                files.push(object_id);
+            }
             p.handles = crate::ipc::HandleTable::new();
             p.open_files = 0;
             // Keep the PML4 published: reap_user_memory classifies mappings
