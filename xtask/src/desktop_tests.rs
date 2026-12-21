@@ -58,11 +58,24 @@ mod filecmd_ls_tests;
 mod tier_fallible_tests;
 #[path = "fatfs_buffer_tests.rs"]
 mod fatfs_buffer_tests;
+#[path = "fatfs_save_tests.rs"]
+mod fatfs_save_tests;
+#[path = "fatfs_chain_tests.rs"]
+mod fatfs_chain_tests;
+#[path = "fatfs_path_tests.rs"]
+mod fatfs_path_tests;
+#[path = "fatfs_listing_tests.rs"]
+mod fatfs_listing_tests;
+#[path = "fatfs_cache_tests.rs"]
+mod fatfs_cache_tests;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use aios_ps2kbd::{Action, Key, KeyEvent, Modifiers};
 use aios_text_render::PixelFormat;
+
+#[path = "exfat_dev_range_tests.rs"]
+mod exfat_dev_range_tests;
 
 use wm::{
     client_rect, title_bar_rect, Compositor, Rect, Rgb, ScreenInfo, Theme, Wallpaper, WinId,

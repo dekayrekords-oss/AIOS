@@ -32,6 +32,9 @@ const MAX_UPCASE_BYTES: u64 = 256 * 1024;
 /// 256 KiB is ~2700 three-entry file sets — far above the root of a model
 /// volume, small enough to bound kernel heap use.
 const MAX_CACHED_DIR_BYTES: usize = 256 * 1024;
+/// Maximum supported sector size in bytes, matching the `512..=4096` check in
+/// [`ExFatVol::open`].
+const MAX_SECTOR_SIZE: usize = 4096;
 
 /// One file/directory entry set, interpreted.
 #[derive(Debug, Clone)]
@@ -167,12 +170,14 @@ impl ExFatVol {
         if !(512..=4096).contains(&info.sector_size) || !info.sector_size.is_power_of_two() {
             return Err(VfsError::Io);
         }
-        // Peek the first 512 bytes for the signatures before trusting the
-        // sector size field.
-        let mut peek = vec![0u8; 512];
+        // Peek sector 0 for the signatures before trusting the sector size
+        // field; size the read to the device's validated sector size (512..=4096
+        // above) so 4 KiB-sector devices accept it.
+        let mut peek_buf = [0u8; MAX_SECTOR_SIZE];
+        let peek = &mut peek_buf[..info.sector_size as usize];
         let mut dev = dev;
-        dev.read(0, &mut peek).map_err(|_| VfsError::Io)?;
-        let boot0 = BootSector::parse(&peek).ok_or(VfsError::Io)?;
+        dev.read(0, peek).map_err(|_| VfsError::Io)?;
+        let boot0 = BootSector::parse(peek).ok_or(VfsError::Io)?;
         let ss = boot0.bytes_per_sector();
         if ss != info.sector_size as u64 {
             return Err(VfsError::Io);
@@ -365,6 +370,8 @@ impl ExFatVol {
         let mut pos = 0usize;
         let mut cur_lba = lba + off / ss as u64;
         let mut cur_off = (off % ss as u64) as usize;
+        // `ExFatVol::open` validates `self.ss` is in `512..=4096` (vol.rs:167).
+        let mut tmp_buf = [0u8; MAX_SECTOR_SIZE];
         while pos < buf.len() {
             let remaining = buf.len() - pos;
             if cur_off == 0 && remaining % ss == 0 {
@@ -374,9 +381,9 @@ impl ExFatVol {
                     .map_err(|_| VfsError::Io)?;
                 return Ok(());
             }
-            let mut tmp = vec![0u8; ss];
+            let tmp = &mut tmp_buf[..ss];
             self.dev
-                .read(cur_lba, &mut tmp)
+                .read(cur_lba, tmp)
                 .map_err(|_| VfsError::Io)?;
             let take = (ss - cur_off).min(remaining);
             buf[pos..pos + take].copy_from_slice(&tmp[cur_off..cur_off + take]);
@@ -582,6 +589,8 @@ impl ExFatVol {
         let mut pos = 0usize;
         let mut cur_lba = lba + off / ss as u64;
         let mut cur_off = (off % ss as u64) as usize;
+        // `ExFatVol::open` validates `self.ss` is in `512..=4096` (vol.rs:167).
+        let mut tmp_buf = [0u8; MAX_SECTOR_SIZE];
         while pos < buf.len() {
             let remaining = buf.len() - pos;
             if cur_off == 0 && remaining % ss == 0 {
@@ -590,12 +599,12 @@ impl ExFatVol {
                     .map_err(|_| VfsError::Io)?;
                 return Ok(());
             }
-            let mut tmp = vec![0u8; ss];
-            self.dev.read(cur_lba, &mut tmp).map_err(|_| VfsError::Io)?;
+            let tmp = &mut tmp_buf[..ss];
+            self.dev.read(cur_lba, tmp).map_err(|_| VfsError::Io)?;
             let take = (ss - cur_off).min(remaining);
             tmp[cur_off..cur_off + take].copy_from_slice(&buf[pos..pos + take]);
             self.dev
-                .write(cur_lba, &tmp)
+                .write(cur_lba, tmp)
                 .map_err(|_| VfsError::Io)?;
             pos += take;
             cur_lba += 1;

@@ -14,10 +14,12 @@
 extern crate alloc;
 
 mod read_buffer;
+mod dir_listing;
+mod fat_cache;
+mod save_alloc;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -129,23 +131,32 @@ pub fn encode_83(name: &str) -> Option<[u8; 11]> {
         None => (name, ""),
     };
     let mut out = [b' '; 11];
-    let base_up = base.to_uppercase();
-    if base_up.len() > 8 {
-        for (dst, c) in out[..6].iter_mut().zip(base_up.bytes().take(6)) {
-            *dst = sanitize83(c);
+    let mut base_up = uppercase_bytes(base);
+    for dst in &mut out[..8] {
+        match base_up.next() {
+            Some(byte) => *dst = sanitize83(byte),
+            None => break,
         }
+    }
+    // The old length test counted UTF-8 bytes after Unicode uppercasing.
+    // A ninth byte needs the same first-six-byte alias, even within a character.
+    if base_up.next().is_some() {
         out[6] = b'~';
         out[7] = b'1';
-    } else {
-        for (dst, c) in out[..8].iter_mut().zip(base_up.bytes()) {
-            *dst = sanitize83(c);
-        }
     }
-    let ext_up = ext.to_uppercase();
-    for (dst, c) in out[8..11].iter_mut().zip(ext_up.bytes()) {
-        *dst = sanitize83(c);
+    for (dst, byte) in out[8..11].iter_mut().zip(uppercase_bytes(ext)) {
+        *dst = sanitize83(byte);
     }
     Some(out)
+}
+
+/// Stream the same Unicode uppercase UTF-8 bytes as `str::to_uppercase`, without a String.
+fn uppercase_bytes(text: &str) -> impl Iterator<Item = u8> + '_ {
+    text.chars().flat_map(char::to_uppercase).flat_map(|c| {
+        let mut bytes = [0u8; 4];
+        let len = c.encode_utf8(&mut bytes).len();
+        bytes.into_iter().take(len)
+    })
 }
 
 fn sanitize83(b: u8) -> u8 {
@@ -181,23 +192,11 @@ fn fixed_name(raw: &[u8]) -> [u8; 11] {
 
 /// Decode an 8.3 slot to a printable name (e.g. `HELLO  TXT` -> `HELLO.TXT`).
 pub fn decode_83(entry: &[u8; 32]) -> String {
-    let mut base = String::new();
-    let mut ext = String::new();
-    for &b in &entry[0..8] {
-        if b != b' ' && b != 0 {
-            base.push(b as char);
-        }
-    }
-    for &b in &entry[8..11] {
-        if b != b' ' && b != 0 {
-            ext.push(b as char);
-        }
-    }
-    if ext.is_empty() {
-        base
-    } else {
-        format!("{}.{}", base, ext)
-    }
+    // Retain the exported String-returning API; listings use fallible ownership instead.
+    let decoded = dir_listing::ShortName::from_entry(entry);
+    let mut out = String::with_capacity(decoded.utf8_len());
+    decoded.append_to(&mut out);
+    out
 }
 
 /// Build a 32-byte directory entry (times zeroed).
@@ -225,7 +224,7 @@ pub struct FatVol {
     /// always matches FAT copy 0 on the medium, and a failed copy-0 write
     /// updates neither. Bounded by [`FAT_CACHE_MAX_SECTORS`]; beyond it,
     /// sectors are simply not cached.
-    fat_cache: BTreeMap<u64, Vec<u8>>,
+    fat_cache: fat_cache::Cache,
     /// Forward scan start for `alloc_cluster`. Invariant: no cluster below
     /// the hint is free, because the hint only rises past a cluster once that
     /// cluster is allocated (any non-zero entry, `FAT_BAD` included) and
@@ -302,7 +301,7 @@ impl FatVol {
             dev,
             bpb,
             dev_sectors,
-            fat_cache: BTreeMap::new(),
+            fat_cache: fat_cache::Cache::new(FAT_CACHE_MAX_SECTORS),
             next_free_hint: 2,
             free_count: None,
             fs_info_dirty: false,
@@ -432,15 +431,14 @@ impl FatVol {
         // A raw write bypasses `set_fat_entry`, so it cannot update the FAT
         // cache: if it landed on a FAT copy 0 sector, that cached sector is
         // now stale -- drop it (it is re-read and re-cached on demand).
-        // `set_fat_entry` re-inserts the fresh sector right after this call,
-        // so the write-through path is unaffected.
+        // An uncached `set_fat_entry` may admit its fresh sector afterward;
+        // its cached path writes through in place without this invalidation.
         let fat0 = self.bpb.reserved_sectors as u64;
         if lba >= fat0 && lba < fat0 + self.bpb.fat_size32 as u64 {
             self.fat_cache.remove(&(lba - fat0));
         }
-        // Every write this volume issues funnels through here, so this is the
-        // one place that has to record the outstanding durability debt. The
-        // device acknowledged the sector; whether it survives a power cut is
+        // Raw writes and the cached FAT-cell path both record durability debt.
+        // The device acknowledged the sector; whether it survives a power cut is
         // a separate question, answered only by `flush`.
         self.writes_since_flush = true;
         Ok(())
@@ -457,10 +455,9 @@ impl FatVol {
             Some(sec) => le_u32(sec, cell % self.sector_size()),
             None => {
                 let sec = self.read_raw_sector(absolute)?;
-                if self.fat_cache.len() < FAT_CACHE_MAX_SECTORS {
-                    self.fat_cache.insert(region_idx, sec.clone());
-                }
-                le_u32(&sec, cell % self.sector_size())
+                let raw = le_u32(&sec, cell % self.sector_size());
+                self.fat_cache.admit(region_idx, sec);
+                raw
             }
         };
         Ok(raw & 0x0FFF_FFFF)
@@ -469,8 +466,9 @@ impl FatVol {
     /// Write a 28-bit FAT entry to every FAT copy.
     ///
     /// Copy 0 is the one `fat_entry` reads, so it is written **through** the
-    /// cache: the modified sector replaces the cached one in the same call
-    /// that writes the device, and only after that write succeeds. A failed
+    /// cache: a cached cell is edited in place for the device write, restoring
+    /// its exact old bytes on failure. An uncached sector is admitted only
+    /// after the device write succeeds; index reservation refusal skips it. A failed
     /// copy-0 write therefore leaves both the device and the cache
     /// untouched, and a successful one leaves them equal -- the cache always
     /// matches FAT copy 0. If a *later* copy's write fails, copy 0 has
@@ -485,14 +483,6 @@ impl FatVol {
         for fat in 0..self.bpb.num_fats {
             let base = self.bpb.reserved_sectors as u64 + fat as u64 * self.bpb.fat_size32 as u64;
             let lba = base + region_idx;
-            let mut sec = if fat == 0 {
-                match self.fat_cache.get(&region_idx) {
-                    Some(cached) => cached.clone(),
-                    None => self.read_raw_sector(lba)?,
-                }
-            } else {
-                self.read_raw_sector(lba)?
-            };
             // The cell's old value, for the copy-0 commit bookkeeping below:
             // an alloc is old == 0 -> non-zero, a free is old != 0 -> 0, and
             // a chain link (old != 0 -> non-zero) changes neither count. The
@@ -501,18 +491,30 @@ impl FatVol {
             // reserved high nibble happens to be non-zero still counts as
             // free.
             let old = if fat == 0 {
-                le_u32(&sec, off) & 0x0FFF_FFFF
+                if let Some(sec) = self.fat_cache.get_mut(&region_idx) {
+                    // Borrow the existing sector; restore its exact cell on refusal.
+                    let dev = &mut self.dev;
+                    let old = fat_cache::write_cell(sec, off, value, |data| {
+                        dev.write_sector(lba, data).map_err(|_| VfsError::Io)
+                    })?;
+                    self.writes_since_flush = true;
+                    old
+                } else {
+                    let mut sec = self.read_raw_sector(lba)?;
+                    let old = fat_cache::write_cell(&mut sec, off, value, |data| {
+                        self.write_raw_sector(lba, data)
+                    })?;
+                    self.fat_cache.admit(region_idx, sec);
+                    old
+                }
             } else {
+                let mut sec = self.read_raw_sector(lba)?;
+                fat_cache::write_cell(&mut sec, off, value, |data| {
+                    self.write_raw_sector(lba, data)
+                })?;
                 0
             };
-            sec[off..off + 4].copy_from_slice(&value.to_le_bytes());
-            self.write_raw_sector(lba, &sec)?;
             if fat == 0 {
-                if self.fat_cache.contains_key(&region_idx)
-                    || self.fat_cache.len() < FAT_CACHE_MAX_SECTORS
-                {
-                    self.fat_cache.insert(region_idx, sec);
-                }
                 if value == 0 {
                     // Copy 0 has committed the free on the device and in the
                     // cache, so the cluster is free *now*: lower the hint
@@ -547,12 +549,11 @@ impl FatVol {
     /// `xtask`'s fixture reads its `windows(2)` gaps as inter-cluster hops.
     /// A cluster's remaining `sectors_per_cluster - 1` sectors are contiguous
     /// after its first (`Bpb::cluster_to_lba`), so nothing is lost by naming
-    /// only the base -- but every consumer that wants a slot past a cluster's
-    /// first sector must expand it through `dir_slot`, the one place that knows
-    /// the geometry. Directory walkers (`read_dir_entry_at`,
-    /// `write_dir_entry_at`, `find_in_dir`, `append_dir_entry`, `read_dir`) do
-    /// exactly that; a walker that expands on its own instead sees each
-    /// cluster's first sector `sectors_per_cluster` times.
+    /// only the base. Slot access uses `dir_slot` for the within-cluster
+    /// geometry; directory scans expand every base into its contiguous sectors.
+    /// Internal callers validate/count the chain and walk it with a cursor,
+    /// rather than materializing this public list. Neither representation may
+    /// expose a cluster's first sector `sectors_per_cluster` times.
     ///
     /// R13 was the opposite failure: an `spc >= 2` directory exposed
     /// 16 slots/cluster instead of the physical 32, so creating or writing any
@@ -584,12 +585,29 @@ impl FatVol {
         }
     }
 
-    /// Number of *clusters* in the chain rooted at `start`.
+    /// Number of *clusters* in the chain rooted at `start`, without heap scratch.
     ///
-    /// `cluster_lbas` returns one LBA per cluster, so the length is already the
-    /// cluster count `grow_to` wants; no sector arithmetic belongs here.
+    /// Validate the entire chain just as `cluster_lbas` does. Directory callers
+    /// must do this before inspecting even an early matching/free/end slot:
+    /// otherwise a corrupt tail could turn the old `Io` into success or a write.
     pub fn chain_len(&mut self, start: u32) -> Result<u32, VfsError> {
-        Ok(self.cluster_lbas(start)?.len() as u32)
+        let budget = self.cluster_budget().ok_or(VfsError::Io)?;
+        let mut c = start;
+        let mut steps = 0u64;
+        loop {
+            if !Self::in_data_range(c, budget) || steps >= budget {
+                return Err(VfsError::Io);
+            }
+            steps += 1;
+            let next = self.fat_entry(c)?;
+            if next == FAT_BAD {
+                return Err(VfsError::Io);
+            }
+            if Self::is_eoc(next) {
+                return Ok(steps as u32);
+            }
+            c = next;
+        }
     }
 
     /// Advance a chain cursor `(cluster, index)` to `target`, applying exactly
@@ -851,9 +869,20 @@ impl FatVol {
         ))
     }
 
+    /// Validate the whole directory chain, then locate one slot with constant scratch.
+    fn dir_slot_in_chain(&mut self, dc: u32, idx: usize) -> Result<Option<(u64, usize)>, VfsError> {
+        let count = self.chain_len(dc)?;
+        let per_cluster = (self.bpb.bytes_per_cluster() / 32) as usize;
+        if per_cluster == 0 || idx / per_cluster >= count as usize {
+            return Ok(None);
+        }
+        let cluster = self.nth_cluster(dc, (idx / per_cluster) as u32)?;
+        // Reuse the existing slot geometry on this one cluster, without an LBA Vec.
+        Ok(self.dir_slot(&[self.bpb.cluster_to_lba(cluster)], idx % per_cluster))
+    }
+
     pub fn read_dir_entry_at(&mut self, dc: u32, idx: usize) -> Result<[u8; 32], VfsError> {
-        let lbas = self.cluster_lbas(dc)?;
-        let (lba, off) = self.dir_slot(&lbas, idx).ok_or(VfsError::NotFound)?;
+        let (lba, off) = self.dir_slot_in_chain(dc, idx)?.ok_or(VfsError::NotFound)?;
         let sec = self.read_raw_sector(lba)?;
         Ok(sec[off..off + 32].try_into().unwrap())
     }
@@ -864,8 +893,7 @@ impl FatVol {
         idx: usize,
         entry: &[u8; 32],
     ) -> Result<(), VfsError> {
-        let lbas = self.cluster_lbas(dc)?;
-        let (lba, off) = self.dir_slot(&lbas, idx).ok_or(VfsError::Io)?;
+        let (lba, off) = self.dir_slot_in_chain(dc, idx)?.ok_or(VfsError::Io)?;
         let mut sec = self.read_raw_sector(lba)?;
         sec[off..off + 32].copy_from_slice(entry);
         self.write_raw_sector(lba, &sec)
@@ -877,11 +905,14 @@ impl FatVol {
         dc: u32,
         short: &[u8; 11],
     ) -> Result<(usize, u32, u32, u8), VfsError> {
-        let lbas = self.cluster_lbas(dc)?;
+        let count = self.chain_len(dc)?;
+        let mut cursor = (dc, 0);
         let per = self.sector_size() / 32;
         let nsec = self.bpb.sectors_per_cluster as usize;
         let mut idx = 0usize;
-        for cl in lbas {
+        for ci in 0..count {
+            cursor = self.advance_to(cursor.0, cursor.1, ci)?;
+            let cl = self.bpb.cluster_to_lba(cursor.0);
             for s in 0..nsec {
                 let sec = self.read_raw_sector(cl + s as u64)?;
                 for e in 0..per {
@@ -906,13 +937,16 @@ impl FatVol {
 
     /// Append `entry` to a directory, growing its chain if needed.
     pub fn append_dir_entry(&mut self, dc: u32, entry: &[u8; 32]) -> Result<usize, VfsError> {
-        let lbas = self.cluster_lbas(dc)?;
+        let count = self.chain_len(dc)?;
+        let mut cursor = (dc, 0);
         let per = self.sector_size() / 32;
         let nsec = self.bpb.sectors_per_cluster as usize;
         let mut idx = 0usize;
-        for cl in &lbas {
+        for ci in 0..count {
+            cursor = self.advance_to(cursor.0, cursor.1, ci)?;
+            let cl = self.bpb.cluster_to_lba(cursor.0);
             for s in 0..nsec {
-                let lba = *cl + s as u64;
+                let lba = cl + s as u64;
                 let mut sec = self.read_raw_sector(lba)?;
                 for e in 0..per {
                     let first = sec[e * 32];
@@ -925,67 +959,8 @@ impl FatVol {
                 }
             }
         }
-        let slots = idx;
         let tail = self.chain_tail(dc)?;
-        let new = self.alloc_cluster()?;
-        // `alloc_cluster` has already marked `new` end-of-chain, so from here
-        // until the successful return the directory either owns one cluster it
-        // did not own before, or the volume has been charged for one it never
-        // got. All three steps below can fail, and each one has to give the
-        // cluster back: the caller sees a create that failed, and a failed
-        // create must not cost capacity. That was the case before this
-        // rollback existed -- on this 64-cluster fixture one stranded cluster
-        // is 1.6% of the volume, and enough of them turn a create into a
-        // spurious `NoSpace`.
-        if let Err(e) = self.set_fat_entry(tail, new) {
-            return Err(self.undo_dir_growth(tail, new, e));
-        }
-        let blank = vec![0u8; self.bpb.bytes_per_cluster() as usize];
-        if let Err(e) = self.write_cluster(new, &blank) {
-            return Err(self.undo_dir_growth(tail, new, e));
-        }
-        if let Err(e) = self.write_dir_entry_at(dc, slots, entry) {
-            return Err(self.undo_dir_growth(tail, new, e));
-        }
-        Ok(slots)
-    }
-
-    /// Give back the one cluster [`Self::append_dir_entry`] allocated for a
-    /// directory before it failed, then return the failure that caused it.
-    ///
-    /// **Two states, one give-back.** The cluster may already be linked in as
-    /// the directory's new tail (the blank-write and entry-write arms), or it
-    /// may still be only allocated and reachable from nothing (the link arm).
-    /// Both want the same ending -- `tail` ends the chain and `new` is free --
-    /// and rewriting an end-of-chain marker that never changed is idempotent,
-    /// so the two states need no separate paths.
-    ///
-    /// **What may be rolled back, and what may not.** Only the cluster *this
-    /// call itself* linked in as the directory's new tail, and only while
-    /// nothing has been published into it. Clusters the directory already
-    /// owned are never touched: they may hold live entries, and truncating
-    /// below the pre-call tail would delete names the caller never asked to
-    /// delete. The caller-visible guarantee is therefore narrow and exact --
-    /// the directory's chain length and the volume's free count both return to
-    /// their pre-call values, and no name appears or disappears.
-    ///
-    /// **The unlink happens before the free.** Freeing first would leave
-    /// `tail` pointing at a cluster the allocation map calls free: a dangling
-    /// chain link, strictly worse than the leak this repairs, and exactly the
-    /// failure mode the ordering rule in `remove` exists to prevent. If the
-    /// unlink is itself refused the give-back stops there: the volume keeps
-    /// the cluster rather than gaining a dangling link. That is the
-    /// pre-existing behaviour, and an honest outcome -- capacity is lost, but
-    /// nothing is left pointing at a cluster the allocation map calls free.
-    ///
-    /// **Best-effort, on the same terms as [`Self::grow_to`].** The original
-    /// failure is what the caller sees; substituting a rollback fault would
-    /// name the wrong cause and hide the one that actually stopped the create.
-    fn undo_dir_growth(&mut self, tail: u32, new: u32, cause: VfsError) -> VfsError {
-        if self.set_fat_entry(tail, FAT_EOC).is_ok() {
-            let _ = self.free_chain(new);
-        }
-        cause
+        save_alloc::grow_directory(self, dc, tail, idx, entry)
     }
 
     // ---- file data ----
@@ -1439,14 +1414,9 @@ impl FatVol {
         if target < 2 {
             return Ok(());
         }
-        let mut stack: Vec<u32> = vec![self.bpb.root_cluster];
-        let mut visited: Vec<u32> = Vec::new();
+        let mut walk = save_alloc::Walk::new(self.bpb.root_cluster, save_alloc::reserve_walk)?;
         let budget = self.cluster_budget().ok_or(VfsError::Io)?;
-        while let Some(dc) = stack.pop() {
-            if visited.contains(&dc) {
-                continue;
-            }
-            visited.push(dc);
+        while let Some(dc) = walk.next()? {
             let mut cl = dc;
             let mut steps = 0u64;
             let nsec = self.bpb.sectors_per_cluster as usize;
@@ -1472,7 +1442,7 @@ impl FatVol {
                         let fc = (hi << 16) | lo;
                         if sec[o + 11] & ATTR_DIRECTORY != 0 {
                             if fc >= 2 {
-                                stack.push(fc);
+                                walk.queue(fc)?;
                             }
                         } else if fc == target {
                             sec[o + 28..o + 32].copy_from_slice(&size.to_le_bytes());
@@ -1616,18 +1586,20 @@ impl FatFilesystem {
     /// directory; otherwise a file. Returns (clusters, size, attrs).
     fn resolve(&mut self, path: &Path, want_dir: bool) -> Result<(u32, u32, u8), VfsError> {
         let mut cur = self.root_cluster();
-        let comps: Vec<&str> = path.components().collect();
-        if comps.is_empty() {
+        let relative = path.as_display();
+        if relative.is_empty() {
             return Ok((cur, 0, ATTR_DIRECTORY));
         }
-        for (i, comp) in comps.iter().enumerate() {
+        // Path is already normalized; components() would allocate an internal Vec.
+        let mut comps = relative.split('/').peekable();
+        while let Some(comp) = comps.next() {
             let short = encode_83(comp).ok_or(VfsError::InvalidPath)?;
             match self.vol.find_in_dir(cur, &short) {
                 Ok((_, cluster, size, attr)) => {
                     let is_dir = attr & ATTR_DIRECTORY != 0;
                     if is_dir {
                         cur = cluster;
-                    } else if i == comps.len() - 1 && !want_dir {
+                    } else if comps.peek().is_none() && !want_dir {
                         return Ok((cluster, size, attr));
                     } else {
                         return Err(VfsError::NotDir);
@@ -1897,17 +1869,22 @@ impl FileSystem for FatFilesystem {
         if attr & ATTR_DIRECTORY == 0 {
             return Err(VfsError::NotDir);
         }
-        let lbas = self.vol.cluster_lbas(cur)?;
+        let count = self.vol.chain_len(cur)?;
+        let mut cursor = (cur, 0);
         let per = self.vol.sector_size() / 32;
         let nsec = self.vol.bpb().sectors_per_cluster as usize;
-        let mut out = Vec::new();
-        for cl in lbas {
+        let mut out = dir_listing::Listing::new(
+            dir_listing::reserve_entries, dir_listing::reserve_name,
+        );
+        for ci in 0..count {
+            cursor = self.vol.advance_to(cursor.0, cursor.1, ci)?;
+            let cl = self.vol.bpb.cluster_to_lba(cursor.0);
             for s in 0..nsec {
                 let sec = self.vol.read_raw_sector(cl + s as u64)?;
                 for e in 0..per {
                     let ent = entry_slot(&sec, e);
                     if ent[0] == 0x00 {
-                        return Ok(out);
+                        return Ok(out.finish());
                     }
                     if ent[0] == 0xe5
                         || ent[11] & ATTR_LFN == ATTR_LFN
@@ -1919,19 +1896,15 @@ impl FileSystem for FatFilesystem {
                         continue;
                     }
                     let is_dir = ent[11] & ATTR_DIRECTORY != 0;
-                    out.push(DirEntry {
-                        name: decode_83(&ent),
-                        file_type: if is_dir {
-                            FileType::Dir
-                        } else {
-                            FileType::File
-                        },
-                        len: if is_dir { 0 } else { le_u32(&ent, 28) as u64 },
-                    });
+                    out.push(
+                        &ent,
+                        if is_dir { FileType::Dir } else { FileType::File },
+                        if is_dir { 0 } else { le_u32(&ent, 28) as u64 },
+                    )?;
                 }
             }
         }
-        Ok(out)
+        Ok(out.finish())
     }
 
     /// Remove a file: retire the name, then give the chain back.
