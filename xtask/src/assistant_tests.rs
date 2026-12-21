@@ -628,9 +628,11 @@ fn the_window_backlog_fails_every_drop_at_both_entry_points() {
     let replace = fn_body(panel, "replace_failure");
     assert!(replace.contains("into.clear()"));
     assert!(replace.contains("into.push_str(bounded_prefix(reason, MAX_MESSAGE_BYTES))"));
-    let submit = fn_body(panel, "submit");
-    let reserve = submit.find("String::with_capacity(MAX_MESSAGE_BYTES)").unwrap();
-    assert!(reserve < submit.find("self.push_message(").unwrap());
+    let submit = fn_body(panel, "try_submit_with");
+    let reserve = submit.find("reserve.text(&mut reply, MAX_MESSAGE_BYTES)?").unwrap();
+    let slots = submit.find("reserve.slots(&mut self.messages, 2)?").unwrap();
+    let publish = submit.find("self.push_message(").unwrap();
+    assert!(reserve < slots && slots < publish);
     assert!(!fail.contains("dropped_events"));
 }
 
@@ -1316,4 +1318,205 @@ fn startup_arguments_with_no_grants_keep_placeholders_literal() {
         spawn_argument_buffers::fill(args, &[], &mut owned, &mut refs);
         assert_eq!(refs.as_slice(), args);
     }
+}
+
+/// Each successful stage uses the real fallible reservation. A refusal is
+/// injected at the operation boundary, never by replacing panel behavior.
+struct RefuseReservation {
+    calls: usize,
+    fail: usize,
+}
+
+impl RefuseReservation {
+    fn at(fail: usize) -> Self { Self { calls: 0, fail } }
+    fn step(&mut self) -> Result<(), ()> {
+        self.calls += 1;
+        if self.calls == self.fail { Err(()) } else { Ok(()) }
+    }
+}
+
+impl assistant::admission::Reserve for RefuseReservation {
+    fn text(&mut self, into: &mut String, additional: usize) -> Result<(), ()> {
+        self.step()?;
+        into.try_reserve_exact(additional).map_err(|_| ())
+    }
+    fn slots<T>(&mut self, into: &mut Vec<T>, additional: usize) -> Result<(), ()> {
+        self.step()?;
+        into.try_reserve_exact(additional).map_err(|_| ())
+    }
+}
+
+fn assert_panel_refusal_pixels(a: &mut Assistant, reason: &str) -> RenderDamage {
+    let (cols, rows) = a.size();
+    let mut pixels = vec![0; cols * CW * rows * CH];
+    let mut target = Surface::new(&mut pixels, cols * CW, rows * CH, cols * CW,
+                                  PixelFormat::GOP_BGR).unwrap();
+    let damage = a.render(&mut target, CW, CH);
+    let mut expected_pixels = vec![0; cols * CW * CH];
+    let mut expected = Surface::new(&mut expected_pixels, cols * CW, CH, cols * CW,
+                                    PixelFormat::GOP_BGR).unwrap();
+    for col in 0..cols {
+        let ch = reason.chars().nth(col);
+        aios_text_render::draw_cell(&mut expected, col * CW, 0, CW, CH,
+            &aios_text_render::Cell { ch: ch.unwrap_or('-'), fg: if ch.is_some() { 9 } else { 8 },
+                                     bg: 0, bold: false });
+    }
+    for y in 0..CH {
+        assert_eq!(target.row((rows - 2) * CH + y), expected.row(y),
+                   "the named refusal reaches the panel pixels");
+    }
+    damage
+}
+
+#[test]
+fn submission_refuses_each_allocation_without_publishing_or_consuming_ids() {
+    for failed in 1..=3 {
+        let mut a = panel();
+        let first = a.submit("kept");
+        assert!(a.on_event(chunk(first, 0, "partial")));
+        let messages = a.messages().to_vec();
+        let capacities = a.storage_capacities();
+        let mut reserve = RefuseReservation::at(failed);
+        assert_eq!(a.try_submit_with("not admitted", &mut reserve), Err(assistant::SUBMIT_REFUSED));
+        assert_eq!(reserve.calls, failed, "stop at the first refused allocation");
+        assert_eq!(a.messages(), messages.as_slice());
+        assert_eq!(a.last_req_id(), Some(first));
+        assert_eq!(a.pending(), 1);
+        assert_eq!(a.storage_capacities(), capacities);
+        assert_eq!(a.refusal_reason(), Some(assistant::SUBMIT_REFUSED));
+        assert_panel_refusal_pixels(&mut a, assistant::SUBMIT_REFUSED);
+        assert_eq!(a.storage_capacities(), capacities);
+        assert_eq!(a.try_submit("retry"), Ok(first + 1));
+        assert_eq!(a.refusal_reason(), None);
+        assert_eq!(a.pending(), 2);
+    }
+}
+
+#[test]
+fn typed_submission_refusals_keep_the_input_buffer_and_allow_retry() {
+    for failed in 1..=4 {
+        let mut a = panel();
+        for &byte in b"keep this line" { a.input_byte(byte); }
+        let pointer = a.input().as_ptr();
+        let capacities = a.storage_capacities();
+        let mut reserve = RefuseReservation::at(failed);
+        assert!(a.input_byte_with(b'\n', &mut reserve).is_none());
+        assert_eq!(reserve.calls, failed);
+        assert_eq!(a.input(), "keep this line");
+        assert_eq!(a.input().as_ptr(), pointer);
+        assert_eq!(a.storage_capacities(), capacities);
+        assert!(a.messages().is_empty());
+        assert_eq!(a.last_req_id(), None);
+        assert_eq!(a.pending(), 0);
+        assert_panel_refusal_pixels(&mut a, assistant::SUBMIT_REFUSED);
+        assert_eq!(a.input_byte(b'\n').as_deref(), Some("keep this line"));
+        assert_eq!(a.last_req_id(), Some(1));
+        assert_eq!(a.messages().len(), 2);
+        assert_eq!(a.pending(), 1);
+        assert!(a.input().is_empty());
+        assert!(a.storage_capacities()[0] >= MAX_INPUT_BYTES);
+    }
+}
+
+#[test]
+fn successful_submission_reserves_both_slots_and_keeps_utf8_and_event_rules() {
+    let mut a = panel();
+    let prompt = "x".repeat(MAX_INPUT_BYTES - 1) + "é";
+    let mut reserve = RefuseReservation::at(0);
+    let id = a.try_submit_with(&prompt, &mut reserve).unwrap();
+    assert_eq!(reserve.calls, 3);
+    assert_eq!(id, 1);
+    assert_eq!(a.messages()[0].text, &prompt[..MAX_INPUT_BYTES - 1]);
+    assert!(a.messages()[0].truncated);
+    assert_eq!(a.messages()[1].req_id, id);
+    assert!(a.messages()[1].streaming);
+    let capacities = a.storage_capacities();
+    assert!(capacities[3] >= 2);
+    let reply_capacity = reply(&a, id).text.capacity();
+    let reply_pointer = reply(&a, id).text.as_ptr();
+    assert!(reply_capacity >= MAX_MESSAGE_BYTES);
+    assert!(a.on_event(chunk(id, 0, "stream")));
+    assert!(a.fail_request(id, "helper unavailable"));
+    assert_eq!(a.storage_capacities(), capacities);
+    assert_eq!(reply(&a, id).text.capacity(), reply_capacity);
+    assert_eq!(reply(&a, id).text.as_ptr(), reply_pointer);
+    assert_eq!(a.reply_text(id), Some("helper unavailable"));
+    assert_eq!(a.try_submit("next"), Ok(2));
+}
+
+#[test]
+fn resize_refusals_keep_both_grids_and_messages_then_retry_atomically() {
+    for failed in 1..=2 {
+        let mut a = panel();
+        let id = a.submit("kept");
+        a.input_byte(b'x');
+        let mut pixels = buffer();
+        assert!(render(&mut a, &mut pixels).full);
+        let messages = a.messages().to_vec();
+        let capacities = a.storage_capacities();
+        let mut reserve = RefuseReservation::at(failed);
+        assert_eq!(a.try_resize_with(COLS + 3, ROWS + 2, &mut reserve), Err(assistant::RESIZE_REFUSED));
+        assert_eq!(reserve.calls, failed);
+        assert_eq!(a.size(), (COLS, ROWS));
+        assert_eq!(a.storage_capacities(), capacities);
+        assert_eq!(a.messages(), messages.as_slice());
+        assert_eq!(a.input(), "x");
+        assert_eq!(a.last_req_id(), Some(id));
+        let damage = assert_panel_refusal_pixels(&mut a, assistant::RESIZE_REFUSED);
+        assert!(!damage.full, "a refused resize retains the old rendered grids");
+        assert_eq!(damage.rows(), &[(ROWS - 2) as u16]);
+        assert_eq!(a.storage_capacities(), capacities);
+        assert_eq!(a.try_resize(usize::MAX, 2), Err(assistant::RESIZE_REFUSED));
+        assert_eq!(a.size(), (COLS, ROWS));
+        assert_eq!(a.storage_capacities(), capacities);
+        assert_eq!(a.try_resize(COLS + 3, ROWS + 2), Ok(()));
+        assert_eq!(a.size(), (COLS + 3, ROWS + 2));
+        assert_eq!(a.messages(), messages.as_slice());
+        assert_eq!(a.input(), "x");
+        let cells = (COLS + 3) * (ROWS + 2);
+        let next = a.storage_capacities();
+        assert!(next[1] >= cells && next[2] >= cells);
+        let mut pixels = vec![0; (COLS + 3) * CW * (ROWS + 2) * CH];
+        let mut surface = Surface::new(&mut pixels, (COLS + 3) * CW, (ROWS + 2) * CH,
+                                      (COLS + 3) * CW, PixelFormat::GOP_BGR).unwrap();
+        assert!(a.render(&mut surface, CW, CH).full);
+        assert!(a.render(&mut surface, CW, CH).is_empty());
+        assert_eq!(a.storage_capacities(), next);
+    }
+}
+
+#[test]
+fn queued_prompt_preparation_refuses_before_copy_or_backlog_eviction() {
+    for failed in 1..=2 {
+        let mut queue = vec![7u64, 8];
+        let capacity = queue.capacity();
+        let mut reserve = RefuseReservation::at(failed);
+        assert!(assistant::admission::queued_text(&mut queue, 8, "wire prompt", &mut reserve).is_err());
+        assert_eq!(reserve.calls, failed);
+        assert_eq!(queue, [7, 8], "preparation never evicts an existing id");
+        if failed == 1 { assert_eq!(queue.capacity(), capacity); }
+    }
+    let mut queue: Vec<u64> = (1..=8).collect();
+    let mut reserve = RefuseReservation::at(1);
+    assert_eq!(assistant::admission::queue_slot(&mut queue, 8, &mut reserve), Ok(()));
+    assert_eq!(reserve.calls, 0, "a full backlog will reuse its oldest slot after admission");
+    assert_eq!(queue, [1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[test]
+fn queued_prompt_preparation_preserves_full_wire_text_and_reserved_slot() {
+    let prompt = "é wire prompt ".repeat(40);
+    let mut queue: Vec<String> = Vec::new();
+    let mut reserve = RefuseReservation::at(0);
+    let owned = assistant::admission::queued_text(&mut queue, 8, &prompt, &mut reserve).unwrap();
+    assert_eq!(reserve.calls, 2);
+    assert_eq!(owned, prompt, "the full programmatic prompt retains its wire bytes");
+    let capacity = queue.capacity();
+    let pointer = owned.as_ptr();
+    let text_capacity = owned.capacity();
+    queue.push(owned);
+    assert_eq!(queue.capacity(), capacity, "publication uses the reserved slot");
+    assert_eq!(queue[0].as_ptr(), pointer);
+    assert_eq!(queue[0].capacity(), text_capacity);
+    assert_eq!(queue[0], prompt);
 }

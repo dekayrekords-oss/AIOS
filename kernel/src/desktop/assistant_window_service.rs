@@ -33,6 +33,14 @@ pub fn service() {
                 let Some(byte) = aios_ps2kbd::shell_byte(event) else {
                     continue;
                 };
+                if matches!(byte, b'\n' | b'\r') && !s.panel.input().is_empty() {
+                    if super::assistant::admission::queue_slot(
+                        &mut s.pending, MAX_PENDING, &mut super::assistant::admission::HeapReserve,
+                    ).is_err() {
+                        s.panel.refuse(super::assistant::QUEUE_REFUSED);
+                        continue;
+                    }
+                }
                 if let Some(prompt) = s.panel.input_byte(byte) {
                     let req_id = s.panel.last_req_id().unwrap_or(0);
                     if s.pending.len() >= MAX_PENDING {

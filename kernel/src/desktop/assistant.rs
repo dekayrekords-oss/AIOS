@@ -41,6 +41,16 @@ use aios_text_render::{draw_cell, Cell, Surface};
 mod wrapping;
 pub use wrapping::visit_wrapped_lines;
 
+#[path = "assistant_admission.rs"]
+pub mod admission;
+use admission::{HeapReserve, Reserve};
+
+/// Allocation refusals are static so reporting them never needs more memory.
+pub const SUBMIT_REFUSED: &str = "err> prompt memory refused";
+#[cfg(test)]
+pub const RESIZE_REFUSED: &str = "err> resize memory refused";
+pub const QUEUE_REFUSED: &str = "err> prompt queue memory refused";
+
 /// Bytes of transcript text kept. The oldest messages are evicted once the
 /// text they hold exceeds this, so a long session keeps far more than a
 /// message count ever allowed — and the cost is bounded by a number that can
@@ -170,6 +180,7 @@ pub struct Assistant {
     dropped_events: u32,
     reordered_chunks: u32,
     ever_rendered: bool,
+    refusal: Option<&'static str>,
 }
 
 impl Assistant {
@@ -195,6 +206,7 @@ impl Assistant {
             dropped_events: 0,
             reordered_chunks: 0,
             ever_rendered: false,
+            refusal: None,
         };
         panel.grid.try_reserve_exact(cells).ok()?;
         panel.scratch.try_reserve_exact(cells).ok()?;
@@ -206,6 +218,7 @@ impl Assistant {
 
     /// Allocated input, current-grid, scratch-grid and message-slot capacities.
     /// These exclude the separately owned message strings.
+    #[cfg(test)]
     pub fn storage_capacities(&self) -> [usize; 4] {
         [
             self.input.capacity(),
@@ -220,34 +233,84 @@ impl Assistant {
         (self.cols, self.rows)
     }
 
-    /// Change the grid size. The next render is a full redraw.
+    /// Change the grid size. A refused resize retains the old panel and shows
+    /// a reason; callers needing the outcome can use try_resize.
+    #[cfg(test)]
     pub fn resize(&mut self, cols: usize, rows: usize) {
-        if (cols, rows) == (self.cols, self.rows) {
-            return;
-        }
-        self.cols = cols;
-        self.rows = rows;
-        self.grid = alloc::vec![Cell::default(); cols * rows];
-        self.scratch = alloc::vec![Cell::default(); cols * rows];
-        self.ever_rendered = false;
+        let _ = self.try_resize(cols, rows);
     }
 
-    /// Submit `prompt` as a new request and return its `req_id`.
-    ///
-    /// The user message and an empty streaming reply go into the transcript at
-    /// once, so the panel shows the question immediately and the answer fills
-    /// in as tokens arrive. Ids are never reused.
+    /// Prepare both replacement grids before changing size or dropping either
+    /// old grid. The next successful render after a resize is a full redraw.
+    #[cfg(test)]
+    pub fn try_resize(&mut self, cols: usize, rows: usize) -> Result<(), &'static str> {
+        self.try_resize_with(cols, rows, &mut HeapReserve)
+    }
+
+    /// The same resize with the reservation operations supplied by the caller.
+    #[cfg(test)]
+    pub fn try_resize_with<R: Reserve>(
+        &mut self, cols: usize, rows: usize, reserve: &mut R,
+    ) -> Result<(), &'static str> {
+        if (cols, rows) == (self.cols, self.rows) {
+            return Ok(());
+        }
+        let prepared = (|| {
+            let cells = cols.checked_mul(rows).ok_or(())?;
+            let mut grid = Vec::new();
+            let mut scratch = Vec::new();
+            reserve.slots(&mut grid, cells)?;
+            reserve.slots(&mut scratch, cells)?;
+            grid.resize(cells, Cell::default());
+            scratch.resize(cells, Cell::default());
+            Ok::<_, ()>((grid, scratch))
+        })();
+        let (grid, scratch) = prepared.map_err(|_| {
+            self.refuse(RESIZE_REFUSED);
+            RESIZE_REFUSED
+        })?;
+        self.cols = cols;
+        self.rows = rows;
+        self.grid = grid;
+        self.scratch = scratch;
+        self.ever_rendered = false;
+        self.refusal = None;
+        Ok(())
+    }
+
+    /// Submit a request, or return the reserved invalid id 0 on allocation
+    /// refusal. A refusal is visible and publishes no message or request id.
     pub fn submit(&mut self, prompt: &str) -> u64 {
-        // Admission already allocates the prompt and message slots. Reserve the
-        // reply's full byte bound here too, before publishing either message:
-        // streaming, failure settlement and abort must not grow this buffer.
-        let reply_text = String::with_capacity(MAX_MESSAGE_BYTES);
+        self.try_submit(prompt).unwrap_or(0)
+    }
+
+    /// Reserve prompt, reply and both message slots before publishing either
+    /// transcript entry. Ids are never consumed by refused requests.
+    pub fn try_submit(&mut self, prompt: &str) -> Result<u64, &'static str> {
+        self.try_submit_with(prompt, &mut HeapReserve)
+    }
+
+    /// The same admission with actual reservation operations supplied by the caller.
+    pub fn try_submit_with<R: Reserve>(
+        &mut self, prompt: &str, reserve: &mut R,
+    ) -> Result<u64, &'static str> {
+        let prepared = (|| {
+            let text = admission::copy_text(bounded_prefix(prompt, MAX_INPUT_BYTES), reserve)?;
+            let mut reply = String::new();
+            reserve.text(&mut reply, MAX_MESSAGE_BYTES)?;
+            reserve.slots(&mut self.messages, 2)?;
+            Ok::<_, ()>((text, reply))
+        })();
+        let (text, reply) = prepared.map_err(|_| {
+            self.refuse(SUBMIT_REFUSED);
+            SUBMIT_REFUSED
+        })?;
         let req_id = self.next_req_id;
         self.next_req_id = self.next_req_id.saturating_add(1);
         self.push_message(Message {
             req_id,
             role: Role::User,
-            text: cut(prompt, MAX_INPUT_BYTES),
+            text,
             streaming: false,
             truncated: prompt.len() > MAX_INPUT_BYTES,
             next_chunk: 0,
@@ -255,13 +318,24 @@ impl Assistant {
         self.push_message(Message {
             req_id,
             role: Role::Assistant,
-            text: reply_text,
+            text: reply,
             streaming: true,
             truncated: false,
             next_chunk: 0,
         });
         self.scroll = 0;
-        req_id
+        self.refusal = None;
+        Ok(req_id)
+    }
+
+    /// Show a static refusal on the separator row without allocating a message.
+    pub fn refuse(&mut self, reason: &'static str) {
+        self.refusal = Some(reason);
+    }
+
+    #[cfg(test)]
+    pub fn refusal_reason(&self) -> Option<&'static str> {
+        self.refusal
     }
 
     fn push_message(&mut self, message: Message) {
@@ -406,6 +480,11 @@ impl Assistant {
     /// Printable ASCII inserts, `\n`/`\r` submits, `0x08`/`0x7F` deletes, `\t`
     /// inserts a space. Anything else is ignored.
     pub fn input_byte(&mut self, byte: u8) -> Option<String> {
+        self.input_byte_with(byte, &mut HeapReserve)
+    }
+
+    /// Input admission using the same reservation operations as try_submit.
+    pub fn input_byte_with<R: Reserve>(&mut self, byte: u8, reserve: &mut R) -> Option<String> {
         match byte {
             b'\n' | b'\r' => {
                 if self.input.is_empty() {
@@ -414,9 +493,15 @@ impl Assistant {
                 // Keep a reserved line for the next printable byte. A refused
                 // replacement leaves this line and request accounting untouched.
                 let mut replacement = String::new();
-                replacement.try_reserve_exact(MAX_INPUT_BYTES).ok()?;
+                if reserve.text(&mut replacement, MAX_INPUT_BYTES).is_err() {
+                    self.refuse(SUBMIT_REFUSED);
+                    return None;
+                }
                 let prompt = core::mem::replace(&mut self.input, replacement);
-                self.submit(&prompt);
+                if self.try_submit_with(&prompt, reserve).is_err() {
+                    self.input = prompt;
+                    return None;
+                }
                 Some(prompt)
             }
             0x08 | 0x7F => {
@@ -605,6 +690,9 @@ impl Assistant {
                 bold: false,
             };
         }
+        if let Some(reason) = self.refusal {
+            put_chars(&mut next, cols, sep_row, reason.chars(), 9, 0);
+        }
         let input_row = rows.saturating_sub(1);
         let input = "> ".chars().chain(self.input().chars());
         put_chars(&mut next, cols, input_row, input, 15, 0);
@@ -709,11 +797,6 @@ fn put_chars(
     }
 }
 
-/// `text` cut to `max` bytes on a char boundary.
-fn cut(text: &str, max: usize) -> String {
-    String::from(bounded_prefix(text, max))
-}
-
 fn bounded_prefix(text: &str, max: usize) -> &str {
     let mut end = text.len().min(max);
     while !text.is_char_boundary(end) {
@@ -757,6 +840,7 @@ fn append_bounded(into: &mut String, text: &str, max: usize, truncated: &mut boo
 /// A word longer than `width` is split across lines rather than pushed past the
 /// edge, so the panel never overflows its column; a word that would cross the
 /// edge is moved down whole, so "request" is never shown as "r / equest".
+#[cfg(test)]
 pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     // Preserve the owned convenience API; the panel uses the borrowed visitor.
     let mut out = Vec::new();

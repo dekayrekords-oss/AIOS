@@ -331,12 +331,19 @@ include!("assistant_window_service.rs");
 /// Submit `prompt` as if it had been typed. Returns its `req_id`.
 pub fn say(prompt: &str) -> Option<u64> {
     let s = state()?;
-    let req_id = s.panel.submit(prompt);
+    let prepared = super::assistant::admission::queued_text(
+        &mut s.pending, MAX_PENDING, prompt, &mut super::assistant::admission::HeapReserve,
+    );
+    let Ok(text) = prepared else {
+        s.panel.refuse(super::assistant::QUEUE_REFUSED);
+        return None;
+    };
+    let req_id = s.panel.try_submit(prompt).ok()?;
     if s.pending.len() >= MAX_PENDING {
         drop_oldest(s);
     }
     s.pending.push(Pending {
-        text: String::from(prompt),
+        text,
         req_id,
     });
     Some(req_id)
