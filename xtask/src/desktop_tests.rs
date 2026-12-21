@@ -2989,6 +2989,121 @@ fn boot_test_session() {
     assert!(session::boot(), "host desktop session must boot at 1280x800");
 }
 
+fn bar_pixels(bar: WinId) -> Vec<u32> {
+    wm::with_window_surface(bar, |surface| surface.words().to_vec()).expect("bar surface")
+}
+
+fn assert_terminal_refusal_pixels(bar: WinId, text: &str) {
+    let actual = bar_pixels(bar);
+    let client = wm::window_client_rect(bar).expect("bar client");
+    let (w, h) = (client.w as usize, client.h as usize);
+    let look = look::Look::DEFAULT;
+    let mut expected = vec![look.bar_bg.to_pixel(FMT); w * h];
+    let mut surface = aios_text_render::Surface::new(&mut expected, w, h, w, FMT)
+        .expect("expected bar");
+    // Both messages fit at scale 2 on the real host session's 1280-wide bar.
+    look::draw_text(&mut surface, topbar::PAD_X, (h - 2 * look::GLYPH_PX) / 2,
+        text, look.bar_fg, 2);
+    assert_eq!(actual, expected, "the visible bar must contain the exact refusal and retry hint");
+}
+
+#[test]
+fn terminal_reopen_refusal_is_visible_in_bar_and_preserves_ownership() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+    let bar = session::bar_window();
+    let baseline = bar_pixels(bar);
+    let initial_count = wm::window_count();
+    let original = session::terminal_window();
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'1'), None);
+    assert!(!session::terminal_window().is_valid());
+    assert!(wm::window_rect(original).is_none());
+    assert_eq!(bar_pixels(bar), baseline, "ordinary close does not change the bar");
+    // Another frame can overlap the bar (for example after a user drags it).
+    // The refusal must raise the existing bar without taking this frame's focus.
+    let covering = wm::create_window("overlap", Rect::new(0, 0, 240, 100)).expect("overlapping frame");
+    let closed_count = wm::window_count();
+    assert_eq!(closed_count, initial_count);
+    assert_eq!(wm::set_pointer(topbar::PAD_X as i32 + 2, 6).hover, Some(covering));
+    wm::set_pointer(1200, 700);
+    let previous_focus = wm::focused();
+
+    assert_eq!(session::route_key(b'\t'), None);
+    let menu = session::menu_window();
+    assert!(menu.is_valid());
+    let refusal = compositor::refuse_allocations();
+    assert_eq!(session::route_key(b'1'), None);
+    assert!(!session::terminal_window().is_valid());
+    assert!(!session::menu_window().is_valid());
+    assert!(wm::window_rect(menu).is_none());
+    assert_eq!(wm::window_count(), closed_count, "no terminal or notice window is published");
+    assert_eq!(wm::focused(), previous_focus, "refusal does not steal focus");
+    assert!(session::is_running());
+    assert_terminal_refusal_pixels(bar, "Terminal refused: out of memory; Tab, 1 retries");
+    let notice = bar_pixels(bar);
+    let changed = notice.iter().zip(&baseline).position(|(new, old)| new != old)
+        .expect("the refusal changes the bar pixels");
+    let width = wm::window_client_rect(bar).expect("bar client").w as usize;
+    assert_eq!(wm::back_buffer_pixel(changed % width, changed / width), Some(notice[changed]),
+        "a changed notice pixel reaches the composed frame");
+    assert_eq!(wm::set_pointer(topbar::PAD_X as i32 + 2, 6).hover, Some(bar),
+        "the refusal bar is above the overlapping frame");
+    session::service();
+    assert_eq!(bar_pixels(bar), notice, "idle service does not erase the refusal");
+    assert_eq!(session::route_key(b'x'), Some(b'x'), "no invisible launcher owns input");
+    drop(refusal);
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn terminal_reopen_notice_retries_a_busy_bar_and_clears_after_success() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+    let bar = session::bar_window();
+    let baseline = bar_pixels(bar);
+    let initial_count = wm::window_count();
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'1'), None);
+    assert_eq!(session::route_key(b'\t'), None);
+    let menu = session::menu_window();
+
+    // Hold the real global compositor borrow. Creation and the immediate bar
+    // paint refuse; the next service must retry after the borrow is released.
+    assert!(wm::with_window_surface(bar, |_| {
+        assert_eq!(session::route_key(b'1'), None);
+    }).is_some());
+    assert!(!session::terminal_window().is_valid());
+    assert_eq!(bar_pixels(bar), baseline, "a refused paint did not touch the borrowed surface");
+    // The user can reopen the retry menu before service gets its next turn.
+    assert_eq!(session::route_key(b'\t'), None);
+    let retry_menu = session::menu_window();
+    assert!(retry_menu.is_valid());
+    assert_ne!(retry_menu, menu);
+    session::service();
+    assert!(wm::window_rect(menu).is_none());
+    assert_eq!(session::menu_window(), retry_menu);
+    assert_eq!(wm::popup_active(retry_menu), Some(true), "raising the notice must not dismiss the retry menu");
+    assert_eq!(wm::window_count(), initial_count);
+    assert_terminal_refusal_pixels(bar, "Terminal refused: window manager unavailable; Tab, 1 retries");
+
+    assert_eq!(session::route_key(b'1'), None);
+    let terminal = session::terminal_window();
+    assert!(terminal.is_valid());
+    assert_eq!(wm::focused(), Some(terminal));
+    assert_eq!(wm::window_count(), initial_count);
+    assert!(!session::menu_window().is_valid());
+    assert_eq!(bar_pixels(bar), baseline, "successful retry restores the normal bar");
+    session::service();
+    assert_eq!(bar_pixels(bar), baseline);
+    assert_eq!(session::terminal_window(), terminal, "service does not publish a duplicate terminal");
+    drop(cleanup);
+    drop(lock);
+}
+
 fn left_click_at(x: i32, y: i32) {
     wm::set_pointer(x, y);
     wm::handle_pointer(0, 0, BUTTON_LEFT);
@@ -3467,8 +3582,40 @@ fn nonscan_overrun_during_pause_counts_once_and_keeps_held_shift() {
 mod compositor {
     use super::wm;
 
+    std::thread_local! {
+        static REFUSE_ALLOCATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    struct SessionPixels;
+    static SESSION_PIXELS: SessionPixels = SessionPixels;
+
+    impl wm::PixelAllocator for SessionPixels {
+        fn alloc(&self, words: usize) -> Option<wm::PixelBuf> {
+            if REFUSE_ALLOCATIONS.with(|refuse| refuse.get()) {
+                return None;
+            }
+            wm::HEAP_PIXELS.alloc(words)
+        }
+
+        unsafe fn free(&self, buf: wm::PixelBuf) {
+            // SAFETY: successful allocations above delegate to this allocator.
+            unsafe { wm::HEAP_PIXELS.free(buf) };
+        }
+    }
+
+    pub struct AllocationRefusal;
+    pub fn refuse_allocations() -> AllocationRefusal {
+        REFUSE_ALLOCATIONS.with(|refuse| assert!(!refuse.replace(true)));
+        AllocationRefusal
+    }
+    impl Drop for AllocationRefusal {
+        fn drop(&mut self) {
+            REFUSE_ALLOCATIONS.with(|refuse| refuse.set(false));
+        }
+    }
+
     pub fn init_from_graphics() -> Result<wm::Startup, &'static str> {
-        wm::init_with_ownership(super::screen(1280, 800), &wm::HEAP_PIXELS)
+        wm::init_with_ownership(super::screen(1280, 800), &SESSION_PIXELS)
             .map_err(|_| "compositor refused host screen")
     }
 

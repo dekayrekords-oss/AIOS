@@ -89,6 +89,10 @@ struct Session {
     launcher: launcher::Launcher,
     last_refresh: u64,
     last_data: BarData,
+    /// A terminal reopen refusal owns the bar until a successful retry.
+    terminal_notice: Option<wm::WmError>,
+    /// Retry a refused bar borrow from service without spinning or allocating.
+    bar_notice_dirty: bool,
     /// Where the terminal's cursor was before the last edit, so its old cell
     /// is repainted along with the new one.
     last_cursor: (usize, usize),
@@ -121,6 +125,8 @@ static SESSION: SessionCell = SessionCell(UnsafeCell::new(Session {
     launcher: launcher::Launcher::new(),
     last_refresh: 0,
     last_data: BarData::UNAVAILABLE,
+    terminal_notice: None,
+    bar_notice_dirty: false,
     last_cursor: (0, 0),
     rollback_incomplete: false,
     fb_takeover: true,
@@ -188,9 +194,52 @@ fn heap_need() -> usize {
 /// that took the last page would break the commands it hosts.
 const HEAP_SLACK: usize = 256 * 1024;
 
-fn paint_bar(s: &Session, data: &BarData) {
+fn paint_bar(s: &Session, data: &BarData) -> bool {
     let look = s.look;
-    wm::with_window_surface(s.bar, |surface| topbar::paint(surface, data, &look));
+    wm::with_window_surface(s.bar, |surface| {
+        let Some(reason) = s.terminal_notice else {
+            topbar::paint(surface, data, &look);
+            return;
+        };
+        let text = match reason {
+            wm::WmError::NotInitialised => "Terminal refused: window manager unavailable; Tab, 1 retries",
+            wm::WmError::AlreadyInitialised => "Terminal refused: another compositor; Tab, 1 retries",
+            wm::WmError::TooManyWindows => "Terminal refused: window limit; Tab, 1 retries",
+            wm::WmError::InvalidRect => "Terminal refused: window geometry; Tab, 1 retries",
+            wm::WmError::ScreenTooLarge => "Terminal refused: screen geometry; Tab, 1 retries",
+            wm::WmError::OutOfMemory => "Terminal refused: out of memory; Tab, 1 retries",
+            wm::WmError::Busy => "Terminal refused: window manager busy; Tab, 1 retries",
+        };
+        let (w, h) = (surface.width(), surface.height());
+        let scale = if super::look::text_width(text, 2) + 2 * topbar::PAD_X <= w
+            && 2 * super::look::GLYPH_PX <= h
+        {
+            2
+        } else {
+            1
+        };
+        let background = look.bar_bg.to_pixel(surface.format());
+        surface.fill_rect(0, 0, w, h, background);
+        super::look::draw_text(
+            surface, topbar::PAD_X, h.saturating_sub(super::look::GLYPH_PX * scale) / 2,
+            text, look.bar_fg, scale,
+        );
+    }).is_some()
+}
+
+fn repaint_bar_notice(s: &mut Session) {
+    s.bar_notice_dirty = !paint_bar(s, &s.last_data)
+        || (s.terminal_notice.is_some() && !wm::raise(s.bar));
+    if !s.bar_notice_dirty && s.terminal_notice.is_some()
+        && s.menu.is_valid() && s.launcher.is_open()
+    {
+        // A retry menu opened before this deferred paint must remain the top
+        // popup, otherwise reconciliation would dismiss it on the next key.
+        s.bar_notice_dirty = !wm::raise(s.menu);
+    }
+    if !s.bar_notice_dirty {
+        wm::damage_window(s.bar);
+    }
 }
 
 fn paint_term(s: &mut Session) {
@@ -671,6 +720,9 @@ pub fn service() {
         }
     }
 
+    if s.bar_notice_dirty {
+        repaint_bar_notice(s);
+    }
     compositor::present();
 }
 
@@ -865,8 +917,15 @@ fn toggle_terminal(s: &mut Session) {
             wm::damage_window(id);
             wm::focus(id);
             crate::kprintln!("[DESKTOP] launcher: terminal opened");
+            if s.terminal_notice.take().is_some() {
+                repaint_bar_notice(s);
+            }
         }
-        Err(_) => crate::kprintln!("[DESKTOP] launcher: the window manager refused the terminal"),
+        Err(reason) => {
+            crate::kprintln!("[DESKTOP] launcher: the window manager refused the terminal");
+            s.terminal_notice = Some(reason);
+            repaint_bar_notice(s);
+        }
     }
 }
 
@@ -958,6 +1017,8 @@ pub(super) fn reset_for_test() {
     s.launcher = launcher::Launcher::new();
     s.last_refresh = 0;
     s.last_data = BarData::UNAVAILABLE;
+    s.terminal_notice = None;
+    s.bar_notice_dirty = false;
     s.last_cursor = (0, 0);
     s.rollback_incomplete = false;
     s.fb_takeover = true;
@@ -1000,6 +1061,8 @@ mod tests {
         s.info = WinId::INVALID;
         s.menu = WinId::INVALID;
         s.launcher = super::launcher::Launcher::new();
+        s.terminal_notice = None;
+        s.bar_notice_dirty = false;
     }
 
     fn screen() -> wm::ScreenInfo {

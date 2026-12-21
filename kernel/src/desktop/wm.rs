@@ -2210,6 +2210,11 @@ pub fn window_title(win: WinId) -> Option<String> {
 
 
 
+/// Raise a window without changing keyboard focus.
+pub fn raise(win: WinId) -> bool {
+    with(|c| c.raise(win)).unwrap_or(false)
+}
+
 /// See [`Compositor::focus`].
 pub fn focus(win: WinId) -> bool {
     with(|c| c.focus(win)).unwrap_or(false)
