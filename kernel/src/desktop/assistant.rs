@@ -37,6 +37,10 @@ use alloc::vec::Vec;
 
 use aios_text_render::{draw_cell, Cell, Surface};
 
+#[path = "assistant_wrap.rs"]
+mod wrapping;
+pub use wrapping::visit_wrapped_lines;
+
 /// Bytes of transcript text kept. The oldest messages are evicted once the
 /// text they hold exceeds this, so a long session keeps far more than a
 /// message count ever allowed — and the cost is bounded by a number that can
@@ -156,7 +160,7 @@ pub struct Assistant {
     /// The grid as last rendered, so a render can report exactly what changed.
     grid: Vec<Cell>,
     /// The grid being built. Swapped with `grid` at the end of a render, so
-    /// cell storage is reused. Nonempty transcript wrapping can still allocate.
+    /// cell storage is reused. Transcript rows borrow message text without allocating.
     scratch: Vec<Cell>,
     messages: Vec<Message>,
     next_req_id: u64,
@@ -172,9 +176,16 @@ impl Assistant {
     /// A panel `cols` x `rows` cells. Refuses nothing: a degenerate size
     /// simply renders nothing.
     pub fn new(cols: usize, rows: usize) -> Self {
+        Self::try_new(cols, rows).expect("assistant panel allocation refused")
+    }
+
+    /// Reserve both cell grids and the complete input line before publication.
+    /// Overflow or a refused allocation leaves no partially constructed panel.
+    pub fn try_new(cols: usize, rows: usize) -> Option<Self> {
+        let cells = cols.checked_mul(rows)?;
         let mut panel = Self {
-            cols: 0,
-            rows: 0,
+            cols,
+            rows,
             grid: Vec::new(),
             scratch: Vec::new(),
             messages: Vec::new(),
@@ -185,23 +196,23 @@ impl Assistant {
             reordered_chunks: 0,
             ever_rendered: false,
         };
-        panel.resize(cols, rows);
-        panel
-    }
-
-    /// Reserve both cell grids before a window can publish this panel.
-    /// Overflow or a refused allocation leaves no partially constructed panel.
-    pub fn try_new(cols: usize, rows: usize) -> Option<Self> {
-        let cells = cols.checked_mul(rows)?;
-        let mut panel = Self::new(0, 0);
         panel.grid.try_reserve_exact(cells).ok()?;
         panel.scratch.try_reserve_exact(cells).ok()?;
-        // Capacity was reserved above; resize only initializes cells.
+        panel.input.try_reserve_exact(MAX_INPUT_BYTES).ok()?;
         panel.grid.resize(cells, Cell::default());
         panel.scratch.resize(cells, Cell::default());
-        panel.cols = cols;
-        panel.rows = rows;
         Some(panel)
+    }
+
+    /// Allocated input, current-grid, scratch-grid and message-slot capacities.
+    /// These exclude the separately owned message strings.
+    pub fn storage_capacities(&self) -> [usize; 4] {
+        [
+            self.input.capacity(),
+            self.grid.capacity(),
+            self.scratch.capacity(),
+            self.messages.capacity(),
+        ]
     }
 
     /// Grid size.
@@ -227,6 +238,10 @@ impl Assistant {
     /// once, so the panel shows the question immediately and the answer fills
     /// in as tokens arrive. Ids are never reused.
     pub fn submit(&mut self, prompt: &str) -> u64 {
+        // Admission already allocates the prompt and message slots. Reserve the
+        // reply's full byte bound here too, before publishing either message:
+        // streaming, failure settlement and abort must not grow this buffer.
+        let reply_text = String::with_capacity(MAX_MESSAGE_BYTES);
         let req_id = self.next_req_id;
         self.next_req_id = self.next_req_id.saturating_add(1);
         self.push_message(Message {
@@ -240,7 +255,7 @@ impl Assistant {
         self.push_message(Message {
             req_id,
             role: Role::Assistant,
-            text: String::new(),
+            text: reply_text,
             streaming: true,
             truncated: false,
             next_chunk: 0,
@@ -339,7 +354,7 @@ impl Assistant {
                 }
                 self.messages[idx].role = Role::Error;
                 self.messages[idx].streaming = false;
-                self.messages[idx].text = cut(reason, MAX_MESSAGE_BYTES);
+                replace_failure(&mut self.messages[idx].text, reason);
                 true
             }
             LlmEvent::Aborted { req_id } => {
@@ -354,7 +369,7 @@ impl Assistant {
                 self.messages[idx].role = Role::Error;
                 self.messages[idx].streaming = false;
                 if self.messages[idx].text.is_empty() {
-                    self.messages[idx].text = String::from("(aborted)");
+                    self.messages[idx].text.push_str("(aborted)");
                 }
                 true
             }
@@ -380,7 +395,7 @@ impl Assistant {
         }
         self.messages[idx].role = Role::Error;
         self.messages[idx].streaming = false;
-        self.messages[idx].text = cut(reason, MAX_MESSAGE_BYTES);
+        replace_failure(&mut self.messages[idx].text, reason);
         true
     }
 
@@ -396,7 +411,11 @@ impl Assistant {
                 if self.input.is_empty() {
                     return None;
                 }
-                let prompt = core::mem::take(&mut self.input);
+                // Keep a reserved line for the next printable byte. A refused
+                // replacement leaves this line and request accounting untouched.
+                let mut replacement = String::new();
+                replacement.try_reserve_exact(MAX_INPUT_BYTES).ok()?;
+                let prompt = core::mem::replace(&mut self.input, replacement);
                 self.submit(&prompt);
                 Some(prompt)
             }
@@ -442,9 +461,9 @@ impl Assistant {
     /// Scroll the transcript by `delta` rows; positive is back in history.
     /// Clamped to the available history.
     pub fn scroll_by(&mut self, delta: i32) {
-        let lines = self.transcript_lines();
+        let total = self.transcript_line_count();
         let visible = self.rows.saturating_sub(2);
-        let max = lines.len().saturating_sub(visible);
+        let max = total.saturating_sub(visible);
         let next = (self.scroll as i32 + delta).clamp(0, max as i32) as usize;
         self.scroll = next;
     }
@@ -487,37 +506,35 @@ impl Assistant {
         self.reordered_chunks
     }
 
-    /// The transcript as display lines, one per row of text.
-    fn transcript_lines(&self) -> Vec<String> {
-        let mut lines = Vec::new();
+    /// Visit display rows as two borrowed pieces: a role marker and body text.
+    /// No temporary vector or string is needed, including for empty replies.
+    fn visit_transcript_lines(&self, mut emit: impl FnMut(&str, &str)) {
         for message in &self.messages {
-            let (marker, body) = match message.role {
-                Role::User => ("you> ", message.text.as_str()),
-                Role::Assistant => ("ai> ", message.text.as_str()),
-                Role::Error => ("err> ", message.text.as_str()),
+            let marker = match message.role {
+                Role::User => "you> ",
+                Role::Assistant => "ai> ",
+                Role::Error => "err> ",
             };
-            let mut first = true;
+            let body = message.text.as_str();
             if body.is_empty() {
-                let mut line = String::from(marker);
-                if message.streaming {
-                    line.push_str("...");
-                }
-                lines.push(line);
+                emit(marker, if message.streaming { "..." } else { "" });
                 continue;
             }
-            // One column narrower than the grid, so the scrollbar in the last
-            // column never overwrites a character.
-            for chunk in wrap_text(body, self.cols.saturating_sub(marker.len() + 1).max(1)) {
-                let mut line = String::from(if first { marker } else { "    " });
-                line.push_str(&chunk);
-                lines.push(line);
+            let mut first = true;
+            visit_wrapped_lines(body, self.cols.saturating_sub(marker.len() + 1).max(1), |chunk| {
+                emit(if first { marker } else { "    " }, chunk);
                 first = false;
-            }
+            });
             if message.truncated {
-                lines.push(String::from("    (truncated)"));
+                emit("    ", "(truncated)");
             }
         }
-        lines
+    }
+
+    fn transcript_line_count(&self) -> usize {
+        let mut count = 0;
+        self.visit_transcript_lines(|_, _| count += 1);
+        count
     }
 
     /// Draw into `surface` and report which rows changed.
@@ -539,9 +556,9 @@ impl Assistant {
             return damage;
         }
 
-        let lines = self.transcript_lines();
+        let total = self.transcript_line_count();
         let visible = self.rows.saturating_sub(2);
-        let end = lines.len().saturating_sub(self.scroll);
+        let end = total.saturating_sub(self.scroll);
         let start = end.saturating_sub(visible);
 
         let cols = self.cols;
@@ -550,16 +567,21 @@ impl Assistant {
         for cell in next.iter_mut() {
             *cell = Cell::default();
         }
-        for (row, line) in lines[start..end.min(lines.len())].iter().enumerate() {
-            put_text(&mut next, cols, row, line, 7, 0);
-        }
+        let mut line_index = 0;
+        self.visit_transcript_lines(|marker, body| {
+            if line_index >= start && line_index < end.min(total) {
+                put_chars(&mut next, cols, line_index - start,
+                          marker.chars().chain(body.chars()), 7, 0);
+            }
+            line_index += 1;
+        });
         // A scroll position you can see: one cell wide down the last column of
         // the transcript area, a thumb sized to the visible fraction and
         // placed by how far back the view is scrolled. `scroll == 0` follows
         // the newest text, so the thumb sits at the bottom of the track; when
         // everything fits the thumb fills the track, which says so.
         if visible > 0 && cols > 1 {
-            let (top, height) = scroll_thumb(visible, lines.len(), self.scroll);
+            let (top, height) = scroll_thumb(visible, total, self.scroll);
             for row in 0..visible {
                 let inside = row >= top && row < top + height;
                 next[row * cols + cols - 1] = Cell {
@@ -663,11 +685,6 @@ pub fn scroll_thumb(visible: usize, total: usize, scroll: usize) -> (usize, usiz
     (visible - height - offset, height)
 }
 
-/// Write `text` into row `row` of a `cols`-wide grid, one char per cell.
-fn put_text(grid: &mut [Cell], cols: usize, row: usize, text: &str, fg: u8, bg: u8) {
-    put_chars(grid, cols, row, text.chars(), fg, bg);
-}
-
 fn put_chars(
     grid: &mut [Cell], cols: usize, row: usize,
     text: impl Iterator<Item = char>, fg: u8, bg: u8,
@@ -694,14 +711,22 @@ fn put_chars(
 
 /// `text` cut to `max` bytes on a char boundary.
 fn cut(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return String::from(text);
-    }
-    let mut end = max;
-    while end > 0 && !text.is_char_boundary(end) {
+    String::from(bounded_prefix(text, max))
+}
+
+fn bounded_prefix(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
         end -= 1;
     }
-    String::from(&text[..end])
+    &text[..end]
+}
+
+/// Every reply reserves MAX_MESSAGE_BYTES before admission in submit.
+/// Replacing its contents, even after a partial stream, cannot allocate.
+fn replace_failure(into: &mut String, reason: &str) {
+    into.clear();
+    into.push_str(bounded_prefix(reason, MAX_MESSAGE_BYTES));
 }
 
 /// Append `text` to `into`, stopping at `max` bytes and flagging `truncated`.
@@ -733,94 +758,9 @@ fn append_bounded(into: &mut String, text: &str, max: usize, truncated: &mut boo
 /// edge, so the panel never overflows its column; a word that would cross the
 /// edge is moved down whole, so "request" is never shown as "r / equest".
 pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    // Preserve the owned convenience API; the panel uses the borrowed visitor.
     let mut out = Vec::new();
-    if width == 0 {
-        return out;
-    }
-    let mut line = String::new();
-    let mut count = 0usize;
-    let mut word = String::new();
-    let mut word_len = 0usize;
-    // Flush the pending word onto the line, splitting it only when it cannot
-    // fit a line on its own.
-    fn flush_word(
-        out: &mut Vec<String>,
-        line: &mut String,
-        count: &mut usize,
-        word: &mut String,
-        word_len: &mut usize,
-        width: usize,
-    ) {
-        if *word_len > 0 {
-            if *count > 0 && *count + *word_len > width {
-                out.push(core::mem::take(line));
-                *count = 0;
-            }
-            let mut rest = word.as_str();
-            while rest.chars().count() > width {
-                let split = rest
-                    .char_indices()
-                    .nth(width)
-                    .map(|(i, _)| i)
-                    .unwrap_or(rest.len());
-                out.push(String::from(&rest[..split]));
-                rest = &rest[split..];
-            }
-            let left = rest.chars().count();
-            line.push_str(rest);
-            *count += left;
-            word.clear();
-            *word_len = 0;
-        }
-    }
-    for ch in text.chars() {
-        match ch {
-            '\n' => {
-                flush_word(
-                    &mut out,
-                    &mut line,
-                    &mut count,
-                    &mut word,
-                    &mut word_len,
-                    width,
-                );
-                out.push(core::mem::take(&mut line));
-                count = 0;
-            }
-            ' ' => {
-                flush_word(
-                    &mut out,
-                    &mut line,
-                    &mut count,
-                    &mut word,
-                    &mut word_len,
-                    width,
-                );
-                if count < width {
-                    line.push(' ');
-                    count += 1;
-                } else {
-                    out.push(core::mem::take(&mut line));
-                    count = 0;
-                }
-            }
-            _ => {
-                word.push(ch);
-                word_len += 1;
-            }
-        }
-    }
-    flush_word(
-        &mut out,
-        &mut line,
-        &mut count,
-        &mut word,
-        &mut word_len,
-        width,
-    );
-    if !line.is_empty() || out.is_empty() {
-        out.push(line);
-    }
+    visit_wrapped_lines(text, width, |line| out.push(String::from(line)));
     out
 }
 
@@ -855,6 +795,6 @@ mod construction_tests {
         assert_eq!(panel.grid.as_ptr(), old_grid);
         assert_eq!(panel.scratch.as_ptr(), old_scratch);
         assert_eq!(panel.messages.capacity(), 0);
-        assert_eq!(panel.input.capacity(), 0);
+        assert!(panel.input.capacity() >= MAX_INPUT_BYTES);
     }
 }

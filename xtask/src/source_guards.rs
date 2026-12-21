@@ -4010,7 +4010,11 @@ fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
     );
 
     // Close ConOut before the first exit attempt, not just after success.
-    assert_ordered(&halt, &["raw_boot_message(msg)", "loop {}"]);
+    assert_ordered(&halt, &[
+        "raw_boot_message(msg)",
+        "graphics::paint_staged_fatal_refusal(msg)",
+        "loop {}",
+    ]);
     assert_ordered(&boot, &[
         "CONOUT_CLOSED.store(true, core::sync::atomic::Ordering::SeqCst)",
         "exit_boot_services(", "entry_stack::AIOS_EBS_COMMITTED.store(true,",
@@ -4024,11 +4028,38 @@ fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
         "table.boot_services.is_null() || table.stdout.is_null()", "return false",
         "(*output).output_string",
     ]);
-    assert_ordered(&raw, &["boot_refusal::message(", "console_services_live()",
-                          "serial::write_byte", "firmware_console_chunk"]);
+    assert_ordered(&raw, &[
+        "boot_refusal::message(",
+        "console_services_live()",
+        "serial::write_byte",
+        "firmware_console_chunk",
+        "graphics::stage_fatal_refusal_bytes(msg)",
+    ]);
     let panic = rust_body_without_comments(main_raw, "pre_exit_panic");
     assert_ordered(&panic, &["CONOUT_PANIC_SEEN.swap(true, core::sync::atomic::Ordering::AcqRel)",
                             "return;", "if console_services_live()", "boot_refusal::console_format("]);
+    assert_ordered(&boot, &[
+        "mm::vmm::load_cr3(ksp)",
+        "graphics::arm_fatal_refusal_display(ksp)",
+        "relocate_bsp_stack(db)",
+    ]);
+    let tail = rust_body_without_comments(main_raw, "boot_tail");
+    assert_ordered(&tail, &[
+        "graphics::revoke_fatal_refusal_display()",
+        "if boot_mode.runs_the_battery()",
+        "if !desktop::session::boot()",
+    ]);
+    let panic_sink = rust_body_without_comments(
+        include_str!("../../kernel/src/panic.rs"),
+        "panic",
+    );
+    assert_ordered(&panic_sink, &[
+        "crate::logger::mark_panicking()",
+        "crate::kprintln!",
+        "crate::pre_exit_panic(info)",
+        "crate::graphics::paint_fatal_panic(info)",
+        "loop {",
+    ]);
 
     // D2: the post-SetMode aperture is reserved through the record-only path,
     // which is the pool's `reserve_range` with its bounded `mark_free`.
@@ -4657,11 +4688,38 @@ fn boot_interrupt_failures_refuse_before_timer_start() {
             "Err(reason) => refuse_boot(reason.message())",
             "apic::timer_start(",
             "bsp_mark_online();",
+            "crate::graphics::note_ap_startup_begin(bsp_id);",
+            "ap_trampoline::install();",
         ],
     );
     let refuse = body_without_comments(smp, "refuse_boot");
-    assert_ordered(&refuse, &["asm!(\"cli\"", "super::serial::write_byte(byte)", "loop {", "asm!(\"hlt\""]);
+    assert_ordered(&refuse, &[
+        "asm!(\"cli\"",
+        "super::serial::write_byte(byte)",
+        "crate::graphics::paint_fatal_refusal_bytes(message)",
+        "loop {",
+        "asm!(\"hlt\"",
+    ]);
     assert!(!refuse.contains("info!") && !refuse.contains("kprintln!") && !refuse.contains("format!"));
+    let req = body_without_comments(apic, "require_xapic");
+    assert_ordered(&req, &[
+        "asm!(\"cli\"",
+        "super::serial::write_byte_raw_bounded(byte)",
+        "crate::graphics::paint_fatal_refusal_bytes(message)",
+        "loop {",
+        "asm!(\"hlt\"",
+    ]);
+    let idt = include_str!("../../kernel/src/arch/x86_64/idt.rs");
+    let exc = rust_body_without_comments(idt, "generic_exception_handler");
+    assert_ordered(&exc, &[
+        "if vector == 14",
+        "crate::kprintln!",
+        "crate::graphics::paint_fatal_exception(",
+        "} else {",
+        "crate::kprintln!",
+        "crate::graphics::paint_fatal_exception(",
+        "loop {",
+    ]);
     assert_ordered(
         &body_without_comments(acpi, "parse_madt"),
         &[

@@ -468,13 +468,27 @@ pub extern "C" fn generic_exception_handler(vector: u64, frame: *mut ExceptionFr
         core::str::from_utf8(&s[..end]).unwrap_or("")
     });
     if vector == 14 {
+        let pf_detail = pf_str.unwrap_or("");
         crate::kprintln!(
-            "EXCEPTION vector={vector} (0x{vector:x}) CR2=0x{cr2:x} RIP=0x{rip:x} CS=0x{cs:x} RFLAGS=0x{rflags:x} ERR=0x{err:x} ({name}) [{}] apic=0x{apic_id:x} — halting",
-            pf_str.unwrap_or("")
+            "EXCEPTION vector={vector} (0x{vector:x}) CR2=0x{cr2:x} RIP=0x{rip:x} CS=0x{cs:x} RFLAGS=0x{rflags:x} ERR=0x{err:x} ({name}) [{pf_detail}] apic=0x{apic_id:x} — halting"
+        );
+        crate::graphics::paint_fatal_exception(
+            vector,
+            cr2,
+            format_args!(
+                "EXCEPTION vector={vector} (0x{vector:x}) CR2=0x{cr2:x} RIP=0x{rip:x} CS=0x{cs:x} RFLAGS=0x{rflags:x} ERR=0x{err:x} ({name}) [{pf_detail}] apic=0x{apic_id:x} — halting"
+            ),
         );
     } else {
         crate::kprintln!(
             "EXCEPTION vector={vector} (0x{vector:x}) CR2=0x{cr2:x} RIP=0x{rip:x} CS=0x{cs:x} RFLAGS=0x{rflags:x} ERR=0x{err:x} ({name}) apic=0x{apic_id:x} — halting"
+        );
+        crate::graphics::paint_fatal_exception(
+            vector,
+            cr2,
+            format_args!(
+                "EXCEPTION vector={vector} (0x{vector:x}) CR2=0x{cr2:x} RIP=0x{rip:x} CS=0x{cs:x} RFLAGS=0x{rflags:x} ERR=0x{err:x} ({name}) apic=0x{apic_id:x} — halting"
+            ),
         );
     }
     loop {

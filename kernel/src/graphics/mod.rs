@@ -3,6 +3,7 @@
 
 mod boot;
 mod fallback;
+mod refusal;
 pub mod demo;
 pub mod framebuffer;
 pub mod surface;
@@ -206,4 +207,124 @@ pub fn render_diagnostic_pattern() {
     with_surface(|surf| {
         surf.draw_diagnostic_pattern();
     });
+}
+
+static FATAL_ADMISSION: refusal::RefusalAdmission = refusal::RefusalAdmission::new();
+static FATAL_STAGE: refusal::MultipartStage = refusal::MultipartStage::new();
+
+#[inline]
+fn save_rflags_and_cli() -> u64 {
+    let rflags: u64;
+    unsafe {
+        core::arch::asm!("pushfq; pop {}", out(reg) rflags, options(nomem));
+        core::arch::asm!("cli", options(nomem, nostack));
+    }
+    rflags
+}
+
+#[inline]
+fn restore_rflags_if(rflags: u64) {
+    if (rflags & 0x200) != 0 {
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack));
+        }
+    }
+}
+
+#[inline]
+fn current_cpuid_apic_id() -> u32 {
+    crate::arch::x86_64::cpu::cpuid(0x0000_0001, 0).ebx >> 24
+}
+
+fn paint_locked_hardware(_expected: &FramebufferDescriptor, raw_msg: &[u8]) -> bool {
+    if descriptor().is_none() {
+        return false;
+    }
+    let cell_ptr = FRAMEBUFFER.inner.get();
+    let Some(desc_ref) = (unsafe { (*cell_ptr).as_ref() }) else {
+        return false;
+    };
+    let mut surf = unsafe { FramebufferSurface::new(desc_ref, desc_ref.phys_addr as *mut u8) };
+    refusal::paint_fatal_screen(&mut surf, desc_ref, raw_msg)
+}
+
+/// Arm direct `K`-phase fatal refusal drawing after `load_cr3` activates `pml4_phys`.
+pub fn arm_fatal_refusal_display(pml4_phys: u64) {
+    let _ = FATAL_ADMISSION.arm(pml4_phys, descriptor().is_some());
+}
+
+/// Require exact BSP hardware identity before the first AP is launched.
+pub fn note_ap_startup_begin(bsp_apic_id: u32) {
+    FATAL_ADMISSION.note_ap_startup(bsp_apic_id);
+}
+
+/// Permanently revoke direct fatal refusal drawing before battery, compositor, or fallback takeover.
+pub fn revoke_fatal_refusal_display() {
+    FATAL_ADMISSION.revoke();
+}
+
+/// Stage a raw post-exit message fragment after UART bytes have been emitted.
+pub fn stage_fatal_refusal_bytes(bytes: &[u8]) {
+    FATAL_STAGE.stage(
+        &FATAL_ADMISSION,
+        bytes,
+        current_cpuid_apic_id,
+        save_rflags_and_cli,
+        restore_rflags_if,
+    );
+}
+
+/// Paint any staged multipart refusal (or `fallback_bytes`) once in `K` phase.
+pub fn paint_staged_fatal_refusal(fallback_bytes: &[u8]) {
+    let mut staged = [0u8; refusal::MAX_MESSAGE_BYTES + 1];
+    let message = FATAL_STAGE.copy_or_fallback(
+        &mut staged,
+        fallback_bytes,
+        save_rflags_and_cli,
+        restore_rflags_if,
+    );
+    paint_fatal_refusal_bytes(message);
+}
+
+/// Paint a bounded fatal refusal message once in `K` phase after UART emission.
+pub fn paint_fatal_refusal_bytes(bytes: &[u8]) {
+    let active_cr3 = unsafe { crate::mm::vmm::read_cr3() };
+    let _ = refusal::try_paint_fatal(
+        &FATAL_ADMISSION,
+        &FRAMEBUFFER_LOCK,
+        active_cr3,
+        descriptor(),
+        None,
+        current_cpuid_apic_id,
+        save_rflags_and_cli,
+        restore_rflags_if,
+        bytes,
+        paint_locked_hardware,
+    );
+}
+
+/// Paint a bounded kernel panic diagnostic once in `K` phase after UART emission.
+pub fn paint_fatal_panic(info: &core::panic::PanicInfo<'_>) {
+    let mut buf = [0u8; refusal::MAX_MESSAGE_BYTES + 1];
+    let used = refusal::format_bounded(&mut buf, format_args!("!! KERNEL PANIC: {info}"));
+    paint_fatal_refusal_bytes(&buf[..used]);
+}
+
+/// Paint a bounded fatal kernel exception once in `K` phase when safe to touch MMIO.
+pub fn paint_fatal_exception(vector: u64, cr2: u64, args: core::fmt::Arguments<'_>) {
+    let mut buf = [0u8; refusal::MAX_MESSAGE_BYTES + 1];
+    let used = refusal::format_bounded(&mut buf, args);
+    let active_cr3 = unsafe { crate::mm::vmm::read_cr3() };
+    let _ = refusal::try_paint_fatal(
+        &FATAL_ADMISSION,
+        &FRAMEBUFFER_LOCK,
+        active_cr3,
+        descriptor(),
+        Some((vector, cr2)),
+        current_cpuid_apic_id,
+        save_rflags_and_cli,
+        restore_rflags_if,
+        &buf[..used],
+        paint_locked_hardware,
+    );
 }

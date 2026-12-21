@@ -229,6 +229,7 @@ fn raw_boot_message(msg: &[u8]) {
         arch::x86_64::serial::write_byte,
         firmware_console_chunk,
     );
+    graphics::stage_fatal_refusal_bytes(msg);
 }
 
 /// Best-effort firmware text. Never dereference the system table after exit.
@@ -257,11 +258,12 @@ pub(crate) fn pre_exit_panic(info: &core::panic::PanicInfo<'_>) {
 }
 
 #[inline(never)]
-/// Halt after the original UART diagnostic and any still-live firmware text.
-/// The image-backed stack remains live across exit. The output gate closes
-/// before exit begins, so post-exit refusals use only the original UART path.
+/// Halt after the original UART diagnostic and any admitted phase-specific screen mirror.
+/// Firmware ConOut closes before exit begins; direct framebuffer painting runs
+/// only in post-CR3 `K` phase before battery, compositor, or fallback ownership.
 fn halt_post_exit(msg: &[u8]) -> ! {
     raw_boot_message(msg);
+    graphics::paint_staged_fatal_refusal(msg);
     loop {}
 }
 
@@ -449,6 +451,7 @@ fn boot_main() -> Status {
     arch::init_idt();
     arch::init_syscall(syscall::syscall_address());
     unsafe { mm::vmm::load_cr3(ksp) };
+    graphics::arm_fatal_refusal_display(ksp);
 
     // Everything from here on runs on the BSP's dedicated image-free kernel
     // stack (relocated in-place, never returning to the entry stack).
@@ -518,6 +521,7 @@ extern "C" fn boot_tail(passed: *const core::ffi::c_void) -> ! {
     let boot_mode = bootcfg::boot_mode();
     crate::kprintln!("[BOOTMODE] {}", boot_mode.name());
 
+    graphics::revoke_fatal_refusal_display();
     if boot_mode.runs_the_battery() {
         input::guest_checks();
 

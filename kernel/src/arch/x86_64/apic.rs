@@ -493,6 +493,7 @@ pub fn require_xapic(apic_base: u64) {
                 break;
             }
         }
+        crate::graphics::paint_fatal_refusal_bytes(message);
         loop {
             unsafe { asm!("hlt", options(nomem, nostack)); }
         }

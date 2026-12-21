@@ -618,7 +618,14 @@ fn the_window_backlog_fails_every_drop_at_both_entry_points() {
     );
     assert!(fail.contains("Role::Error"));
     assert!(fail.contains("streaming = false"));
-    assert!(fail.contains("cut(reason, MAX_MESSAGE_BYTES)"));
+    assert!(fail.contains("replace_failure(&mut self.messages[idx].text, reason)"));
+    let panel = include_str!("../../kernel/src/desktop/assistant.rs");
+    let replace = fn_body(panel, "replace_failure");
+    assert!(replace.contains("into.clear()"));
+    assert!(replace.contains("into.push_str(bounded_prefix(reason, MAX_MESSAGE_BYTES))"));
+    let submit = fn_body(panel, "submit");
+    let reserve = submit.find("String::with_capacity(MAX_MESSAGE_BYTES)").unwrap();
+    assert!(reserve < submit.find("self.push_message(").unwrap());
     assert!(!fail.contains("dropped_events"));
 }
 
@@ -1055,4 +1062,169 @@ fn startup_grant_buffers_hold_each_grant_without_growth() {
     assert_eq!(handles, [1, 2, 3]);
     assert_eq!(ports, [1, 2, 3]);
     assert_eq!(files, [1, 2, 3]);
+}
+
+#[test]
+fn reserved_input_keeps_capacity_across_printable_tab_and_enter() {
+    let mut a = Assistant::try_new(COLS, ROWS).expect("reserved panel");
+    let original = a.storage_capacities();
+    assert!(original[0] >= MAX_INPUT_BYTES);
+    let pointer = a.input().as_ptr();
+    for i in 0..MAX_INPUT_BYTES + 20 {
+        assert!(a.input_byte(if i % 3 == 0 { b'\t' } else { b'x' }).is_none());
+        assert_eq!(a.storage_capacities(), original, "editing grows no storage");
+        assert_eq!(a.input().as_ptr(), pointer, "the reserved input buffer stays put");
+    }
+    assert_eq!(a.input().len(), MAX_INPUT_BYTES);
+    let prompt = a.input_byte(b'\n').expect("submitted line");
+    assert_eq!(prompt.len(), MAX_INPUT_BYTES);
+    assert_eq!(prompt.capacity(), original[0]);
+    assert_eq!(a.last_req_id(), Some(1));
+    assert!(a.input().is_empty());
+    let next = a.storage_capacities();
+    assert_eq!(next[0], original[0], "Enter leaves a fully reserved next line");
+    let pointer = a.input().as_ptr();
+    for _ in 0..MAX_INPUT_BYTES {
+        a.input_byte(b'y');
+        assert_eq!(a.storage_capacities(), next);
+        assert_eq!(a.input().as_ptr(), pointer);
+    }
+    a.input_byte(0x08);
+    a.input_byte(b'\t');
+    assert_eq!(a.storage_capacities(), next);
+    assert_eq!(a.input().len(), MAX_INPUT_BYTES);
+    assert_eq!(a.input_byte(b'\r').unwrap().capacity(), original[0]);
+    assert_eq!(a.last_req_id(), Some(2));
+}
+
+#[test]
+fn error_local_failure_and_abort_reuse_reserved_reply_storage() {
+    let mut a = panel();
+    let remote = a.submit("remote");
+    let local = a.submit("queued");
+    let aborted = a.submit("abort");
+    let live = a.submit("independent");
+    assert!(a.on_event(chunk(remote, 0, "partial reply")));
+    assert!(a.on_event(chunk(live, 0, "still streaming")));
+    let reason = "é".repeat(MAX_MESSAGE_BYTES / 2) + "tail";
+    let split_reason = "x".repeat(MAX_MESSAGE_BYTES - 1) + "é";
+    let capacities = a.storage_capacities();
+    let reply_storage: Vec<_> = a.messages().iter()
+        .filter(|m| m.role != Role::User)
+        .map(|m| (m.req_id, m.text.capacity(), m.text.as_ptr()))
+        .collect();
+    assert!(reply_storage.iter().all(|(_, capacity, _)| *capacity >= MAX_MESSAGE_BYTES));
+
+    assert!(a.on_event(LlmEvent::Error { req_id: remote, reason: &reason }));
+    assert!(a.fail_request(local, &split_reason));
+    assert!(a.on_event(LlmEvent::Aborted { req_id: aborted }));
+    assert_eq!(a.storage_capacities(), capacities);
+    for (id, capacity, pointer) in reply_storage {
+        assert_eq!(reply(&a, id).text.capacity(), capacity);
+        assert_eq!(reply(&a, id).text.as_ptr(), pointer, "settlement never replaces the buffer");
+    }
+    assert_eq!(a.reply_text(remote), Some(&reason[..MAX_MESSAGE_BYTES]));
+    assert_eq!(a.reply_text(local), Some(&split_reason[..MAX_MESSAGE_BYTES - 1]));
+    assert_eq!(a.reply_text(aborted), Some("(aborted)"));
+    assert_eq!(a.reply_text(live), Some("still streaming"));
+    assert!(reply(&a, live).streaming);
+    assert_eq!(a.pending(), 1);
+    let dropped = a.dropped_events();
+    assert!(!a.on_event(LlmEvent::Done { req_id: remote, tokens: 1 }));
+    assert!(!a.fail_request(local, "late failure"));
+    assert_eq!(a.dropped_events(), dropped + 1);
+    assert_eq!(a.storage_capacities(), capacities);
+}
+
+#[test]
+fn failure_render_and_scroll_keep_model_and_reply_capacities() {
+    for format in [PixelFormat::GOP_RGB, PixelFormat::GOP_BGR] {
+        let mut a = panel();
+        let first = a.submit("request one");
+        let second = a.submit("a\n\nb");
+        let third = a.submit("pending reply");
+        let reason = "failed: é repeated words and averylongwordwithoutspaces\n".repeat(25);
+        assert!(a.on_event(LlmEvent::Error { req_id: first, reason: &reason }));
+        assert!(a.fail_request(second, "transport clock is unavailable"));
+        assert!(reply(&a, third).streaming);
+        let mut pixels = buffer();
+        let mut target = Surface::new(&mut pixels, COLS * CW, ROWS * CH, COLS * CW, format).unwrap();
+        let capacities = a.storage_capacities();
+        let messages: Vec<_> = a.messages().iter()
+            .map(|m| (m.req_id, m.role, m.text.capacity(), m.text.as_ptr()))
+            .collect();
+        assert!(a.render(&mut target, CW, CH).full);
+        let newest_pixels = target.words().to_vec();
+        for delta in [0, 2, 1000, -1, -1000] {
+            a.scroll_by(delta);
+            a.render(&mut target, CW, CH);
+            assert!(a.render(&mut target, CW, CH).is_empty(), "unchanged rows stay clean");
+            assert_eq!(a.storage_capacities(), capacities);
+            for (m, &(id, role, capacity, pointer)) in a.messages().iter().zip(&messages) {
+                assert_eq!((m.req_id, m.role), (id, role));
+                assert_eq!(m.text.capacity(), capacity);
+                assert_eq!(m.text.as_ptr(), pointer);
+            }
+            assert_eq!(a.pending(), 1, "painting does not settle another request");
+            if a.scroll() == 0 {
+                assert_eq!(target.words(), newest_pixels.as_slice(), "return to the same newest frame");
+            } else {
+                assert_ne!(target.words(), newest_pixels.as_slice(), "history is visibly different");
+            }
+            if delta == 1000 {
+                // At the oldest row the user and error markers must actually
+                // reach pixels, rather than merely leave capacities untouched.
+                for (row, marker) in [(0, "you> "), (1, "err> ")] {
+                    let mut pixels = [0; 5 * CW * CH];
+                    let mut expected = Surface::new(&mut pixels, 5 * CW, CH, 5 * CW, format).unwrap();
+                    for (col, ch) in marker.chars().enumerate() {
+                        aios_text_render::draw_cell(&mut expected, col * CW, 0, CW, CH,
+                            &aios_text_render::Cell { ch, fg: 7, bg: 0, bold: false });
+                    }
+                    for y in 0..CH {
+                        assert_eq!(&target.row(row * CH + y).unwrap()[..5 * CW], expected.row(y).unwrap());
+                    }
+                }
+            }
+        }
+        assert_eq!(a.scroll(), 0);
+    }
+}
+
+#[test]
+fn borrowed_wrapper_preserves_spaces_newlines_and_unicode_rows() {
+    let cases: &[(&str, usize, &[&str])] = &[
+        ("", 8, &[""]),
+        ("\n", 8, &[""]),
+        ("\n\n", 8, &["", ""]),
+        ("a\n", 8, &["a"]),
+        ("a\n\nb", 8, &["a", "", "b"]),
+        ("ab cd", 4, &["ab ", "cd"]),
+        ("ab  cd", 4, &["ab  ", "cd"]),
+        ("abc d", 3, &["abc", "d"]),
+        ("abc  d", 3, &["abc", " d"]),
+        ("éééx βγ", 2, &["éé", "éx", "βγ"]),
+        ("a\tb c\rd", 4, &["a\tb ", "c\rd"]),
+        ("a b", 1, &["a", "b"]),
+        ("anything", 0, &[]),
+    ];
+    for &(text, width, expected) in cases {
+        let mut rows = [None; 16];
+        let mut len = 0;
+        assistant::visit_wrapped_lines(text, width, |row| {
+            assert!(len < rows.len());
+            if !row.is_empty() {
+                assert!(row.as_ptr() >= text.as_ptr());
+                assert!((row.as_ptr() as usize) + row.len() <= (text.as_ptr() as usize) + text.len());
+            }
+            rows[len] = Some(row);
+            len += 1;
+        });
+        assert_eq!(len, expected.len(), "{text:?} width={width}");
+        for (actual, expected) in rows[..len].iter().zip(expected) {
+            assert_eq!(actual.unwrap(), *expected, "{text:?} width={width}");
+        }
+        assert!(assistant::wrap_text(text, width).iter().map(String::as_str)
+            .eq(expected.iter().copied()), "the public owned wrapper preserves its result");
+    }
 }

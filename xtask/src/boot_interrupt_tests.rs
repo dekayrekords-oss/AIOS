@@ -486,3 +486,536 @@ fn pre_exit_memory_status_keeps_full_width_lowercase_hex() {
         assert_eq!(firmware_text(&chunks), expected.replace('\n', "\r\n"));
     }
 }
+
+use crate::graphics_tests::{framebuffer, surface};
+
+#[path = "../../kernel/src/graphics/refusal.rs"]
+mod refusal;
+
+fn pixel_word(mem: &[u8], stride: usize, x: usize, y: usize) -> u32 {
+    let at = (y * stride + x) * 4;
+    u32::from_le_bytes([mem[at], mem[at + 1], mem[at + 2], mem[at + 3]])
+}
+
+#[test]
+fn post_exit_refusal_raster_preserves_rgb_bgr_stride_and_bounds() {
+    use aios_text_render::{glyph, FALLBACK_GLYPH};
+    use framebuffer::{FramebufferDescriptor, PixelFormat};
+    use surface::FramebufferSurface;
+
+    let width = 640usize;
+    let height = 260usize;
+    let stride = 672usize;
+    let fb_bytes = stride * height * 4;
+    let canary_tail = 128usize;
+    let reason = b"[BOOT] ERROR: MADT has no usable local APICs; halting\n";
+
+    for (format, expected_bg, expected_header_fg) in [
+        (PixelFormat::Bgr, 0x0000_00AAu32, 0x00FF_FF55u32),
+        (PixelFormat::Rgb, 0x00AA_0000u32, 0x0055_FFFFu32),
+    ] {
+        let desc = FramebufferDescriptor::new(width, height, stride, format, 0x8000_0000, fb_bytes);
+        let mut backing = vec![0xA5u8; fb_bytes + canary_tail];
+        let mut hw = unsafe { FramebufferSurface::new(&desc, backing.as_mut_ptr()) };
+        assert!(refusal::paint_fatal_screen(&mut hw, &desc, reason));
+
+        // Top-left margin pixel is painted in the exact GOP channel order with reserved byte 0.
+        assert_eq!(pixel_word(&backing, stride, 0, 0), expected_bg);
+        assert_eq!(refusal::BG_COLOR.to_pixel_val(format), expected_bg);
+
+        // Header 'A' at (24, 24), scale 2 (16x16): glyph('A') has apex ink at (2, 0) and bg at (0, 0).
+        let glyph_a = glyph('A').expect("printable ASCII glyph");
+        assert_ne!(glyph_a[0] & (1 << 2), 0);
+        assert_eq!(glyph_a[0] & (1 << 0), 0);
+        assert_eq!(pixel_word(&backing, stride, 24, 24), expected_bg);
+        assert_eq!(pixel_word(&backing, stride, 24 + 4, 24), expected_header_fg);
+        assert_eq!(pixel_word(&backing, stride, 24 + 5, 25), expected_header_fg);
+
+        // Body row 0 starts at y = 24 + 20 = 44 in bright white (0x00FF_FFFF in both RGB and BGR).
+        let mut body_ink_pixels = 0usize;
+        for y in 44..60 {
+            for x in 24..width - 24 {
+                let px = pixel_word(&backing, stride, x, y);
+                assert!(px == expected_bg || px == 0x00FF_FFFF);
+                if px == 0x00FF_FFFF {
+                    body_ink_pixels += 1;
+                }
+            }
+        }
+        assert!(body_ink_pixels > 0, "diagnostic body must draw foreground ink");
+
+        // Stride padding on every scanline and trailing canary bytes must stay untouched.
+        for y in 0..height {
+            let pad_start = (y * stride + width) * 4;
+            let pad_end = (y * stride + stride) * 4;
+            assert!(
+                backing[pad_start..pad_end].iter().all(|&b| b == 0xA5),
+                "stride padding touched on row {y} ({format:?})"
+            );
+        }
+        assert!(backing[fb_bytes..].iter().all(|&b| b == 0xA5));
+    }
+
+    // Sub-glyph tiny dimensions (1x1 and 6x5) clear visible pixels only and touch no padding.
+    for (tiny_w, tiny_h, tiny_stride) in [(1usize, 1usize, 4usize), (6, 5, 12)] {
+        let bytes = tiny_stride * tiny_h * 4;
+        let desc = FramebufferDescriptor::new(
+            tiny_w,
+            tiny_h,
+            tiny_stride,
+            PixelFormat::Bgr,
+            0x8000_0000,
+            bytes,
+        );
+        let mut backing = vec![0x5Au8; bytes + 64];
+        let mut hw = unsafe { FramebufferSurface::new(&desc, backing.as_mut_ptr()) };
+        assert!(refusal::paint_fatal_screen(&mut hw, &desc, reason));
+        for y in 0..tiny_h {
+            for x in 0..tiny_w {
+                assert_eq!(pixel_word(&backing, tiny_stride, x, y), 0x0000_00AA);
+            }
+            let pad_start = (y * tiny_stride + tiny_w) * 4;
+            let pad_end = (y * tiny_stride + tiny_stride) * 4;
+            assert!(backing[pad_start..pad_end].iter().all(|&b| b == 0x5A));
+        }
+        assert!(backing[bytes..].iter().all(|&b| b == 0x5A));
+    }
+
+    // Tiny 8x8 surface renders one fallback box directly at (0, 0) when given non-ASCII input.
+    let desc_8x8 = FramebufferDescriptor::new(8, 8, 10, PixelFormat::Rgb, 0x8000_0000, 10 * 8 * 4);
+    let mut mem_8x8 = vec![0xCCu8; 10 * 8 * 4];
+    let mut hw_8x8 = unsafe { FramebufferSurface::new(&desc_8x8, mem_8x8.as_mut_ptr()) };
+    assert!(refusal::paint_fatal_screen(&mut hw_8x8, &desc_8x8, "é".as_bytes()));
+    for (gy, &mask) in FALLBACK_GLYPH.iter().enumerate() {
+        for gx in 0..8 {
+            let expected = if (mask & (1 << gx)) != 0 {
+                0x00FF_FFFF
+            } else {
+                0x00AA_0000
+            };
+            assert_eq!(pixel_word(&mem_8x8, 10, gx, gy), expected);
+        }
+    }
+
+    // Invalid descriptors write zero bytes.
+    let bad = FramebufferDescriptor::new(16, 16, 12, PixelFormat::Bgr, 0x8000_0000, 16 * 16 * 4);
+    let mut untouched = vec![0xEEu8; 16 * 16 * 4];
+    let mut bad_hw = unsafe { FramebufferSurface::new(&bad, untouched.as_mut_ptr()) };
+    assert!(!refusal::paint_fatal_screen(&mut bad_hw, &bad, reason));
+    assert!(untouched.iter().all(|&b| b == 0xEE));
+}
+
+#[test]
+fn post_exit_refusal_text_wraps_and_truncates_without_allocation() {
+    let collect = |msg: &[u8], cols: usize, rows: usize| -> (Vec<Vec<u8>>, bool) {
+        let mut out = Vec::new();
+        let (count, truncated) = refusal::layout_message(msg, cols, rows, |idx, line| {
+            assert_eq!(idx, out.len());
+            assert!(line.len() <= cols);
+            out.push(line.to_vec());
+        });
+        assert_eq!(count, out.len());
+        (out, truncated)
+    };
+
+    // Short complete refusal keeps every character and trims only the trailing newline.
+    let short = b"Boot: ERROR permanent BSP stack verification failed; halting\n";
+    let (lines, truncated) = collect(short, refusal::MAX_COLS, refusal::MAX_BODY_ROWS);
+    assert!(!truncated);
+    assert_eq!(
+        lines,
+        vec![b"Boot: ERROR permanent BSP stack verification failed; halting".to_vec()]
+    );
+
+    // Exact-width line + newline uses deferred wrap without a blank line; exact full grid does not truncate.
+    let (lines, truncated) = collect(b"ABCD\nEFGH", 4, 2);
+    assert!(!truncated);
+    assert_eq!(lines, vec![b"ABCD".to_vec(), b"EFGH".to_vec()]);
+
+    let (lines, truncated) = collect(b"ABCDEFGH", 4, 2);
+    assert!(!truncated);
+    assert_eq!(lines, vec![b"ABCD".to_vec(), b"EFGH".to_vec()]);
+
+    // Overflowing the row budget stamps a visible ASCII marker.
+    let (lines, truncated) = collect(b"ABCDEFGHI", 4, 2);
+    assert!(truncated);
+    assert_eq!(lines, vec![b"ABCD".to_vec(), b"E...".to_vec()]);
+
+    let (narrow, truncated) = collect(b"ABCDE", 3, 1);
+    assert!(truncated);
+    assert_eq!(narrow, vec![b"AB>".to_vec()]);
+
+    // Overflowing MAX_MESSAGE_BYTES stamps "..." even when rows remain below MAX_BODY_ROWS.
+    let over_cap = vec![b'x'; refusal::MAX_MESSAGE_BYTES + 32];
+    let (capped_lines, truncated) = collect(&over_cap, refusal::MAX_COLS, refusal::MAX_BODY_ROWS);
+    assert!(truncated);
+    assert!(capped_lines.len() <= refusal::MAX_BODY_ROWS);
+    assert!(capped_lines.last().unwrap().ends_with(b"..."));
+
+    // Tabs, CR/LF variants, control bytes, valid non-ASCII UTF-8, and invalid UTF-8 stay bounded.
+    let mixed = b"a\tb\r\nc\rd\0\x1bcaf\xc3\xa9\xff!";
+    let (mixed_lines, truncated) = collect(mixed, 16, 4);
+    assert!(!truncated);
+    assert_eq!(
+        mixed_lines,
+        vec![
+            b"a   b".to_vec(),
+            b"c".to_vec(),
+            vec![
+                b'd',
+                refusal::FALLBACK_BYTE,
+                refusal::FALLBACK_BYTE,
+                b'c',
+                b'a',
+                b'f',
+                refusal::FALLBACK_BYTE,
+                refusal::FALLBACK_BYTE,
+                b'!',
+            ],
+        ]
+    );
+}
+
+#[test]
+fn post_exit_refusal_admission_rejects_unknown_mapping_and_owner() {
+    use core::sync::atomic::AtomicBool;
+    use framebuffer::{FramebufferDescriptor, PixelFormat};
+    use surface::FramebufferSurface;
+
+    let desc = FramebufferDescriptor::new(64, 32, 64, PixelFormat::Bgr, 0x9000_0000, 64 * 32 * 4);
+    let fb_lock = AtomicBool::new(false);
+    let ksp = 0x0020_4000u64;
+
+    let attempt = |admission: &refusal::RefusalAdmission,
+                   cr3: u64,
+                   opt_desc: Option<FramebufferDescriptor>,
+                   exc: Option<(u64, u64)>,
+                   apic_cb: &dyn Fn() -> u32,
+                   mem: &mut [u8]|
+     -> bool {
+        refusal::try_paint_fatal(
+            admission,
+            &fb_lock,
+            cr3,
+            opt_desc,
+            exc,
+            apic_cb,
+            || (),
+            |()| {},
+            b"fatal refusal\n",
+            |d, msg| {
+                let mut hw = unsafe { FramebufferSurface::new(d, mem.as_mut_ptr()) };
+                refusal::paint_fatal_screen(&mut hw, d, msg)
+            },
+        )
+    };
+
+    // 1. Phase F (unarmed): never writes.
+    let unarmed = refusal::RefusalAdmission::new();
+    let mut mem = vec![0x11u8; 64 * 32 * 4];
+    assert!(!attempt(&unarmed, ksp, Some(desc), None, &|| 0, &mut mem));
+    assert!(mem.iter().all(|&b| b == 0x11));
+
+    // 2. Absent/mapping-disabled descriptor or zero PML4 cannot arm.
+    let no_desc = refusal::RefusalAdmission::new();
+    assert!(!no_desc.arm(ksp, false));
+    assert!(!attempt(&no_desc, ksp, Some(desc), None, &|| 0, &mut mem));
+    let zero_pml4 = refusal::RefusalAdmission::new();
+    assert!(!zero_pml4.arm(0, true));
+
+    // 3. K phase before AP startup: rejects wrong CR3, missing descriptor, #DF, #MC, and
+    //    framebuffer-range #PF without consuming the latch or invoking APIC/CPUID; then admits BSP.
+    let k_pre_ap = refusal::RefusalAdmission::new();
+    assert!(k_pre_ap.arm(ksp, true));
+    let forbid_apic = || -> u32 { panic!("pre-AP BSP admission must not query APIC/CPUID") };
+    assert!(!attempt(
+        &k_pre_ap,
+        0x0030_0000,
+        Some(desc),
+        None,
+        &forbid_apic,
+        &mut mem
+    ));
+    assert!(!attempt(&k_pre_ap, ksp, None, None, &forbid_apic, &mut mem));
+    assert!(!attempt(
+        &k_pre_ap,
+        ksp,
+        Some(desc),
+        Some((8, 0)),
+        &forbid_apic,
+        &mut mem
+    ));
+    assert!(!attempt(
+        &k_pre_ap,
+        ksp,
+        Some(desc),
+        Some((18, 0)),
+        &forbid_apic,
+        &mut mem
+    ));
+    assert!(!attempt(
+        &k_pre_ap,
+        ksp,
+        Some(desc),
+        Some((14, desc.phys_addr)),
+        &forbid_apic,
+        &mut mem
+    ));
+    assert!(!attempt(
+        &k_pre_ap,
+        ksp,
+        Some(desc),
+        Some((14, desc.phys_addr + desc.size_bytes as u64 - 1)),
+        &forbid_apic,
+        &mut mem
+    ));
+    assert!(mem.iter().all(|&b| b == 0x11));
+
+    // Non-framebuffer #PF on active kernel CR3 (even with low CR3 flag bits) paints once.
+    assert!(attempt(
+        &k_pre_ap,
+        ksp | 0x18,
+        Some(desc),
+        Some((14, desc.phys_addr + desc.size_bytes as u64)),
+        &forbid_apic,
+        &mut mem
+    ));
+    assert!(mem.iter().any(|&b| b != 0x11));
+
+    // 4. Once AP startup begins, AP callers are rejected without consuming the BSP's latch.
+    let k_smp = refusal::RefusalAdmission::new();
+    assert!(k_smp.arm(ksp, true));
+    k_smp.note_ap_startup(2);
+    mem.fill(0x22);
+    assert!(!attempt(&k_smp, ksp, Some(desc), None, &|| 5, &mut mem));
+    assert!(mem.iter().all(|&b| b == 0x22));
+    assert!(attempt(&k_smp, ksp, Some(desc), None, &|| 2, &mut mem));
+    assert!(mem.iter().any(|&b| b != 0x22));
+
+    // 5. Phase C / S revocation (before battery, compositor, or fallback takeover) blocks all writes
+    //    and cannot be re-armed.
+    let revoked = refusal::RefusalAdmission::new();
+    assert!(revoked.arm(ksp, true));
+    revoked.revoke();
+    assert!(!revoked.arm(ksp, true));
+    mem.fill(0x33);
+    assert!(!attempt(&revoked, ksp, Some(desc), None, &|| 0, &mut mem));
+    assert!(mem.iter().all(|&b| b == 0x33));
+}
+
+#[test]
+fn post_exit_refusal_busy_lock_and_recursion_return_without_waiting() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use framebuffer::{FramebufferDescriptor, PixelFormat};
+    use std::cell::Cell;
+    use surface::FramebufferSurface;
+
+    // 1. Busy lock: single attempt, zero spin, never force-unlocks, restores IF state.
+    let busy_lock = AtomicBool::new(true);
+    for initial_if in [true, false] {
+        let irqs_enabled = Cell::new(initial_if);
+        let events = std::cell::RefCell::new(Vec::new());
+        let res = refusal::try_with_lock_once(
+            &busy_lock,
+            || {
+                let prev = irqs_enabled.replace(false);
+                events.borrow_mut().push(("cli", prev));
+                prev
+            },
+            |saved| {
+                irqs_enabled.set(saved);
+                events.borrow_mut().push(("restore", saved));
+            },
+            || panic!("contended lock must not enter body"),
+        );
+        assert_eq!(res, None);
+        assert!(busy_lock.load(Ordering::Acquire), "busy lock must stay held");
+        assert_eq!(irqs_enabled.get(), initial_if);
+        assert_eq!(
+            *events.borrow(),
+            vec![("cli", initial_if), ("restore", initial_if)]
+        );
+    }
+
+    // 2. Uncontended lock + nested recursion attempt through the real admission/lock helper.
+    let free_lock = AtomicBool::new(false);
+    let desc = FramebufferDescriptor::new(64, 32, 64, PixelFormat::Bgr, 0x8000_0000, 64 * 32 * 4);
+    let admission = refusal::RefusalAdmission::new();
+    let ksp = 0x0040_0000u64;
+    assert!(admission.arm(ksp, true));
+
+    let irqs_enabled = Cell::new(true);
+    let mut mem = vec![0x77u8; 64 * 32 * 4];
+    let nested_painted = Cell::new(false);
+
+    let painted = refusal::try_paint_fatal(
+        &admission,
+        &free_lock,
+        ksp,
+        Some(desc),
+        None,
+        || 0,
+        || irqs_enabled.replace(false),
+        |saved| irqs_enabled.set(saved),
+        b"[BOOT] ERROR: PIT timeout; halting\n",
+        |d, msg| {
+            assert!(free_lock.load(Ordering::Acquire));
+            assert!(!irqs_enabled.get());
+            // Simulate a recursive fault/panic inside the painter: one-shot latch rejects immediately.
+            let nested = refusal::try_paint_fatal(
+                &admission,
+                &free_lock,
+                ksp,
+                Some(*d),
+                None,
+                || 0,
+                || panic!("one-shot latch must reject before touching IRQ/lock state"),
+                |_: bool| {},
+                b"nested fault\n",
+                |_, _| panic!("nested painter must not run"),
+            );
+            nested_painted.set(nested);
+            let mut hw = unsafe { FramebufferSurface::new(d, mem.as_mut_ptr()) };
+            refusal::paint_fatal_screen(&mut hw, d, msg)
+        },
+    );
+    assert!(painted);
+    assert!(!nested_painted.get());
+    assert!(!free_lock.load(Ordering::Acquire), "lock released on exit");
+    assert!(irqs_enabled.get(), "prior IF=1 restored on exit");
+
+    // Second fatal refusal after completion is also rejected without touching the surface.
+    let snapshot = mem.clone();
+    let second = refusal::try_paint_fatal(
+        &admission,
+        &free_lock,
+        ksp,
+        Some(desc),
+        None,
+        || 0,
+        || panic!("claimed latch must return before masking IRQs"),
+        |_: bool| {},
+        b"second refusal\n",
+        |_, _| panic!("second refusal must not paint"),
+    );
+    assert!(!second);
+    assert_eq!(mem, snapshot);
+}
+
+#[test]
+fn post_exit_refusal_keeps_serial_and_multipart_reason() {
+    use core::sync::atomic::AtomicBool;
+    use framebuffer::{FramebufferDescriptor, PixelFormat};
+    use surface::FramebufferSurface;
+
+    let desc = FramebufferDescriptor::new(320, 96, 320, PixelFormat::Bgr, 0x8000_0000, 320 * 96 * 4);
+    let ksp = 0x0050_0000u64;
+
+    // 1. Pre-K (F) fragments are emitted to serial verbatim and never leak into K staging.
+    let admission = refusal::RefusalAdmission::new();
+    let stage = refusal::MultipartStage::new();
+    let fb_lock = AtomicBool::new(false);
+    let serial = std::cell::RefCell::new(Vec::new());
+
+    for pre_k in [b"Boot: early F note: ".as_slice(), b"ignored by K\n".as_slice()] {
+        boot_refusal::message(
+            pre_k,
+            false,
+            |b| serial.borrow_mut().push(b),
+            |_| panic!("post-exit must never call ConOut"),
+        );
+        stage.stage(&admission, pre_k, || 0, || (), |()| {});
+    }
+    assert_eq!(&*serial.borrow(), b"Boot: early F note: ignored by K\n");
+
+    // 2. Arm K and emit a 3-part refusal; serial finishes every byte before screen painting runs,
+    //    and the screen matches painting the complete concatenated message (never just "; halting").
+    serial.borrow_mut().clear();
+    assert!(admission.arm(ksp, true));
+    let parts: &[&[u8]] = &[
+        b"Boot: ERROR permanent stack: ",
+        b"guard page verification failed",
+        b"; halting\n",
+    ];
+    let expected_full = b"Boot: ERROR permanent stack: guard page verification failed; halting\n";
+
+    for &part in &parts[..2] {
+        boot_refusal::message(part, false, |b| serial.borrow_mut().push(b), |_| false);
+        stage.stage(&admission, part, || 0, || (), |()| {});
+    }
+
+    let last = parts[2];
+    boot_refusal::message(last, false, |b| serial.borrow_mut().push(b), |_| false);
+    stage.stage(&admission, last, || 0, || (), |()| {});
+
+    let mut staged_buf = [0u8; refusal::MAX_MESSAGE_BYTES + 1];
+    let combined = stage.copy_or_fallback(&mut staged_buf, last, || (), |()| {});
+    assert_eq!(combined, expected_full.as_slice());
+
+    let mut actual_screen = vec![0u8; 320 * 96 * 4];
+    let painted = refusal::try_paint_fatal(
+        &admission,
+        &fb_lock,
+        ksp,
+        Some(desc),
+        None,
+        || 0,
+        || (),
+        |()| {},
+        combined,
+        |d, msg| {
+            // Serial bytes are already complete before any MMIO write occurs.
+            assert_eq!(serial.borrow().as_slice(), expected_full.as_slice());
+            let mut hw = unsafe { FramebufferSurface::new(d, actual_screen.as_mut_ptr()) };
+            refusal::paint_fatal_screen(&mut hw, d, msg)
+        },
+    );
+    assert!(painted);
+
+    let mut oracle_screen = vec![0u8; 320 * 96 * 4];
+    let mut oracle_hw = unsafe { FramebufferSurface::new(&desc, oracle_screen.as_mut_ptr()) };
+    assert!(refusal::paint_fatal_screen(
+        &mut oracle_hw,
+        &desc,
+        expected_full
+    ));
+    assert_eq!(actual_screen, oracle_screen);
+
+    // 3. Bounded panic/exception formatting and painter refusal (e.g. busy lock) leave serial intact.
+    let busy_admission = refusal::RefusalAdmission::new();
+    assert!(busy_admission.arm(ksp, true));
+    let held_lock = AtomicBool::new(true);
+    let mut panic_serial = Vec::new();
+    let mut fmt_buf = [0u8; refusal::MAX_MESSAGE_BYTES + 1];
+    let used = refusal::format_bounded(
+        &mut fmt_buf,
+        format_args!("!! KERNEL PANIC: {} at {}:{}\n", "MemoryDb mismatch", "main.rs", 470),
+    );
+    assert_eq!(
+        &fmt_buf[..used],
+        b"!! KERNEL PANIC: MemoryDb mismatch at main.rs:470\n"
+    );
+    boot_refusal::message(
+        &fmt_buf[..used],
+        false,
+        |b| panic_serial.push(b),
+        |_| false,
+    );
+    let painted_under_contention = refusal::try_paint_fatal(
+        &busy_admission,
+        &held_lock,
+        ksp,
+        Some(desc),
+        None,
+        || 0,
+        || (),
+        |()| {},
+        &fmt_buf[..used],
+        |_, _| panic!("busy framebuffer lock must skip painting"),
+    );
+    assert!(!painted_under_contention);
+    assert_eq!(
+        panic_serial,
+        b"!! KERNEL PANIC: MemoryDb mismatch at main.rs:470\n"
+    );
+}

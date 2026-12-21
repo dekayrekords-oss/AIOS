@@ -1681,6 +1681,7 @@ fn refuse_boot(message: &[u8]) -> ! {
     for &byte in message {
         super::serial::write_byte(byte);
     }
+    crate::graphics::paint_fatal_refusal_bytes(message);
     loop {
         unsafe { asm!("hlt", options(nomem, nostack)); }
     }
@@ -2004,6 +2005,7 @@ pub fn init(_db: &crate::memory::MemoryDb) {
         efer | EFER_LME | EFER_NXE,
         efer & EFER_NXE != 0
     );
+    crate::graphics::note_ap_startup_begin(bsp_id);
     ap_trampoline::install();
     let mut online_target = 1usize; // BSP
     for cpu in 1..total {

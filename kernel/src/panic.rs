@@ -13,6 +13,7 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     crate::logger::mark_panicking();
     crate::kprintln!("!! KERNEL PANIC: {info}");
     crate::pre_exit_panic(info);
+    crate::graphics::paint_fatal_panic(info);
     loop {
         core::hint::spin_loop();
     }
