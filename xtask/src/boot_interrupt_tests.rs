@@ -1523,3 +1523,97 @@ fn timeout_before_acceptance_excludes_the_failed_ap_from_the_bsp_target() {
     assert!(!ap.mark_parked());
     assert!(!ap.is_online());
 }
+
+
+#[path = "../../kernel/src/logger_terminal.rs"]
+mod logger_terminal;
+
+#[test]
+fn terminal_takeover_survives_a_refused_framebuffer_raster() {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use logger_terminal::Admission;
+    let owner = AtomicU64::new(2); // AP retains the console through the wait.
+    let framebuffer = AtomicBool::new(true); // BSP owns the surface.
+    let admission = refusal::RefusalAdmission::new();
+    let cr3 = 0x20_0000;
+    assert!(admission.arm(cr3, true));
+    admission.note_ap_startup(1);
+    let desc = framebuffer::FramebufferDescriptor::new(64, 32, 64,
+        framebuffer::PixelFormat::Bgr, 0x9000_0000, 64 * 32 * 4);
+    let reason: &[u8] = b"EXCEPTION vector=2 (NMI) apic=0x1 -- halting\n";
+    let mut serial_fixture = Vec::new();
+    // Force the completed bounded wait. Ordinary output declines; only this
+    // fatal caller receives takeover permission at the actual shared decision.
+    assert!(!logger_terminal::claim_after_timeout(Admission::Ordinary, &owner, 1));
+    assert_eq!(owner.load(Ordering::Acquire), 2);
+    if logger_terminal::claim_after_timeout(Admission::Fatal, &owner, 1) {
+        serial_fixture.extend_from_slice(reason);
+    }
+    assert_eq!(serial_fixture, reason);
+    assert_eq!(owner.load(Ordering::Acquire), 1);
+    let painted = refusal::try_paint_fatal(
+        &admission, &framebuffer, cr3, Some(desc), Some((2, 0)), || 1,
+        || (), |()| {}, reason,
+        |_, _| panic!("fault handler must not reenter the held framebuffer"),
+    );
+    assert!(!painted);
+    assert!(framebuffer.load(Ordering::Acquire));
+    assert_eq!(serial_fixture, reason);
+    assert!(owner.compare_exchange(2, 0, Ordering::Release, Ordering::Relaxed).is_err());
+    assert_eq!(owner.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn ordinary_console_timeout_preserves_a_competing_owner() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use logger_terminal::Admission;
+    let owner = AtomicU64::new(7);
+    assert!(!logger_terminal::claim_after_timeout(Admission::Ordinary, &owner, 3));
+    assert_eq!(owner.load(Ordering::Acquire), 7);
+}
+
+#[test]
+fn fatal_console_timeout_keeps_panic_takeover_bounded() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use logger_terminal::Admission;
+    let owner = AtomicU64::new(7);
+    assert!(logger_terminal::claim_after_timeout(Admission::Fatal, &owner, 3));
+    assert_eq!(owner.load(Ordering::Acquire), 3);
+}
+
+#[test]
+fn ordinary_waiter_cannot_steal_a_live_fatal_owner_or_inherit_admission() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
+    use logger_terminal::Admission;
+    let owner = Arc::new(AtomicU64::new(2));
+    let fatal_owns = Arc::new(Barrier::new(2));
+    let waiter = {
+        let owner = Arc::clone(&owner);
+        let fatal_owns = Arc::clone(&fatal_owns);
+        std::thread::spawn(move || {
+            fatal_owns.wait(); // must time out while fatal CPU 1 owns the console
+            let before = owner.load(Ordering::Acquire);
+            let stole = logger_terminal::claim_after_timeout(Admission::Ordinary, &owner, 3);
+            (before, stole, owner.load(Ordering::Acquire))
+        })
+    };
+    // Force terminal timeout/takeover before allowing the ordinary waiter's
+    // timeout decision. This is the review's exact competing-owner boundary.
+    let fatal_claimed = logger_terminal::claim_after_timeout(Admission::Fatal, &owner, 1);
+    let stale_released = owner.compare_exchange(2, 0, Ordering::Release, Ordering::Relaxed).is_ok();
+    fatal_owns.wait();
+    // Keep fatal ownership through join, including when a broken helper steals.
+    // All assertions happen after join so the regression cannot strand a barrier.
+    let waiter_result = waiter.join().unwrap();
+    assert!(fatal_claimed);
+    assert!(!stale_released);
+    assert_eq!(waiter_result, (1, false, 1));
+    assert_eq!(owner.load(Ordering::Acquire), 1);
+    assert!(owner.compare_exchange(1, 0, Ordering::Release, Ordering::Relaxed).is_ok());
+    // After the fatal output completes, ordinary callers get only normal
+    // empty-lock acquisition. No surviving flag can authorize later stealing.
+    assert!(owner.compare_exchange(0, 3, Ordering::Acquire, Ordering::Relaxed).is_ok());
+    assert!(!logger_terminal::claim_after_timeout(Admission::Ordinary, &owner, 4));
+    assert_eq!(owner.load(Ordering::Acquire), 3);
+}

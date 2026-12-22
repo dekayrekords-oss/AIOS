@@ -20,6 +20,9 @@ use log::{Level, LevelFilter, Log, Metadata, Record};
 
 use crate::percpu;
 
+#[path = "logger_terminal.rs"]
+mod terminal;
+
 /// Spins spent waiting for the console before an RT caller drops the line.
 ///
 /// Same order as the UART transmitter bound (`serial::TX_SPINS`). A holder
@@ -54,8 +57,6 @@ static CONSOLE_OWNER: AtomicU64 = AtomicU64::new(0);
 
 /// Lines dropped because the bounded wait expired and this CPU was not panicking.
 static CONSOLE_DROPS: AtomicU64 = AtomicU64::new(0);
-
-static PANICKING: AtomicBool = AtomicBool::new(false);
 
 static WITNESS_ON: AtomicBool = AtomicBool::new(false);
 static WITNESS_LEN: AtomicUsize = AtomicUsize::new(0);
@@ -177,14 +178,7 @@ pub(crate) fn console_drops() -> u64 {
     CONSOLE_DROPS.load(Ordering::Relaxed)
 }
 
-/// The panic handler calls this before it prints, so a bounded wait that
-/// expires on the panic path steals the console instead of discarding the
-/// message.
-pub(crate) fn mark_panicking() {
-    PANICKING.store(true, Ordering::Relaxed);
-}
-
-fn lock_console() -> ConsoleGuard {
+fn lock_console(admission: terminal::Admission) -> ConsoleGuard {
     if console_held_here() {
         return ConsoleGuard {
             release: None,
@@ -221,8 +215,7 @@ fn lock_console() -> ConsoleGuard {
             Err(_) => {
                 spins = spins.saturating_add(1);
                 if spins >= CONSOLE_LOCK_SPINS {
-                    if PANICKING.load(Ordering::Relaxed) {
-                        CONSOLE_OWNER.swap(token, Ordering::AcqRel);
+                    if terminal::claim_after_timeout(admission, &CONSOLE_OWNER, token) {
                         return ConsoleGuard {
                             release: Some(token),
                             flags,
@@ -298,7 +291,7 @@ fn format_line(buf: &mut [u8], prefix: &str, args: fmt::Arguments<'_>) -> usize 
 
 /// Write `bytes` while this CPU holds the console. A silent guard writes nothing.
 pub(crate) fn emit_bytes(bytes: &[u8]) {
-    let guard = lock_console();
+    let guard = lock_console(terminal::Admission::Ordinary);
     if guard.silent {
         return;
     }
@@ -529,12 +522,22 @@ pub fn init() {
     emit_bytes(b"[kernel] serial console ready\n");
 }
 
-/// Direct formatting helper usable outside the `log` facade (panic handler).
+/// Emit one fatal diagnostic with bounded takeover permission for this call.
+/// Other callers do not inherit this permission, during or after the output.
+pub(crate) fn emit_fatal(args: fmt::Arguments<'_>) {
+    print_with_admission(args, terminal::Admission::Fatal);
+}
+
+/// Direct ordinary formatting helper used by `kprintln!`.
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments<'_>) {
+    print_with_admission(args, terminal::Admission::Ordinary);
+}
+
+fn print_with_admission(args: fmt::Arguments<'_>, admission: terminal::Admission) {
     let mut raw = [0u8; KERNEL_LINE_CAP];
     let n = format_line(&mut raw, "", args);
-    let guard = lock_console();
+    let guard = lock_console(admission);
     if !guard.silent {
         crate::arch::x86_64::serial::pump(&raw[..n]);
         // Copy for the framebuffer console. Unarmed until the shell starts.

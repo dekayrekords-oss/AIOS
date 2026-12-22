@@ -8,10 +8,9 @@ use core::panic::PanicInfo;
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
-    // Before any print. A panic that finds the console busy steals it after
-    // the bounded wait instead of spinning with the message unsent.
-    crate::logger::mark_panicking();
-    crate::kprintln!("!! KERNEL PANIC: {info}");
+    // This call alone may take over a busy console after the bounded wait.
+    // Ordinary logging on another CPU never inherits panic admission.
+    crate::logger::emit_fatal(format_args!("!! KERNEL PANIC: {info}"));
     crate::pre_exit_panic(info);
     crate::graphics::paint_fatal_panic(info);
     loop {

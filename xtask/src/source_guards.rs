@@ -4107,8 +4107,7 @@ fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
         "panic",
     );
     assert_ordered(&panic_sink, &[
-        "crate::logger::mark_panicking()",
-        "crate::kprintln!",
+        "crate::logger::emit_fatal(format_args!(",
         "crate::pre_exit_panic(info)",
         "crate::graphics::paint_fatal_panic(info)",
         "loop {",
@@ -4801,11 +4800,12 @@ fn boot_interrupt_failures_refuse_before_timer_start() {
     let idt = include_str!("../../kernel/src/arch/x86_64/idt.rs");
     let exc = rust_body_without_comments(idt, "generic_exception_handler");
     assert_ordered(&exc, &[
+        "let apic_id = if",
         "if vector == 14",
-        "crate::kprintln!",
+        "crate::logger::emit_fatal(format_args!(",
         "crate::graphics::paint_fatal_exception(",
         "} else {",
-        "crate::kprintln!",
+        "crate::logger::emit_fatal(format_args!(",
         "crate::graphics::paint_fatal_exception(",
         "loop {",
     ]);
@@ -5378,4 +5378,39 @@ fn ap_counters_and_parking_cannot_bypass_the_bsp_launch_decision() {
     for method in ["mark_starting", "accept_launch", "finish_launch_wait", "claim_online", "mark_parked", "claim_scheduling", "mark_launch_failed"] {
         assert!(rust_body_without_comments(percpu, method).contains(&format!("self.state.{method}()")));
     }
+}
+
+
+#[test]
+fn kernel_fatal_exceptions_use_terminal_console_admission_before_the_optional_raster() {
+    let idt = include_str!("../../kernel/src/arch/x86_64/idt.rs");
+    let logger = include_str!("../../kernel/src/logger.rs");
+    let terminal = include_str!("../../kernel/src/logger_terminal.rs");
+    let panic = include_str!("../../kernel/src/panic.rs");
+    let body = rust_body_without_comments(idt, "generic_exception_handler");
+    let (recoverable, fatal) = body.split_once("let apic_id = if").expect("fatal branch");
+    assert!(!recoverable.contains("emit_fatal("));
+    assert_eq!(fatal.matches("crate::logger::emit_fatal(format_args!(").count(), 2);
+    assert!(!fatal.contains("kprintln!"));
+    assert_ordered(fatal, &["emit_fatal(format_args!(", "paint_fatal_exception(",
+        "} else {", "emit_fatal(format_args!(", "paint_fatal_exception(", "loop {"]);
+    assert!(!logger.contains("PANICKING") && !logger.contains("mark_panicking"),
+        "takeover permission cannot escape this print invocation");
+    assert!(rust_body_without_comments(logger, "emit_fatal")
+        .contains("print_with_admission(args, terminal::Admission::Fatal)"));
+    assert!(rust_body_without_comments(logger, "_print")
+        .contains("print_with_admission(args, terminal::Admission::Ordinary)"));
+    assert!(rust_body_without_comments(logger, "emit_bytes")
+        .contains("lock_console(terminal::Admission::Ordinary)"));
+    let print = rust_body_without_comments(logger, "print_with_admission");
+    assert_ordered(&print, &["format_line(", "lock_console(admission)",
+        "if !guard.silent", "serial::pump(", "mirror::write_bytes("]);
+    let lock = rust_body_without_comments(logger, "lock_console");
+    assert_ordered(&lock, &["spins >= CONSOLE_LOCK_SPINS",
+        "terminal::claim_after_timeout(admission, &CONSOLE_OWNER, token)",
+        "restore_flags(flags)", "CONSOLE_DROPS.fetch_add("]);
+    assert_ordered(&rust_body_without_comments(terminal, "claim_after_timeout"),
+        &["if !matches!(admission, Admission::Fatal)", "return false", "owner.swap(token, Ordering::AcqRel)"]);
+    assert_ordered(&rust_body_without_comments(panic, "panic"),
+        &["logger::emit_fatal(format_args!(", "pre_exit_panic(info)", "paint_fatal_panic(info)", "loop {"]);
 }
