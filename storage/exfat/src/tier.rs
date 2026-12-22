@@ -592,8 +592,14 @@ impl FileSystem for TieredFs {
     fn flush_cache(&mut self) -> Result<(), VfsError> {
         // Write back every dirty entry, then drop the whole RAM tier. On a
         // read-only volume nothing can be dirty, so this is a pure drop.
-        while let Some((key, _)) = self.ram.iter().find(|(_, f)| f.dirty) {
-            let path = Path::parse(key)?;
+        loop {
+            let next = self
+                .ram
+                .iter()
+                .find(|(_, f)| f.dirty)
+                .map(|(key, _)| Path::parse(key))
+                .transpose()?;
+            let Some(path) = next else { break };
             self.write_back(&path)?;
         }
         self.ram.clear();

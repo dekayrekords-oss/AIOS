@@ -2118,7 +2118,7 @@ impl ExFatVol {
         let mut buf = [0u16; 2];
         for r in core::char::decode_utf16((0..name_len).map(|j| le16(set, filename_unit_offset(legacy, j)))) {
             let ch = r.unwrap_or(char::REPLACEMENT_CHARACTER);
-            for &u in ch.encode_utf16(&mut buf) {
+            for &u in ch.encode_utf16(&mut buf).iter() {
                 if want_iter.next() != Some(Self::upcase_code_unit(&self.upcase, u)) {
                     return false;
                 }
