@@ -4644,6 +4644,41 @@ fn bsp_nxe_is_verified_before_nx_mappings_and_cr3() {
     assert!(!enable.contains("info!") && !enable.contains("kprintln!"));
 }
 
+#[test]
+fn interrupt_stack_allocation_refuses_before_descriptor_setup() {
+    let main = include_str!("../../kernel/src/main.rs");
+    let boot = rust_body_without_comments(main, "boot_main");
+    let normalize = |source: &str| source.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Pin the actual allocation's entire else arm, so a fallback, panic, or
+    // logging without termination cannot satisfy an ordering-only check.
+    assert!(normalize(&boot).contains(normalize(r#"
+        let Some(stack_base) = crate::mm::with(|fa| fa.alloc(16)) else {
+            halt_post_exit(
+                b"Boot: ERROR interrupt stack allocation failed (16 contiguous pages required); halting\n",
+            );
+        };
+        let stack_top = stack_base + 16 * mm::vmm::PAGE_SIZE;
+    "#).as_str()));
+    assert_eq!(boot.matches("fa.alloc(16)").count(), 1);
+    assert_eq!(boot.matches("arch::init_gdt(").count(), 1);
+    assert_eq!(boot.matches("arch::init_idt(").count(), 1);
+    assert_ordered(&boot, &[
+        "mm::vmm::init(top)",
+        "let Some(stack_base) = crate::mm::with(|fa| fa.alloc(16)) else",
+        "let stack_top = stack_base + 16 * mm::vmm::PAGE_SIZE;",
+        "arch::init_gdt(stack_top);",
+        "arch::init_idt();",
+        "arch::init_syscall(syscall::syscall_address());",
+        "mm::vmm::load_cr3(ksp)",
+    ]);
+    assert!(main.contains("fn halt_post_exit(msg: &[u8]) -> !"));
+    assert_eq!(
+        normalize(&rust_body_without_comments(main, "halt_post_exit")),
+        "{ raw_boot_message(msg); graphics::paint_staged_fatal_refusal(msg); loop {} }",
+        "the allocation refusal must log raw bytes and never return",
+    );
+}
+
 /// Pure policy tests cover the decisions; this checks the hardware wiring.
 #[test]
 fn boot_interrupt_failures_refuse_before_timer_start() {

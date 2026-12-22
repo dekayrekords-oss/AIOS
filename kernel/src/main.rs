@@ -445,8 +445,12 @@ fn boot_main() -> Status {
             halt_post_exit(b"; halting\n");
         }
     };
-    let stack_top =
-        crate::mm::with(|fa| fa.alloc(16)).expect("no IST stack") + 16 * mm::vmm::PAGE_SIZE;
+    let Some(stack_base) = crate::mm::with(|fa| fa.alloc(16)) else {
+        halt_post_exit(
+            b"Boot: ERROR interrupt stack allocation failed (16 contiguous pages required); halting\n",
+        );
+    };
+    let stack_top = stack_base + 16 * mm::vmm::PAGE_SIZE;
     arch::init_gdt(stack_top);
     arch::init_idt();
     arch::init_syscall(syscall::syscall_address());
