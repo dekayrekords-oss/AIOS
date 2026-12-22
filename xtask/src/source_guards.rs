@@ -5264,3 +5264,70 @@ fn xdata_admission_precedes_both_writable_opens_and_transfer_never_readmits() {
     assert!(!take.contains("to_string"));
     assert!(!take.contains("try_reserve"));
 }
+
+
+#[test]
+fn ap_targets_pin_the_bsp_before_the_firmware_order_and_capacity_limit() {
+    let smp = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let policy = include_str!("../../kernel/src/arch/x86_64/boot_policy.rs");
+    let boot = rust_body_without_comments(smp, "init");
+    assert_ordered(&boot, &[
+        "let bsp_id = bsp_apic_id()", "super::boot_policy::apic_topology::<{ percpu::MAX_CPUS }>",
+        "madt.lapics.iter().map(|entry| u32::from(entry.apic_id))",
+        "if apic_count == 0", "percpu::set_apic_ids(&apic_ids[..apic_count])",
+        "setup_cpu(0, apic_ids[0])", "for cpu in 1..total", "setup_cpu(cpu, apic_ids[cpu])",
+    ]);
+    let topology = rust_body_without_comments(policy, "apic_topology");
+    assert_ordered(&topology, &[
+        "if N == 0 || bsp >= 255", "return (ids, 0, 0)", "ids[0] = bsp",
+        "for id in enabled", "if id >= 255 || ids[..count].contains(&id) || count == N",
+        "continue;", "ids[count] = id",
+    ]);
+}
+
+#[test]
+fn unavailable_ap_trampoline_pages_allow_bsp_boot_without_low_memory_access() {
+    let smp = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let trampoline = include_str!("../../kernel/src/arch/x86_64/ap_trampoline.rs");
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let admission = rust_body_without_comments(smp, "trampoline_pages_available");
+    for required in ["ap_trampoline::PATCH_ADDR", "ap_trampoline::TRAMPOLINE_ADDR",
+        "mm::identity_covers(page, 4096)", "super::boot_policy::low_page_available(",
+        "db.entries().iter()", "desc.ty == uefi::boot::MemoryType::CONVENTIONAL"] {
+        assert!(admission.contains(required), "missing actual page admission: {required}");
+    }
+    let boot = rust_body_without_comments(smp, "init");
+    let boot = normalize(&boot);
+    let begin = boot.find("if trampoline_available {").expect("admitted branch");
+    let end = begin + boot[begin..].find("} else {").expect("unavailable branch");
+    let admitted = &boot[begin..end];
+    for call in ["ap_trampoline::set_control_state(", "ap_trampoline::install();"] {
+        assert_eq!(boot.matches(call).count(), 1);
+        assert!(admitted.contains(call), "low write must be inside admitted branch");
+    }
+    assert!(boot.contains("for cpu in 1..total { if !trampoline_available { stop_ap_bringup(cpu, total); break; } if !setup_cpu(cpu, apic_ids[cpu])"));
+    assert_ordered(&boot, &["trampoline_pages_available(db)", "if trampoline_available {",
+        "ap_trampoline::set_control_state(", "ap_trampoline::install();",
+        "online_barrier(online_target)", "report_per_cpu(online_target)"]);
+    let readback = rust_body_without_comments(trampoline, "control_state");
+    assert_ordered(&readback, &["if !INSTALLED.load(", "return None;", "core::ptr::read_volatile("]);
+    assert_ordered(&rust_body_without_comments(trampoline, "install"), &[
+        "core::ptr::copy_nonoverlapping(", "core::ptr::write_volatile(", "INSTALLED.store(true,"]);
+    assert!(normalize(&rust_body_without_comments(smp, "report_per_cpu"))
+        .contains("if let Some((pcr0, pcr4, pefer)) = ap_trampoline::control_state() {"));
+}
+
+#[test]
+fn a_failed_ap_launch_stops_patch_reuse_and_keeps_all_ap_storage_alive() {
+    let smp = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let boot = normalize(&rust_body_without_comments(smp, "init"));
+    assert!(boot.contains("if !launch_ap(cpu) { stop_ap_bringup(cpu, total); break; }"));
+    assert_ordered(&boot, &["if !launch_ap(cpu)", "online_barrier(online_target)",
+        "report_per_cpu(online_target)"]);
+    let stop = normalize(&rust_body_without_comments(smp, "stop_ap_bringup"));
+    assert_eq!(stop, "{ for cpu in first..total { percpu::cpu_slot(cpu).mark_launch_failed(); } }");
+    let setup = rust_body_without_comments(smp, "setup_cpu");
+    assert!(setup.contains("core::mem::forget(k)"));
+    assert!(!boot.contains("release(") && !stop.contains("free("));
+}

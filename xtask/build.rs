@@ -55,6 +55,7 @@ fn main() {
     write_fileio_mount_fixture(&package);
     write_acpi_xsdt_fixture(&package);
     write_fallback_present_fixture(&package);
+    write_ap_trampoline_fixture(&package);
 
     println!("cargo:rerun-if-changed=../storage/exfat/src/tier.rs");
     let tier = fs::read_to_string(package.join("../storage/exfat/src/tier.rs"))
@@ -380,4 +381,23 @@ fn write_fileio_mount_fixture(package: &PathBuf) {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     fs::write(out.join("fileio_mount_admission.rs"), fixture)
         .expect("write persistent mount include");
+}
+
+// Decode the actual emitted AP entry bytes in host tests, without executing
+// any of the privileged instructions or fixed-address memory accesses.
+fn write_ap_trampoline_fixture(package: &PathBuf) {
+    println!("cargo:rerun-if-changed=../kernel/src/arch/x86_64/ap_trampoline.rs");
+    let source = fs::read_to_string(package.join("../kernel/src/arch/x86_64/ap_trampoline.rs"))
+        .expect("read AP trampoline");
+    let mut fixture = String::new();
+    for line in source.lines().filter(|line| line.starts_with("pub const TRAMPOLINE_LEN:")) {
+        fixture.push_str(line);
+        fixture.push('\n');
+    }
+    assert_eq!(fixture.lines().count(), 1, "one production trampoline length");
+    let start = source.find("const TRAMPOLINE: [u8; TRAMPOLINE_LEN] = {").expect("trampoline bytes");
+    let end = start + source[start..].find("\n};").expect("trampoline end") + 3;
+    fixture.push_str(&source[start..end]);
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    fs::write(out.join("ap_trampoline_bytes.rs"), fixture).expect("write AP trampoline fixture");
 }

@@ -54,7 +54,7 @@ pub const PATCH_CR4: u64 = 0x30; // u64: BSP CR4 bits to merge into the AP's CR4
 pub const PATCH_EFER: u64 = 0x38; // u64: BSP EFER bits (low half) to merge in
 
 /// Size of the trampoline byte stream.
-pub const TRAMPOLINE_LEN: usize = 0x150;
+pub const TRAMPOLINE_LEN: usize = 0x160;
 
 /// The trampoline machine code template (copied verbatim to `TRAMPOLINE_ADDR`).
 ///
@@ -310,15 +310,24 @@ const TRAMPOLINE: [u8; TRAMPOLINE_LEN] = {
     t[0x148] = 0x00;
     t[0x149] = 0x00;
     t[0x14A] = 0x00;
-    t[0x14B] = 0xFF;
-    t[0x14C] = 0xD0;
-    t[0x14D] = 0xF4; // hlt
+    // The UEFI C ABI requires 32 bytes of caller-owned shadow space.
+    // stack_top is 16-byte aligned; CALL then gives the callee RSP % 16 == 8.
+    // Without this reservation its home slots extend beyond the AP stack.
+    t[0x14B] = 0x48; // sub rsp, 32
+    t[0x14C] = 0x83;
+    t[0x14D] = 0xEC;
+    t[0x14E] = 0x20;
+    t[0x14F] = 0xFF; // call rax
+    t[0x150] = 0xD0;
+    t[0x151] = 0xF4; // hlt
 
     t
 };
 
-/// Copy the trampoline template into low memory and patch the shared block's
-/// fixed-address fields. Returns the progress-flag wake token.
+static INSTALLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Copy the trampoline into admitted scratch memory. The caller checks both
+/// low pages against the final memory map and identity mapping first.
 pub fn install() {
     // SAFETY: 0x9000 is a free low (identity-mapped) page below 1 MiB.
     unsafe {
@@ -332,6 +341,7 @@ pub fn install() {
     unsafe {
         core::ptr::write_volatile((PATCH_ADDR + PATCH_PROGRESS) as *mut u64, 0);
     }
+    INSTALLED.store(true, core::sync::atomic::Ordering::Release);
 }
 
 /// Publish the BSP's control-register state so the trampoline can reproduce it.
@@ -348,15 +358,18 @@ pub fn set_control_state(cr0: u64, cr4: u64, efer: u64) {
 }
 
 /// The CR0/CR4/EFER values currently published in the patch block.
-pub fn control_state() -> (u64, u64, u64) {
-    // SAFETY: fixed low page, identity mapped.
-    unsafe {
+pub fn control_state() -> Option<(u64, u64, u64)> {
+    if !INSTALLED.load(core::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: install only publishes after its caller admitted both pages.
+    Some(unsafe {
         (
             core::ptr::read_volatile((PATCH_ADDR + PATCH_CR0) as *const u64),
             core::ptr::read_volatile((PATCH_ADDR + PATCH_CR4) as *const u64),
             core::ptr::read_volatile((PATCH_ADDR + PATCH_EFER) as *const u64),
         )
-    }
+    })
 }
 
 /// Write a CPU's launch parameters into the shared patch block.

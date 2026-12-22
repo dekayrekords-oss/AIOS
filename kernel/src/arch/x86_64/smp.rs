@@ -1577,6 +1577,23 @@ pub fn wait_scheduling(cpu: usize, timeout_ms: u64) -> bool {
     }
 }
 
+/// The frame pool never owns memory below 1 MiB. Admit both scratch pages
+/// from the final map before any control-state write or trampoline copy.
+fn trampoline_pages_available(db: &crate::memory::MemoryDb) -> bool {
+    [ap_trampoline::PATCH_ADDR, ap_trampoline::TRAMPOLINE_ADDR]
+        .into_iter()
+        .all(|page| {
+            mm::identity_covers(page, 4096)
+                && super::boot_policy::low_page_available(
+                    page,
+                    db.entries().iter().map(|desc| {
+                        (desc.phys_start, desc.page_count,
+                         desc.ty == uefi::boot::MemoryType::CONVENTIONAL)
+                    }),
+                )
+        })
+}
+
 /// Launch one AP (cpu_id >= 1): patch the shared block, INIT, SIPI, SIPI, and
 /// wait (bounded) for the AP to signal it has consumed the patch.
 ///
@@ -1681,7 +1698,7 @@ fn refuse_boot(message: &[u8]) -> ! {
 }
 
 /// The public boot entry, called from the BSP after paging/GDT/IDT/syscall.
-pub fn init(_db: &crate::memory::MemoryDb) {
+pub fn init(db: &crate::memory::MemoryDb) {
     unsafe { asm!("cli", options(nomem, nostack)); }
     crate::kprintln!("[TEST:BEGIN] smp");
     // "apic" attests the LAPIC/IOAPIC half of this bring-up and closes at
@@ -1707,37 +1724,13 @@ pub fn init(_db: &crate::memory::MemoryDb) {
         madt.lapics.len()
     );
 
-    // 2. Validate the enabled MADT processor entries and register the
-    // apic-id -> cpu-id mapping.
-    //
-    // `acpi::discover` already drops entries whose enabled bit is clear, so
-    // what is left to validate is the part that would corrupt per-CPU state
-    // silently: a duplicate apic id would give two CPUs one `CpuLocal`, and
-    // more entries than `MAX_CPUS` would have two cpu_ids alias to slot 0.
-    let mut apic_ids = [0u32; percpu::MAX_CPUS];
-    let mut apic_count = 0usize;
-    let mut rejected = 0usize;
-    for entry in &madt.lapics {
-        if apic_ids[..apic_count].contains(&(entry.apic_id as u32)) {
-            crate::kprintln!(
-                "[APIC] MADT: rejecting duplicate processor entry apic_id={}",
-                entry.apic_id
-            );
-            rejected += 1;
-            continue;
-        }
-        if apic_count >= percpu::MAX_CPUS {
-            crate::kprintln!(
-                "[APIC] MADT: rejecting processor entry apic_id={} (above MAX_CPUS={})",
-                entry.apic_id,
-                percpu::MAX_CPUS
-            );
-            rejected += 1;
-            continue;
-        }
-        apic_ids[apic_count] = entry.apic_id as u32;
-        apic_count += 1;
-    }
+    // Firmware record order does not identify the executing BSP. Reserve
+    // slot zero for it before limiting/deduplicating any AP destinations.
+    let bsp_id = bsp_apic_id();
+    let (apic_ids, apic_count, rejected) = super::boot_policy::apic_topology::<{ percpu::MAX_CPUS }>(
+        bsp_id,
+        madt.lapics.iter().map(|entry| u32::from(entry.apic_id)),
+    );
     if apic_count == 0 {
         refuse_boot(b"[BOOT] ERROR: MADT has no usable local APICs; halting\n");
     }
@@ -1745,7 +1738,7 @@ pub fn init(_db: &crate::memory::MemoryDb) {
     percpu::set_apic_ids(&apic_ids[..apic_count]);
     let total = apic_count;
     crate::kprintln!(
-        "[APIC] {total} logical CPUs reported by MADT ({} rejected)",
+        "[APIC] {total} logical CPUs admitted from MADT plus BSP ({} rejected)",
         rejected
     );
 
@@ -1762,7 +1755,6 @@ pub fn init(_db: &crate::memory::MemoryDb) {
     // straight through". Mask it so the gated vectors above are the only
     // possible delivery sources.
     apic::mask_legacy_lvts();
-    let bsp_id = bsp_apic_id();
     crate::kprintln!(
         "[CPU] BSP apic_id={bsp_id} ver=0x{:x} LINT0=0x{:08x} LINT1=0x{:08x}",
         apic::read_version(),
@@ -1989,21 +1981,30 @@ pub fn init(_db: &crate::memory::MemoryDb) {
     // page tables it is about to load only decode correctly under the BSP's
     // settings (see the `ap_trampoline` module docs).
     crate::kprintln!("[SMP] step 8: launch APs (total={total})");
-    let (cr0, cr4, efer) = read_control_registers();
-    let cr0 = cr0 | crate::mm::vmm::CR0_WP;
-    // Do not publish OSXSAVE through the trampoline: an incompatible AP must
-    // be probed and rejected in `fpu::init_ap` before it sees that bit.
-    let ap_cr4 = (cr4 | CR4_PAE) & !crate::fpu_model::CR4_OSXSAVE;
-    ap_trampoline::set_control_state(cr0, ap_cr4, efer | EFER_LME | EFER_NXE);
-    crate::kprintln!(
-        "[SMP] AP control state: cr0=0x{cr0:08x} cr4=0x{ap_cr4:08x} efer=0x{:08x} (NXE={})",
-        efer | EFER_LME | EFER_NXE,
-        efer & EFER_NXE != 0
-    );
-    crate::graphics::note_ap_startup_begin(bsp_id);
-    ap_trampoline::install();
+    let trampoline_available = trampoline_pages_available(db);
+    if trampoline_available {
+        let (cr0, cr4, efer) = read_control_registers();
+        let cr0 = cr0 | crate::mm::vmm::CR0_WP;
+        // Do not publish OSXSAVE through the trampoline: an incompatible AP must
+        // be probed and rejected in `fpu::init_ap` before it sees that bit.
+        let ap_cr4 = (cr4 | CR4_PAE) & !crate::fpu_model::CR4_OSXSAVE;
+        ap_trampoline::set_control_state(cr0, ap_cr4, efer | EFER_LME | EFER_NXE);
+        crate::kprintln!(
+            "[SMP] AP control state: cr0=0x{cr0:08x} cr4=0x{ap_cr4:08x} efer=0x{:08x} (NXE={})",
+            efer | EFER_LME | EFER_NXE,
+            efer & EFER_NXE != 0
+        );
+        crate::graphics::note_ap_startup_begin(bsp_id);
+        ap_trampoline::install();
+    } else {
+        crate::kprintln!("[SMP] AP trampoline pages unavailable; continuing on BSP only");
+    }
     let mut online_target = 1usize; // BSP
     for cpu in 1..total {
+        if !trampoline_available {
+            stop_ap_bringup(cpu, total);
+            break;
+        }
         if !setup_cpu(cpu, apic_ids[cpu]) {
             crate::kprintln!("[SMP] cpu{cpu}: setup failed; stopping AP bring-up");
             stop_ap_bringup(cpu, total);
@@ -2311,19 +2312,22 @@ fn report_per_cpu(total: usize) -> bool {
     // Read the trampoline's control-state slots back: a patch block that does
     // not hold what we wrote is a silent AP failure waiting to happen, and the
     // only way to know is to look.
-    let (pcr0, pcr4, pefer) = ap_trampoline::control_state();
-    crate::kprintln!(
-        "[SMP] trampoline patch block: cr0=0x{pcr0:08x} cr4=0x{pcr4:08x} efer=0x{pefer:08x}"
-    );
-    if pcr0 & crate::mm::vmm::CR0_WP == 0
-        || pcr4 & CR4_PAE == 0
-        || pefer & EFER_NXE == 0
-        || pefer & EFER_LME == 0
-    {
+    if let Some((pcr0, pcr4, pefer)) = ap_trampoline::control_state() {
         crate::kprintln!(
-            "[SMP] ERROR: trampoline control state is missing WP/PAE/LME/NXE; an AP would enter without write protection or fault"
+            "[SMP] trampoline patch block: cr0=0x{pcr0:08x} cr4=0x{pcr4:08x} efer=0x{pefer:08x}"
         );
-        ok = false;
+        if pcr0 & crate::mm::vmm::CR0_WP == 0
+            || pcr4 & CR4_PAE == 0
+            || pefer & EFER_NXE == 0
+            || pefer & EFER_LME == 0
+        {
+            crate::kprintln!(
+                "[SMP] ERROR: trampoline control state is missing WP/PAE/LME/NXE; an AP would enter without write protection or fault"
+            );
+            ok = false;
+        }
+    } else {
+        crate::kprintln!("[SMP] trampoline not installed; no patch block to read");
     }
 
     if !super::fpu::bsp_ap_parity_ok(total) {

@@ -1120,3 +1120,168 @@ fn madt_topology_reservations_refuse_independently_and_success_preserves_records
     assert_eq!((info.io_apics[0].io_apic_id, info.io_apics[0].io_apic_address, info.io_apics[0].interrupt_base), (2, 0xfec0_0000, 0));
     assert_eq!((info.interrupt_overrides[0].bus, info.interrupt_overrides[0].source, info.interrupt_overrides[0].global_vector, info.interrupt_overrides[0].flags), (0, 9, 23, 15));
 }
+
+
+#[test]
+fn apic_topology_pins_the_running_bsp_before_firmware_order_and_capacity() {
+    let (ids, count, rejected) = boot_policy::apic_topology::<3>(7, [2, 3, 4, 5, 7]);
+    assert_eq!(&ids[..count], &[7, 2, 3]);
+    assert_eq!(rejected, 2);
+    assert!(!ids[1..count].contains(&7), "never INIT the executing BSP");
+    let (ids, count, rejected) = boot_policy::apic_topology::<3>(7, []);
+    assert_eq!(&ids[..count], &[7], "a missing BSP record cannot remove the BSP");
+    assert_eq!(rejected, 0);
+}
+
+#[test]
+fn apic_topology_rejects_duplicate_broadcast_and_unaddressable_targets() {
+    let (ids, count, rejected) =
+        boot_policy::apic_topology::<16>(7, [255, 256, u32::MAX, 7, 7, 3, 3, 254]);
+    assert_eq!(&ids[..count], &[7, 3, 254]);
+    assert_eq!(rejected, 5);
+    assert!(ids[1..count].iter().all(|id| *id < 255 && *id != 7));
+    let (ids, count, rejected) = boot_policy::apic_topology::<16>(0, 0..32);
+    assert_eq!(&ids[..count], &(0..16).collect::<Vec<_>>());
+    assert_eq!(rejected, 16, "slots are capped before indexing CpuLocal");
+}
+
+#[test]
+fn disabled_and_extended_madt_records_never_become_ap_launch_targets() {
+    let mut records = vec![0, 8, 0, 7, 0, 0, 0, 0]; // BSP record disabled
+    records.extend_from_slice(&[0, 8, 1, 3, 1, 0, 0, 0]); // enabled AP
+    records.extend_from_slice(&[0, 8, 2, 4, 0, 0, 0, 0]); // disabled AP
+    records.extend_from_slice(&[0, 8, 1, 3, 1, 0, 0, 0]); // duplicate AP
+    records.extend_from_slice(&[0, 8, 3, 255, 1, 0, 0, 0]); // broadcast ID
+    // Current decoder does not support type-9 x2APIC CPU records. Its 32-bit
+    // ID must never be truncated into a valid eight-bit launch destination.
+    records.extend_from_slice(&[9, 16, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0]);
+    let bytes = routed_madt(&records);
+    let valid = madt_bytes(Some(&bytes)).unwrap();
+    let base = madt_lapic_base(valid).unwrap();
+    let info = topology::parse_records_with_reserve(valid, base, interrupt_override, |_| Ok(()))
+        .unwrap().unwrap();
+    let (ids, count, rejected) =
+        boot_policy::apic_topology::<16>(7, info.processors.iter().map(|p| u32::from(p.apic_id)));
+    assert_eq!(&ids[..count], &[7, 3]);
+    assert_eq!(rejected, 2);
+}
+
+#[test]
+fn apic_topology_refuses_zero_slots_and_an_unaddressable_bsp() {
+    assert_eq!(boot_policy::apic_topology::<0>(0, [0, 1]), ([], 0, 0));
+    for bsp in [255, 256, u32::MAX] {
+        let (ids, count, _) = boot_policy::apic_topology::<16>(bsp, [0, 1]);
+        assert_eq!(count, 0);
+        assert_eq!(ids, [0; 16]);
+    }
+}
+
+#[test]
+fn trampoline_pages_require_full_free_descriptors_without_reserved_overlap() {
+    use boot_policy::low_page_available;
+    for page in [0x8000, 0x9000] {
+        assert!(low_page_available(page, [(0x1000, 0x9f, true)]));
+        assert!(low_page_available(page, [(0x8000, 1, true), (0x9000, 1, true)]));
+        assert!(!low_page_available(page, []));
+        assert!(!low_page_available(page, [(page, 1, false)]));
+        assert!(!low_page_available(page, [(page + 1, 1, true)]));
+        assert!(!low_page_available(page, [(page - 1, 1, true)]));
+        assert!(!low_page_available(page, [(0x1000, 0x9f, true), (page, 1, false)]));
+        assert!(!low_page_available(page, [(page, 0, true)]));
+    }
+    assert!(low_page_available(0x8000, [(0x8000, 1, true)]));
+    assert!(!low_page_available(0x9000, [(0x8000, 1, true)]), "both pages must be checked");
+}
+
+#[test]
+fn trampoline_page_admission_refuses_bad_addresses_and_descriptor_overflow() {
+    use boot_policy::low_page_available;
+    for page in [0, 0x8001, 0x10_0000, u64::MAX] {
+        assert!(!low_page_available(page, [(0, 0x200, true)]));
+    }
+    for bad in [(u64::MAX - 4095, 2, true), (0, u64::MAX, true)] {
+        assert!(!low_page_available(0x8000, [(0x8000, 2, true), bad]));
+    }
+}
+
+include!(concat!(env!("OUT_DIR"), "/ap_trampoline_bytes.rs"));
+
+// Interpret only the production long-mode entry up to its indirect CALL.
+// Patch values and stack bounds are independent inputs. Check the ABI frame
+// that the callee may use, not an expected sequence of implementation bytes.
+fn trampoline_call_frame(code: &[u8], top: u64, cpu: u64) -> Result<(), &'static str> {
+    let mut pc = 0x100;
+    let mut rax = 0u64;
+    let mut rsp = 0u64;
+    let mut rcx = 0u64;
+    let mut rdx = 0u64;
+    let mut progress = false;
+    let entry = 0x1234_5678;
+    while pc < code.len() {
+        let tail = &code[pc..];
+        if tail.starts_with(&[0x48, 0xa1]) || tail.starts_with(&[0x48, 0xb8])
+            || tail.starts_with(&[0x48, 0xba]) {
+            let value = u64::from_le_bytes(tail.get(2..10).ok_or("truncated imm64")?
+                .try_into().unwrap());
+            match tail[1] {
+                0xa1 => rax = match value {
+                    0x8000 => 0x20_0000,
+                    0x8008 => top,
+                    0x8010 => entry,
+                    0x8018 => cpu,
+                    _ => return Err("unexpected patch read"),
+                },
+                0xb8 => rax = value,
+                _ => rdx = value,
+            }
+            pc += 10;
+        } else if tail.starts_with(&[0x0f, 0x22, 0xd8]) || tail.starts_with(&[0x48, 0x31, 0xed]) {
+            pc += 3; // CR3 load / clear frame pointer
+        } else if tail.starts_with(&[0x48, 0x89, 0xc4]) {
+            rsp = rax;
+            pc += 3;
+        } else if tail.starts_with(&[0x48, 0x89, 0xc1]) {
+            rcx = rax;
+            pc += 3;
+        } else if tail.starts_with(&[0x48, 0x89, 0x02]) {
+            if rdx != 0x8020 || rax != 1 { return Err("bad progress publication"); }
+            progress = true;
+            pc += 3;
+        } else if tail.starts_with(&[0x48, 0x83, 0xec]) {
+            rsp = rsp.checked_sub(*tail.get(3).ok_or("truncated stack reserve")? as u64)
+                .ok_or("stack underflow")?;
+            pc += 4;
+        } else if tail.starts_with(&[0xff, 0xd0]) {
+            if rax != entry || rcx != cpu || !progress { return Err("bad entry arguments"); }
+            let callee_rsp = rsp.checked_sub(8).ok_or("missing return slot")?;
+            if callee_rsp % 16 != 8 { return Err("unaligned call"); }
+            // Return address plus four eight-byte home slots all belong to
+            // the AP's supplied 64 KiB stack; no write may reach its top.
+            if callee_rsp < top - 0x1_0000 || callee_rsp + 40 > top {
+                return Err("shadow space outside stack");
+            }
+            return Ok(());
+        } else {
+            return Err("unexpected long-mode instruction");
+        }
+    }
+    Err("no AP call")
+}
+
+#[test]
+fn production_ap_trampoline_keeps_the_uefi_call_frame_inside_each_ap_stack() {
+    for cpu in 1..16 {
+        for top in [0x20_0000, 0x2000_0000, 0x1_0000_0000] {
+            assert_eq!(trampoline_call_frame(&TRAMPOLINE, top, cpu), Ok(()));
+        }
+    }
+}
+
+#[test]
+fn an_unreserved_shadow_area_is_rejected_even_with_correct_entry_arguments() {
+    let mut broken = TRAMPOLINE;
+    // A zero-byte reservation reproduces the original call with RSP=top.
+    broken[0x14e] = 0;
+    assert_eq!(trampoline_call_frame(&broken, 0x20_0000, 1),
+        Err("shadow space outside stack"));
+}

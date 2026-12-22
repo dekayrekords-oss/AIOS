@@ -277,3 +277,62 @@ impl TscDeadline {
         now.wrapping_sub(self.start) >= self.ticks
     }
 }
+
+/// Keep the executing BSP in slot zero before admitting firmware AP targets.
+/// xAPIC destination 255 is broadcast, never a processor to INIT individually.
+/// The fixed array prevents excess firmware entries from aliasing a CpuLocal.
+pub fn apic_topology<const N: usize>(
+    bsp: u32,
+    enabled: impl IntoIterator<Item = u32>,
+) -> ([u32; N], usize, usize) {
+    let mut ids = [0; N];
+    if N == 0 || bsp >= 255 {
+        return (ids, 0, 0);
+    }
+    ids[0] = bsp;
+    let mut count = 1;
+    let mut rejected = 0;
+    let mut saw_bsp = false;
+    for id in enabled {
+        // One normal BSP record is already represented by slot zero. A
+        // missing/disabled BSP record cannot make an AP become the BSP.
+        if id == bsp && !saw_bsp {
+            saw_bsp = true;
+            continue;
+        }
+        if id >= 255 || ids[..count].contains(&id) || count == N {
+            rejected += 1;
+            continue;
+        }
+        ids[count] = id;
+        count += 1;
+    }
+    (ids, count, rejected)
+}
+
+/// A fixed low page must be wholly free RAM in the final firmware map.
+/// `free` is true only for Conventional memory: loader/firmware allocations,
+/// reserved pages and holes are not scratch space. No allocation occurs here.
+pub fn low_page_available(
+    page: u64,
+    descriptors: impl IntoIterator<Item = (u64, u64, bool)>,
+) -> bool {
+    const PAGE: u64 = 4096;
+    if page == 0 || page >= 0x10_0000 || page % PAGE != 0 {
+        return false;
+    }
+    let page_end = page + PAGE;
+    let mut covered = false;
+    for (start, pages, free) in descriptors {
+        let Some(end) = pages.checked_mul(PAGE).and_then(|bytes| start.checked_add(bytes)) else {
+            return false;
+        };
+        if start < page_end && page < end {
+            if !free || start > page || end < page_end {
+                return false;
+            }
+            covered = true;
+        }
+    }
+    covered
+}
