@@ -3771,3 +3771,8 @@ fn startup_grant_reservation_fits_every_memory_reference() {
     assert_eq!(refs, [11, 22, 33]);
     assert_eq!(refs.capacity(), capacity);
 }
+
+// Mount the actual no_std driver core, including its existing ownership
+// tests, under the host selection already used for desktop tests.
+#[path = "../../drivers/virtio-block/src/lib.rs"]
+mod virtio_block;

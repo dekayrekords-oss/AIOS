@@ -2,7 +2,7 @@
 //! path, over a backend seam.
 //!
 //! [`VirtioBlkTransport`] implements `aios_storage_block`'s
-//! [`BlockTransport`] using a split virtqueue ([`crate::virtqueue`]) and a
+//! [`BlockTransport`] using a split virtqueue ([`super::virtqueue`]) and a
 //! [`VirtioBackend`] — the seam the real kernel MMIO code will implement
 //! (common-config writes, notify doorbells, ISR/used-ring reads, DMA
 //! windows). On the host, tests drive a fake device.
@@ -19,13 +19,13 @@
 //! - reset clears the cookie/head maps and returns every chain, so no
 //!   descriptor or request leaks across a device reset.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
 
 use aios_storage_block::session::{BlockTransport, DeviceStatus, Op, RawRequest, TransportError};
 use aios_storage_block::SyncError;
 
-use crate::features::{self, FeatureError};
-use crate::virtqueue::{Desc, QueueError, SplitVirtqueue};
+use super::features::{self, FeatureError};
+use super::virtqueue::{reserve, Desc, QueueError, SplitVirtqueue};
 
 /// virtio-blk request type codes.
 pub const REQ_TYPE_IN: u32 = 0; // device -> driver (read)
@@ -191,11 +191,11 @@ pub struct VirtioBlkTransport<B: VirtioBackend> {
     backend: B,
     queue: SplitVirtqueue,
     /// session cookie -> chain head.
-    inflight: BTreeMap<u64, u16>,
+    inflight: Vec<(u64, u16)>,
     /// chain head -> (session cookie, bytes this chain made device-writable).
     /// The second half is what a completion's reported length is checked
     /// against; a success status alone does not prove the payload arrived.
-    heads: BTreeMap<u16, (u64, u64)>,
+    heads: Vec<(u16, (u64, u64))>,
     /// Chain heads belonging to a flush that was submitted but whose
     /// completion never arrived inside the spin budget.
     ///
@@ -206,7 +206,7 @@ pub struct VirtioBlkTransport<B: VirtioBackend> {
     /// them the moment the device finally posts the matching used entry —
     /// reporting no cookie, because a flush has none and because the caller
     /// was already told the outcome was unknown.
-    flush_quarantine: BTreeSet<u16>,
+    flush_quarantine: Vec<u16>,
     /// Spin budget for the blocking flush wait. A field rather than the
     /// constant so a host test can drive the timeout path without spinning
     /// fifty million times; the production value is [`FLUSH_SPINS`].
@@ -259,7 +259,31 @@ pub struct VirtioBlkTransport<B: VirtioBackend> {
 
 impl<B: VirtioBackend> VirtioBlkTransport<B> {
     /// Negotiate features, program queue 0, and read the device geometry.
-    pub fn bring_up(mut backend: B, queue_size: u16) -> Result<Self, BringUpError> {
+    pub fn bring_up(backend: B, queue_size: u16) -> Result<Self, BringUpError> {
+        Self::bring_up_with_reservation(backend, queue_size, &mut || Ok(()))
+    }
+
+    fn bring_up_with_reservation(
+        mut backend: B,
+        queue_size: u16,
+        admit: &mut impl FnMut() -> Result<(), QueueError>,
+    ) -> Result<Self, BringUpError> {
+        // Admit all local bookkeeping before touching backend features.
+        // Even device_features() can write feature-selector registers; a
+        // refused reservation must precede that query as well as FEATURES_OK.
+        let queue =
+            SplitVirtqueue::new_with_reservation(queue_size, admit).map_err(BringUpError::Queue)?;
+        // Each owned head consumes at least one queue descriptor. Reserve
+        // queue_size entries for every table before enabling the queue, so
+        // submission, completion, timeout quarantine and reset cannot grow
+        // bookkeeping after notification.
+        let mut inflight = Vec::new();
+        reserve(&mut inflight, queue_size as usize, admit).map_err(BringUpError::Queue)?;
+        let mut heads = Vec::new();
+        reserve(&mut heads, queue_size as usize, admit).map_err(BringUpError::Queue)?;
+        let mut flush_quarantine = Vec::new();
+        reserve(&mut flush_quarantine, queue_size as usize, admit).map_err(BringUpError::Queue)?;
+
         let negotiated =
             features::negotiate(backend.device_features()).map_err(BringUpError::Features)?;
         backend
@@ -275,7 +299,6 @@ impl<B: VirtioBackend> VirtioBlkTransport<B> {
             return Err(BringUpError::BadConfig);
         }
 
-        let queue = SplitVirtqueue::new(queue_size).map_err(BringUpError::Queue)?;
         backend
             .set_queue(0, queue_size)
             .map_err(BringUpError::Backend)?;
@@ -286,9 +309,9 @@ impl<B: VirtioBackend> VirtioBlkTransport<B> {
         Ok(VirtioBlkTransport {
             backend,
             queue,
-            inflight: BTreeMap::new(),
-            heads: BTreeMap::new(),
-            flush_quarantine: BTreeSet::new(),
+            inflight,
+            heads,
+            flush_quarantine,
             flush_spins: FLUSH_SPINS,
             flush_polls_last: 0,
             flush_polls_max: 0,
@@ -340,9 +363,10 @@ impl<B: VirtioBackend> VirtioBlkTransport<B> {
     /// Reclaim a quarantined flush chain if the device has just released it.
     /// Returns true if `head` belonged to a flush we had given up on.
     fn reap_quarantined_flush(&mut self, head: u16) -> bool {
-        if !self.flush_quarantine.remove(&head) {
+        let Some(index) = self.flush_quarantine.iter().position(|&h| h == head) else {
             return false;
-        }
+        };
+        self.flush_quarantine.swap_remove(index);
         // The device posted a used entry for this head, so it has finished
         // with the chain; the descriptors may go back to the pool.
         let _ = self.queue.reclaim_chain(head);
@@ -398,26 +422,12 @@ impl<B: VirtioBackend> VirtioBlkTransport<B> {
     pub fn set_flush_spins(&mut self, n: u32) {
         self.flush_spins = n;
     }
-}
 
-/// Bytes a request's descriptor chain makes device-writable.
-///
-/// virtio 1.x defines the used-ring length as the number of bytes written
-/// into the device-writable portion of the buffer. This driver's chain is
-/// always header (device-readable) + payload + 1-byte status: for a read the
-/// writable portion is the payload plus that status byte; for a write it is
-/// the status byte alone. `submit` records this per request so `poll` can
-/// check a completion's reported length against it -- a success status is
-/// not proof the payload arrived.
-fn writable_bytes(op: Op, payload_len: u32) -> u64 {
-    match op {
-        Op::Read => u64::from(payload_len) + 1,
-        Op::Write => 1,
-    }
-}
-
-impl<B: VirtioBackend> BlockTransport for VirtioBlkTransport<B> {
-    fn submit(&mut self, req: &RawRequest) -> Result<(), TransportError> {
+    fn submit_with_reservation(
+        &mut self,
+        req: &RawRequest,
+        admit: &mut impl FnMut() -> Result<(), QueueError>,
+    ) -> Result<(), TransportError> {
         // virtio-blk addresses sectors in fixed 512-byte units.
         let byte_off = u64::from(self.sector_size)
             .checked_mul(req.lba)
@@ -436,10 +446,25 @@ impl<B: VirtioBackend> BlockTransport for VirtioBlkTransport<B> {
             Op::Write => Desc::to_device(data_len),
         };
         let chain = [Desc::to_device(16), data, Desc::from_device(1)];
-        let head = self.queue.push_chain(&chain).map_err(|e| match e {
-            QueueError::Full => TransportError::RingFull,
-            _ => TransportError::DeviceError,
-        })?;
+        // Guard even an inconsistent/under-capacity table before acquiring
+        // descriptors. Duplicate cookies retain the old map's replacement
+        // behavior; their heads remain independently owned.
+        let cookie_slot = self
+            .inflight
+            .iter()
+            .position(|&(cookie, _)| cookie == req.cookie);
+        if (cookie_slot.is_none() && self.inflight.len() == self.inflight.capacity())
+            || self.heads.len() == self.heads.capacity()
+        {
+            return Err(TransportError::DeviceError);
+        }
+        let head = self
+            .queue
+            .push_chain_with_reservation(&chain, admit)
+            .map_err(|e| match e {
+                QueueError::Full => TransportError::RingFull,
+                _ => TransportError::DeviceError,
+            })?;
         self.backend.write_header(head, hdr);
         // The model queue owns no descriptor memory, so a backend that does
         // gets the chain's indices plus the one descriptor it cannot derive:
@@ -457,43 +482,15 @@ impl<B: VirtioBackend> BlockTransport for VirtioBlkTransport<B> {
                 matches!(req.op, Op::Read),
             );
         }
-        self.backend.notify(head);
         let writable = writable_bytes(req.op, data_len);
-        self.inflight.insert(req.cookie, head);
-        self.heads.insert(head, (req.cookie, writable));
-        Ok(())
-    }
-
-    fn poll(&mut self) -> Option<(u64, DeviceStatus)> {
-        while let Some(used) = self.backend.take_used() {
-            // A flush the driver gave up on has now completed: the device
-            // released the chain, so the descriptors come back, but there is
-            // no cookie to report and the caller was already told the
-            // outcome was unknown.
-            if self.reap_quarantined_flush(used.head) {
-                continue;
-            }
-            // Only a head we currently own may complete. Stale entries from
-            // before a reset (or a buggy device) are dropped.
-            if let Some((cookie, writable)) = self.heads.remove(&used.head) {
-                self.inflight.remove(&cookie);
-                // Reclaim must run in --release (`debug_assert` is compiled
-                // out). NotOwned is a stale used entry: drop it, do not panic.
-                if self.queue.reclaim_chain(used.head).is_err() {
-                    continue;
-                }
-                // A success status is not proof the bytes arrived. A device
-                // that reports Ok having written only its status byte would
-                // otherwise hand the caller whatever the frame held before.
-                let status = if used.status == STATUS_OK && u64::from(used.len) == writable {
-                    DeviceStatus::Ok
-                } else {
-                    DeviceStatus::IoError
-                };
-                return Some((cookie, status));
-            }
+        if let Some(index) = cookie_slot {
+            self.inflight[index].1 = head;
+        } else {
+            self.inflight.push((req.cookie, head));
         }
-        None
+        self.heads.push((head, (req.cookie, writable)));
+        self.backend.notify(head);
+        Ok(())
     }
 
     /// Submit `VIRTIO_BLK_T_FLUSH` and **wait for the device to complete it**.
@@ -501,7 +498,10 @@ impl<B: VirtioBackend> BlockTransport for VirtioBlkTransport<B> {
     /// `Ok(())` here means the used-ring entry for *this* flush arrived with a
     /// success status. It does not mean the request was accepted, and it does
     /// not mean the avail ring was rung.
-    fn flush(&mut self) -> Result<(), SyncError> {
+    fn flush_with_reservation(
+        &mut self,
+        admit: &mut impl FnMut() -> Result<(), QueueError>,
+    ) -> Result<(), SyncError> {
         // "This call waited on nothing" — the default for every exit below
         // that does not reach the poll loop. Set once here rather than at
         // each early return, so a path added later cannot forget it and leave
@@ -529,16 +529,23 @@ impl<B: VirtioBackend> BlockTransport for VirtioBlkTransport<B> {
         };
         // header (device-readable) + status (device-writable). No payload.
         let chain = [Desc::to_device(16), Desc::from_device(1)];
-        let head = self.queue.push_chain(&chain).map_err(|e| match e {
-            // A full ring is *not* the caller's problem to drain here: the
-            // session already established that it owns nothing, so the missing
-            // capacity is chains this transport is still holding for a device
-            // that never proved it released them. Report it as the distinct
-            // condition it is -- a caller that cannot tell this from `Busy`
-            // will retry something retrying cannot fix.
-            QueueError::Full => SyncError::Exhausted,
-            _ => SyncError::DeviceError,
-        })?;
+        // A timeout must be able to retain this head without allocating.
+        if self.flush_quarantine.len() == self.flush_quarantine.capacity() {
+            return Err(SyncError::DeviceError);
+        }
+        let head = self
+            .queue
+            .push_chain_with_reservation(&chain, admit)
+            .map_err(|e| match e {
+                // A full ring is *not* the caller's problem to drain here: the
+                // session already established that it owns nothing, so the missing
+                // capacity is chains this transport is still holding for a device
+                // that never proved it released them. Report it as the distinct
+                // condition it is -- a caller that cannot tell this from `Busy`
+                // will retry something retrying cannot fix.
+                QueueError::Full => SyncError::Exhausted,
+                _ => SyncError::DeviceError,
+            })?;
         self.backend.write_header(head, hdr);
         if let Some(parts) = self.queue.chain_parts(head) {
             let parts: [u16; FLUSH_CHAIN_DESCS] = match parts {
@@ -589,8 +596,69 @@ impl<B: VirtioBackend> BlockTransport for VirtioBlkTransport<B> {
         // the status byte, so the chain must NOT be reclaimed here. Park it:
         // `poll` reclaims it if the completion ever arrives.
         self.record_flush_polls(polls);
-        self.flush_quarantine.insert(head);
+        self.flush_quarantine.push(head);
         Err(SyncError::Timeout)
+    }
+}
+
+/// Bytes a request's descriptor chain makes device-writable.
+///
+/// virtio 1.x defines the used-ring length as the number of bytes written
+/// into the device-writable portion of the buffer. This driver's chain is
+/// always header (device-readable) + payload + 1-byte status: for a read the
+/// writable portion is the payload plus that status byte; for a write it is
+/// the status byte alone. `submit` records this per request so `poll` can
+/// check a completion's reported length against it -- a success status is
+/// not proof the payload arrived.
+fn writable_bytes(op: Op, payload_len: u32) -> u64 {
+    match op {
+        Op::Read => u64::from(payload_len) + 1,
+        Op::Write => 1,
+    }
+}
+
+impl<B: VirtioBackend> BlockTransport for VirtioBlkTransport<B> {
+    fn submit(&mut self, req: &RawRequest) -> Result<(), TransportError> {
+        self.submit_with_reservation(req, &mut || Ok(()))
+    }
+
+    fn poll(&mut self) -> Option<(u64, DeviceStatus)> {
+        while let Some(used) = self.backend.take_used() {
+            // A flush the driver gave up on has now completed: the device
+            // released the chain, so the descriptors come back, but there is
+            // no cookie to report and the caller was already told the
+            // outcome was unknown.
+            if self.reap_quarantined_flush(used.head) {
+                continue;
+            }
+            // Only a head we currently own may complete. Stale entries from
+            // before a reset (or a buggy device) are dropped.
+            if let Some(index) = self.heads.iter().position(|&(head, _)| head == used.head) {
+                let (_, (cookie, writable)) = self.heads.swap_remove(index);
+                if let Some(index) = self.inflight.iter().position(|&(c, _)| c == cookie) {
+                    self.inflight.swap_remove(index);
+                }
+                // Reclaim must run in --release (`debug_assert` is compiled
+                // out). NotOwned is a stale used entry: drop it, do not panic.
+                if self.queue.reclaim_chain(used.head).is_err() {
+                    continue;
+                }
+                // A success status is not proof the bytes arrived. A device
+                // that reports Ok having written only its status byte would
+                // otherwise hand the caller whatever the frame held before.
+                let status = if used.status == STATUS_OK && u64::from(used.len) == writable {
+                    DeviceStatus::Ok
+                } else {
+                    DeviceStatus::IoError
+                };
+                return Some((cookie, status));
+            }
+        }
+        None
+    }
+
+    fn flush(&mut self) -> Result<(), SyncError> {
+        self.flush_with_reservation(&mut || Ok(()))
     }
 
     fn reset(&mut self) -> Result<(), TransportError> {
@@ -665,8 +733,8 @@ impl<B: VirtioBackend> BlockTransport for VirtioBlkTransport<B> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::features::VERSION_1;
     use super::*;
-    use crate::features::VERSION_1;
     use aios_storage_block::session::{
         BlockIoSession, Completion, DmaToken, ReqStatus, SessionState, SubmitError,
     };
@@ -675,11 +743,20 @@ mod tests {
     use alloc::vec::Vec;
     use core::cell::RefCell;
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BringUpWrite {
+        FeatureSelect(u32),
+        DriverFeatures(u64),
+        FeaturesOk,
+        Queue(u16, u16),
+    }
+
     /// The fake device state, shared between the backend handle the
     /// transport owns and the test's "device side" controls.
     #[derive(Default)]
     struct FakeDev {
         device_features: u64,
+        bring_up_writes: Vec<BringUpWrite>,
         driver_features: Option<u64>,
         queue_set: Option<(u16, u16)>,
         notified: Vec<u16>,
@@ -712,17 +789,28 @@ mod tests {
 
     impl VirtioBackend for Handle {
         fn device_features(&self) -> u64 {
-            self.0.borrow().device_features
+            let mut d = self.0.borrow_mut();
+            // MmioBackend writes DEVICE_FEATURE_SELECT for each 32-bit half.
+            d.bring_up_writes.push(BringUpWrite::FeatureSelect(0));
+            d.bring_up_writes.push(BringUpWrite::FeatureSelect(1));
+            d.device_features
         }
         fn set_driver_features(&mut self, f: u64) -> Result<(), BackendError> {
-            if self.0.borrow().reject_features {
+            let mut d = self.0.borrow_mut();
+            // Record the combined feature payload and FEATURES_OK status
+            // write even when the device rejects the negotiated set.
+            d.bring_up_writes.push(BringUpWrite::DriverFeatures(f));
+            d.bring_up_writes.push(BringUpWrite::FeaturesOk);
+            if d.reject_features {
                 return Err(BackendError::FeaturesRejected);
             }
-            self.0.borrow_mut().driver_features = Some(f);
+            d.driver_features = Some(f);
             Ok(())
         }
         fn set_queue(&mut self, idx: u16, size: u16) -> Result<(), BackendError> {
-            self.0.borrow_mut().queue_set = Some((idx, size));
+            let mut d = self.0.borrow_mut();
+            d.bring_up_writes.push(BringUpWrite::Queue(idx, size));
+            d.queue_set = Some((idx, size));
             Ok(())
         }
         fn capacity_sectors(&self) -> u64 {
@@ -803,6 +891,9 @@ mod tests {
         }
         fn driver_features(&self) -> Option<u64> {
             self.0.borrow().driver_features
+        }
+        fn bring_up_writes(&self) -> Vec<BringUpWrite> {
+            self.0.borrow().bring_up_writes.clone()
         }
         /// The device stops acknowledging resets from now on.
         fn wedge_reset(&self) {
@@ -2262,5 +2353,324 @@ mod tests {
         assert_eq!(do_flush(&mut t), Ok(()));
         assert_eq!(identity(&t), SIZE);
         assert_eq!(t.flushes_quarantined(), 0);
+    }
+    fn tracking_capacities(t: &VirtioBlkTransport<Handle>) -> (usize, usize, usize) {
+        (
+            t.inflight.capacity(),
+            t.heads.capacity(),
+            t.flush_quarantine.capacity(),
+        )
+    }
+
+    #[test]
+    fn bring_up_refuses_all_five_reservations_before_queue_setup() {
+        for fail_at in 1..=5 {
+            let (handle, ctl) = dev(modern(features::BLK_F_FLUSH), 64, 512, false);
+            let mut calls = 0;
+            let result = VirtioBlkTransport::bring_up_with_reservation(handle, 8, &mut || {
+                calls += 1;
+                assert_eq!(ctl.queue_programmed(), None);
+                assert_eq!(ctl.outstanding_device_buffers(), 0);
+                if calls == fail_at {
+                    Err(QueueError::AllocationRefused)
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(matches!(
+                result,
+                Err(BringUpError::Queue(QueueError::AllocationRefused))
+            ));
+            assert_eq!(calls, fail_at);
+            assert_eq!(ctl.queue_programmed(), None);
+            assert!(ctl.headers().is_empty());
+            let (handle, retry_ctl) = dev(modern(features::BLK_F_FLUSH), 64, 512, false);
+            let mut retry_calls = 0;
+            let t = VirtioBlkTransport::bring_up_with_reservation(handle, 8, &mut || {
+                retry_calls += 1;
+                assert_eq!(retry_ctl.queue_programmed(), None);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(retry_calls, 5);
+            assert_eq!(retry_ctl.queue_programmed(), Some((0, 8)));
+            let (inflight, heads, quarantine) = tracking_capacities(&t);
+            assert!(inflight >= 8 && heads >= 8 && quarantine >= 8);
+            assert_eq!(t.queue.num_free(), 8);
+            assert_eq!(t.chains_outstanding(), 0);
+        }
+    }
+
+    #[test]
+    fn submit_reservation_refusal_has_no_device_or_ownership_effect() {
+        let (handle, ctl) = dev(modern(0), 64, 512, false);
+        let mut t = VirtioBlkTransport::bring_up(handle, 8).unwrap();
+        let capacities = tracking_capacities(&t);
+        let mut calls = 0;
+        assert_eq!(
+            t.submit_with_reservation(&raw_req(1, 0), &mut || {
+                calls += 1;
+                assert_eq!(ctl.outstanding_device_buffers(), 0);
+                assert!(ctl.headers().is_empty());
+                Err(QueueError::AllocationRefused)
+            }),
+            Err(TransportError::DeviceError)
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(t.queue.num_free(), 8);
+        assert_eq!(t.queue.avail_idx(), 0);
+        assert_eq!(t.chains_outstanding(), 0);
+        assert!(t.inflight.is_empty() && t.heads.is_empty());
+        assert!(ctl.headers().is_empty());
+        assert_eq!(ctl.outstanding_device_buffers(), 0);
+        ctl.auto_complete(STATUS_OK, SS as u32 + 1);
+        t.submit(&raw_req(1, 0)).unwrap();
+        assert_eq!(t.inflight.as_slice(), &[(1, 2)]);
+        assert_eq!(t.heads.as_slice(), &[(2, (1, SS as u64 + 1))]);
+        assert_eq!(t.queue.avail_idx(), 1);
+        assert_eq!(tracking_capacities(&t), capacities);
+        assert_eq!(t.poll(), Some((1, DeviceStatus::Ok)));
+        assert_eq!(t.queue.num_free(), 8);
+        assert!(t.inflight.is_empty() && t.heads.is_empty());
+        assert_eq!(tracking_capacities(&t), capacities);
+    }
+
+    #[test]
+    fn submit_under_capacity_tracking_refuses_before_chain_or_notify() {
+        for table in 0..2 {
+            let (handle, ctl) = dev(modern(0), 64, 512, false);
+            let mut t = VirtioBlkTransport::bring_up(handle, 8).unwrap();
+            // Model a broken reservation: the admission path must fail
+            // closed even when its expected capacity invariant is absent.
+            let saved_inflight = core::mem::take(&mut t.inflight);
+            let saved_heads = core::mem::take(&mut t.heads);
+            if table == 0 {
+                t.heads = saved_heads;
+            } else {
+                t.inflight = saved_inflight;
+            }
+            assert_eq!(
+                t.submit_with_reservation(&raw_req(1, 0), &mut || panic!(
+                    "must refuse before reservation"
+                )),
+                Err(TransportError::DeviceError)
+            );
+            assert_eq!(t.queue.num_free(), 8);
+            assert_eq!(t.queue.avail_idx(), 0);
+            assert_eq!(t.chains_outstanding(), 0);
+            assert!(t.inflight.is_empty() && t.heads.is_empty());
+            assert_eq!(ctl.outstanding_device_buffers(), 0);
+            assert!(ctl.headers().is_empty());
+        }
+    }
+
+    #[test]
+    fn flush_under_capacity_quarantine_refuses_before_chain_or_notify() {
+        let (handle, ctl) = dev(modern(features::BLK_F_FLUSH), 64, 512, false);
+        let mut t = VirtioBlkTransport::bring_up(handle, 8).unwrap();
+        let quarantine = core::mem::take(&mut t.flush_quarantine);
+        assert_eq!(
+            t.flush_with_reservation(&mut || panic!("must refuse before reservation")),
+            Err(SyncError::DeviceError)
+        );
+        assert_eq!(t.queue.num_free(), 8);
+        assert_eq!(t.queue.avail_idx(), 0);
+        assert_eq!(t.chains_outstanding(), 0);
+        assert_eq!(ctl.outstanding_device_buffers(), 0);
+        assert!(ctl.headers().is_empty());
+        assert!(ctl.flush_chains().is_empty());
+        assert_eq!(t.flush_polls(), (0, 0));
+        t.flush_quarantine = quarantine;
+        ctl.auto_complete(STATUS_OK, 1);
+        assert_eq!(t.flush(), Ok(()));
+        assert_eq!(t.queue.num_free(), 8);
+    }
+
+    #[test]
+    fn flush_refusal_timeout_late_completion_and_reset_keep_capacity() {
+        let (handle, ctl) = dev(modern(features::BLK_F_FLUSH), 64, 512, false);
+        let mut t = VirtioBlkTransport::bring_up(handle, 8).unwrap();
+        t.set_flush_spins(1);
+        let capacities = tracking_capacities(&t);
+        assert_eq!(
+            t.flush_with_reservation(&mut || Err(QueueError::AllocationRefused)),
+            Err(SyncError::DeviceError)
+        );
+        assert_eq!(t.queue.num_free(), 8);
+        assert_eq!(t.queue.avail_idx(), 0);
+        assert_eq!(t.flushes_quarantined(), 0);
+        assert!(ctl.headers().is_empty());
+        assert!(ctl.flush_chains().is_empty());
+        assert_eq!(ctl.outstanding_device_buffers(), 0);
+        assert_eq!(t.flush_polls(), (0, 0));
+        let mut calls = 0;
+        for owned in 1..=4 {
+            assert_eq!(
+                t.flush_with_reservation(&mut || {
+                    calls += 1;
+                    Ok(())
+                }),
+                Err(SyncError::Timeout)
+            );
+            assert_eq!(calls, owned);
+            assert_eq!(t.flushes_quarantined(), owned);
+            assert_eq!(t.chains_outstanding(), owned);
+            assert_eq!(t.queue.num_free() as usize, 8 - 2 * owned);
+            assert_eq!(tracking_capacities(&t), capacities);
+        }
+        assert_eq!(
+            t.flush_with_reservation(&mut || panic!("full ring must not reserve")),
+            Err(SyncError::Exhausted)
+        );
+        assert_eq!(ctl.outstanding_device_buffers(), 4);
+        ctl.wedge_reset();
+        assert_eq!(t.reset(), Err(TransportError::DeviceError));
+        assert_eq!(t.reset_generation(), 0);
+        assert_eq!(t.queue.num_free(), 0);
+        assert_eq!(t.chains_outstanding(), 4);
+        assert_eq!(t.flushes_quarantined(), 4);
+        assert_eq!(tracking_capacities(&t), capacities);
+        // Even after a failed reset, an actual completion releases only its
+        // own flush chain; it never surfaces a session cookie.
+        ctl.complete_oldest(STATUS_OK, 1);
+        assert_eq!(t.poll(), None);
+        assert_eq!(t.queue.num_free(), 2);
+        assert_eq!(t.flushes_quarantined(), 3);
+        assert_eq!(t.chains_outstanding(), 3);
+        assert_eq!(tracking_capacities(&t), capacities);
+        ctl.unwedge_reset();
+        assert_eq!(t.reset(), Ok(()));
+        assert_eq!(t.reset_generation(), 1);
+        assert_eq!(t.queue.num_free(), 8);
+        assert_eq!(t.chains_outstanding(), 0);
+        assert_eq!(t.flushes_quarantined(), 0);
+        assert_eq!(tracking_capacities(&t), capacities);
+        ctl.auto_complete(STATUS_OK, 1);
+        assert_eq!(t.flush(), Ok(()));
+        assert_eq!(t.queue.num_free(), 8);
+        assert_eq!(tracking_capacities(&t), capacities);
+    }
+
+    #[test]
+    fn request_recovery_keeps_device_ownership_until_acknowledged_reset() {
+        let (handle, ctl) = dev(modern(0), 64, 512, false);
+        let mut t = VirtioBlkTransport::bring_up(handle, 16).unwrap();
+        let capacities = tracking_capacities(&t);
+        t.submit(&raw_req(1, 0)).unwrap();
+        t.submit(&raw_req(2, 1)).unwrap();
+        assert_eq!(t.queue.num_free(), 10);
+        // Refusal of later memory leaves the existing device ownership
+        // intact; neither recovery path needs another reservation.
+        assert_eq!(
+            t.submit_with_reservation(&raw_req(3, 2), &mut || Err(QueueError::AllocationRefused)),
+            Err(TransportError::DeviceError)
+        );
+        ctl.wedge_reset();
+        assert_eq!(t.reset(), Err(TransportError::DeviceError));
+        assert_eq!(t.queue.num_free(), 10);
+        assert_eq!(t.chains_outstanding(), 2);
+        assert!(t.inflight.is_empty() && t.heads.is_empty());
+        assert_eq!(t.reset_generation(), 0);
+        ctl.complete_oldest(STATUS_OK, SS as u32 + 1);
+        assert_eq!(t.poll(), None);
+        assert_eq!(t.queue.num_free(), 10);
+        assert_eq!(t.chains_outstanding(), 2);
+        assert_eq!(tracking_capacities(&t), capacities);
+        ctl.unwedge_reset();
+        assert_eq!(t.reset(), Ok(()));
+        assert_eq!(t.queue.num_free(), 16);
+        assert_eq!(t.chains_outstanding(), 0);
+        assert_eq!(t.reset_generation(), 1);
+        assert_eq!(tracking_capacities(&t), capacities);
+        assert_eq!(
+            t.submit_with_reservation(&raw_req(3, 2), &mut || Err(QueueError::AllocationRefused)),
+            Err(TransportError::DeviceError)
+        );
+        assert_eq!(t.queue.num_free(), 16);
+        assert_eq!(ctl.outstanding_device_buffers(), 0);
+        t.submit(&raw_req(3, 2)).unwrap();
+        ctl.complete_oldest(STATUS_OK, SS as u32 + 1);
+        assert_eq!(t.poll(), Some((3, DeviceStatus::Ok)));
+        assert_eq!(t.queue.num_free(), 16);
+        assert_eq!(tracking_capacities(&t), capacities);
+    }
+
+    #[test]
+    fn bounded_tracking_preserves_duplicate_cookie_replacement_behavior() {
+        let (handle, ctl) = dev(modern(0), 64, 512, false);
+        let mut t = VirtioBlkTransport::bring_up(handle, 8).unwrap();
+        let capacities = tracking_capacities(&t);
+        t.submit(&raw_req(7, 0)).unwrap();
+        t.submit(&raw_req(7, 1)).unwrap();
+        assert_eq!(t.inflight.as_slice(), &[(7, 5)]);
+        assert_eq!(t.heads.len(), 2);
+        ctl.complete_oldest(STATUS_OK, SS as u32 + 1);
+        assert_eq!(t.poll(), Some((7, DeviceStatus::Ok)));
+        assert!(t.inflight.is_empty());
+        assert_eq!(t.heads.len(), 1);
+        ctl.complete_oldest(STATUS_OK, SS as u32 + 1);
+        assert_eq!(t.poll(), Some((7, DeviceStatus::Ok)));
+        assert!(t.heads.is_empty());
+        assert_eq!(t.queue.num_free(), 8);
+        assert_eq!(tracking_capacities(&t), capacities);
+    }
+
+    #[test]
+    fn bring_up_refusal_precedes_all_feature_selector_feature_and_status_writes() {
+        let offered = modern(features::BLK_F_FLUSH | features::BLK_F_BLK_SIZE);
+        for fail_at in 1..=5 {
+            let (handle, ctl) = dev(offered, 64, 512, false);
+            let mut calls = 0;
+            let result = VirtioBlkTransport::bring_up_with_reservation(handle, 8, &mut || {
+                calls += 1;
+                assert!(ctl.bring_up_writes().is_empty());
+                assert_eq!(ctl.driver_features(), None);
+                assert_eq!(ctl.queue_programmed(), None);
+                if calls == fail_at {
+                    Err(QueueError::AllocationRefused)
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(matches!(
+                result,
+                Err(BringUpError::Queue(QueueError::AllocationRefused))
+            ));
+            assert_eq!(calls, fail_at);
+            assert!(ctl.bring_up_writes().is_empty());
+            assert_eq!(ctl.driver_features(), None);
+            assert_eq!(ctl.queue_programmed(), None);
+            assert_eq!(ctl.outstanding_device_buffers(), 0);
+            assert!(ctl.headers().is_empty());
+            assert_eq!(ctl.reset_calls(), 0);
+        }
+        // Positive control: all five admissions happen before the first
+        // selector write, then features/status precede queue setup as before.
+        let (handle, ctl) = dev(offered, 64, 512, false);
+        let mut calls = 0;
+        let t = VirtioBlkTransport::bring_up_with_reservation(handle, 8, &mut || {
+            calls += 1;
+            assert!(ctl.bring_up_writes().is_empty());
+            assert_eq!(ctl.driver_features(), None);
+            assert_eq!(ctl.queue_programmed(), None);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 5);
+        assert_eq!(
+            ctl.bring_up_writes(),
+            [
+                BringUpWrite::FeatureSelect(0),
+                BringUpWrite::FeatureSelect(1),
+                BringUpWrite::DriverFeatures(offered),
+                BringUpWrite::FeaturesOk,
+                BringUpWrite::Queue(0, 8),
+            ]
+        );
+        assert_eq!(ctl.driver_features(), Some(offered));
+        assert_eq!(ctl.queue_programmed(), Some((0, 8)));
+        assert_eq!(t.negotiated_features(), offered);
+        assert_eq!(t.queue.num_free(), 8);
+        assert_eq!(t.chains_outstanding(), 0);
     }
 }
