@@ -3776,3 +3776,56 @@ fn startup_grant_reservation_fits_every_memory_reference() {
 // tests, under the host selection already used for desktop tests.
 #[path = "../../drivers/virtio-block/src/lib.rs"]
 mod virtio_block;
+
+
+#[path = "../../kernel/src/input/aux_service.rs"]
+mod aux_service;
+
+#[test]
+fn unavailable_mouse_discards_aux_bytes_within_budget_and_preserves_keys() {
+    use aios_ps2kbd::{InputEvent, InputQueue, MouseDecoder};
+    use std::collections::VecDeque;
+    let mut bytes: VecDeque<_> = [(0x09, false), (4, false), (0, false),
+                                  (0x08, false), (2, false), (0, false)].into();
+    let mut decoder = MouseDecoder::new();
+    let mut queue = InputQueue::new();
+    let key_event = key(Key::Q, Action::Press, false);
+    queue.push(InputEvent::Key(key_event));
+    let mut packets = Vec::new();
+    // Prime a partial packet through the ready path before readiness is lost.
+    let mut prefix = [(0x09, false)].into_iter();
+    assert_eq!(aux_service::drain(1, true, &mut decoder, || prefix.next(),
+                                  |packet| packets.push(packet)), 0);
+    assert_eq!(decoder.packets(), 0);
+    let dropped = aux_service::drain(3, false, &mut decoder, || bytes.pop_front(),
+                                     |packet| packets.push(packet));
+    assert_eq!(dropped, 3);
+    assert_eq!(bytes.len(), 3);
+    assert_eq!(queue.pop(), Some(InputEvent::Key(key_event)));
+    assert_eq!(queue.pop(), None);
+    assert_eq!(decoder.packets(), 0);
+    assert!(packets.is_empty());
+    assert_eq!(aux_service::drain(16, false, &mut decoder, || bytes.pop_front(),
+                                  |packet| packets.push(packet)), 3);
+    assert!(bytes.is_empty());
+    assert!(packets.is_empty());
+    // Without resync on discard these bytes would complete the old packet.
+    let mut stale_tail = [(1, false), (2, false)].into_iter();
+    assert_eq!(aux_service::drain(2, true, &mut decoder, || stale_tail.next(),
+                                  |packet| packets.push(packet)), 0);
+    assert_eq!(decoder.packets(), 0);
+    assert!(packets.is_empty());
+    assert_eq!(queue.pop(), None);
+}
+
+#[test]
+fn ready_mouse_decodes_packet_after_resync() {
+    use aios_ps2kbd::{MouseDecoder, MousePacket};
+    let mut bytes = [(0x08, false), (0, true), (0x09, false), (4, false), (0, false)]
+        .into_iter();
+    let mut decoder = MouseDecoder::new();
+    let mut packets = Vec::new();
+    assert_eq!(aux_service::drain(16, true, &mut decoder, || bytes.next(),
+                                  |packet| packets.push(packet)), 0);
+    assert_eq!(packets, [MousePacket { dx: 4, dy: 0, buttons: 1 }]);
+}

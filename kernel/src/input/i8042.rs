@@ -27,6 +27,9 @@ use aios_ps2kbd::{
     IOAPIC_REDIR_MASKED, STATUS_AUX, STATUS_OBF,
 };
 
+#[path = "aux_service.rs"]
+mod aux_service;
+
 const DATA: u16 = 0x60;
 const STATUS: u16 = 0x64;
 const MOUSE_GSI: u32 = 12;
@@ -321,16 +324,19 @@ fn service(d: &mut Driver, budget: u32) {
         mask_for_aux_reclaim,
         restore_after_aux_reclaim,
     );
-    for _ in 0..budget {
-        let Some((byte, resync)) = aux_pop() else {
-            break;
-        };
-        if resync {
-            d.mouse.resync();
-        }
-        if let Some(packet) = d.mouse.push(byte) {
-            push_mouse_packet(d, packet);
-        }
+    // Move the decoder out while the callback updates the remaining Driver fields.
+    // IRQ12 only publishes to the aux ring and never accesses the Driver.
+    let mut mouse = core::mem::replace(&mut d.mouse, MouseDecoder::new());
+    let discarded = aux_service::drain(
+        budget,
+        d.mouse_ready,
+        &mut mouse,
+        || aux_pop(),
+        |packet| push_mouse_packet(d, packet),
+    );
+    d.mouse = mouse;
+    if discarded != 0 {
+        AUX_DROPPED.fetch_add(discarded, Ordering::Relaxed);
     }
 }
 
