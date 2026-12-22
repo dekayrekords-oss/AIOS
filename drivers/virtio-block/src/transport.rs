@@ -623,7 +623,11 @@ impl<B: VirtioBackend> BlockTransport for VirtioBlkTransport<B> {
     }
 
     fn poll(&mut self) -> Option<(u64, DeviceStatus)> {
-        while let Some(used) = self.backend.take_used() {
+        // A device may keep publishing stale entries as we consume them.
+        // Bound one call independently of that producer so the caller's own
+        // timeout can advance; entries beyond this budget stay for the next poll.
+        for _ in 0..self.queue.size() {
+            let Some(used) = self.backend.take_used() else { break };
             // A flush the driver gave up on has now completed: the device
             // released the chain, so the descriptors come back, but there is
             // no cookie to report and the caller was already told the
@@ -2673,4 +2677,52 @@ mod tests {
         assert_eq!(t.queue.num_free(), 8);
         assert_eq!(t.chains_outstanding(), 0);
     }
+
+    #[test]
+    fn poll_stops_after_one_queue_of_stale_entries_and_keeps_the_request_owned() {
+        let (handle, ctl) = dev(modern(0), 64, 512, false);
+        let mut t = VirtioBlkTransport::bring_up(handle, 8).unwrap();
+        let req = raw_req(42, 0);
+        t.submit(&req).unwrap();
+        // Head 7 is in range but was never submitted. A finite stream makes
+        // the old unbounded drain fail an assertion rather than hang the test.
+        for _ in 0..8 {
+            ctl.inject_stale_used(7);
+        }
+        ctl.complete_oldest(STATUS_OK, SS as u32 + 1);
+        assert_eq!(t.poll(), None);
+        assert_eq!(ctl.0.borrow().used.len(), 1);
+        assert_eq!(t.chains_outstanding(), 1);
+        assert_eq!(t.inflight.len(), 1);
+        assert_eq!(t.heads.len(), 1);
+        // Yielding did not reclaim or lose the request or its valid completion.
+        assert_eq!(t.poll(), Some((42, DeviceStatus::Ok)));
+        assert_eq!(t.chains_outstanding(), 0);
+        assert!(t.inflight.is_empty());
+        assert!(t.heads.is_empty());
+        assert_eq!(t.poll(), None);
+    }
+
+    #[test]
+    fn poll_counts_quarantined_flushes_toward_the_same_entry_budget() {
+        let (handle, ctl) = dev(modern(features::BLK_F_FLUSH), 64, 512, false);
+        let mut t = VirtioBlkTransport::bring_up(handle, 8).unwrap();
+        t.flush_spins = 0;
+        assert_eq!(t.flush(), Err(SyncError::Timeout));
+        assert_eq!(t.flushes_quarantined(), 1);
+        t.submit(&raw_req(44, 0)).unwrap();
+        // The late flush consumes entry 1; seven stale entries fill the rest.
+        ctl.complete_oldest(STATUS_OK, 1);
+        for _ in 0..7 {
+            ctl.inject_stale_used(7);
+        }
+        ctl.complete_oldest(STATUS_OK, SS as u32 + 1);
+        assert_eq!(t.poll(), None);
+        assert_eq!(t.flushes_quarantined(), 0);
+        assert_eq!(t.chains_outstanding(), 1);
+        assert_eq!(ctl.0.borrow().used.len(), 1);
+        assert_eq!(t.poll(), Some((44, DeviceStatus::Ok)));
+        assert_eq!(t.chains_outstanding(), 0);
+    }
+
 }
