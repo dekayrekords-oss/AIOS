@@ -93,6 +93,8 @@ mod exfat_fat_update_tests;
 mod exfat_lookup_entryset_tests;
 #[path = "exfat_cow_overwrite_tests.rs"]
 mod exfat_cow_overwrite_tests;
+#[path = "exfat_repair_walk_tests.rs"]
+mod exfat_repair_walk_tests;
 
 use wm::{
     client_rect, title_bar_rect, Compositor, Rect, Rgb, ScreenInfo, Theme, Wallpaper, WinId,

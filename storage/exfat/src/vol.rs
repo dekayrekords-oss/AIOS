@@ -10,7 +10,6 @@
 //! the per-cluster copy path. Every link is range-validated before any LBA
 //! is derived from it.
 
-use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -160,34 +159,213 @@ pub struct CowPrepared {
     pub old: CowOldRun,
 }
 
-/// Mutable state threaded through the mount-time repair's directory walk.
+const REPAIR_REF_MASK: u8 = 0x03;
+const REPAIR_LIVE: u8 = 0x04;
+const REPAIR_VISITED: u8 = 0x08;
+
+/// Fallible per-cluster accounting table for mount-time repair.
+/// Keys are valid heap cluster numbers (`>= 2`); `0` marks an empty slot.
+/// Each byte packs a saturated reference count (`0..=2`) plus liveness and
+/// visited-directory flags so repair needs no `BTreeSet` or `BTreeMap`.
+struct RepairClusters {
+    slots: Vec<(u32, u8)>,
+    len: usize,
+}
+
+impl RepairClusters {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    fn slot_index(cluster: u32, mask: usize) -> usize {
+        ((cluster.wrapping_mul(0x9E37_79B1)) as usize) & mask
+    }
+
+    fn find_slot(&self, cluster: u32) -> Option<usize> {
+        if cluster == 0 || self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::slot_index(cluster, mask);
+        loop {
+            let k = self.slots[idx].0;
+            if k == cluster {
+                return Some(idx);
+            }
+            if k == 0 {
+                return None;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn flags(&self, cluster: u32) -> u8 {
+        self.find_slot(cluster).map(|i| self.slots[i].1).unwrap_or(0)
+    }
+
+    fn is_live(&self, cluster: u32) -> bool {
+        self.flags(cluster) & REPAIR_LIVE != 0
+    }
+
+    fn is_unshared(&self, cluster: u32) -> bool {
+        (self.flags(cluster) & REPAIR_REF_MASK) <= 1
+    }
+
+    fn grow(
+        &mut self,
+        hook: &mut dyn FnMut() -> Result<(), VfsError>,
+    ) -> Result<(), VfsError> {
+        let new_cap = if self.slots.is_empty() {
+            16
+        } else {
+            self.slots
+                .len()
+                .checked_mul(2)
+                .ok_or(VfsError::AllocationRefused)?
+        };
+        hook()?;
+        let mut next = Vec::new();
+        next.try_reserve_exact(new_cap)
+            .map_err(|_| VfsError::AllocationRefused)?;
+        next.resize(new_cap, (0, 0));
+        let mask = new_cap - 1;
+        for &(k, v) in &self.slots {
+            if k == 0 {
+                continue;
+            }
+            let mut idx = Self::slot_index(k, mask);
+            while next[idx].0 != 0 {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = (k, v);
+        }
+        self.slots = next;
+        Ok(())
+    }
+
+    fn slot_or_insert(
+        &mut self,
+        cluster: u32,
+        hook: &mut dyn FnMut() -> Result<(), VfsError>,
+    ) -> Result<usize, VfsError> {
+        if cluster == 0 {
+            return Err(VfsError::Io);
+        }
+        if let Some(idx) = self.find_slot(cluster) {
+            return Ok(idx);
+        }
+        // Keep load factor <= 0.75 so empty slots always exist and probes stay
+        // O(1) without ever looping forever.
+        if self.slots.is_empty() || self.len + 1 > (self.slots.len() / 4) * 3 {
+            self.grow(hook)?;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::slot_index(cluster, mask);
+        while self.slots[idx].0 != 0 {
+            idx = (idx + 1) & mask;
+        }
+        self.slots[idx] = (cluster, 0);
+        self.len += 1;
+        Ok(idx)
+    }
+
+    fn mark_live(
+        &mut self,
+        cluster: u32,
+        hook: &mut dyn FnMut() -> Result<(), VfsError>,
+    ) -> Result<(), VfsError> {
+        let idx = self.slot_or_insert(cluster, hook)?;
+        self.slots[idx].1 |= REPAIR_LIVE;
+        Ok(())
+    }
+
+    fn add_ref(
+        &mut self,
+        cluster: u32,
+        hook: &mut dyn FnMut() -> Result<(), VfsError>,
+    ) -> Result<(), VfsError> {
+        let idx = self.slot_or_insert(cluster, hook)?;
+        let flags = &mut self.slots[idx].1;
+        let refs = (*flags & REPAIR_REF_MASK).saturating_add(1).min(2);
+        *flags = (*flags & !REPAIR_REF_MASK) | refs;
+        Ok(())
+    }
+
+    fn mark_visited(
+        &mut self,
+        cluster: u32,
+        hook: &mut dyn FnMut() -> Result<(), VfsError>,
+    ) -> Result<bool, VfsError> {
+        let idx = self.slot_or_insert(cluster, hook)?;
+        if self.slots[idx].1 & REPAIR_VISITED != 0 {
+            return Ok(false);
+        }
+        self.slots[idx].1 |= REPAIR_VISITED;
+        Ok(true)
+    }
+
+    /// Seed reference count 1 for every unique cluster currently marked live
+    /// (the system chains: root, allocation bitmap, and up-case table).
+    fn seed_system_refs(&mut self) {
+        for (k, flags) in &mut self.slots {
+            if *k != 0 && *flags & REPAIR_LIVE != 0 {
+                let refs = (*flags & REPAIR_REF_MASK).max(1);
+                *flags = (*flags & !REPAIR_REF_MASK) | refs;
+            }
+        }
+    }
+}
+
+/// One earlier duplicate entry set planned for retirement once preflight
+/// validates the entire directory tree.
+struct RepairRetirement {
+    dir_first: u32,
+    dir_no_chain: bool,
+    dir_len: Option<u64>,
+    off: usize,
+    setlen: usize,
+    keep_first: u32,
+    first_cluster: u32,
+    no_chain: bool,
+    data_len: u64,
+}
+
+/// Decoded metadata for one checksum-valid file entry set inside a directory
+/// buffer during mount-time repair preflight (zero owned name allocation).
+struct RepairEntryMeta {
+    off: usize,
+    setlen: usize,
+    name_len: u8,
+    legacy: bool,
+    decoded_hash: u16,
+    is_dir: bool,
+    first_cluster: u32,
+    data_len: u64,
+    no_chain: bool,
+    retire_keep_first: Option<u32>,
+}
+
+/// Mutable state threaded through the mount-time repair's preflight walk.
 struct RepairWalk {
-    /// Clusters reachable from a live chain.
-    live: BTreeSet<u32>,
-    /// Preflight reference counts protect shared chains during duplicate retirement.
-    references: BTreeMap<u32, usize>,
-    /// Number of repairs applied so far.
-    fixed: u64,
-    /// Directory clusters already visited on this walk — a directory pointing
-    /// at an ancestor (corrupt medium) must not recurse forever.
-    visited: BTreeSet<u32>,
-    /// Recursion depth of the current walk.
-    depth: u32,
-    /// Set when the cycle/depth cap fired: the caller then skips the leak
-    /// sweep rather than reclaim clusters whose reachability cannot be
-    /// established.
-    corrupt: bool,
+    /// Per-cluster liveness, reference counts (protecting shared chains during
+    /// duplicate retirement) and visited-directory marks.
+    clusters: RepairClusters,
+    /// Earlier duplicate entries to retire in pre-order (parent before child,
+    /// on-disk order within a directory) once the entire tree is validated.
+    retirements: Vec<RepairRetirement>,
+    /// Largest byte length of any planned duplicate retirement (`0` when none).
+    max_retire_setlen: usize,
 }
 
 impl Default for RepairWalk {
     fn default() -> Self {
         RepairWalk {
-            live: BTreeSet::new(),
-            references: BTreeMap::new(),
-            fixed: 0,
-            visited: BTreeSet::new(),
-            depth: 0,
-            corrupt: false,
+            clusters: RepairClusters::new(),
+            retirements: Vec::new(),
+            max_retire_setlen: 0,
         }
     }
 }
@@ -432,6 +610,29 @@ impl ExFatVol {
         })
     }
 
+    /// Read one whole cluster (validated), admitting its buffer reservation
+    /// through `hook` and mapping refusal to `VfsError::AllocationRefused`.
+    fn read_cluster_hook(
+        &mut self,
+        c: u32,
+        hook: &mut dyn FnMut() -> Result<(), VfsError>,
+    ) -> Result<Vec<u8>, VfsError> {
+        if !self.in_heap(c) {
+            return Err(VfsError::Io);
+        }
+        let lba = self.cluster_lba(c);
+        let bytes = usize::try_from(self.cluster_bytes).map_err(|_| VfsError::Io)?;
+        crate::cluster_buffer::read_with_reserve(
+            bytes,
+            |data, additional| {
+                hook()?;
+                data.try_reserve_exact(additional)
+                    .map_err(|_| VfsError::AllocationRefused)
+            },
+            |buf| self.dev.read(lba, buf).map_err(|_| VfsError::Io),
+        )
+    }
+
     /// Read `buf` starting at byte `off` within sector `lba`. When the range
     /// is sector-aligned and whole, this is ONE multi-sector `dev.read`;
     /// unaligned heads/tails go through one-sector staging copies.
@@ -535,6 +736,95 @@ impl ExFatVol {
             crate::cluster_buffer::read(bytes, |out| self.read_dev_range(lba, 0, out))
         } else {
             self.read_chain_bytes(first, cap)
+        }
+    }
+
+    /// Hooked equivalent of [`Self::read_chain_bytes`] used by repair: every
+    /// cluster allocation and extension goes through `hook` and maps refusal
+    /// to `VfsError::AllocationRefused`.
+    fn read_chain_bytes_hook(
+        &mut self,
+        first: u32,
+        len: u64,
+        hook: &mut dyn FnMut() -> Result<(), VfsError>,
+    ) -> Result<Vec<u8>, VfsError> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if !self.in_heap(first) {
+            return Err(VfsError::Io);
+        }
+        let max_len = usize::try_from(len).map_err(|_| VfsError::Io)?;
+        let cb = self.cluster_bytes;
+        let n_clusters = len.div_ceil(cb).min(self.cluster_count as u64 + 2);
+        let mut out = Vec::new();
+        let mut cl = first;
+        for _ in 0..n_clusters {
+            if !self.in_heap(cl) {
+                return Err(VfsError::Io);
+            }
+            let mut full = self.read_cluster_hook(cl, hook)?;
+            let take = (max_len - out.len()).min(full.len());
+            if out.is_empty() {
+                full.truncate(take);
+                out = full;
+            } else {
+                crate::cluster_buffer::extend_with_reserve(
+                    &mut out,
+                    &full[..take],
+                    |data, additional| {
+                        hook()?;
+                        data.try_reserve(additional)
+                            .map_err(|_| VfsError::AllocationRefused)
+                    },
+                )?;
+            }
+            if out.len() >= max_len {
+                break;
+            }
+            let next = self.fat_entry(cl)?;
+            if next == FAT_EOC {
+                break;
+            }
+            if !self.in_heap(next) || next == FAT_BAD {
+                return Err(VfsError::Io);
+            }
+            cl = next;
+        }
+        Ok(out)
+    }
+
+    /// Hooked equivalent of [`Self::read_raw_dir`] used by repair.
+    fn read_raw_dir_hook(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        data_len: Option<u64>,
+        hook: &mut dyn FnMut() -> Result<(), VfsError>,
+    ) -> Result<Vec<u8>, VfsError> {
+        if first == 0 {
+            return Ok(Vec::new());
+        }
+        let cap = data_len.map(|d| d.min(MAX_DIR_BYTES)).unwrap_or(MAX_DIR_BYTES);
+        if no_chain {
+            let dl = data_len.ok_or(VfsError::Io)?;
+            let n = dl.div_ceil(self.cluster_bytes);
+            if !self.in_heap(first) || first as u64 + n > self.cluster_count as u64 + 2 {
+                return Err(VfsError::Io);
+            }
+            let lba = self.cluster_lba(first);
+            let bytes = usize::try_from(cap).map_err(|_| VfsError::Io)?;
+            crate::cluster_buffer::read_with_reserve(
+                bytes,
+                |data, additional| {
+                    hook()?;
+                    data.try_reserve_exact(additional)
+                        .map_err(|_| VfsError::AllocationRefused)
+                },
+                |out| self.read_dev_range(lba, 0, out),
+            )
+        } else {
+            self.read_chain_bytes_hook(first, cap, hook)
         }
     }
 
@@ -746,13 +1036,42 @@ impl ExFatVol {
         (i / 8, 1 << (i % 8))
     }
 
+    /// Reserve the one-cluster allocation-bitmap cache buffer before repair
+    /// begins writing so `free_chain`, `bitmap_set` and the leak sweep never
+    /// allocate on the write path.
+    fn ensure_bm_cache_hook(
+        &mut self,
+        hook: &mut dyn FnMut() -> Result<(), VfsError>,
+    ) -> Result<(), VfsError> {
+        let bytes = usize::try_from(self.cluster_bytes).map_err(|_| VfsError::Io)?;
+        if self.bm_cache.len() != bytes {
+            hook()?;
+            self.bm_cache = crate::cluster_buffer::zeroed(bytes)
+                .map_err(|_| VfsError::AllocationRefused)?;
+            self.bm_cache_cl = 0;
+        }
+        Ok(())
+    }
+
     /// Load the bitmap cluster holding byte `byte_off` into the one-cluster
-    /// cache. The bitmap is itself FAT-chained (section 7.1).
+    /// cache, reusing an already-sized buffer in place. The bitmap is itself
+    /// FAT-chained (section 7.1).
     fn bm_load(&mut self, byte_off: u64) -> Result<(), VfsError> {
         let ci = byte_off / self.cluster_bytes;
         let cl = self.nth_cluster(self.bitmap_first, ci)?;
         if self.bm_cache_cl != cl {
-            self.bm_cache = self.read_cluster(cl)?;
+            let bytes = usize::try_from(self.cluster_bytes).map_err(|_| VfsError::Io)?;
+            if self.bm_cache.len() != bytes {
+                self.bm_cache = self.read_cluster(cl)?;
+                self.bm_cache_cl = cl;
+                return Ok(());
+            }
+            // Invalidate before overwriting so a failed reload never leaves
+            // `bm_cache_cl` tagging stale or partially overwritten bytes.
+            self.bm_cache_cl = 0;
+            self.dev
+                .read(self.cluster_lba(cl), &mut self.bm_cache)
+                .map_err(|_| VfsError::Io)?;
             self.bm_cache_cl = cl;
         }
         Ok(())
@@ -1545,6 +1864,73 @@ impl ExFatVol {
             cl = next;
         }
         Ok(())
+    }
+
+    /// Validate `[offset, offset + len)` inside a contiguous `NoFatChain`
+    /// directory `(first, dir_len)` and return its starting LBA without
+    /// consulting the FAT.
+    fn no_chain_dir_lba(
+        &self,
+        first: u32,
+        dir_len: Option<u64>,
+        offset: u64,
+        len: usize,
+    ) -> Result<u64, VfsError> {
+        let dl = dir_len.ok_or(VfsError::Io)?;
+        let end = offset.checked_add(len as u64).ok_or(VfsError::Io)?;
+        if dl == 0 || end > dl.min(MAX_DIR_BYTES) || !self.in_heap(first) {
+            return Err(VfsError::Io);
+        }
+        let n = dl.div_ceil(self.cluster_bytes);
+        if (first as u64)
+            .checked_add(n)
+            .map_or(true, |last| last > self.cluster_count as u64 + 2)
+        {
+            return Err(VfsError::Io);
+        }
+        Ok(self.cluster_lba(first))
+    }
+
+    /// Read `buf` at byte `offset` of directory `(first, no_chain, dir_len)`.
+    /// Contiguous `NoFatChain` directories address their linear cluster span
+    /// directly without consulting the FAT; chained directories follow FAT
+    /// links via [`Self::read_chain_range`].
+    fn read_dir_range(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        dir_len: Option<u64>,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<(), VfsError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if no_chain {
+            let lba = self.no_chain_dir_lba(first, dir_len, offset, buf.len())?;
+            return self.read_dev_range(lba, offset, buf);
+        }
+        self.read_chain_range(first, offset, buf)
+    }
+
+    /// Write `buf` at byte `offset` of directory `(first, no_chain, dir_len)`.
+    /// Mirror of [`Self::read_dir_range`].
+    fn write_dir_range(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        dir_len: Option<u64>,
+        offset: u64,
+        buf: &[u8],
+    ) -> Result<(), VfsError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if no_chain {
+            let lba = self.no_chain_dir_lba(first, dir_len, offset, buf.len())?;
+            return self.write_dev_range(lba, offset, buf);
+        }
+        self.write_chain_range(first, offset, buf)
     }
 
     // ------------------------------------------------- directory entry cache
@@ -2414,7 +2800,20 @@ impl ExFatVol {
     /// volume needs no writes, so a second mount is a no-op. Returns the
     /// number of repairs applied.
     pub fn repair(&mut self) -> Result<u64, VfsError> {
-        let r = self.repair_inner();
+        self.repair_with_reservation_hook(|| Ok(()))
+    }
+
+    /// Mount-time repair using the normal path, admitting every heap
+    /// reservation through `hook` before reserving it. Every allocation needed
+    /// for tree preflight, cluster accounting, bitmap caching and duplicate
+    /// entry-set rewriting completes before the first device write, so any
+    /// refusal returns `VfsError::AllocationRefused` with the medium untouched
+    /// and `dir_cache` cleared.
+    pub fn repair_with_reservation_hook(
+        &mut self,
+        mut hook: impl FnMut() -> Result<(), VfsError>,
+    ) -> Result<u64, VfsError> {
+        let r = self.repair_inner_hook(&mut hook);
         if r.is_err() {
             // Never serve a stale dir cache after a failed repair.
             self.dir_cache.clear();
@@ -2427,156 +2826,156 @@ impl ExFatVol {
         Ok(fixed)
     }
 
-    fn repair_inner(&mut self) -> Result<u64, VfsError> {
+    fn repair_inner_hook(
+        &mut self,
+        hook: &mut dyn FnMut() -> Result<(), VfsError>,
+    ) -> Result<u64, VfsError> {
         let mut walk = RepairWalk::default();
         // The system chains stay allocated: root, allocation bitmap, up-case.
-        self.mark_chain_live(self.root_cluster, false, 0, &mut walk.live)?;
-        self.mark_chain_live(self.bitmap_first, false, self.bitmap_len, &mut walk.live)?;
-        let root_raw = self.read_raw_dir(self.root_cluster, false, None)?;
-        for rs in parse_entry_sets(&root_raw)? {
-            if rs.etype == ET_UPCASE {
-                let first = le32(&rs.bytes, 20);
-                let len = le64(&rs.bytes, 24);
-                self.mark_chain_live(first, false, len, &mut walk.live)?;
+        self.mark_chain_live_hook(self.root_cluster, false, 0, &mut walk.clusters, hook)?;
+        self.mark_chain_live_hook(
+            self.bitmap_first,
+            false,
+            self.bitmap_len,
+            &mut walk.clusters,
+            hook,
+        )?;
+        let root_raw = self.read_raw_dir_hook(self.root_cluster, false, None, hook)?;
+        let mut i = 0usize;
+        while i + 32 <= root_raw.len() {
+            let t = root_raw[i];
+            if t == ET_END {
+                break;
             }
+            if t & 0x80 == 0 || t == ET_VOLLABEL || t == ET_BITMAP {
+                i += 32;
+                continue;
+            }
+            if t == ET_UPCASE {
+                let first = le32(&root_raw[i..i + 32], 20);
+                let len = le64(&root_raw[i..i + 32], 24);
+                self.mark_chain_live_hook(first, false, len, &mut walk.clusters, hook)?;
+                i += 32;
+                continue;
+            }
+            let n = root_raw[i + 1] as usize;
+            let setlen = (n + 1) * 32;
+            if i + setlen > root_raw.len() {
+                break;
+            }
+            i += setlen;
         }
         // Preflight the complete tree before any repair writes. An unknown
-        // directory can hide arbitrary chains; shared chains must never be
-        // freed while retiring an earlier duplicate entry.
-        for &cluster in &walk.live { walk.references.insert(cluster, 1); }
-        let mut visited = BTreeSet::new();
-        if !self.repair_names_decodable(
-            self.root_cluster, false, None, 0, &mut visited, &mut walk.references,
-        )? { return Ok(0); }
-        self.repair_dir(self.root_cluster, false, None, &mut walk)?;
-        if walk.corrupt {
-            // A directory cycle was found: skip the leak sweep rather than
-            // reclaim clusters whose reachability cannot be established.
-            // (Duplicate-name retirements already written stay — they were
-            // device-first and independently safe.)
-            return Ok(walk.fixed);
+        // directory or cycle can hide arbitrary chains; shared chains must
+        // never be freed while retiring an earlier duplicate entry.
+        walk.clusters.seed_system_refs();
+        if !self.repair_preflight_hook(
+            (self.root_cluster, false, None),
+            Some(root_raw),
+            0,
+            &mut walk,
+            hook,
+        )? {
+            return Ok(0);
         }
-        // Reclaim leaked clusters: bitmap-used, in no live chain.
+        // Reserve the bitmap cluster cache and duplicate-retirement scratch
+        // buffer before the first write so the entire write + leak-sweep phase
+        // performs zero heap allocations.
+        self.ensure_bm_cache_hook(hook)?;
+        let mut scratch = Vec::new();
+        if walk.max_retire_setlen != 0 {
+            hook()?;
+            scratch
+                .try_reserve_exact(walk.max_retire_setlen)
+                .map_err(|_| VfsError::AllocationRefused)?;
+            scratch.resize(walk.max_retire_setlen, 0);
+        }
+        let mut fixed = 0u64;
+        for ret in &walk.retirements {
+            let bytes = &mut scratch[..ret.setlen];
+            self.read_dir_range(
+                ret.dir_first,
+                ret.dir_no_chain,
+                ret.dir_len,
+                ret.off as u64,
+                bytes,
+            )?;
+            let n = bytes[1] as usize;
+            if (n + 1) * 32 != ret.setlen {
+                return Err(VfsError::Io);
+            }
+            for e in 0..=n {
+                let deleted = bytes[e * 32] & !0x80;
+                bytes[e * 32] = if deleted == ET_END {
+                    ET_NAME & !0x80
+                } else {
+                    deleted
+                };
+            }
+            // Device first, exactly like dir_remove_set.
+            self.write_dir_range(
+                ret.dir_first,
+                ret.dir_no_chain,
+                ret.dir_len,
+                ret.off as u64,
+                bytes,
+            )?;
+            if ret.first_cluster != 0
+                && ret.first_cluster != ret.keep_first
+                && self.chain_unshared(
+                    ret.first_cluster,
+                    ret.no_chain,
+                    ret.data_len,
+                    &walk.clusters,
+                )?
+            {
+                self.free_chain(ret.first_cluster, ret.no_chain, ret.data_len)?;
+            }
+            fixed += 1;
+        }
+        // Reclaim leaked clusters: bitmap-used, in no live chain. Any failure
+        // during retirement above returns early and skips this sweep so
+        // clusters are never reclaimed on an incomplete or ambiguous path.
         let top = self.cluster_count + 1;
         for c in 2..=top {
-            if self.bitmap_get(c)? && !walk.live.contains(&c) {
+            if self.bitmap_get(c)? && !walk.clusters.is_live(c) {
                 self.set_fat_entry(c, 0)?;
                 self.bitmap_set(c, false)?;
                 self.dir_cache.remove(&c);
-                walk.fixed += 1;
+                fixed += 1;
             }
         }
-        Ok(walk.fixed)
+        Ok(fixed)
     }
 
     // Preflight every entry, including entries later retired as duplicates,
     // before repair is allowed to modify anything or run the leak sweep.
-    fn repair_names_decodable(
-        &mut self, first: u32, no_chain: bool, len: Option<u64>, depth: u64,
-        visited: &mut BTreeSet<u32>, references: &mut BTreeMap<u32, usize>,
+    // Plans duplicate retirements in pre-order (parent before child, on-disk
+    // order within a directory), marks surviving chains live, and releases
+    // per-directory buffers before recursing.
+    fn repair_preflight_hook(
+        &mut self,
+        dir: (u32, bool, Option<u64>),
+        prefetched: Option<Vec<u8>>,
+        depth: u64,
+        walk: &mut RepairWalk,
+        hook: &mut dyn FnMut() -> Result<(), VfsError>,
     ) -> Result<bool, VfsError> {
-        if first == 0 { return Ok(true); }
-        if depth > self.cluster_count as u64 + 2 || !visited.insert(first) {
+        let (first, no_chain, len) = dir;
+        if first == 0 {
+            return Ok(true);
+        }
+        if !self.in_heap(first) {
+            return Err(VfsError::Io);
+        }
+        if depth > self.cluster_count as u64 + 2 || !walk.clusters.mark_visited(first, hook)? {
             return Ok(false);
         }
-        let raw = self.read_raw_dir(first, no_chain, len)?;
-        let mut files = Vec::new();
-        let mut last_by_name = BTreeMap::new();
-        for set in parse_entry_sets(&raw)? {
-            if set.etype != ET_FILE { continue; }
-            let Some(info) = interpret_file_set(&set, &self.upcase)? else { return Ok(false) };
-            let mut allocation = BTreeSet::new();
-            self.mark_chain_live(info.first_cluster, info.no_chain, info.data_len, &mut allocation)?;
-            for cluster in allocation {
-                let count = references.entry(cluster).or_insert(0);
-                *count = count.saturating_add(1);
-            }
-            last_by_name.insert(self.upcase_name(&info.name), files.len());
-            files.push(info);
-        }
-        // Validate and count every entry, then follow only the last entry of
-        // each name, matching repair_dir's duplicate-retirement rule.
-        for (index, info) in files.iter().enumerate() {
-            if last_by_name.get(&self.upcase_name(&info.name)) != Some(&index) { continue; }
-            if info.is_dir && !self.repair_names_decodable(
-                info.first_cluster, info.no_chain, Some(info.data_len), depth + 1, visited, references,
-            )? { return Ok(false); }
-        }
-        Ok(true)
-    }
-
-    /// Insert every cluster of the allocation `first`/`no_chain`/`data_len`
-    /// into `walk.live`. A FAT loop or a broken link is corruption -> Io.
-    fn mark_chain_live(
-        &mut self,
-        first: u32,
-        no_chain: bool,
-        data_len: u64,
-        live: &mut BTreeSet<u32>,
-    ) -> Result<(), VfsError> {
-        if first == 0 {
-            return Ok(());
-        }
-        if no_chain {
-            let n = data_len.div_ceil(self.cluster_bytes);
-            if !self.in_heap(first) || first as u64 + n > self.cluster_count as u64 + 2 {
-                return Err(VfsError::Io);
-            }
-            for c in first..first + n as u32 {
-                live.insert(c);
-            }
-            return Ok(());
-        }
-        let mut cl = first;
-        // Step cap (not an insert check) guards against FAT loops: the same
-        // cluster may legitimately be marked live twice (e.g. the root is
-        // marked by the caller and again inside repair_dir).
-        let mut steps = 0u64;
-        loop {
-            live.insert(cl);
-            steps += 1;
-            if steps > self.cluster_count as u64 + 2 {
-                return Err(VfsError::Io);
-            }
-            let next = self.fat_entry(cl)?;
-            if next == FAT_EOC {
-                break;
-            }
-            if next == FAT_BAD || !self.in_heap(next) {
-                return Err(VfsError::Io);
-            }
-            cl = next;
-        }
-        Ok(())
-    }
-
-    /// Repair one directory: retire earlier duplicates of any up-cased name
-    /// (keeping the last entry — the one an interrupted rename appended),
-    /// mark the surviving entries' chains live, and recurse into
-    /// subdirectories.
-    fn repair_dir(
-        &mut self,
-        first: u32,
-        no_chain: bool,
-        len: Option<u64>,
-        walk: &mut RepairWalk,
-    ) -> Result<(), VfsError> {
-        if first == 0 {
-            return Ok(());
-        }
-        // Cycle / depth cap (review non-block): a directory that points at
-        // an ancestor would recurse forever. Skip that directory WITHOUT
-        // writing, and flag the volume so the caller skips the leak sweep.
-        walk.depth += 1;
-        if walk.depth > self.cluster_count + 2 || !walk.visited.insert(first) {
-            walk.corrupt = true;
-            return Ok(());
-        }
-        self.mark_chain_live(first, no_chain, len.unwrap_or(0), &mut walk.live)?;
-        let raw = self.read_raw_dir(first, no_chain, len)?;
-        // Scan entry sets with their byte offsets, checksum-verified — the
-        // same parse lookup uses.
-        let mut sets: Vec<(usize, usize, FileInfo)> = Vec::new(); // off, setlen, info
+        let raw = match prefetched {
+            Some(buf) => buf,
+            None => self.read_raw_dir_hook(first, no_chain, len, hook)?,
+        };
+        let mut entries: Vec<RepairEntryMeta> = Vec::new();
         let mut i = 0usize;
         while i + 32 <= raw.len() {
             let t = raw[i];
@@ -2593,67 +2992,223 @@ impl ExFatVol {
                 break;
             }
             let bytes = &raw[i..i + setlen];
-            if set_checksum(bytes) == le16(bytes, 2) {
-                let rs = RawSet {
-                    etype: t,
-                    bytes: bytes.to_vec(),
+            if t == ET_FILE && set_checksum(bytes) == le16(bytes, 2) {
+                let Some(meta) = parse_file_meta(bytes, i, setlen, &self.upcase) else {
+                    return Ok(false);
                 };
-                if let Some(info) = interpret_file_set(&rs, &self.upcase)? {
-                    sets.push((i, setlen, info));
+                self.add_chain_refs_hook(
+                    meta.first_cluster,
+                    meta.no_chain,
+                    meta.data_len,
+                    &mut walk.clusters,
+                    hook,
+                )?;
+                if entries.len() == entries.capacity() {
+                    hook()?;
+                    entries
+                        .try_reserve(1)
+                        .map_err(|_| VfsError::AllocationRefused)?;
                 }
+                entries.push(meta);
             }
             i += setlen;
         }
-        // Group by up-cased name. In a crash window the rename's new entry
-        // is the LAST one, so keep the last and retire the earlier ones —
-        // the same first-match rule lookup and dir_remove_set apply.
-        let mut by_name: BTreeMap<Vec<u16>, Vec<usize>> = BTreeMap::new();
-        for (k, (_o, _sl, info)) in sets.iter().enumerate() {
-            by_name
-                .entry(self.upcase_name(&info.name))
-                .or_default()
-                .push(k);
-        }
-        let mut keep = alloc::vec![true; sets.len()];
-        for (_up, idxs) in &by_name {
-            if idxs.len() > 1 {
-                let keep_idx = *idxs.last().unwrap();
-                let keep_first = sets[keep_idx].2.first_cluster;
-                for &k in &idxs[..idxs.len() - 1] {
-                    keep[k] = false;
-                    let (o, sl, info) = &sets[k];
-                    let mut bytes = raw[*o..*o + *sl].to_vec();
-                    let n = bytes[1] as usize;
-                    for e in 0..=n {
-                        let deleted = bytes[e * 32] & !0x80;
-                        bytes[e * 32] = if deleted == ET_END { ET_NAME & !0x80 } else { deleted };
-                    }
-                    // Device first, exactly like dir_remove_set.
-                    self.write_chain_range(first, *o as u64, &bytes)?;
-                    if info.first_cluster != 0 && info.first_cluster != keep_first {
-                        let mut allocation = BTreeSet::new();
-                        self.mark_chain_live(info.first_cluster, info.no_chain, info.data_len, &mut allocation)?;
-                        if allocation.iter().all(|c| walk.references.get(c).copied().unwrap_or(0) <= 1) {
-                            self.free_chain(info.first_cluster, info.no_chain, info.data_len)?;
-                        }
-                    }
-                    walk.fixed += 1;
+        // Group earlier duplicates to the last entry of the same up-cased name
+        // (the post-rename survivor) without allocating per-name buffers.
+        for k in 0..entries.len() {
+            let hash_k = entries[k].decoded_hash;
+            for m in (k + 1..entries.len()).rev() {
+                if entries[m].decoded_hash == hash_k
+                    && same_decoded_upcase_name(&raw, &entries[k], &entries[m], &self.upcase)
+                {
+                    entries[k].retire_keep_first = Some(entries[m].first_cluster);
+                    break;
                 }
             }
         }
-        // Surviving entries: mark their chains live; recurse into dirs.
-        for (k, (_o, _sl, info)) in sets.iter().enumerate() {
-            if !keep[k] {
-                continue;
-            }
-            self.mark_chain_live(info.first_cluster, info.no_chain, info.data_len, &mut walk.live)?;
-            if info.is_dir {
-                let (fc, nc, dl) = (info.first_cluster, info.no_chain, info.data_len);
-                self.repair_dir(fc, nc, Some(dl), walk)?;
+        let mut subdir_count = 0usize;
+        for e in &entries {
+            if let Some(keep_first) = e.retire_keep_first {
+                if walk.retirements.len() == walk.retirements.capacity() {
+                    hook()?;
+                    walk.retirements
+                        .try_reserve(1)
+                        .map_err(|_| VfsError::AllocationRefused)?;
+                }
+                walk.retirements.push(RepairRetirement {
+                    dir_first: first,
+                    dir_no_chain: no_chain,
+                    dir_len: len,
+                    off: e.off,
+                    setlen: e.setlen,
+                    keep_first,
+                    first_cluster: e.first_cluster,
+                    no_chain: e.no_chain,
+                    data_len: e.data_len,
+                });
+                if e.setlen > walk.max_retire_setlen {
+                    walk.max_retire_setlen = e.setlen;
+                }
+            } else {
+                self.mark_chain_live_hook(
+                    e.first_cluster,
+                    e.no_chain,
+                    e.data_len,
+                    &mut walk.clusters,
+                    hook,
+                )?;
+                if e.is_dir && e.first_cluster != 0 {
+                    subdir_count += 1;
+                }
             }
         }
-        walk.depth -= 1;
+        let mut subdirs: Vec<(u32, bool, u64)> = Vec::new();
+        if subdir_count != 0 {
+            hook()?;
+            subdirs
+                .try_reserve_exact(subdir_count)
+                .map_err(|_| VfsError::AllocationRefused)?;
+            for e in &entries {
+                if e.retire_keep_first.is_none() && e.is_dir && e.first_cluster != 0 {
+                    subdirs.push((e.first_cluster, e.no_chain, e.data_len));
+                }
+            }
+        }
+        drop(entries);
+        drop(raw);
+        for (fc, nc, dl) in subdirs {
+            if !self.repair_preflight_hook(
+                (fc, nc, Some(dl)),
+                None,
+                depth + 1,
+                walk,
+                hook,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Validate that the allocation `first`/`no_chain`/`data_len` is well
+    /// formed (in-heap, no FAT loop, no bad/broken link) without allocating.
+    fn validate_chain(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        data_len: u64,
+    ) -> Result<(), VfsError> {
+        if first == 0 {
+            return Ok(());
+        }
+        if no_chain {
+            let n = data_len.div_ceil(self.cluster_bytes);
+            if !self.in_heap(first) || first as u64 + n > self.cluster_count as u64 + 2 {
+                return Err(VfsError::Io);
+            }
+            return Ok(());
+        }
+        let mut cl = first;
+        let mut steps = 0u64;
+        loop {
+            if !self.in_heap(cl) {
+                return Err(VfsError::Io);
+            }
+            steps += 1;
+            if steps > self.cluster_count as u64 + 2 {
+                return Err(VfsError::Io);
+            }
+            let next = self.fat_entry(cl)?;
+            if next == FAT_EOC {
+                break;
+            }
+            if next == FAT_BAD || !self.in_heap(next) {
+                return Err(VfsError::Io);
+            }
+            cl = next;
+        }
         Ok(())
+    }
+
+    /// Visit every cluster of a validated allocation `first`/`no_chain`/`data_len`.
+    /// Validates first so a corrupt chain fails with `Io` before admitting any
+    /// heap growth on bogus cluster numbers. A valid FAT chain is loop-free,
+    /// so every cluster in the chain is visited exactly once.
+    fn visit_chain_clusters(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        data_len: u64,
+        mut visit: impl FnMut(u32) -> Result<(), VfsError>,
+    ) -> Result<(), VfsError> {
+        if first == 0 {
+            return Ok(());
+        }
+        self.validate_chain(first, no_chain, data_len)?;
+        if no_chain {
+            let n = data_len.div_ceil(self.cluster_bytes) as u32;
+            for c in first..first + n {
+                visit(c)?;
+            }
+            return Ok(());
+        }
+        let mut cl = first;
+        let mut steps = 0u64;
+        loop {
+            visit(cl)?;
+            steps += 1;
+            if steps > self.cluster_count as u64 + 2 {
+                return Err(VfsError::Io);
+            }
+            let next = self.fat_entry(cl)?;
+            if next == FAT_EOC {
+                break;
+            }
+            if next == FAT_BAD || !self.in_heap(next) {
+                return Err(VfsError::Io);
+            }
+            cl = next;
+        }
+        Ok(())
+    }
+
+    fn mark_chain_live_hook(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        data_len: u64,
+        clusters: &mut RepairClusters,
+        hook: &mut dyn FnMut() -> Result<(), VfsError>,
+    ) -> Result<(), VfsError> {
+        self.visit_chain_clusters(first, no_chain, data_len, |c| clusters.mark_live(c, hook))
+    }
+
+    fn add_chain_refs_hook(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        data_len: u64,
+        clusters: &mut RepairClusters,
+        hook: &mut dyn FnMut() -> Result<(), VfsError>,
+    ) -> Result<(), VfsError> {
+        self.visit_chain_clusters(first, no_chain, data_len, |c| clusters.add_ref(c, hook))
+    }
+
+    fn chain_unshared(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        data_len: u64,
+        clusters: &RepairClusters,
+    ) -> Result<bool, VfsError> {
+        let mut unshared = true;
+        self.visit_chain_clusters(first, no_chain, data_len, |c| {
+            if !clusters.is_unshared(c) {
+                unshared = false;
+            }
+            Ok(())
+        })?;
+        Ok(unshared)
     }
 
     // ------------------------------------------------------------ directory
@@ -3078,11 +3633,106 @@ fn migrate_legacy_filename(set: &mut [u8], upcase: &[u16]) -> Result<(), VfsErro
     Ok(())
 }
 
+/// Stream-decode a file entry set's UTF-16 name (replacing unpaired surrogates
+/// with `U+FFFD` to match `interpret_file_set_hook` + `upcase_name`) and yield
+/// its up-cased UTF-16 code units without heap allocation.
+fn decoded_upcase_units<'a>(
+    set: &'a [u8],
+    name_len: usize,
+    legacy: bool,
+    upcase: &'a [u16],
+) -> impl Iterator<Item = u16> + 'a {
+    let mut pending: Option<u16> = None;
+    let mut chars = core::char::decode_utf16(
+        (0..name_len).map(move |j| le16(set, filename_unit_offset(legacy, j))),
+    );
+    core::iter::from_fn(move || {
+        if let Some(u) = pending.take() {
+            return Some(ExFatVol::upcase_code_unit(upcase, u));
+        }
+        let ch = chars.next()?.unwrap_or(core::char::REPLACEMENT_CHARACTER);
+        let mut buf = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut buf);
+        if encoded.len() == 2 {
+            pending = Some(encoded[1]);
+        }
+        Some(ExFatVol::upcase_code_unit(upcase, encoded[0]))
+    })
+}
+
+fn same_decoded_upcase_name(
+    raw: &[u8],
+    a: &RepairEntryMeta,
+    b: &RepairEntryMeta,
+    upcase: &[u16],
+) -> bool {
+    decoded_upcase_units(
+        &raw[a.off..a.off + a.setlen],
+        a.name_len as usize,
+        a.legacy,
+        upcase,
+    )
+    .eq(decoded_upcase_units(
+        &raw[b.off..b.off + b.setlen],
+        b.name_len as usize,
+        b.legacy,
+        upcase,
+    ))
+}
+
+/// Zero-allocation file entry-set validator for mount-time repair preflight.
+/// Accepts the exact same sets as [`interpret_file_set_hook`] (including
+/// legacy long-name layouts via [`filename_legacy_layout`]).
+fn parse_file_meta(
+    set: &[u8],
+    off: usize,
+    setlen: usize,
+    upcase: &[u16],
+) -> Option<RepairEntryMeta> {
+    if set.len() < 96 || set[0] != ET_FILE {
+        return None;
+    }
+    let n = set[1] as usize;
+    if n < 2 || set[32] != ET_STREAM {
+        return None;
+    }
+    let stream = &set[32..64];
+    let no_chain = stream[1] & 0x02 != 0;
+    let name_len = stream[3] as usize;
+    let first_cluster = le32(stream, 20);
+    let data_len = le64(stream, 24);
+    if set[64] != ET_NAME || name_len == 0 || name_len > 255 {
+        return None;
+    }
+    let avail_chars = n.saturating_sub(1) * 15;
+    if name_len > avail_chars {
+        return None;
+    }
+    let legacy = filename_legacy_layout(set, name_len, upcase)?;
+    let is_dir = le16(set, 4) & ATTR_DIRECTORY != 0;
+    if first_cluster == 0 && data_len != 0 {
+        return None;
+    }
+    let mut decoded_hash = 0u16;
+    for unit in decoded_upcase_units(set, name_len, legacy, upcase) {
+        decoded_hash = ExFatVol::name_hash_step(decoded_hash, unit);
+    }
+    Some(RepairEntryMeta {
+        off,
+        setlen,
+        name_len: name_len as u8,
+        legacy,
+        decoded_hash,
+        is_dir,
+        first_cluster,
+        data_len,
+        no_chain,
+        retire_keep_first: None,
+    })
+}
+
 /// Interpret a file entry set (0x85 + 0xC0 + >=1 x 0xC1) into a FileInfo.
 /// Returns None for anything else (or a malformed set).
-fn interpret_file_set(set: &RawSet, upcase: &[u16]) -> Result<Option<FileInfo>, VfsError> {
-    interpret_file_set_hook(set, upcase, &mut || Ok(()))
-}
 fn interpret_file_set_hook(set: &RawSet, upcase: &[u16], hook: &mut dyn FnMut() -> Result<(), VfsError>) -> Result<Option<FileInfo>, VfsError> {
     if set.etype != ET_FILE || set.bytes.len() < 96 {
         return Ok(None);
