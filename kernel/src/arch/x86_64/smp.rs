@@ -1891,6 +1891,8 @@ pub fn init(db: &crate::memory::MemoryDb) {
     // and route a test IRQ.
     ioapic::apply_overrides(&madt.interrupt_overrides);
     if let Some(io) = madt.ioapics.first() {
+        // apic_topology admitted this BSP ID below the 0xff broadcast value.
+        ioapic::set_bsp_apic_id(bsp_id as u8);
         if let Err(message) = ioapic::init(io.io_apic_address as u64, io.interrupt_base) {
             refuse_boot(message);
         }

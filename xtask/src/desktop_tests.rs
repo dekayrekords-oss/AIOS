@@ -1681,6 +1681,8 @@ enum CleanupFault {
 struct FakeIoapicGsi12 {
     gate_present: bool,
     lo: u32,
+    hi: u32,
+    bsp_apic_id: u8,
     route_writes: u32,
     unmask_calls: u32,
     route_leaves_unmasked: bool,
@@ -1698,6 +1700,8 @@ impl FakeIoapicGsi12 {
         Self {
             gate_present: true,
             lo: aios_ps2kbd::IOAPIC_REDIR_MASKED,
+            hi: 0,
+            bsp_apic_id: 0,
             route_writes: 0,
             unmask_calls: 0,
             route_leaves_unmasked: false,
@@ -2101,6 +2105,10 @@ impl FakeI8042 {
             |_| self.state.borrow().ioapic.gate_present,
             |vector| self.apply_route_masked(vector),
             || self.state.borrow().ioapic.lo,
+        );
+        let expected = self.state.borrow().ioapic.bsp_apic_id;
+        let outcome = aios_ps2kbd::verify_masked_irq12_destination(
+            outcome, expected, || self.state.borrow().ioapic.hi,
         );
         if matches!(outcome, aios_ps2kbd::MaskedIrq12Outcome::Refused { .. }) {
             let mut s = self.state.borrow_mut();
@@ -2996,6 +3004,8 @@ fn i8042_bring_up_wires_transactional_aux_init_and_verified_irq12_unmask() {
 
     let prepare = compact(body(i8042, "fn prepare_mouse_irq12() -> MaskedIrq12Outcome {"));
     assert!(prepare.contains(&compact("verify_masked_irq12_route(")));
+    assert!(prepare.contains(&compact("verify_masked_irq12_destination(")));
+    assert!(prepare.contains(&compact("read_redirection(MOUSE_GSI).1")));
     assert!(prepare.contains(&compact("idt_gate_present,")));
     assert!(prepare.contains(&compact("route_redirection(MOUSE_GSI, vector)")));
     assert!(prepare.contains(&compact("read_redirection(MOUSE_GSI).0")));
@@ -3828,4 +3838,75 @@ fn ready_mouse_decodes_packet_after_resync() {
     assert_eq!(aux_service::drain(16, true, &mut decoder, || bytes.next(),
                                   |packet| packets.push(packet)), 0);
     assert_eq!(packets, [MousePacket { dx: 4, dy: 0, buttons: 1 }]);
+}
+
+
+#[test]
+fn wrong_irq12_destination_is_refused_before_unmask_and_disarms_mouse() {
+    let ctrl = FakeI8042::new(FakeMouseReply::Ack, true);
+    {
+        let mut state = ctrl.state.borrow_mut();
+        state.ioapic.bsp_apic_id = 42;
+        state.ioapic.hi = 0; // hardware readback did not retain the destination
+    }
+    let report = ctrl.run_bring_up();
+    assert!(report.ready);
+    assert!(!report.mouse_ready);
+    assert_eq!(report.reason, "ok");
+    assert_eq!(report.mouse_reason, "irq12 destination");
+    assert!(report.controller_isolated);
+    let state = ctrl.state.borrow();
+    assert_eq!(state.ioapic.unmask_calls, 0);
+    assert_ne!(state.ioapic.lo & aios_ps2kbd::IOAPIC_REDIR_MASKED, 0);
+    assert!(!state.mouse_streaming);
+    assert_eq!(state.mouse_disable_cmds, 1);
+    drop(state);
+
+    ctrl.push_kbd_bytes(&[0x1e]);
+    let mut queue = aios_ps2kbd::InputQueue::new();
+    ctrl.scan_into(report.mouse_ready, &mut queue);
+    let key = only_key(&mut queue);
+    assert_eq!(key.key, aios_ps2kbd::Key::A);
+    assert_eq!(key.action, aios_ps2kbd::Action::Press);
+
+    let good = FakeI8042::new(FakeMouseReply::Ack, true);
+    {
+        let mut state = good.state.borrow_mut();
+        state.ioapic.bsp_apic_id = 42;
+        state.ioapic.hi = 42 << 24;
+    }
+    let report = good.run_bring_up();
+    assert!(report.ready && report.mouse_ready);
+    assert_eq!(good.state.borrow().ioapic.unmask_calls, 1);
+}
+
+#[test]
+fn wrong_irq12_destination_with_failed_aux_cleanup_stays_fail_closed() {
+    let ctrl = FakeI8042::new(FakeMouseReply::Ack, true);
+    {
+        let mut state = ctrl.state.borrow_mut();
+        state.ioapic.bsp_apic_id = 42;
+        state.ioapic.hi = 0;
+        state.f5_reply = FakeF5Reply::Timeout;
+    }
+    let report = ctrl.run_bring_up();
+    assert!(!report.ready);
+    assert!(!report.mouse_ready);
+    assert!(report.controller_isolated);
+    assert_eq!(report.mouse_reason, "irq12 destination");
+    assert_eq!(report.reason, "aux disarm f5 timeout");
+    assert_eq!(ctrl.state.borrow().ioapic.unmask_calls, 0);
+}
+
+#[test]
+fn irq12_destination_validation_accepts_bsp_zero_and_nonzero() {
+    use aios_ps2kbd::{verify_masked_irq12_destination, MaskedIrq12Outcome, IOAPIC_REDIR_MASKED};
+    let masked = MaskedIrq12Outcome::VerifiedMasked { lo: IOAPIC_REDIR_MASKED | 0x43 };
+    for id in [0u8, 42, 254] {
+        assert_eq!(verify_masked_irq12_destination(masked, id, || u32::from(id) << 24), masked);
+        assert!(matches!(verify_masked_irq12_destination(masked, id, || u32::from(id.wrapping_add(1)) << 24),
+            MaskedIrq12Outcome::Refused { reason: "irq12 destination", .. }));
+    }
+    let refused = MaskedIrq12Outcome::Refused { reason: "irq12 route", lo: IOAPIC_REDIR_MASKED };
+    assert_eq!(verify_masked_irq12_destination(refused, 0, || panic!("low-word refusal must not read high")), refused);
 }

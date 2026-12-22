@@ -189,6 +189,21 @@ pub fn verify_masked_irq12_route(
     MaskedIrq12Outcome::VerifiedMasked { lo: masked_lo }
 }
 
+/// Verify the high-word destination only after the masked low word was accepted.
+/// A mismatch leaves the route masked and refuses before controller unmask.
+pub fn verify_masked_irq12_destination(
+    outcome: MaskedIrq12Outcome,
+    expected: u8,
+    mut read_hi: impl FnMut() -> u32,
+) -> MaskedIrq12Outcome {
+    match outcome {
+        MaskedIrq12Outcome::VerifiedMasked { lo } if (read_hi() >> 24) as u8 != expected => {
+            MaskedIrq12Outcome::Refused { reason: "irq12 destination", lo }
+        }
+        other => other,
+    }
+}
+
 /// Unmask a previously verified IOAPIC GSI 12 redirection entry and verify its
 /// readback.
 ///
@@ -609,9 +624,10 @@ where
 /// * **Verify while masked, unmask last**: `prepare_irq12` programs and reads
 ///   back the still-masked GSI 12 redirection entry (`IOAPIC_REDIR_MASKED`,
 ///   `PS2_MOUSE_VECTOR`, Fixed physical delivery, and present IDT gate). On any
-///   mismatch, GSI 12 is left masked, AUX is disarmed under `OWNER` (still
-///   before unmask), and bring-up fails closed (`ready = false`, serial
-///   fallback). Only after masked verification succeeds are the port callbacks
+///   mismatch, AUX is disarmed under `OWNER` before unmask. A destination-only
+///   mismatch with a verified masked route and successful isolation retains the
+///   keyboard; other mismatches or cleanup failures fall back to serial.
+///   Only after masked verification succeeds are the port callbacks
 ///   dropped and `unmask_irq12` invoked as the final step; if the unmasked
 ///   readback mismatches, one re-mask is attempted, no post-unmask port cleanup
 ///   runs, and bring-up records [`PostUnmaskIrq12Fault`] and fails closed to
@@ -696,6 +712,14 @@ pub fn bring_up_i8042(
                 io.disarm_aux(kbd_mode_back, aux_replied, &mut report.mode_out)
             });
             report.controller_isolated = disarm.controller_isolated;
+            if reason == "irq12 destination"
+                && lo & IOAPIC_REDIR_MASKED != 0
+                && disarm.controller_isolated
+                && disarm.err.is_none()
+            {
+                // Keyboard setup succeeded and the mouse route was never unmasked.
+                return report;
+            }
             report.ready = false;
             report.reason = disarm.err.unwrap_or(reason);
             return report;

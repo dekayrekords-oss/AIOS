@@ -17,6 +17,8 @@ pub const PS2_MOUSE_VECTOR: u8 = 0x43;
 static IOAPIC_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static IOAPIC_GLOBAL_BASE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static TEST_IRQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+// Set by the BSP after topology admission and before routing any interrupt.
+static BSP_APIC_ID: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 /// ACPI interrupt-source overrides, keyed by global system interrupt.
 ///
@@ -88,6 +90,16 @@ pub(crate) fn mask_all_with(
         write(reg_lo, lo | REDIR_MASKED);
     }
     Ok(max_index + 1)
+}
+
+/// Record the running BSP's admitted physical xAPIC ID before routing.
+pub fn set_bsp_apic_id(apic_id: u8) {
+    BSP_APIC_ID.store(apic_id, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Destination against which IRQ12 readback must be checked.
+pub fn bsp_apic_id() -> u8 {
+    BSP_APIC_ID.load(core::sync::atomic::Ordering::SeqCst)
 }
 
 /// Set the IRQ line to route the test vector through (a global IRQ).
@@ -186,21 +198,34 @@ fn max_pin_from_version(version: u32) -> Result<u32, &'static [u8]> {
 
 /// Program redirection entry `index` (relative to the I/O APIC) to route the
 /// given global IRQ to `vector` with fixed delivery, physical destination mode
-/// and the destination set to the BSP (apic id 0), masked.
+/// and the destination set to the running BSP, masked.
 ///
 /// Polarity and trigger mode come from the MADT override for this GSI when one
 /// exists, and default to active-high/edge otherwise.
 pub fn route_redirection(global_irq: u32, vector: u8) {
     let base = IOAPIC_GLOBAL_BASE.load(core::sync::atomic::Ordering::SeqCst);
+    let destination = bsp_apic_id();
+    route_redirection_with(global_irq, base, vector, override_flags(global_irq), destination, ioapic_write);
+}
+
+/// Shared register transaction for the hardware route and host register fixture.
+pub(crate) fn route_redirection_with(
+    global_irq: u32,
+    base: u32,
+    vector: u8,
+    flags: Option<u16>,
+    destination: u8,
+    mut write: impl FnMut(u32, u32),
+) {
     if global_irq < base {
         return;
     }
     let index = global_irq - base;
     let reg_lo = 0x10 + 2 * index;
-    let reg_hi = 0x10 + 2 * index + 1;
+    let reg_hi = reg_lo + 1;
 
     let mut lo = vector as u32 | REDIR_MASKED;
-    if let Some(flags) = override_flags(global_irq) {
+    if let Some(flags) = flags {
         if flags & POLARITY_MASK == POLARITY_ACTIVE_LOW {
             lo |= REDIR_POLARITY_LOW;
         }
@@ -208,9 +233,8 @@ pub fn route_redirection(global_irq: u32, vector: u8) {
             lo |= REDIR_TRIGGER_LEVEL;
         }
     }
-    // Destination field: physical mode, apic id 0 (the BSP).
-    ioapic_write(reg_lo, lo);
-    ioapic_write(reg_hi, 0);
+    write(reg_lo, lo);
+    write(reg_hi, u32::from(destination) << 24);
 }
 
 /// Read back a redirection entry as `(lo, hi)`.

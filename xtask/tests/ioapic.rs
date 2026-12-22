@@ -316,3 +316,35 @@ fn acceptance_banner_refuses_x2apic_before_pass() {
     assert_eq!(apic_handoff::xapic_handoff((1u64 << 10) | (1 << 11)), Err(reason));
     assert_eq!(apic_handoff::xapic_handoff(1u64 << 11), Ok(()));
 }
+
+
+#[test]
+fn redirection_targets_running_bsp_and_preserves_mask_and_overrides() {
+    for destination in [0u8, 42, 254] {
+        let mut writes = Vec::new();
+        ioapic::route_redirection_with(12, 0, 0x43, Some(0b1111), destination,
+                                       |reg, value| writes.push((reg, value)));
+        assert_eq!(writes, [(0x28, 0x43 | (1 << 16) | (1 << 15) | (1 << 13)),
+                            (0x29, u32::from(destination) << 24)]);
+        writes.clear();
+        ioapic::route_redirection_with(4, 8, 0x41, None, destination,
+                                       |reg, value| writes.push((reg, value)));
+        assert!(writes.is_empty());
+        ioapic::route_redirection_with(9, 8, 0x41, None, destination,
+                                       |reg, value| writes.push((reg, value)));
+        assert_eq!(writes, [(0x12, 0x41 | (1 << 16)),
+                            (0x13, u32::from(destination) << 24)]);
+    }
+}
+
+#[test]
+fn smp_records_admitted_bsp_before_ioapic_routes() {
+    let smp = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let admitted = smp.find("if apic_count == 0").expect("topology admission");
+    let set = smp.find("ioapic::set_bsp_apic_id(bsp_id as u8)").expect("BSP destination");
+    let init = smp.find("ioapic::init(io.io_apic_address as u64, io.interrupt_base)")
+        .expect("I/O APIC init");
+    let route = smp.find("ioapic::route_redirection(gsi, ioapic::IOAPIC_TEST_VECTOR)")
+        .expect("test route");
+    assert!(admitted < set && set < init && init < route);
+}

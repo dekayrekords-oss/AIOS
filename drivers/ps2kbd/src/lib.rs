@@ -67,7 +67,8 @@ pub use events::{InputEvent, InputQueue, INPUT_QUEUE_CAPACITY};
 pub use key::{Action, Key, KeyEvent, Modifiers};
 pub use mouse::{
     aux_enabled_mode, aux_enabled_mode_verified, bring_up_i8042, kbd_only_mode,
-    kbd_only_mode_verified, unmask_irq12_route, verify_masked_irq12_route, I8042InitReport,
+    kbd_only_mode_verified, unmask_irq12_route, verify_masked_irq12_destination,
+    verify_masked_irq12_route, I8042InitReport,
     Irq12RouteState, MaskedIrq12Outcome, MouseButton, MouseDecoder, MousePacket,
     PostUnmaskIrq12Fault, UnmaskIrq12Outcome, CMD_DISABLE_KBD, CMD_DISABLE_MOUSE, CMD_ENABLE_KBD,
     CMD_ENABLE_MOUSE, CMD_IFACE_TEST, CMD_READ_MODE, CMD_WRITE_AUX, CMD_WRITE_MODE,

@@ -4,9 +4,8 @@
 //! QEMU 10.0.12: `-machine pc` exposes `i8042` (property `i8042=<bool>`,
 //! default on), IRQ 1 keyboard, IRQ 12 mouse. Reset leaves translation off.
 //! Keyboard setup forces set-1 translation and leaves IRQ1 disabled. Mouse
-//! setup enables the aux port and IRQ12. The I/O APIC delivers IRQ12 to
-//! physical APIC ID 0, which is not required to be the CPU that polls the
-//! keyboard. The handler and that poll share one owner around the output
+//! setup enables the aux port and IRQ12. The I/O APIC targets the BSP.
+//! The handler and the keyboard poll share one owner around the output
 //! byte and the aux publish; the shell thread drains the ring into one
 //! event queue. Any keyboard timeout fails that source and the shell keeps
 //! COM1; an aux failure leaves the keyboard working.
@@ -22,7 +21,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering}
 
 use aios_ps2kbd::{
     bring_up_i8042, scan_controller, shell_byte, take_aux_irq, unmask_irq12_route,
-    verify_masked_irq12_route, Classifier, Decoder, InputEvent, InputQueue, MaskedIrq12Outcome,
+    verify_masked_irq12_destination, verify_masked_irq12_route, Classifier, Decoder, InputEvent,
+    InputQueue, MaskedIrq12Outcome,
     MouseButton, MouseDecoder, MousePacket, PostUnmaskIrq12Fault, UnmaskIrq12Outcome,
     IOAPIC_REDIR_MASKED, STATUS_AUX, STATUS_OBF,
 };
@@ -361,9 +361,9 @@ fn push_mouse_packet(d: &mut Driver, packet: MousePacket) {
     d.buttons = packet.buttons;
 }
 
-/// IRQ12 entry. The I/O APIC sends this vector to physical APIC ID 0, which
-/// may be a parked AP rather than the shell CPU. The shared owner, not a
-/// local interrupt mask, keeps this read exclusive with the shell reclaim.
+/// IRQ12 entry. The I/O APIC targets the BSP. The shared owner, not a
+/// local interrupt mask, keeps this read exclusive with the shell reclaim,
+/// including if the polling thread runs on another CPU.
 ///
 /// This reads at most one aux byte and performs one publish. It deliberately
 /// does not call `driver()`: the shell thread may own that cell.
@@ -460,11 +460,16 @@ fn bring_up(d: &mut Driver) -> Result<(), &'static str> {
 }
 
 fn prepare_mouse_irq12() -> MaskedIrq12Outcome {
-    verify_masked_irq12_route(
+    let outcome = verify_masked_irq12_route(
         crate::arch::x86_64::ioapic::PS2_MOUSE_VECTOR,
         crate::arch::x86_64::smp::idt_gate_present,
         |vector| crate::arch::x86_64::ioapic::route_redirection(MOUSE_GSI, vector),
         || crate::arch::x86_64::ioapic::read_redirection(MOUSE_GSI).0,
+    );
+    verify_masked_irq12_destination(
+        outcome,
+        crate::arch::x86_64::ioapic::bsp_apic_id(),
+        || crate::arch::x86_64::ioapic::read_redirection(MOUSE_GSI).1,
     )
 }
 
