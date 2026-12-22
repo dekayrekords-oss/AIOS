@@ -342,3 +342,8 @@ fn filesystem_box_refusal_or_open_error_cancels_reservation_without_replacement(
         assert_eq!(closes.load(Ordering::SeqCst), 1);
     }
 }
+
+mod persistent_transfer {
+    use super::*;
+    include!("xdata_transfer_admission_tests.rs");
+}

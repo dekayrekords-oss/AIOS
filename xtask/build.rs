@@ -52,6 +52,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../kernel/src/main.rs");
     let package = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("package directory"));
     write_ls_fixture(&package);
+    write_fileio_mount_fixture(&package);
     write_acpi_xsdt_fixture(&package);
     write_fallback_present_fixture(&package);
 
@@ -332,4 +333,51 @@ fn write_acpi_xsdt_fixture(package: &PathBuf) {
     fixture.push('\n');
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     fs::write(out.join("acpi_xsdt.rs"), fixture).expect("write ACPI root fixture");
+}
+
+// Compile the production persistent-mount transaction into the host fixture.
+// Only the lock primitive is supplied by the host; ownership, admission,
+// publication and restoration are copied verbatim from the kernel source.
+fn write_fileio_mount_fixture(package: &PathBuf) {
+    println!("cargo:rerun-if-changed=../kernel/src/fileio.rs");
+    let source = fs::read_to_string(package.join("../kernel/src/fileio.rs"))
+        .expect("read persistent mount admission");
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    let mut fixture = String::new();
+    for prefix in ["pub const MAX_OPEN_FILES:", "const MAX_STORED_PATH:"] {
+        let found: Vec<_> = lines.iter().filter(|line| line.starts_with(prefix)).collect();
+        assert_eq!(found.len(), 1, "one mount fixture constant: {prefix}");
+        fixture.push_str(found[0]);
+    }
+    for prefix in [
+        "struct OpenEntry {", "struct FileState {", "impl FileState {",
+        "static FS:", "pub fn install_mount(", "pub fn add_mount(",
+        "pub enum AddMountError<", "struct PersistentMountLease {",
+        "impl PersistentMountLease {", "impl Drop for PersistentMountLease {",
+        "pub fn add_mount_with<", "fn add_mount_with_admission<",
+        "pub fn mount_installed(",
+    ] {
+        let starts: Vec<_> = lines.iter().enumerate()
+            .filter(|(_, line)| line.starts_with(prefix)).map(|(i, _)| i).collect();
+        assert_eq!(starts.len(), 1, "one persistent mount block: {prefix}");
+        let start = starts[0];
+        if prefix == "struct OpenEntry {" || prefix == "pub enum AddMountError<" {
+            assert!(lines[start - 1].starts_with("#[derive("), "keep production traits");
+            fixture.push_str(lines[start - 1]);
+        }
+        let end = if prefix == "static FS:" { ");" } else { "}" };
+        let mut closed = false;
+        for line in &lines[start..] {
+            fixture.push_str(line);
+            if line.trim_end_matches(['\r', '\n']) == end {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "closed persistent mount block: {prefix}");
+        fixture.push('\n');
+    }
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    fs::write(out.join("fileio_mount_admission.rs"), fixture)
+        .expect("write persistent mount include");
 }

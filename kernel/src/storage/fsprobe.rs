@@ -647,7 +647,10 @@ fn gate(index: usize, pci: VirtioPciDevice) {
     // lifetime instead of dropping it here, so `SYS_FILE_OPEN`/`SYS_FILE_READ`
     // have a real, already-verified filesystem to resolve paths against.
     // See docs/USERFILE_READONLY_DESIGN.md.
-    crate::fileio::install_mount(mt);
+    if let Err(error) = crate::fileio::install_mount(mt) {
+        crate::kprintln!("[FS] dev{}: skip: primary mount install refused: {:?}", index, error);
+        return;
+    }
 }
 
 /// Resolve + slurp + pattern check for a fixture multi-cluster file, in the
@@ -1042,9 +1045,31 @@ fn rw_rename(index: usize, mt: &mut MountTable, from: &str, to: &str) -> bool {
 /// the medium, not just in cache. Emits `[FS]` diagnostics only; `[FS:FAIL]`
 /// is fatal.
 fn exfat_rw_gate(index: usize, pci: VirtioPciDevice, port: BlockPort) {
+    // Reserve the final persistent destination before either repair-capable
+    // open, and retain its table lease through both diagnostic mount lifetimes.
+    match crate::fileio::add_mount_with("/xdata", || {
+        exfat_rw_candidate(index, pci, port).ok_or(())
+    }) {
+        Ok(()) => {
+            crate::kprintln!("[FS] dev{}: writable exFAT mounted at /xdata", index);
+            crate::kprintln!("[FS] dev{}: exFAT RW gate PASSED", index);
+        }
+        Err(crate::fileio::AddMountError::Admission(error)) => {
+            crate::kprintln!("[FS] dev{}: skip: /xdata mount refused: {}", index, error);
+        }
+        Err(crate::fileio::AddMountError::Build(())) => {}
+    }
+}
+
+fn exfat_rw_candidate(
+    index: usize,
+    pci: VirtioPciDevice,
+    port: BlockPort,
+) -> Option<alloc::boxed::Box<dyn FileSystem>> {
+    let transfer_point = path_or_skip!(index, "/data", None);
     let mut mt = match open_exfat_rw(index, port) {
         Some(mt) => mt,
-        None => return,
+        None => return None,
     };
     // 5000-byte deterministic payload: two clusters at 4 KiB, so the write
     // path crosses a cluster boundary.
@@ -1052,14 +1077,14 @@ fn exfat_rw_gate(index: usize, pci: VirtioPciDevice, port: BlockPort) {
     let mut persist = alloc::vec::Vec::new();
     if payload.try_reserve_exact(5000).is_err() || persist.try_reserve_exact(1000).is_err() {
         crate::kprintln!("[FS] dev{}: skip: allocation refused for fixture payload", index);
-        return;
+        return None;
     }
     payload.extend((0..5000u32).map(|i| ((i.wrapping_mul(7).wrapping_add(3)) & 0xFF) as u8));
     persist.extend((0..1000u32).map(|i| ((i.wrapping_mul(13).wrapping_add(0x5A)) & 0xFF) as u8));
 
     // 1. create + write + read back.
     if !rw_create_read(index, &mut mt, "GATE.TXT", &payload) {
-        return;
+        return None;
     }
     crate::kprintln!(
         "[FS] dev{}: exFAT RW create+write+read-back ok ({} bytes)",
@@ -1069,62 +1094,62 @@ fn exfat_rw_gate(index: usize, pci: VirtioPciDevice, port: BlockPort) {
 
     // 2. cross-directory rename: SUB/INNER.TXT -> MOVED.TXT.
     {
-        let r = match mt.resolve(&path_or_skip!(index, "/data", ())) {
+        let r = match mt.resolve(&path_or_skip!(index, "/data", None)) {
             Ok(r) => r,
             Err(VfsError::AllocationRefused) => {
                 crate::kprintln!("[FS] dev{}: skip: allocation refused resolving path", index);
-                return ();
+                return None;
             }
             Err(e) => {
                 crate::kprintln!("[FS:FAIL] dev{}: resolve /data failed: {:?}", index, e);
-                return;
+                return None;
             }
         };
-        if let Err(e) = r.fs.create_dir(&path_or_skip!(index, "SUB", ())) {
+        if let Err(e) = r.fs.create_dir(&path_or_skip!(index, "SUB", None)) {
             if e == VfsError::AllocationRefused {
                 crate::kprintln!("[FS] dev{}: skip: allocation refused during create_dir SUB", index);
-                return;
+                return None;
             }
             crate::kprintln!("[FS:FAIL] dev{}: create_dir SUB failed: {:?}", index, e);
-            return;
+            return None;
         }
     }
     if !rw_create_read(index, &mut mt, "SUB/INNER.TXT", b"inner") {
-        return;
+        return None;
     }
     if !rw_rename(index, &mut mt, "SUB/INNER.TXT", "MOVED.TXT") {
-        return;
+        return None;
     }
     if !rw_expect_notfound(index, &mut mt, "SUB/INNER.TXT") {
-        return;
+        return None;
     }
     if !rw_expect_bytes(index, &mut mt, "MOVED.TXT", b"inner") {
-        return;
+        return None;
     }
 
     // 3. same-directory rename: GATE.TXT -> RENAMED.TXT.
     if !rw_rename(index, &mut mt, "GATE.TXT", "RENAMED.TXT") {
-        return;
+        return None;
     }
     if !rw_expect_notfound(index, &mut mt, "GATE.TXT") {
-        return;
+        return None;
     }
     if !rw_expect_bytes(index, &mut mt, "RENAMED.TXT", &payload) {
-        return;
+        return None;
     }
 
     // 4. atomic replace: rename RENAMED.TXT over the existing OTHER.TXT.
     if !rw_create_read(index, &mut mt, "OTHER.TXT", b"old-old-old") {
-        return;
+        return None;
     }
     if !rw_rename(index, &mut mt, "RENAMED.TXT", "OTHER.TXT") {
-        return;
+        return None;
     }
     if !rw_expect_notfound(index, &mut mt, "RENAMED.TXT") {
-        return;
+        return None;
     }
     if !rw_expect_bytes(index, &mut mt, "OTHER.TXT", &payload) {
-        return;
+        return None;
     }
     crate::kprintln!(
         "[FS] dev{}: exFAT RW rename ok (cross-dir, plain, atomic replace)",
@@ -1133,34 +1158,34 @@ fn exfat_rw_gate(index: usize, pci: VirtioPciDevice, port: BlockPort) {
 
     // 5. remove.
     {
-        let r = match mt.resolve(&path_or_skip!(index, "/data", ())) {
+        let r = match mt.resolve(&path_or_skip!(index, "/data", None)) {
             Ok(r) => r,
             Err(VfsError::AllocationRefused) => {
                 crate::kprintln!("[FS] dev{}: skip: allocation refused resolving path", index);
-                return ();
+                return None;
             }
             Err(e) => {
                 crate::kprintln!("[FS:FAIL] dev{}: resolve /data failed: {:?}", index, e);
-                return;
+                return None;
             }
         };
-        if let Err(e) = r.fs.remove(&path_or_skip!(index, "OTHER.TXT", ())) {
+        if let Err(e) = r.fs.remove(&path_or_skip!(index, "OTHER.TXT", None)) {
             if e == VfsError::AllocationRefused {
                 crate::kprintln!("[FS] dev{}: skip: allocation refused during remove OTHER.TXT", index);
-                return;
+                return None;
             }
             crate::kprintln!("[FS:FAIL] dev{}: remove OTHER.TXT failed: {:?}", index, e);
-            return;
+            return None;
         }
     }
     if !rw_expect_notfound(index, &mut mt, "OTHER.TXT") {
-        return;
+        return None;
     }
     crate::kprintln!("[FS] dev{}: exFAT RW remove ok", index);
 
     // 6. a file that must survive the remount.
     if !rw_create_read(index, &mut mt, "PERSIST.TXT", &persist) {
-        return;
+        return None;
     }
 
     // Phase 2: full remount — drop the mount table (and with it the
@@ -1171,18 +1196,18 @@ fn exfat_rw_gate(index: usize, pci: VirtioPciDevice, port: BlockPort) {
         Ok(p) => p,
         Err(e) => {
             crate::kprintln!("[FS:FAIL] dev{}: re-attach for remount failed: {:?}", index, e);
-            return;
+            return None;
         }
     };
     let mut mt = match open_exfat_rw(index, port) {
         Some(mt) => mt,
-        None => return,
+        None => return None,
     };
     if !rw_expect_bytes(index, &mut mt, "PERSIST.TXT", &persist) {
-        return;
+        return None;
     }
     if !rw_expect_bytes(index, &mut mt, "MOVED.TXT", b"inner") {
-        return;
+        return None;
     }
     crate::kprintln!(
         "[FS] dev{}: exFAT RW remount re-read ok (write/rename durable on the medium)",
@@ -1195,11 +1220,11 @@ fn exfat_rw_gate(index: usize, pci: VirtioPciDevice, port: BlockPort) {
     // guards on that mount point. The exFAT RW volume gets its own path so
     // those tests skip here exactly as on the read-only exfat profile, while
     // SYS_FILE_* still has a real read-write exFAT to resolve against.
-    if let Some(fs) = mt.take(&path_or_skip!(index, "/data", ())) {
-        match crate::fileio::add_mount("/xdata", fs) {
-            Ok(()) => crate::kprintln!("[FS] dev{}: writable exFAT mounted at /xdata", index),
-            Err(e) => crate::kprintln!("[FS] dev{}: add_mount failed: {}", index, e),
+    match mt.take(&transfer_point) {
+        Some(fs) => Some(fs),
+        None => {
+            crate::kprintln!("[FS:FAIL] dev{}: verified exFAT mount missing during transfer", index);
+            None
         }
     }
-    crate::kprintln!("[FS] dev{}: exFAT RW gate PASSED", index);
 }

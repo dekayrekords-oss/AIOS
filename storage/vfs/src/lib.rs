@@ -445,8 +445,8 @@ impl MountTable {
     /// Remove and return the filesystem mounted at `point` (unmount gives
     /// it back to the caller instead of dropping it).
     pub fn take(&mut self, point: &Path) -> Option<Box<dyn FileSystem>> {
-        let key = point.as_display().to_string();
-        let i = self.mounts.iter().position(|(k, _, _)| *k == key)?;
+        let key = point.as_display();
+        let i = self.mounts.iter().position(|(k, _, _)| k.as_str() == key)?;
         Some(self.mounts.remove(i).1)
     }
 

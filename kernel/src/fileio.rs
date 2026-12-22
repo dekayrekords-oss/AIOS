@@ -21,7 +21,7 @@
 
 use crate::lock_src::KernelLock;
 use crate::sync_diag::DiagSpinLock;
-use aios_vfs::{MountTable, OpenFlags, Path, SeekFrom, Stat, VfsError};
+use aios_vfs::{CloseRoute, MountReservation, MountTable, OpenFlags, Path, SeekFrom, Stat, VfsError};
 
 /// Fixed, small, system-wide cap on simultaneously open files. Deliberately
 /// small so quota exhaustion is a real, reachable, testable condition.
@@ -37,7 +37,7 @@ const MAX_STORED_PATH: usize = 255;
 #[derive(Clone)]
 struct OpenEntry {
     vfs_handle: aios_vfs::Handle,
-    close_route: aios_vfs::CloseRoute,
+    close_route: CloseRoute,
     path_buf: [u8; MAX_STORED_PATH],
     path_len: u8,
 }
@@ -358,13 +358,22 @@ pub fn mmio_windows() -> [Option<(u64, u32)>; MMIO_DEVICE_SLOTS * MMIO_REGIONS_P
 
 struct FileState {
     mount: Option<MountTable>,
+    mount_leased: bool,
     open: [Option<OpenEntry>; MAX_OPEN_FILES],
+}
+
+impl FileState {
+    fn mount_mut(&mut self) -> Result<&mut MountTable, VfsError> {
+        if self.mount_leased { return Err(VfsError::Busy); }
+        self.mount.as_mut().ok_or(VfsError::NotFound)
+    }
 }
 
 static FS: DiagSpinLock<FileState, KernelLock> = DiagSpinLock::new_named(
     "fs.files",
     FileState {
         mount: None,
+        mount_leased: false,
         open: [const { None }; MAX_OPEN_FILES],
     },
 );
@@ -372,9 +381,11 @@ static FS: DiagSpinLock<FileState, KernelLock> = DiagSpinLock::new_named(
 /// Install the persistent mount. Called exactly once, only after
 /// `fsprobe::gate`'s own read-only proof has fully passed -- the same
 /// `MountTable` instance that proof already exercised, not a fresh mount.
-pub fn install_mount(mount: MountTable) {
+pub fn install_mount(mount: MountTable) -> Result<(), VfsError> {
     let mut s = FS.lock();
+    if s.mount_leased { return Err(VfsError::Busy); }
     s.mount = Some(mount);
+    Ok(())
 }
 
 /// Whether the primary `/data` mount is the STORAGE-2 tiered filesystem
@@ -398,7 +409,7 @@ pub fn data_mount_tiered() -> bool {
 /// regardless of what earlier tests already loaded.
 pub fn flush_data_cache() -> Result<(), VfsError> {
     let mut s = FS.lock();
-    let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
+    let mount = s.mount_mut()?;
     let r = mount.resolve(&Path::parse("/data")?)?;
     r.fs.flush_cache()
 }
@@ -417,7 +428,7 @@ fn open_common(path_bytes: &[u8], flags: OpenFlags) -> Result<u64, VfsError> {
         .position(|e| e.is_none())
         .ok_or(VfsError::Unsupported)?;
 
-    let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
+    let mount = s.mount_mut()?;
     let resolved = mount.resolve(&path)?;
     let vfs_handle = resolved.fs.open(&resolved.sub, flags)?;
     let close_route = resolved.close_route;
@@ -448,7 +459,10 @@ pub fn add_mount(
     fs: alloc::boxed::Box<dyn aios_vfs::FileSystem>,
 ) -> Result<(), &'static str> {
     let mut s = FS.lock();
-    let mount = s.mount.as_mut().ok_or("no primary mount installed yet")?;
+    let mount = s.mount_mut().map_err(|error| match error {
+        VfsError::Busy => "mount table is busy",
+        _ => "no primary mount installed yet",
+    })?;
     let p = Path::parse(point).map_err(|error| match error {
         VfsError::AllocationRefused => "mount path allocation was refused",
         _ => "invalid mount point",
@@ -457,6 +471,85 @@ pub fn add_mount(
         VfsError::AllocationRefused => "mount allocation was refused",
         _ => "mount failed",
     })?;
+    Ok(())
+}
+
+/// A boot-time constructor runs only after admission. Its own error is kept
+/// separate from admission refusal so callers retain their existing diagnostics.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AddMountError<E> {
+    Admission(&'static str),
+    Build(E),
+}
+
+// Move the table out under FS, then release FS before filesystem/device work.
+// While leased, new opens/mount changes refuse Busy. An existing open file also
+// refuses the lease, so close can never retire a handle with its table absent.
+// This avoids holding fs.files across a re-attach that records fs.storage_mmio
+// (both rank 0), and avoids a self-referential lock-guard/reservation pair.
+struct PersistentMountLease {
+    table: Option<MountTable>,
+}
+
+impl PersistentMountLease {
+    fn take() -> Result<Self, &'static str> {
+        let mut state = FS.lock();
+        if state.mount_leased { return Err("mount table is busy"); }
+        if state.open.iter().any(Option::is_some) {
+            return Err("open files prevent a mount-table lease");
+        }
+        let table = state.mount.take().ok_or("no primary mount installed yet")?;
+        state.mount_leased = true;
+        Ok(Self { table: Some(table) })
+    }
+
+    fn table(&mut self) -> &mut MountTable {
+        self.table.as_mut().expect("live mount lease owns its table")
+    }
+}
+
+impl Drop for PersistentMountLease {
+    fn drop(&mut self) {
+        if let Some(table) = self.table.take() {
+            let mut state = FS.lock();
+            state.mount = Some(table);
+            state.mount_leased = false;
+        }
+    }
+}
+
+/// Admit an additional persistent mount before calling a device-writing builder.
+/// Boot-only: existing open files or another lease refuse before `build` runs.
+/// FS is unlocked during `build`; new opens/mount changes refuse Busy until
+/// the original table is restored on success, builder error, or early return.
+/// The builder must return an already boxed filesystem. Publication and table
+/// restoration do not allocate. Diagnostic work inside the builder may allocate.
+pub fn add_mount_with<E>(
+    point: &str,
+    build: impl FnOnce() -> Result<alloc::boxed::Box<dyn aios_vfs::FileSystem>, E>,
+) -> Result<(), AddMountError<E>> {
+    add_mount_with_admission(point, build, Path::parse, MountTable::prepare_mount)
+}
+
+fn add_mount_with_admission<E>(
+    point: &str,
+    build: impl FnOnce() -> Result<alloc::boxed::Box<dyn aios_vfs::FileSystem>, E>,
+    parse: impl FnOnce(&str) -> Result<Path, VfsError>,
+    prepare: impl for<'a> FnOnce(&'a mut MountTable, &Path)
+        -> Result<MountReservation<'a>, VfsError>,
+) -> Result<(), AddMountError<E>> {
+    let mut lease = PersistentMountLease::take().map_err(AddMountError::Admission)?;
+    let point = parse(point).map_err(|error| AddMountError::Admission(match error {
+        VfsError::AllocationRefused => "mount path allocation was refused",
+        _ => "invalid mount point",
+    }))?;
+    let reservation = prepare(lease.table(), &point)
+        .map_err(|error| AddMountError::Admission(match error {
+            VfsError::AllocationRefused => "mount allocation was refused",
+            _ => "mount failed",
+        }))?;
+    let fs = build().map_err(AddMountError::Build)?;
+    reservation.publish(fs);
     Ok(())
 }
 
@@ -483,7 +576,7 @@ pub fn list_dir(dir_bytes: &[u8]) -> Result<alloc::vec::Vec<aios_vfs::DirEntry>,
     let dir_str = core::str::from_utf8(dir_bytes).map_err(|_| VfsError::InvalidPath)?;
     let path = Path::parse(dir_str)?;
     let mut s = FS.lock();
-    let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
+    let mount = s.mount_mut()?;
     let aios_vfs::Resolved { fs, sub, .. } = mount.resolve(&path)?;
     fs.read_dir(&sub)
 }
@@ -507,7 +600,7 @@ pub fn remove_file(path_bytes: &[u8]) -> Result<(), VfsError> {
     let path_str = core::str::from_utf8(path_bytes).map_err(|_| VfsError::InvalidPath)?;
     let path = Path::parse(path_str)?;
     let mut s = FS.lock();
-    let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
+    let mount = s.mount_mut()?;
     let aios_vfs::Resolved { fs, sub, .. } = mount.resolve(&path)?;
     fs.remove(&sub)
 }
@@ -581,7 +674,7 @@ pub fn write(slot: u64, buf: &[u8]) -> Result<usize, VfsError> {
     }
     let entry = s.open[slot].clone().ok_or(VfsError::NotFound)?;
     let path = stored_path(&entry)?;
-    let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
+    let mount = s.mount_mut()?;
     let resolved = mount.resolve(&path)?;
     // Path-scoped, bounded fault injection (see `FaultPlan`). Only the named
     // file is affected. When the fault is binding, the accepted prefix is
@@ -610,7 +703,7 @@ pub fn read(slot: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
     }
     let entry = s.open[slot].clone().ok_or(VfsError::NotFound)?;
     let path = stored_path(&entry)?;
-    let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
+    let mount = s.mount_mut()?;
     let resolved = mount.resolve(&path)?;
     // Path-scoped, one-shot read fault (see `FaultPlan`). Reports a read error,
     // which is a different fact from "the file is absent" -- the caller must
@@ -634,7 +727,7 @@ pub fn stat(slot: u64) -> Result<Stat, VfsError> {
     }
     let entry = s.open[slot].clone().ok_or(VfsError::NotFound)?;
     let path = stored_path(&entry)?;
-    let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
+    let mount = s.mount_mut()?;
     let resolved = mount.resolve(&path)?;
     resolved.fs.stat(&resolved.sub)
 }
@@ -652,7 +745,7 @@ pub fn seek(slot: u64, pos: SeekFrom) -> Result<u64, VfsError> {
     }
     let entry = s.open[slot].clone().ok_or(VfsError::NotFound)?;
     let path = stored_path(&entry)?;
-    let mount = s.mount.as_mut().ok_or(VfsError::NotFound)?;
+    let mount = s.mount_mut()?;
     let resolved = mount.resolve(&path)?;
     resolved.fs.seek(entry.vfs_handle, pos)
 }
@@ -760,7 +853,8 @@ pub fn open_count() -> usize {
 /// (not fail) on a profile with no fixture device -- the same "not a
 /// failure" convention `storage::probe`/`fsprobe` already use.
 pub fn mount_installed() -> bool {
-    FS.lock().mount.is_some()
+    let state = FS.lock();
+    state.mount.is_some() || state.mount_leased
 }
 
 /// Whether `point` (e.g. `/wdata`) is currently a live mount -- tests use

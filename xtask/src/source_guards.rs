@@ -5232,3 +5232,35 @@ fn storage_probe_reserves_mount_before_exfat_open_and_publishes_without_readmiss
         assert!(!body.contains("mt.mount("));
     }
 }
+
+#[test]
+fn xdata_admission_precedes_both_writable_opens_and_transfer_never_readmits() {
+    let fileio = include_str!("../../kernel/src/fileio.rs");
+    let probe = include_str!("../../kernel/src/storage/fsprobe.rs");
+    let vfs = include_str!("../../storage/vfs/src/lib.rs");
+    let wrapper = rust_body_without_comments(probe, "exfat_rw_gate");
+    assert_ordered(&wrapper, &[
+        r#"crate::fileio::add_mount_with("/xdata", ||"#,
+        "exfat_rw_candidate(index, pci, port).ok_or(())",
+        "writable exFAT mounted at /xdata",
+        "exFAT RW gate PASSED",
+    ]);
+    let candidate = rust_body_without_comments(probe, "exfat_rw_candidate");
+    assert_ordered(&candidate, &[
+        r#"let transfer_point = path_or_skip!(index, "/data", None)"#,
+        "open_exfat_rw(index, port)", "drop(mt)", "BlockPort::attach_on(pci)",
+        "open_exfat_rw(index, port)", "mt.take(&transfer_point)",
+    ]);
+    assert_eq!(candidate.matches("open_exfat_rw(index, port)").count(), 2);
+    assert!(!candidate.contains("crate::fileio::"));
+    let admission = rust_body_without_comments(fileio, "add_mount_with_admission");
+    assert_ordered(&admission, &[
+        "PersistentMountLease::take()", "parse(point)",
+        "prepare(lease.table(), &point)", "let fs = build()", "reservation.publish(fs)",
+    ]);
+    assert!(!admission.contains("FS.lock()"));
+    let take = rust_body_without_comments(vfs, "take");
+    assert!(take.contains("let key = point.as_display();"));
+    assert!(!take.contains("to_string"));
+    assert!(!take.contains("try_reserve"));
+}
