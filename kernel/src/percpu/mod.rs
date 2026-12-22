@@ -16,7 +16,7 @@
 //! indexes the array instead of using GS.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Maximum number of logical CPUs we support (fixed array).
 pub const MAX_CPUS: usize = 16;
@@ -30,51 +30,9 @@ pub const MAX_CPUS: usize = 16;
 /// the field exists so Stage 5 has one place to move to a real per-CPU id.
 pub const IDLE_TASK: u16 = 0;
 
-/// Bring-up state of one CPU, recorded in [`CpuLocal::state`].
-///
-/// The transition `Starting -> Online` is claimed with a compare-exchange, so
-/// it can only happen once per CPU no matter how many times the AP entry point
-/// runs. `Parked` is set after the CPU reaches its HLT loop.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-pub enum CpuState {
-    /// No `CpuLocal` has been filled in for this slot yet.
-    Offline = 0,
-    /// The BSP has allocated this slot's stacks/GDT/TSS; the CPU has not run.
-    Starting = 1,
-    /// The CPU has executed its entry point and claimed the slot.
-    Online = 2,
-    /// The CPU has finished initializing and is parked (Stage 3 terminal state).
-    Parked = 3,
-    /// The CPU has left its park loop and is running its own scheduler loop
-    /// (Gate 5A). It is still "online" for every purpose that asks; the
-    /// distinction matters only for reporting, because a scheduling CPU takes
-    /// timer interrupts and a parked one deliberately does not.
-    Scheduling = 4,
-}
-
-impl CpuState {
-    /// Human-readable name, for boot reporting.
-    pub fn name(self) -> &'static str {
-        match self {
-            CpuState::Offline => "offline",
-            CpuState::Starting => "starting",
-            CpuState::Online => "online",
-            CpuState::Parked => "parked",
-            CpuState::Scheduling => "scheduling",
-        }
-    }
-
-    fn from_u8(v: u8) -> Self {
-        match v {
-            1 => CpuState::Starting,
-            2 => CpuState::Online,
-            3 => CpuState::Parked,
-            4 => CpuState::Scheduling,
-            _ => CpuState::Offline,
-        }
-    }
-}
+mod bringup;
+pub use bringup::CpuState;
+use bringup::CpuBringup;
 
 /// Per-CPU state. The public fields are the shared contract with other tracks.
 pub struct CpuLocal {
@@ -118,7 +76,7 @@ pub struct CpuLocal {
     pub(crate) in_syscall: u64,
     // ---- SMP bring-up state (Stage 3: APs are initialized then parked) ----
     /// Bring-up state, as a [`CpuState`] discriminant.
-    state: AtomicU8,
+    state: CpuBringup,
     /// Number of times this CPU's entry point has run. The bring-up sequence
     /// only ever runs it once; anything above 1 is a bring-up bug and is
     /// reported at boot.
@@ -209,7 +167,7 @@ impl CpuLocal {
             tss_base: 0,
             stack_bottom: 0,
             in_syscall: 0,
-            state: AtomicU8::new(CpuState::Offline as u8),
+            state: CpuBringup::new(),
             init_count: AtomicU64::new(0),
             park_count: AtomicU64::new(0),
             park_iterations: AtomicU64::new(0),
@@ -260,67 +218,49 @@ impl CpuLocal {
         self.init_count.load(Ordering::SeqCst)
     }
 
-    /// Move a fresh slot to `Starting`, after the BSP has allocated its
-    /// stacks/GDT/TSS but before it has run.
-    pub(crate) fn mark_starting(&self) {
-        self.state.store(CpuState::Starting as u8, Ordering::SeqCst);
+    /// Initialize a fresh slot once. Failed slots never become restartable.
+    pub(crate) fn mark_starting(&self) -> bool {
+        self.state.mark_starting()
     }
 
-    /// Move this CPU from `Starting` to `Online`.
-    ///
-    /// A compare-exchange, so the transition is claimed by exactly one caller:
-    /// if a stray second SIPI re-runs the AP entry point, the second claim
-    /// fails and is reported instead of silently re-initializing the CPU.
+    /// BSP confirmation after patch progress and FPU compatibility succeeded.
+    pub(crate) fn accept_launch(&self) -> bool {
+        self.state.accept_launch()
+    }
+
+    /// Resolve a wait timeout against BSP acceptance atomically.
+    pub(crate) fn finish_launch_wait(&self) -> bool {
+        self.state.finish_launch_wait()
+    }
+
+    /// An AP can claim online only after the BSP accepted its launch.
     pub(crate) fn claim_online(&self) -> bool {
-        self.state
-            .compare_exchange(
-                CpuState::Starting as u8,
-                CpuState::Online as u8,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_ok()
+        self.state.claim_online()
     }
 
-    /// Move this CPU from `Online` to `Parked` (Stage 3's terminal state).
-    pub(crate) fn mark_parked(&self) {
-        self.state.store(CpuState::Parked as u8, Ordering::SeqCst);
+    /// Move an online CPU into its park loop without resurrecting a failure.
+    pub(crate) fn mark_parked(&self) -> bool {
+        self.state.mark_parked()
     }
 
-    /// Move this CPU from `Parked` to `Scheduling` (Gate 5A): it has left the
-    /// park loop and now runs its own scheduler loop.
-    ///
-    /// A compare-exchange rather than a store, so the transition can be claimed
-    /// exactly once. Two entries into the scheduler loop on one CPU would give
-    /// that CPU two `Sched::ctx` owners, and the second `resume_kernel` would
-    /// return into a stack frame the first had already abandoned.
+    /// Claim this CPU's scheduler loop exactly once.
     pub(crate) fn claim_scheduling(&self) -> bool {
-        self.state
-            .compare_exchange(
-                CpuState::Parked as u8,
-                CpuState::Scheduling as u8,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_ok()
+        self.state.claim_scheduling()
     }
 
-    /// Whether this CPU is running a scheduler loop.
     #[inline]
     pub fn is_scheduling(&self) -> bool {
         self.state() == CpuState::Scheduling
     }
 
-    /// Return this CPU to `Starting` after a failed launch, so the slot can be
-    /// retried and is never reported as online.
+    /// Terminal refusal before BSP acceptance; launch storage stays allocated.
     pub(crate) fn mark_launch_failed(&self) {
-        self.state.store(CpuState::Starting as u8, Ordering::SeqCst);
+        self.state.mark_launch_failed();
     }
 
-    /// This CPU's bring-up state.
     #[inline]
     pub fn state(&self) -> CpuState {
-        CpuState::from_u8(self.state.load(Ordering::SeqCst))
+        self.state.state()
     }
 
     /// Record entry into the park loop and return the 1-based count.
@@ -360,10 +300,7 @@ impl CpuLocal {
     /// Whether this CPU reached the online state (whether or not it is parked).
     #[inline]
     pub fn is_online(&self) -> bool {
-        matches!(
-            self.state(),
-            CpuState::Online | CpuState::Parked | CpuState::Scheduling
-        )
+        self.state.is_online()
     }
 
     // ── cross-CPU reschedule requests (Gate 5A) ───────────────────────────

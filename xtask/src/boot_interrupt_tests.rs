@@ -1285,3 +1285,241 @@ fn an_unreserved_shadow_area_is_rejected_even_with_correct_entry_arguments() {
     assert_eq!(trampoline_call_frame(&broken, 0x20_0000, 1),
         Err("shadow space outside stack"));
 }
+
+
+#[path = "../../kernel/src/percpu/bringup.rs"]
+mod cpu_bringup;
+
+#[test]
+fn a_timed_out_ap_cannot_restart_or_reach_any_online_state() {
+    use cpu_bringup::{CpuBringup, CpuState};
+    let ap = CpuBringup::new();
+    assert!(ap.mark_starting());
+    ap.mark_launch_failed();
+    assert_eq!(ap.state(), CpuState::Failed);
+    assert_eq!(ap.state().name(), "failed");
+    for _ in 0..4 {
+        assert!(!ap.mark_starting());
+        assert!(!ap.accept_launch());
+        assert!(!ap.claim_online());
+        assert!(!ap.mark_parked());
+        assert!(!ap.claim_scheduling());
+        ap.mark_launch_failed();
+        assert_eq!(ap.state(), CpuState::Failed);
+        assert!(!ap.is_online());
+    }
+}
+
+#[test]
+fn a_completed_fpu_probe_without_bsp_acceptance_cannot_publish_a_late_ap() {
+    use cpu_bringup::{CpuBringup, CpuState};
+    let ap = CpuBringup::new();
+    assert!(ap.mark_starting());
+    // This is also the CPU lifecycle state after fpu::init_ap has already
+    // published Compatible: only the BSP may change it to Accepted.
+    assert!(!ap.claim_online());
+    assert_eq!(ap.state(), CpuState::Starting);
+    assert!(!ap.is_online());
+    ap.mark_launch_failed(); // BSP patch-progress timeout, not probe timeout
+    let mut online = 0;
+    let mut arrivals = 0;
+    if ap.claim_online() {
+        online += 1;
+        arrivals += 1;
+    }
+    assert_eq!((online, arrivals), (0, 0));
+    assert_eq!(ap.state(), CpuState::Failed);
+}
+
+#[test]
+fn bsp_acceptance_is_not_revoked_by_a_stale_cancellation() {
+    use cpu_bringup::{CpuBringup, CpuState};
+    let ap = CpuBringup::new();
+    assert!(ap.mark_starting());
+    assert!(ap.accept_launch());
+    assert_eq!(ap.state(), CpuState::Accepted);
+    assert!(!ap.is_online());
+    ap.mark_launch_failed();
+    assert_eq!(ap.state(), CpuState::Accepted, "BSP has already counted this AP");
+    assert!(ap.finish_launch_wait());
+    assert!(ap.claim_online());
+    assert!(!ap.claim_online());
+    assert!(ap.mark_parked());
+}
+
+#[test]
+fn accepted_bsp_and_ap_publish_once_and_preserve_park_and_scheduler_states() {
+    use cpu_bringup::{CpuBringup, CpuState};
+    let cpus = [CpuBringup::new(), CpuBringup::new()];
+    let mut online = 0;
+    let mut arrivals = 0;
+    for cpu in &cpus {
+        assert_eq!(cpu.state(), CpuState::Offline);
+        assert!(cpu.mark_starting());
+        assert!(cpu.accept_launch());
+        assert!(!cpu.accept_launch());
+        assert!(cpu.claim_online());
+        online += 1;
+        arrivals += 1;
+        assert!(!cpu.claim_online(), "duplicate entries publish nothing");
+        assert_eq!(cpu.state(), CpuState::Online);
+        assert!(cpu.is_online());
+    }
+    assert_eq!((online, arrivals), (2, 2));
+    assert!(cpus[1].mark_parked());
+    assert!(!cpus[1].mark_parked());
+    assert_eq!(cpus[1].state(), CpuState::Parked);
+    assert!(cpus[1].is_online());
+    assert!(cpus[1].claim_scheduling());
+    assert!(!cpus[1].claim_scheduling());
+    assert_eq!(cpus[1].state(), CpuState::Scheduling);
+    assert!(cpus[1].is_online());
+    assert!(!cpus[1].mark_starting());
+}
+
+#[test]
+fn timeout_and_acceptance_share_one_atomic_launch_decision() {
+    use cpu_bringup::{CpuBringup, CpuState};
+    use std::sync::{Arc, Barrier};
+    for _ in 0..16 {
+        let ap = Arc::new(CpuBringup::new());
+        assert!(ap.mark_starting());
+        let start = Arc::new(Barrier::new(2));
+        let accept = {
+            let ap = Arc::clone(&ap);
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || { start.wait(); ap.accept_launch() })
+        };
+        start.wait();
+        let ap_continues = ap.finish_launch_wait();
+        let bsp_accepted = accept.join().unwrap();
+        assert_eq!(ap_continues, bsp_accepted, "both sides must follow one winner");
+        assert_eq!(ap.state(), if bsp_accepted { CpuState::Accepted } else { CpuState::Failed });
+        assert_eq!(ap.claim_online(), bsp_accepted);
+        assert_eq!(ap.is_online(), bsp_accepted);
+        let target = 1 + usize::from(bsp_accepted);
+        let online = 1 + usize::from(ap.is_online());
+        assert_eq!(online, target);
+    }
+}
+
+#[test]
+fn a_late_entry_racing_timeout_keeps_online_and_barrier_counts_zero() {
+    use cpu_bringup::{CpuBringup, CpuState};
+    use std::sync::{Arc, Barrier, atomic::{AtomicUsize, Ordering}};
+    let ap = Arc::new(CpuBringup::new());
+    assert!(ap.mark_starting());
+    let counts = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+    let start = Arc::new(Barrier::new(2));
+    let entry = {
+        let ap = Arc::clone(&ap);
+        let counts = Arc::clone(&counts);
+        let start = Arc::clone(&start);
+        std::thread::spawn(move || {
+            start.wait();
+            for _ in 0..128 {
+                if ap.claim_online() {
+                    counts.0.fetch_add(1, Ordering::SeqCst);
+                    counts.1.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        })
+    };
+    start.wait();
+    ap.mark_launch_failed();
+    entry.join().unwrap();
+    assert_eq!(counts.0.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.1.load(Ordering::SeqCst), 0);
+    assert_eq!(ap.state(), CpuState::Failed);
+    assert!(!ap.is_online());
+}
+
+#[test]
+fn a_stale_cancellation_never_silently_removes_an_already_online_cpu() {
+    use cpu_bringup::{CpuBringup, CpuState};
+    let ap = CpuBringup::new();
+    assert!(ap.mark_starting());
+    assert!(ap.accept_launch());
+    assert!(ap.claim_online());
+    ap.mark_launch_failed();
+    assert_eq!(ap.state(), CpuState::Online);
+    assert!(ap.is_online());
+    assert!(ap.mark_parked());
+    ap.mark_launch_failed();
+    assert_eq!(ap.state(), CpuState::Parked);
+    assert!(ap.claim_scheduling());
+    ap.mark_launch_failed();
+    assert_eq!(ap.state(), CpuState::Scheduling);
+    assert!(ap.is_online());
+}
+
+#[test]
+fn failing_the_unlaunched_suffix_preserves_the_admitted_cpu_prefix() {
+    use cpu_bringup::{CpuBringup, CpuState};
+    let cpus = [CpuBringup::new(), CpuBringup::new(), CpuBringup::new(), CpuBringup::new()];
+    for cpu in &cpus[..2] {
+        assert!(cpu.mark_starting());
+        assert!(cpu.accept_launch());
+        assert!(cpu.claim_online());
+    }
+    assert!(cpus[2].mark_starting());
+    for cpu in &cpus[2..] { cpu.mark_launch_failed(); }
+    assert_eq!(cpus.iter().filter(|cpu| cpu.is_online()).count(), 2);
+    for cpu in &cpus[2..] {
+        assert_eq!(cpu.state(), CpuState::Failed);
+        assert!(!cpu.mark_starting());
+        assert!(!cpu.accept_launch());
+        assert!(!cpu.claim_online());
+    }
+}
+
+
+#[test]
+fn acceptance_after_the_timeout_sample_keeps_the_counted_ap_online() {
+    use cpu_bringup::{CpuBringup, CpuState};
+    let ap = CpuBringup::new();
+    assert!(ap.mark_starting());
+    // Force MUST-1 exactly: the AP's last decision-wait sample says Starting.
+    let wait_saw_a_decision = ap.state() != CpuState::Starting;
+    assert!(!wait_saw_a_decision);
+    // Before the AP resolves that sampled timeout, the BSP accepts and counts.
+    let mut bsp_target = 1; // BSP
+    assert!(ap.accept_launch());
+    bsp_target += 1;
+    // The AP must defer to acceptance, never use the stale sample to fail it.
+    let ap_continues = ap.finish_launch_wait();
+    assert!(ap_continues);
+    assert_eq!(ap.state(), CpuState::Accepted);
+    let mut online = 1;
+    let mut barrier_arrivals = 1;
+    if ap_continues && ap.claim_online() {
+        online += 1;
+        barrier_arrivals += 1;
+    }
+    assert_eq!((bsp_target, online, barrier_arrivals), (2, 2, 2));
+    assert!(ap.is_online());
+    assert!(ap.mark_parked());
+    assert_eq!(ap.state(), CpuState::Parked);
+}
+
+#[test]
+fn timeout_before_acceptance_excludes_the_failed_ap_from_the_bsp_target() {
+    use cpu_bringup::{CpuBringup, CpuState};
+    let ap = CpuBringup::new();
+    assert!(ap.mark_starting());
+    assert_eq!(ap.state(), CpuState::Starting);
+    // Force the inverse ownership order: the AP cancels before BSP acceptance.
+    let ap_continues = ap.finish_launch_wait();
+    assert!(!ap_continues);
+    assert_eq!(ap.state(), CpuState::Failed);
+    let mut bsp_target = 1;
+    if ap.accept_launch() { bsp_target += 1; }
+    let mut online = 1;
+    let mut barrier_arrivals = 1;
+    if ap.claim_online() { online += 1; barrier_arrivals += 1; }
+    assert_eq!((bsp_target, online, barrier_arrivals), (1, 1, 1));
+    assert!(!ap.finish_launch_wait());
+    assert!(!ap.mark_starting());
+    assert!(!ap.mark_parked());
+    assert!(!ap.is_online());
+}

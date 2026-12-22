@@ -5326,8 +5326,56 @@ fn a_failed_ap_launch_stops_patch_reuse_and_keeps_all_ap_storage_alive() {
     assert_ordered(&boot, &["if !launch_ap(cpu)", "online_barrier(online_target)",
         "report_per_cpu(online_target)"]);
     let stop = normalize(&rust_body_without_comments(smp, "stop_ap_bringup"));
-    assert_eq!(stop, "{ for cpu in first..total { percpu::cpu_slot(cpu).mark_launch_failed(); } }");
+    assert_eq!(stop, "{ for cpu in first..total { percpu::cpu_slot(cpu).mark_launch_failed(); super::fpu::cancel_ap_probe(cpu); } }");
     let setup = rust_body_without_comments(smp, "setup_cpu");
     assert!(setup.contains("core::mem::forget(k)"));
     assert!(!boot.contains("release(") && !stop.contains("free("));
+}
+
+
+#[test]
+fn bsp_acceptance_requires_patch_progress_and_a_successful_fpu_probe() {
+    let smp = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let boot = normalize(&rust_body_without_comments(smp, "init"));
+    assert!(boot.contains("if !launch_ap(cpu) { stop_ap_bringup(cpu, total); break; }"));
+    assert!(boot.contains("if !probe_ok { stop_ap_bringup(cpu, total); break; }"));
+    assert_eq!(boot.matches("accept_launch()").count(), 1);
+    assert_ordered(&boot, &["if !launch_ap(cpu)", "super::fpu::ap_probe_state(cpu)",
+        "if !probe_ok", "if !percpu::cpu_slot(cpu).accept_launch()",
+        "online_target += 1", "online_barrier(online_target)"]);
+    assert!(boot.contains("if !percpu::cpu_slot(cpu).accept_launch() { stop_ap_bringup(cpu, total); break; }"));
+    let stop = normalize(&rust_body_without_comments(smp, "stop_ap_bringup"));
+    assert_ordered(&stop, &["mark_launch_failed()", "super::fpu::cancel_ap_probe(cpu)"]);
+    let setup = normalize(&rust_body_without_comments(smp, "setup_cpu"));
+    assert_ordered(&setup, &["state() != percpu::CpuState::Offline", "return false",
+        "mm::stack::KernelStack::with_size", "core::mem::forget(k)", "cl.mark_starting()"]);
+    let bsp = normalize(&rust_body_without_comments(smp, "bsp_mark_online"));
+    assert_ordered(&bsp, &["cl.accept_launch() && cl.claim_online()", "if !claimed",
+        "refuse_boot(", "ONLINE.fetch_add("]);
+}
+
+#[test]
+fn ap_counters_and_parking_cannot_bypass_the_bsp_launch_decision() {
+    let smp = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let percpu = include_str!("../../kernel/src/percpu/mod.rs");
+    let bringup = include_str!("../../kernel/src/percpu/bringup.rs");
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let ap = normalize(&rust_body_without_comments(smp, "ap_main"));
+    assert_ordered(&ap, &["if !super::fpu::init_ap(cpu)", "let _ = wait_until(",
+        "state() != percpu::CpuState::Starting", "AP_BARRIER_WAIT_MS",
+        "if !percpu::cpu_slot(cpu).finish_launch_wait()",
+        "let cl = percpu::cpu_slot_mut(cpu)", "let claimed = cl.claim_online()",
+        "if !claimed", "ONLINE.fetch_add(", "BARRIER_ARRIVED.fetch_add(", "if !cl.mark_parked()"]);
+    assert!(!ap.contains("accept_launch()"), "an AP cannot accept its own launch");
+    assert!(!ap.contains("mark_launch_failed()"), "no stale wait sample may revoke acceptance");
+    assert!(ap.contains("if !percpu::cpu_slot(cpu).finish_launch_wait() { loop { unsafe { asm!(\"cli; hlt\", options(nomem, nostack)) }; } }"));
+    assert!(ap.contains("if !claimed { loop { unsafe { asm!(\"cli; hlt\", options(nomem, nostack)) }; } }"));
+    let decision = normalize(&rust_body_without_comments(bringup, "finish_launch_wait"));
+    assert_ordered(&decision, &["compare_exchange(", "CpuState::Starting as u8", "CpuState::Failed as u8",
+        "Ok(_) => false", "Err(winner) => CpuState::from_u8(winner) == CpuState::Accepted"]);
+    assert!(normalize(&rust_body_without_comments(percpu, "is_online")).contains("self.state.is_online()"));
+    for method in ["mark_starting", "accept_launch", "finish_launch_wait", "claim_online", "mark_parked", "claim_scheduling", "mark_launch_failed"] {
+        assert!(rust_body_without_comments(percpu, method).contains(&format!("self.state.{method}()")));
+    }
 }

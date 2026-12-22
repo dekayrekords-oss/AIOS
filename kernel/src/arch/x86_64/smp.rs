@@ -449,6 +449,11 @@ fn alloc_ist_stack(pages: u64) -> Option<u64> {
 /// them would make the audit report them as unguarded, because they are not
 /// allocated with a guard.
 fn setup_cpu(cpu_id: usize, apic_id: u32) -> bool {
+    // A failed launch keeps its stack and slot permanently; do not allocate
+    // replacements or overwrite pointers that a late AP can still read.
+    if percpu::cpu_slot(cpu_id).state() != percpu::CpuState::Offline {
+        return false;
+    }
     let (stack_bottom, stack_top) = match mm::stack::KernelStack::with_size(AP_STACK_PAGES) {
         Ok(k) => {
             let bottom = k.base() + mm_frame_size();
@@ -512,8 +517,7 @@ fn setup_cpu(cpu_id: usize, apic_id: u32) -> bool {
     cl.set_timer_state(0, false);
     cl.current_thread = None;
     cl.user_rsp = 0;
-    cl.mark_starting();
-    true
+    cl.mark_starting()
 }
 
 /// 4 KiB frame size for the mm allocator (uses pmm::PAGE_SIZE).
@@ -1357,6 +1361,21 @@ extern "C" fn ap_main(cpu_id: u64) -> ! {
             unsafe { asm!("cli; hlt", options(nomem, nostack)) };
         }
     }
+    // FPU completion alone is not permission to join the online set: the
+    // progress wait can have timed out on the BSP even if this probe won its
+    // own result race. Wait for the BSP's explicit, terminal launch decision.
+    // Reuse the existing AP barrier bound; no new timeout value is introduced.
+    let _ = wait_until(
+        || percpu::cpu_slot(cpu).state() != percpu::CpuState::Starting,
+        AP_BARRIER_WAIT_MS,
+    );
+    // The last wait sample is advisory: acceptance may have won since then.
+    // One CAS either cancels Starting or observes the BSP's Accepted decision.
+    if !percpu::cpu_slot(cpu).finish_launch_wait() {
+        loop {
+            unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+        }
+    }
     let cl = percpu::cpu_slot_mut(cpu);
 
     // Exactly-once marker (1/3): count every entry into the bring-up path.
@@ -1400,10 +1419,17 @@ extern "C" fn ap_main(cpu_id: u64) -> ! {
     crate::arch::set_kernel_gs_base(this_cpulocal);
     cl.set_gs_base(this_cpulocal);
 
-    // Exactly-once marker (2/3): the `Starting -> Online` transition is a
+    // Exactly-once marker (2/3): the `Accepted -> Online` transition is a
     // compare-exchange, so only one entry can claim it. A duplicate entry is
     // reported and parked instead of re-initializing the CPU.
     let claimed = cl.claim_online();
+    if !claimed {
+        // Failed/duplicate entries publish neither an online CPU nor a barrier
+        // arrival. A failed slot has no transition back to an admissible state.
+        loop {
+            unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+        }
+    }
     ONLINE.fetch_add(1, Ordering::SeqCst);
     BARRIER_ARRIVED.fetch_add(1, Ordering::SeqCst);
 
@@ -1433,7 +1459,11 @@ extern "C" fn ap_main(cpu_id: u64) -> ! {
     // thing that can happen on this CPU is `hlt` returning.
     apic::timer_stop();
     cl.set_timer_state(0, false);
-    cl.mark_parked();
+    if !cl.mark_parked() {
+        loop {
+            unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+        }
+    }
     let park_n = cl.count_park();
     crate::kprintln!(
         "[CPU] CPU{cpu} parked (park#{park_n}) state={}",
@@ -1646,6 +1676,9 @@ fn launch_ap(cpu_id: usize) -> bool {
 fn stop_ap_bringup(first: usize, total: usize) {
     for cpu in first..total {
         percpu::cpu_slot(cpu).mark_launch_failed();
+        // Pending probes cannot publish compatibility after cancellation. A
+        // probe that already completed still cannot bypass the Failed slot.
+        super::fpu::cancel_ap_probe(cpu);
     }
 }
 
@@ -2041,6 +2074,12 @@ pub fn init(db: &crate::memory::MemoryDb) {
             stop_ap_bringup(cpu, total);
             break;
         }
+        // Only this BSP confirmation lets the AP claim online. In particular,
+        // the patch-progress timeout exits above never publish Accepted.
+        if !percpu::cpu_slot(cpu).accept_launch() {
+            stop_ap_bringup(cpu, total);
+            break;
+        }
         online_target += 1;
     }
 
@@ -2176,7 +2215,10 @@ fn bsp_mark_online() {
     super::fpu::record_cpu_slot(0);
     let cl = percpu::cpu_slot(0);
     let n = cl.count_init();
-    let claimed = cl.claim_online();
+    let claimed = cl.accept_launch() && cl.claim_online();
+    if !claimed {
+        refuse_boot(super::boot_policy::Refusal::BspCpuSetup.message());
+    }
     ONLINE.fetch_add(1, Ordering::SeqCst);
 
     // IA32_KERNEL_GS_BASE was programmed for the BSP by `arch::init_syscall`
