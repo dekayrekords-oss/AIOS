@@ -5,4 +5,5 @@
 //! device-tree parsing, all feeding the same structured manifest.
 
 pub mod pci;
+pub mod pci_config;
 pub mod pci_scan;

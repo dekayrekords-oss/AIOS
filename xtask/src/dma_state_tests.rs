@@ -13,7 +13,7 @@ pub(crate) mod dma_state;
 use dma_state::{BufferHandle, DmaPoolState, FrameState, PoolError, FRAME_BYTES};
 
 fn small_pool() -> DmaPoolState {
-    DmaPoolState::with_port(0, vec![0x1000, 0x2000, 0x3000, 0x4000])
+    DmaPoolState::with_port(0, vec![0x1000, 0x2000, 0x3000, 0x4000]).unwrap()
 }
 
 /// Drive a frame through one full, legitimate lifecycle and release it.
@@ -68,7 +68,7 @@ fn double_free_of_a_completed_frame_is_rejected() {
 
 #[test]
 fn stale_handle_after_reallocation_does_not_free_the_new_owner() {
-    let mut p = DmaPoolState::new(vec![0x1000]);
+    let mut p = DmaPoolState::new(vec![0x1000]).unwrap();
     let a = full_cycle(&mut p, 7);
     let old_gen = a.generation();
 
@@ -101,7 +101,7 @@ fn forged_address_from_a_different_pool_is_rejected() {
 
 #[test]
 fn fabricated_generation_for_a_valid_address_is_rejected() {
-    let mut p = DmaPoolState::new(vec![0x1000]);
+    let mut p = DmaPoolState::new(vec![0x1000]).unwrap();
     let h = full_cycle(&mut p, 3);
     // Right address, right port, wrong generation.
     assert_eq!(
@@ -112,7 +112,7 @@ fn fabricated_generation_for_a_valid_address_is_rejected() {
 
 #[test]
 fn payload_access_is_rejected_when_frame_is_free() {
-    let mut p = DmaPoolState::new(vec![0x1000]);
+    let mut p = DmaPoolState::new(vec![0x1000]).unwrap();
     let h = p.alloc().unwrap();
     assert_eq!(p.abort(h), Ok(()));
     assert_eq!(p.validate_access(h, 1), Err(PoolError::AccessToFreeFrame));
@@ -120,7 +120,7 @@ fn payload_access_is_rejected_when_frame_is_free() {
 
 #[test]
 fn payload_access_bounds_length_to_frame_size() {
-    let mut p = DmaPoolState::new(vec![0x1000]);
+    let mut p = DmaPoolState::new(vec![0x1000]).unwrap();
     let h = p.alloc().unwrap();
     assert_eq!(p.validate_access(h, FRAME_BYTES), Ok(0));
     assert_eq!(
@@ -131,7 +131,7 @@ fn payload_access_bounds_length_to_frame_size() {
 
 #[test]
 fn exhausted_pool_refuses_allocation() {
-    let mut p = DmaPoolState::new(vec![0x1000, 0x2000]);
+    let mut p = DmaPoolState::new(vec![0x1000, 0x2000]).unwrap();
     let _ = p.alloc().unwrap();
     let _ = p.alloc().unwrap();
     assert!(p.alloc().is_none());
@@ -139,7 +139,7 @@ fn exhausted_pool_refuses_allocation() {
 
 #[test]
 fn generation_rollover_guard_prevents_wrap() {
-    let mut p = DmaPoolState::new(vec![0x1000]);
+    let mut p = DmaPoolState::new(vec![0x1000]).unwrap();
     p.alloc().unwrap();
     // Force the counter to the end of the line.
     p.force_next_gen(u64::MAX);
@@ -157,7 +157,7 @@ fn generation_rollover_guard_prevents_wrap() {
 // frame stays unavailable.
 #[test]
 fn a1_early_release_of_in_flight_frame_fails_and_frame_stays_unavailable() {
-    let mut p = DmaPoolState::with_port(7, vec![0x1000]);
+    let mut p = DmaPoolState::with_port(7, vec![0x1000]).unwrap();
     let h = p.alloc().unwrap();
     p.mark_submitted(h, 101).unwrap();
     // Early release while the device may still own the frame must fail...
@@ -174,7 +174,7 @@ fn a1_early_release_of_in_flight_frame_fails_and_frame_stays_unavailable() {
 
 #[test]
 fn a1_duplicate_completion_is_rejected_exactly_one_release() {
-    let mut p = DmaPoolState::with_port(1, vec![0x1000]);
+    let mut p = DmaPoolState::with_port(1, vec![0x1000]).unwrap();
     let h = p.alloc().unwrap();
     p.mark_submitted(h, 5).unwrap();
     let done = p.mark_completed(5).unwrap();
@@ -185,7 +185,7 @@ fn a1_duplicate_completion_is_rejected_exactly_one_release() {
 
 #[test]
 fn a1_completion_must_match_the_bound_request() {
-    let mut p = DmaPoolState::with_port(1, vec![0x1000, 0x2000]);
+    let mut p = DmaPoolState::with_port(1, vec![0x1000, 0x2000]).unwrap();
     let h = p.alloc().unwrap();
     p.mark_submitted(h, 11).unwrap();
     // A completion for a request that was never submitted cannot free it.
@@ -200,8 +200,8 @@ fn a1_completion_must_match_the_bound_request() {
 
 #[test]
 fn a1_cross_port_handle_is_rejected() {
-    let mut a = DmaPoolState::with_port(1, vec![0x1000]);
-    let mut b = DmaPoolState::with_port(2, vec![0x1000]); // same PA, different port
+    let mut a = DmaPoolState::with_port(1, vec![0x1000]).unwrap();
+    let mut b = DmaPoolState::with_port(2, vec![0x1000]).unwrap(); // same PA, different port
     let ha = a.alloc().unwrap();
     let hb = b.alloc().unwrap();
     assert_eq!(ha.port(), 1);
@@ -214,7 +214,7 @@ fn a1_cross_port_handle_is_rejected() {
 
 #[test]
 fn a1_quarantined_after_timeout_and_reclaimed_only_by_acknowledged_reset() {
-    let mut p = DmaPoolState::with_port(1, vec![0x1000]);
+    let mut p = DmaPoolState::with_port(1, vec![0x1000]).unwrap();
     let h = p.alloc().unwrap();
     p.mark_submitted(h, 21).unwrap();
     // Timeout alone does not prove completion: quarantine, not release.
@@ -232,7 +232,7 @@ fn a1_quarantined_after_timeout_and_reclaimed_only_by_acknowledged_reset() {
 
 #[test]
 fn a1_rejected_submission_returns_reserved_to_free() {
-    let mut p = DmaPoolState::with_port(1, vec![0x1000]);
+    let mut p = DmaPoolState::with_port(1, vec![0x1000]).unwrap();
     let h = p.alloc().unwrap();
     // Session refused before publish: the reservation aborts back to Free.
     p.abort(h).unwrap();
@@ -247,7 +247,7 @@ fn a1_rejected_submission_returns_reserved_to_free() {
 
 #[test]
 fn a1_device_owned_frame_refuses_payload_access() {
-    let mut p = DmaPoolState::with_port(1, vec![0x1000]);
+    let mut p = DmaPoolState::with_port(1, vec![0x1000]).unwrap();
     let h = p.alloc().unwrap();
     // Staging before submission is allowed (Reserved).
     assert_eq!(p.validate_access(h, 512), Ok(0));
@@ -261,7 +261,7 @@ fn a1_device_owned_frame_refuses_payload_access() {
 
 #[test]
 fn a1_state_transitions_are_observable() {
-    let mut p = DmaPoolState::with_port(1, vec![0x1000]);
+    let mut p = DmaPoolState::with_port(1, vec![0x1000]).unwrap();
     assert_eq!(p.state_of(0x1000), Some(FrameState::Free));
     let h = p.alloc().unwrap();
     assert_eq!(p.state_of(0x1000), Some(FrameState::Reserved));
@@ -276,7 +276,7 @@ fn a1_state_transitions_are_observable() {
 
 #[test]
 fn a1_reset_reclaims_multiple_frames_and_bumps_generations() {
-    let mut p = DmaPoolState::with_port(1, vec![0x1000, 0x2000, 0x3000]);
+    let mut p = DmaPoolState::with_port(1, vec![0x1000, 0x2000, 0x3000]).unwrap();
     let h1 = p.alloc().unwrap();
     p.mark_submitted(h1, 1).unwrap();
     let h2 = p.alloc().unwrap();
@@ -304,4 +304,39 @@ fn a1_reset_reclaims_multiple_frames_and_bumps_generations() {
         Err(PoolError::StaleGeneration)
     );
     let _ = h3;
+}
+
+#[test]
+fn dma_metadata_refusal_precedes_any_pinned_frame_allocation() {
+    let mut calls = 0;
+    let pool = DmaPoolState::from_allocator(7, usize::MAX, || {
+        calls += 1;
+        Some(0x1000)
+    });
+    assert!(pool.is_none());
+    assert_eq!(calls, 0);
+    assert!(DmaPoolState::from_allocator(7, 0, || panic!("empty pool needs no frames")).is_some());
+}
+
+#[test]
+fn dma_frame_allocator_refusal_never_publishes_a_partial_pool() {
+    let mut calls = 0;
+    let pool = DmaPoolState::from_allocator(7, 3, || {
+        calls += 1;
+        if calls == 3 { None } else { Some(calls * 0x1000) }
+    });
+    assert!(pool.is_none());
+    assert_eq!(calls, 3);
+    // Earlier physical allocations stay pinned under the existing boot pool
+    // policy. A successful construction still exposes exactly its own frames.
+    let mut next = 0;
+    let mut pool = DmaPoolState::from_allocator(8, 3, || {
+        next += 0x1000;
+        Some(next)
+    }).unwrap();
+    assert_eq!((pool.port(), pool.capacity(), pool.available()), (8, 3, 3));
+    for expected in [0x1000, 0x2000, 0x3000] {
+        assert_eq!(pool.alloc().unwrap().addr(), expected);
+    }
+    assert!(pool.alloc().is_none());
 }

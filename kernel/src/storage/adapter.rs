@@ -307,7 +307,7 @@ impl BlockPort {
         let negotiated = transport.negotiated_features();
         let flush_available = transport.flush_available();
 
-        let session = BlockIoSession::new(
+        let mut session = BlockIoSession::new(
             transport,
             sector_size,
             sector_count,
@@ -315,6 +315,12 @@ impl BlockPort {
             alignment,
             read_only,
         );
+        // Admit heap bookkeeping before pinning any payload frames. Later
+        // submissions re-check capacities, including old reset completions.
+        session.reserve_requests(DMA_FRAMES).map_err(PortError::Submit)?;
+        let mut stash = VecDeque::new();
+        session.reserve_completion_stash(&mut stash, DMA_FRAMES)
+            .map_err(PortError::Submit)?;
         let pool = DmaPool::with_port(port_id, DMA_FRAMES).ok_or(PortError::NoBuffer)?;
         Ok(Self {
             session,
@@ -322,7 +328,7 @@ impl BlockPort {
             negotiated,
             max_sectors,
             flush_available,
-            stash: VecDeque::new(),
+            stash,
             recovery: RecoveryPolicy::new(RecoveryPolicy::DEFAULT_MAX_ATTEMPTS),
         })
     }
@@ -393,6 +399,8 @@ impl BlockPort {
         )
         .map_err(PortError::Capacity)?;
 
+        self.session.reserve_completion_stash(&mut self.stash, 1)
+            .map_err(PortError::Submit)?;
         let handle = self.pool.alloc().ok_or(PortError::NoBuffer)?;
         // SAFETY: the frame is Reserved and not yet published, so the device
         // does not own it and this is the only live reference. See
@@ -532,6 +540,8 @@ impl BlockPort {
         )
         .map_err(PortError::Capacity)?;
 
+        self.session.reserve_completion_stash(&mut self.stash, 1)
+            .map_err(PortError::Submit)?;
         let handle = self.pool.alloc().ok_or(PortError::NoBuffer)?;
         // SAFETY: the frame is Reserved and not yet published. Poisoned for
         // the same reason as the blocking path: a read that transfers
@@ -576,6 +586,8 @@ impl BlockPort {
         )
         .map_err(PortError::Capacity)?;
 
+        self.session.reserve_completion_stash(&mut self.stash, 1)
+            .map_err(PortError::Submit)?;
         let handle = self.pool.alloc().ok_or(PortError::NoBuffer)?;
         // SAFETY: the frame is Reserved and not yet published, so the device
         // does not own it and this is the only live reference.
@@ -667,6 +679,8 @@ impl BlockPort {
         )
         .map_err(PortError::Capacity)?;
 
+        self.session.reserve_completion_stash(&mut self.stash, 1)
+            .map_err(PortError::Submit)?;
         let handle = self.pool.alloc().ok_or(PortError::NoBuffer)?;
         // SAFETY: the frame is Reserved and not yet published, so the device
         // does not own it and this is the only live reference.

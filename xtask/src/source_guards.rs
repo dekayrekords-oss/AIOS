@@ -39,6 +39,47 @@ const MODULES: [(&str, &str); 21] = [
     ("twoboot.rs", include_str!("twoboot.rs")),
 ];
 
+/// Reservations must precede DMA publication; reset/completion paths use
+/// capacity already admitted for every pending request.
+#[test]
+fn block_request_storage_is_reserved_before_frames_and_transport_publication() {
+    let dma = include_str!("../../kernel/src/storage/dma.rs");
+    let state = include_str!("../../kernel/src/storage/dma_state.rs");
+    let adapter = include_str!("../../kernel/src/storage/adapter.rs");
+    let session = include_str!("../../storage/block/src/session.rs");
+    assert_ordered(&rust_body_without_comments(state, "from_allocator"), &[
+        "frames.try_reserve_exact(count).ok()?", "for _ in 0..count", "addr: allocate()?",
+    ]);
+    assert_ordered(&rust_body_without_comments(dma, "with_port"), &[
+        "DmaPoolState::from_allocator(port_id, count, ||", "crate::mm::alloc_frame_range(1)",
+    ]);
+    let attach = rust_body_without_comments(adapter, "attach_on");
+    assert_ordered(&attach, &[
+        "session.reserve_requests(DMA_FRAMES)",
+        "session.reserve_completion_stash(&mut stash, DMA_FRAMES)",
+        "DmaPool::with_port(port_id, DMA_FRAMES)",
+    ]);
+    for name in ["read_blocking", "submit_read", "write_blocking", "try_write"] {
+        let body = rust_body_without_comments(adapter, name);
+        assert_ordered(&body, &[
+            "self.session.reserve_completion_stash(&mut self.stash, 1)",
+            ".map_err(PortError::Submit)?", "self.pool.alloc()",
+        ]);
+    }
+    let implementation = session.split_once("impl<T: BlockTransport> BlockIoSession<T> {").unwrap().1;
+    let submit = rust_body_without_comments(implementation, "submit");
+    assert_ordered(&submit, &[
+        "self.validate(", "if self.owns(token)", "self.reserve_requests(1)?",
+        "let id = RequestId(self.next_request)", "self.ledger.push(token)", "self.push_to_transport(",
+    ]);
+    let admission = rust_body_without_comments(session, "reserve_requests_with");
+    assert_ordered(&admission, &[
+        "self.in_flight.len()", "self.parked.len()", "self.ready.len()", "checked_add(additional)",
+        "self.in_flight.try_reserve(", "self.parked.try_reserve(", "self.ready.try_reserve(", "self.ledger.try_reserve(",
+    ]);
+    assert!(rust_body_without_comments(session, "reserve_completion_stash").contains("self.ready.len()"));
+}
+
 #[test]
 fn acceptance_locks_before_building() {
     let source = include_str!("main.rs");
@@ -3148,11 +3189,23 @@ fn m2_2_fpu_context_isolation_and_parity_guards() {
     );
     let bsp_raw = fn_body(fpu_raw, "init_bsp");
     let bsp = without_rust_comments(bsp_raw);
+    let layout_downgrade = bsp.find("apply_xsave_layout_policy(");
     let fallback_xcr0 = bsp.find("write_xcr0(XCR0_X87)");
     let final_cr4 = bsp.find("write_cr4(final_cr4)");
     assert!(
         fallback_xcr0.is_some() && final_cr4.is_some() && fallback_xcr0 < final_cr4,
         "FXSAVE fallback must normalize XCR0 before clearing OSXSAVE"
+    );
+    assert!(
+        !bsp.contains(".expect(")
+            && !bsp.contains("assert!(")
+            && bsp.contains("has_baseline_sse2(l1.edx)")
+            && bsp.contains("crate::halt_post_exit(")
+            && bsp.contains("xsave_layout_ok(policy.xcr0_mask, d2)")
+            && bsp.contains("downgrading to FXSAVE")
+            && layout_downgrade.is_some()
+            && layout_downgrade < fallback_xcr0,
+        "init_bsp must refuse missing SSE2 via halt_post_exit and downgrade invalid XSAVE layout to FXSAVE before CR4/XCR0 reconciliation"
     );
     let probe_raw = fn_body(fpu_raw, "probe_mismatch");
     let probe = without_rust_comments(probe_raw);
@@ -5061,4 +5114,88 @@ fn shm_admission_map_and_frame_return_keep_the_owner_charge() {
         "entry.object_id", "pin_aspace_locked(&mut sg, pid)",
         "map_into_cr3_with_prot(region_id, pin.pml4(), hint, prot)",
     ]);
+}
+
+/// Hardware instructions cannot run on the host. Policy tests cover the
+/// decisions; these assertions check the actual BSP allocation and MMIO wiring.
+#[test]
+fn bsp_stack_setup_and_apic_mapping_refuse_before_use() {
+    let arch = include_str!("../../kernel/src/arch/x86_64/mod.rs");
+    let smp = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let main = include_str!("../../kernel/src/main.rs");
+    let gdt = rust_body_without_comments(arch, "init_gdt");
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (setter, reason) in [("set_ist1", "BspIst1"), ("set_ist2", "BspIst2")] {
+        let arm = format!(
+            "if let Some(bottom) = crate::mm::alloc_frame_range(BSP_IST_PAGES) {{ \
+             tss.{setter}(bottom.start + BSP_IST_PAGES * crate::mm::PAGE_SIZE); \
+             }} else {{ crate::halt_post_exit(boot_policy::Refusal::{reason}.message()); }}"
+        );
+        assert!(normalize(&gdt).contains(normalize(&arm).as_str()));
+    }
+    assert_ordered(&gdt, &[
+        "asm!(\"cli\"", "if let Some(tss) = gdt.tss()", "Refusal::BspIst1.message()",
+        "Refusal::BspIst2.message()", "Refusal::BspTss.message()", "gdt.load();",
+    ]);
+    assert!(normalize(&rust_body_without_comments(main, "halt_post_exit"))
+        .contains("{ raw_boot_message(msg); graphics::paint_staged_fatal_refusal(msg); loop {} }"));
+    let mapping = rust_body_without_comments(smp, "map_mmio");
+    assert!(normalize(&mapping).contains(normalize(r#"
+        let Some(end) = base.checked_add(0x2000).filter(|_| base != 0) else {
+            refuse_boot(super::boot_policy::Refusal::ApicMapping.message());
+        };
+        if mm::vmm::map_identity(
+            mm::kernel_pml4(), base, end,
+            mm::vmm::flags::PRESENT | mm::vmm::flags::WRITABLE,
+        ).is_err() {
+            refuse_boot(super::boot_policy::Refusal::ApicMapping.message());
+        }
+    "#).as_str()));
+    let boot = rust_body_without_comments(smp, "init");
+    assert_ordered(&boot, &[
+        "map_mmio(madt.lapic_base as u64);", "map_mmio(io.address as u64);",
+        "apic::set_lapic_base(", "apic::enable();", "apic::enable_spurious();",
+        "let ist1 = crate::arch::x86_64::bsp_ist1();",
+        "let ist2 = crate::arch::x86_64::bsp_ist2();",
+        "if !super::boot_policy::interrupt_stacks_ready(ist1, ist2)",
+        "refuse_boot(super::boot_policy::Refusal::BspStacks.message());",
+        "asm!(\"sti\"", "if !setup_cpu(0, apic_ids[0])",
+        "refuse_boot(super::boot_policy::Refusal::BspCpuSetup.message());",
+        "apic::timer_calibrate()", "apic::timer_start(", "bsp_mark_online();",
+        "let ist1 = crate::arch::x86_64::bsp_ist1();",
+        "let ist2 = crate::arch::x86_64::bsp_ist2();",
+        "if !super::boot_policy::interrupt_stacks_ready(ist1, ist2)",
+        "refuse_boot(super::boot_policy::Refusal::BspStacks.message());",
+        "if !verify_vector_map()", "asm!(\"sti\"",
+    ]);
+    assert!(normalize(&boot).contains(
+        "if !setup_cpu(0, apic_ids[0]) { refuse_boot(super::boot_policy::Refusal::BspCpuSetup.message()); }"
+    ));
+    assert_eq!(boot.matches("interrupt_stacks_ready(ist1, ist2)").count(), 2);
+    let refuse = rust_body_without_comments(smp, "refuse_boot");
+    assert_ordered(&refuse, &[
+        "asm!(\"cli\"", "super::serial::write_byte(byte)",
+        "crate::graphics::paint_fatal_refusal_bytes(message)", "loop {", "asm!(\"hlt\"",
+    ]);
+}
+
+#[test]
+fn smp_waits_use_wrapping_elapsed_tsc_with_existing_fallbacks() {
+    let smp = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let deadline = rust_body_without_comments(smp, "deadline_ms");
+    assert_ordered(&deadline, &[
+        "let hz = apic::tsc_hz();", "if hz == 0", "return None;",
+        "super::boot_policy::TscDeadline::from_millis(apic::rdtsc(), hz, ms)",
+    ]);
+    let spin = rust_body_without_comments(smp, "spin_ms");
+    assert!(spin.contains("while !deadline.expired(apic::rdtsc())"));
+    assert!(spin.contains("None => io_delay((ms as u32).saturating_mul(20_000).max(1))"));
+    let wait = rust_body_without_comments(smp, "wait_until");
+    assert_ordered(&wait, &[
+        "match deadline_ms(timeout_ms)", "if cond()", "return true;",
+        "if deadline.expired(apic::rdtsc())", "return false;", "relax();", "None =>",
+        "let budget =", "for _ in 0..budget", "if cond()", "return true;", "relax();",
+    ]);
+    assert!(!deadline.contains("saturating_add"));
+    assert!(!spin.contains("apic::rdtsc() <") && !wait.contains("apic::rdtsc() >="));
 }

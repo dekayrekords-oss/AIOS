@@ -195,6 +195,9 @@ pub enum SubmitError {
     DmaBusy,
     /// Session is mid-reset, failed, or the transport refuses new work.
     NotReady,
+    /// Bookkeeping storage was refused before taking DMA ownership or
+    /// publishing a transport request.
+    AllocationRefused,
 }
 
 impl From<TransportError> for SubmitError {
@@ -215,7 +218,7 @@ impl SubmitError {
             SubmitError::InvalidArg => BlockError::InvalidArg,
             SubmitError::ReadOnly => BlockError::WriteError,
             SubmitError::DmaBusy => BlockError::InvalidArg,
-            SubmitError::NotReady => BlockError::WriteError,
+            SubmitError::NotReady | SubmitError::AllocationRefused => BlockError::WriteError,
         }
     }
 }
@@ -373,6 +376,58 @@ impl<T: BlockTransport> BlockIoSession<T> {
         self.in_flight.len() + self.parked.len()
     }
 
+    /// Reserve bookkeeping for `additional` submissions before acquiring DMA
+    /// ownership. Every existing request, including a ready completion, can
+    /// move into any destination without another allocation after admission.
+    /// On refusal contents, IDs and transport state remain unchanged; earlier
+    /// successful reservations may have increased capacity.
+    pub fn reserve_requests(&mut self, additional: usize) -> Result<(), SubmitError> {
+        self.reserve_requests_with(additional, |_| Ok(()))
+    }
+
+    fn reserve_requests_with(
+        &mut self,
+        additional: usize,
+        mut admit: impl FnMut(usize) -> Result<(), SubmitError>,
+    ) -> Result<(), SubmitError> {
+        let total = self.in_flight.len()
+            .checked_add(self.parked.len())
+            .and_then(|n| n.checked_add(self.ready.len()))
+            .and_then(|n| n.checked_add(additional))
+            .ok_or(SubmitError::AllocationRefused)?;
+        // The admission seam permits deterministic reservation refusal in
+        // host tests; successful admission still performs the real reserve.
+        admit(0)?;
+        self.in_flight.try_reserve(total - self.in_flight.len())
+            .map_err(|_| SubmitError::AllocationRefused)?;
+        admit(1)?;
+        self.parked.try_reserve(total - self.parked.len())
+            .map_err(|_| SubmitError::AllocationRefused)?;
+        admit(2)?;
+        self.ready.try_reserve(total - self.ready.len())
+            .map_err(|_| SubmitError::AllocationRefused)?;
+        admit(3)?;
+        self.ledger.try_reserve(total - self.ledger.len())
+            .map_err(|_| SubmitError::AllocationRefused)?;
+        Ok(())
+    }
+
+    /// Reserve a caller's completion stash before any additional submission.
+    /// Count ready completions too: reset may release their DMA frames before
+    /// the caller reaps them and submits fresh work using those frames.
+    pub fn reserve_completion_stash(
+        &self,
+        stash: &mut VecDeque<Completion>,
+        additional: usize,
+    ) -> Result<(), SubmitError> {
+        let pending = self.in_flight.len()
+            .checked_add(self.parked.len())
+            .and_then(|n| n.checked_add(self.ready.len()))
+            .and_then(|n| n.checked_add(additional))
+            .ok_or(SubmitError::AllocationRefused)?;
+        stash.try_reserve(pending).map_err(|_| SubmitError::AllocationRefused)
+    }
+
     fn owns(&self, token: DmaToken) -> bool {
         self.ledger.contains(&token)
     }
@@ -452,6 +507,7 @@ impl<T: BlockTransport> BlockIoSession<T> {
             return Err(SubmitError::DmaBusy);
         }
 
+        self.reserve_requests(1)?;
         let id = RequestId(self.next_request);
         self.next_request += 1;
         let cookie = self.next_cookie;

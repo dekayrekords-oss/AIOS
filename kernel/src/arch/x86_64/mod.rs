@@ -493,9 +493,7 @@ impl Architecture for X8664 {
                 if let Some(bottom) = crate::mm::alloc_frame_range(BSP_IST_PAGES) {
                     tss.set_ist1(bottom.start + BSP_IST_PAGES * crate::mm::PAGE_SIZE);
                 } else {
-                    crate::kprintln!(
-                        "gdt: ERROR: IST1 alloc (2 pages) failed; IRQ delivery would push to a null stack"
-                    );
+                    crate::halt_post_exit(boot_policy::Refusal::BspIst1.message());
                 }
                 // IST2 backs the exception gates (they run as interrupt gates
                 // on IST2 so a Ring-3 fault never builds its frame over the
@@ -505,10 +503,10 @@ impl Architecture for X8664 {
                 if let Some(bottom) = crate::mm::alloc_frame_range(BSP_IST_PAGES) {
                     tss.set_ist2(bottom.start + BSP_IST_PAGES * crate::mm::PAGE_SIZE);
                 } else {
-                    crate::kprintln!(
-                        "gdt: ERROR: IST2 alloc (2 pages) failed; a fault on the BSP would #DF while building its own frame"
-                    );
+                    crate::halt_post_exit(boot_policy::Refusal::BspIst2.message());
                 }
+            } else {
+                crate::halt_post_exit(boot_policy::Refusal::BspTss.message());
             }
             // TSS is embedded at the end of the GDT struct; its base address
             // must point to the actual TSS data, not the start of the GDT.

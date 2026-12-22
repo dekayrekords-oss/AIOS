@@ -12,6 +12,7 @@ use log::info;
 use crate::arch::x86_64::pci as arch_pci;
 use crate::arch::x86_64::serial::SerialWriter;
 
+use super::pci_config;
 use super::pci_scan;
 
 const VENDOR_NONE: u16 = 0xFFFF;
@@ -86,7 +87,7 @@ fn read_device(bus: u32, dev: u32, func: u32) -> Option<(PciDevice, bool)> {
 
     // Save command register and disable decode during sizing.
     let cmd = arch_pci::read_config_u32(bus, dev, func, 0x04);
-    arch_pci::write_config_u32(bus, dev, func, 0x04, cmd & 0x0000_fffc); // disable IO + memory decode
+    arch_pci::write_config_u32(bus, dev, func, 0x04, pci_config::command_disable_io_mem(cmd)); // disable IO + memory decode
 
     let mut bars = [0u64; 6];
     let mut bar_sizes = [0u64; 6];
@@ -155,7 +156,7 @@ fn read_device(bus: u32, dev: u32, func: u32) -> Option<(PciDevice, bool)> {
     }
 
     // Restore command register.
-    arch_pci::write_config_u32(bus, dev, func, 0x04, cmd & 0x0000_ffff);
+    arch_pci::write_config_u32(bus, dev, func, 0x04, pci_config::command_restore(cmd));
 
     Some((
         PciDevice {
@@ -252,7 +253,7 @@ pub fn enable_memory_bus_master(device: &PciDevice) {
         device.dev,
         device.func,
         0x04,
-        (command & 0x0000_ffff) | (1 << 1) | (1 << 2),
+        pci_config::command_enable_mem_bus_master(command),
     );
 }
 

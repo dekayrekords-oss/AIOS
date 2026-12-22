@@ -525,24 +525,17 @@ fn mm_frame_size() -> u64 {
 /// tables. The runtime identity map only covers RAM up to `db.top_address()`,
 /// which does not include 0xFEC00000 (I/O APIC) or 0xFEE00000 (local APIC).
 fn map_mmio(base: u64) {
-    if base == 0 {
-        return;
-    }
-    // Register 1.30: report the refusal instead of absorbing it. `map_identity`
-    // answers with `Result<(), &'static str>`, and this call is the only place
-    // that reason could surface: `map_mmio` returns `()` because the bring-up
-    // below has to be attempted whatever the mapping did -- refusing to start
-    // the AP is a worse failure than starting it and watching it time out. The
-    // consequence of a refusal is not silent either (the AP's first timer
-    // interrupt faults on an unmapped LAPIC), so the line exists to name the
-    // cause the fault will not.
-    if let Err(e) = mm::vmm::map_identity(
+    // No LAPIC or I/O APIC register is safe to access after a refused mapping.
+    let Some(end) = base.checked_add(0x2000).filter(|_| base != 0) else {
+        refuse_boot(super::boot_policy::Refusal::ApicMapping.message());
+    };
+    if mm::vmm::map_identity(
         mm::kernel_pml4(),
         base,
-        base + 0x2000,
+        end,
         mm::vmm::flags::PRESENT | mm::vmm::flags::WRITABLE,
-    ) {
-        crate::kprintln!("smp: apic window 0x{:x} not identity-mapped: {}", base, e);
+    ).is_err() {
+        refuse_boot(super::boot_policy::Refusal::ApicMapping.message());
     }
 }
 
@@ -565,23 +558,23 @@ fn relax() {
     }
 }
 
-/// A TSC deadline `ms` milliseconds from now, or `None` if uncalibrated.
-fn deadline_ms(ms: u64) -> Option<u64> {
+/// A wrapping TSC interval for `ms` milliseconds, or `None` if uncalibrated.
+fn deadline_ms(ms: u64) -> Option<super::boot_policy::TscDeadline> {
     let hz = apic::tsc_hz();
     if hz == 0 {
         return None;
     }
-    Some(apic::rdtsc().saturating_add(hz.saturating_mul(ms) / 1000))
+    super::boot_policy::TscDeadline::from_millis(apic::rdtsc(), hz, ms)
 }
 
-/// Spin until `deadline`, or for `ms` milliseconds.
+/// Spin for `ms` milliseconds, including across a TSC wrap.
 ///
 /// Falls back to the port-0x80 loop when the TSC is uncalibrated (i.e. before
 /// `timer_calibrate` has run), which is only the pre-calibration window.
 fn spin_ms(ms: u64) {
     match deadline_ms(ms) {
         Some(deadline) => {
-            while apic::rdtsc() < deadline {
+            while !deadline.expired(apic::rdtsc()) {
                 relax();
             }
         }
@@ -598,7 +591,7 @@ fn wait_until<F: FnMut() -> bool>(mut cond: F, timeout_ms: u64) -> bool {
             if cond() {
                 return true;
             }
-            if apic::rdtsc() >= deadline {
+            if deadline.expired(apic::rdtsc()) {
                 return false;
             }
             relax();
@@ -1828,10 +1821,8 @@ pub fn init(_db: &crate::memory::MemoryDb) {
     // evidence.
     let (imr1, imr2) = crate::interrupt::pic::mask_state();
     crate::kprintln!("[SMP] drain: pic imr=0x{imr1:02x}/0x{imr2:02x}");
-    if ist1 == 0 || ist2 == 0 {
-        crate::kprintln!(
-            "[SMP] drain: ERROR: BSP IST stack missing; NOT opening the interrupt window"
-        );
+    if !super::boot_policy::interrupt_stacks_ready(ist1, ist2) {
+        refuse_boot(super::boot_policy::Refusal::BspStacks.message());
     } else {
         unsafe {
             asm!("sti", options(nomem, nostack));
@@ -1914,7 +1905,9 @@ pub fn init(_db: &crate::memory::MemoryDb) {
 
     // 6. Set up per-CPU data for BSP (cpu0) first, then APs.
     crate::kprintln!("[SMP] step 6: setup CPU0");
-    setup_cpu(0, apic_ids[0]);
+    if !setup_cpu(0, apic_ids[0]) {
+        refuse_boot(super::boot_policy::Refusal::BspCpuSetup.message());
+    }
 
     crate::kprintln!("[SMP] step 7: calibrate and start the LAPIC timer");
     let (bus_hz, tsc_hz) = match apic::timer_calibrate() {
@@ -1937,17 +1930,16 @@ pub fn init(_db: &crate::memory::MemoryDb) {
         apic::tsc_deadline_supported()
     );
 
-    // Every IRQ gate switches to IST1, so delivery never depends on the
-    // interrupted stack (and never pushes onto a user-controlled RSP). Say so
-    // loudly if the BSP's IST1 was never installed, rather than taking a #DF
-    // the first time the timer fires.
+    // IRQ gates use IST1 and exception gates use IST2. Both must exist before
+    // interrupts can be enabled, including when the timer is already armed.
     let ist1 = crate::arch::x86_64::bsp_ist1();
+    let ist2 = crate::arch::x86_64::bsp_ist2();
     crate::kprintln!("[IDT] BSP IST1 stack top = 0x{ist1:x}");
-    if ist1 == 0 {
-        crate::kprintln!("[IDT] ERROR: no IST1 stack; refusing to enable interrupts");
-        crate::kprintln!("[TEST:FAIL] smp reason=\"no IST1 stack; interrupts not enabled\"");
-        crate::kprintln!("[TEST:FAIL] apic reason=\"no IST1 stack; interrupts not enabled\"");
-        refuse_boot(b"[BOOT] ERROR: no IST1 stack for interrupts; halting\n");
+    if !super::boot_policy::interrupt_stacks_ready(ist1, ist2) {
+        crate::kprintln!("[IDT] ERROR: IST1 or IST2 missing; refusing to enable interrupts");
+        crate::kprintln!("[TEST:FAIL] smp reason=\"IST1 or IST2 missing; interrupts not enabled\"");
+        crate::kprintln!("[TEST:FAIL] apic reason=\"IST1 or IST2 missing; interrupts not enabled\"");
+        refuse_boot(super::boot_policy::Refusal::BspStacks.message());
     }
     if !verify_vector_map() {
         crate::kprintln!("[IDT] ERROR: vector map invalid; refusing to enable interrupts");

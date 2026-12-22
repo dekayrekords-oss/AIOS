@@ -1037,3 +1037,53 @@ fn post_exit_refusal_fallback_early_context_does_not_consume_notice() {
 fn post_exit_refusal_fallback_border_waits_for_a_complete_first_frame() {
     fallback_present_fixture::border_stays_pending_until_a_complete_frame();
 }
+
+#[test]
+fn bsp_interrupt_stack_readiness_requires_both_ist_tops() {
+    for (ist1, ist2, ready) in [
+        (0, 0, false), (0, 0x4000, false), (0x8000, 0, false),
+        (0x8000, 0x4000, true), (u64::MAX, u64::MAX, true),
+    ] {
+        assert_eq!(boot_policy::interrupt_stacks_ready(ist1, ist2), ready);
+    }
+}
+
+#[test]
+fn bsp_resource_refusals_name_the_failed_boot_dependency() {
+    for (reason, expected) in [
+        (Refusal::BspIst1, "[BOOT] ERROR: BSP IST1 allocation failed; halting\n"),
+        (Refusal::BspIst2, "[BOOT] ERROR: BSP IST2 allocation failed; halting\n"),
+        (Refusal::BspTss, "[BOOT] ERROR: BSP TSS unavailable; halting\n"),
+        (Refusal::BspCpuSetup, "[BOOT] ERROR: BSP per-CPU setup failed; halting\n"),
+        (Refusal::BspStacks, "[BOOT] ERROR: BSP IST1 or IST2 missing; halting\n"),
+        (Refusal::ApicMapping, "[BOOT] ERROR: APIC MMIO identity mapping refused; halting\n"),
+    ] {
+        assert_eq!(reason.message(), expected.as_bytes());
+    }
+}
+
+#[test]
+fn smp_tsc_deadline_expires_across_counter_wrap() {
+    for start in [0u64, 1, u64::MAX - 10, u64::MAX - 4, u64::MAX] {
+        let deadline = boot_policy::TscDeadline::from_millis(start, 1000, 10).unwrap();
+        for elapsed in 0..=12u64 {
+            assert_eq!(deadline.expired(start.wrapping_add(elapsed)), elapsed >= 10);
+        }
+    }
+}
+
+#[test]
+fn smp_tsc_deadline_preserves_uncalibrated_and_zero_waits() {
+    for start in [0u64, u64::MAX] {
+        assert!(boot_policy::TscDeadline::from_millis(start, 0, 10).is_none());
+        for (hz, ms) in [(1000, 0), (1, 1)] {
+            assert!(boot_policy::TscDeadline::from_millis(start, hz, ms).unwrap().expired(start));
+        }
+        // Keep the previous saturating duration calculation; only the elapsed
+        // comparison changes. Even a saturated product expires after a wrap.
+        let deadline = boot_policy::TscDeadline::from_millis(start, u64::MAX, 2).unwrap();
+        let ticks = u64::MAX / 1000;
+        assert!(!deadline.expired(start.wrapping_add(ticks - 1)));
+        assert!(deadline.expired(start.wrapping_add(ticks)));
+    }
+}

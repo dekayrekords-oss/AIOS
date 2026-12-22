@@ -89,6 +89,9 @@ pub const CPU_FEAT_XSAVE: u64 = 1 << 6;
 /// User-visible `SYS_CPU_FEATURES` bit 7: `XCR0.AVX` active and context-switched.
 pub const CPU_FEAT_AVX_SAVED: u64 = 1 << 7;
 
+/// User feature bits safely preserved by legacy `FXSAVE`/`FXRSTOR` (x87 + XMM).
+pub const FXSAVE_USER_FEATURES_MASK: u64 = CPU_FEAT_SSE2 | CPU_FEAT_SSSE3 | CPU_FEAT_SSE4_1;
+
 /// Raw CPUID leaf values needed to derive the kernel SIMD policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuidSimdRaw {
@@ -107,6 +110,40 @@ pub struct SimdPolicy {
     pub use_xsave: bool,
     pub xcr0_mask: u64,
     pub user_features: u64,
+}
+
+impl SimdPolicy {
+    /// Downgrade an XSAVE policy to legacy `FXSAVE`, clearing `CR4.OSXSAVE`,
+    /// `XCR0`, and every XSAVE/AVX user feature bit while preserving baseline
+    /// FXSAVE-covered SSE features (`SSE2`, `SSSE3`, `SSE4.1`).
+    pub const fn downgrade_to_fxsave(self) -> Self {
+        Self {
+            cr4_bits: CR4_OSFXSR | CR4_OSXMMEXCPT,
+            use_xsave: false,
+            xcr0_mask: 0,
+            user_features: self.user_features & FXSAVE_USER_FEATURES_MASK,
+        }
+    }
+}
+
+/// True when `CPUID(1).EDX` advertises baseline `FXSR`, `SSE`, and `SSE2`.
+pub const fn has_baseline_sse2(edx1: u32) -> bool {
+    const BASELINE_EDX: u32 = (1 << 24) | (1 << 25) | (1 << 26);
+    (edx1 & BASELINE_EDX) == BASELINE_EDX
+}
+
+/// Reconcile a candidate [`SimdPolicy`] against validated XSAVE AVX component
+/// geometry (`CPUID(0xD,2)`). Returns `(resolved_policy, downgraded)`, where
+/// `downgraded` is `true` only when an active XSAVE policy fell back to FXSAVE.
+pub const fn apply_xsave_layout_policy(
+    policy: SimdPolicy,
+    layout_ok: bool,
+) -> (SimdPolicy, bool) {
+    if policy.use_xsave && !layout_ok {
+        (policy.downgrade_to_fxsave(), true)
+    } else {
+        (policy, false)
+    }
 }
 
 /// Compute tentative `XCR0` component mask before probing `CPUID(0xD,0).EBX`.
@@ -129,10 +166,7 @@ pub const fn tentative_xcr0_mask(ecx1: u32, xcr0_supported_lo: u32) -> u64 {
 /// to legacy `FXSAVE` (`AVX` masked off in `user_features`) if `XSAVE` is
 /// absent or hardware reports a save-area size exceeding `SAVE_AREA_BYTES`.
 pub const fn compute_simd_policy(raw: CpuidSimdRaw) -> Result<SimdPolicy, &'static str> {
-    let has_fxsr = (raw.edx1 & (1 << 24)) != 0;
-    let has_sse = (raw.edx1 & (1 << 25)) != 0;
-    let has_sse2 = (raw.edx1 & (1 << 26)) != 0;
-    if !has_fxsr || !has_sse || !has_sse2 {
+    if !has_baseline_sse2(raw.edx1) {
         return Err("cpu lacks baseline FXSR/SSE/SSE2 required for x86_64");
     }
 

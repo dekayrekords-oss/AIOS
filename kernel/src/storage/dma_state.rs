@@ -156,27 +156,40 @@ pub struct DmaPoolState {
 impl DmaPoolState {
     /// Build a pool that owns exactly the supplied physical addresses, on
     /// the default port 0 (single-port tests and the pure state machine).
-    pub fn new(addresses: Vec<u64>) -> Self {
+    pub fn new(addresses: Vec<u64>) -> Option<Self> {
         Self::with_port(0, addresses)
     }
 
-    /// Build a pool bound to `port`; handles it issues are invalid anywhere
-    /// else.
-    pub fn with_port(port: u64, addresses: Vec<u64>) -> Self {
-        let frames = addresses
-            .into_iter()
-            .map(|addr| Frame {
-                addr,
+    /// Build a pool bound to `port`; refuse if lifecycle records cannot be
+    /// reserved. Consuming the supplied vector never frees physical frames.
+    pub fn with_port(port: u64, addresses: Vec<u64>) -> Option<Self> {
+        let mut addresses = addresses.into_iter();
+        Self::from_allocator(port, addresses.len(), || addresses.next())
+    }
+
+    /// Reserve every record before asking the allocator for any pinned frame.
+    /// If the allocator later refuses, earlier physical allocations remain
+    /// pinned, matching the kernel pool's boot-lifetime ownership policy.
+    pub fn from_allocator(
+        port: u64,
+        count: usize,
+        mut allocate: impl FnMut() -> Option<u64>,
+    ) -> Option<Self> {
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(count).ok()?;
+        for _ in 0..count {
+            frames.push(Frame {
+                addr: allocate()?,
                 gen: FIRST_GENERATION,
                 state: FrameState::Free,
                 req: None,
-            })
-            .collect();
-        Self {
+            });
+        }
+        Some(Self {
             port,
             frames,
             next_gen: FIRST_GENERATION + 1,
-        }
+        })
     }
 
     /// Port identity this pool serves.

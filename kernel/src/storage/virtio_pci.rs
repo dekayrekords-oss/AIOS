@@ -12,6 +12,7 @@
 use alloc::vec::Vec;
 
 use crate::arch::x86_64::pci;
+use crate::hardware::pci_config;
 
 use super::validate;
 
@@ -37,10 +38,6 @@ const CFG_COMMON: u8 = 1;
 const CFG_NOTIFY: u8 = 2;
 const CFG_ISR: u8 = 3;
 const CFG_DEVICE: u8 = 4;
-
-/// PCI command register bits.
-const CMD_MEM_SPACE: u32 = 1 << 1;
-const CMD_BUS_MASTER: u32 = 1 << 2;
 
 /// One resolved virtio capability region.
 #[derive(Debug, Clone, Copy, Default)]
@@ -193,7 +190,7 @@ impl VirtioPciDevice {
 
         // Size the BARs with memory decode OFF: sizing writes all-ones into
         // the BAR, and a decoding device would briefly claim that address.
-        pci::write_config_u32(bus, dev, func, 0x04, (cmd & 0x0000_ffff) & !CMD_MEM_SPACE);
+        pci::write_config_u32(bus, dev, func, 0x04, pci_config::command_disable_mem(cmd));
         let mut bars: [Option<(u64, u64)>; 6] = [None; 6];
         let mut i: usize = 0;
         while i < 6 {
@@ -215,7 +212,7 @@ impl VirtioPciDevice {
             dev,
             func,
             0x04,
-            (cmd & 0x0000_ffff) | CMD_MEM_SPACE | CMD_BUS_MASTER,
+            pci_config::command_enable_mem_bus_master(cmd),
         );
 
         let mut common = CapRegion::default();

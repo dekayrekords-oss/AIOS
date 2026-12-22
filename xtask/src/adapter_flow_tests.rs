@@ -199,7 +199,7 @@ impl PortFlow {
         Self {
             session: BlockIoSession::new(transport, 512, 65536, 128, 1, read_only),
             shared,
-            pool: DmaPoolState::with_port(3, addrs),
+            pool: DmaPoolState::with_port(3, addrs).unwrap(),
             shadow: BTreeMap::new(),
             stash: VecDeque::new(),
             cookies: BTreeMap::new(),
@@ -1144,4 +1144,54 @@ fn a_no_reset_device_retains_a_bounded_amount_and_then_stops_accepting_work() {
         "the retained set is exactly what it was when the device stopped answering"
     );
     assert_eq!(f.recovery_failures(), budget);
+}
+
+#[test]
+fn session_storage_refusal_precedes_dma_ownership_and_first_request_id() {
+    let (transport, shared) = ScriptedTransport::new(1, false);
+    let mut session = BlockIoSession::new(transport, 512, 65536, 128, 1, false);
+    assert_eq!(session.reserve_requests(usize::MAX), Err(SubmitError::AllocationRefused));
+    assert_eq!(session.outstanding(), 0);
+    assert!(session.owned_tokens().is_empty());
+    assert!(shared.borrow().submitted.is_empty());
+    let id = session.submit_read(0, 1, DmaToken(0x1000), 512, None).unwrap();
+    assert_eq!(id, RequestId(1));
+    assert_eq!(shared.borrow().submitted[0].cookie, 1);
+    assert_eq!(session.owned_tokens(), &[DmaToken(0x1000)]);
+}
+
+#[test]
+fn completion_stash_reserves_for_unreaped_resets_and_never_grows_while_draining() {
+    let (transport, shared) = ScriptedTransport::new(1, false);
+    let mut session = BlockIoSession::new(transport, 512, 65536, 128, 1, false);
+    let mut stash = VecDeque::new();
+    session.reserve_completion_stash(&mut stash, 1).unwrap();
+    // Derive the number of reset completions from actual capacity rather than
+    // assume a particular allocator rounding policy. All use the same token:
+    // acknowledged reset releases it before old completions are delivered.
+    let requests = stash.capacity().checked_add(3).unwrap();
+    for n in 0..requests {
+        session.reserve_completion_stash(&mut stash, 1).unwrap();
+        assert_eq!(session.submit_read(0, 1, DmaToken(0x1000), 512, None).unwrap(), RequestId(n as u64 + 1));
+        session.reset().unwrap();
+        if n == 0 {
+            stash.push_back(session.poll(None).unwrap());
+        }
+    }
+    session.reserve_completion_stash(&mut stash, 0).unwrap();
+    assert!(stash.capacity() >= requests);
+    let before = (stash.len(), stash.capacity());
+    assert_eq!(session.reserve_completion_stash(&mut stash, usize::MAX), Err(SubmitError::AllocationRefused));
+    assert_eq!((stash.len(), stash.capacity()), before);
+    while let Some(completion) = session.poll(None) {
+        stash.push_back(completion);
+        assert_eq!(stash.capacity(), before.1);
+    }
+    assert_eq!(stash.len(), requests);
+    for (n, completion) in stash.iter().enumerate() {
+        assert_eq!(completion.id, RequestId(n as u64 + 1));
+        assert_eq!(completion.status, ReqStatus::Reset);
+    }
+    assert!(session.owned_tokens().is_empty());
+    assert_eq!(shared.borrow().reset_calls, requests);
 }

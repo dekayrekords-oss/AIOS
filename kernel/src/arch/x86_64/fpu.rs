@@ -25,10 +25,10 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use crate::fpu_model::{
-    apply_cr4_policy, compute_simd_policy, cpu_fpu_parity_ok, effective_mxcsr_mask, normalize_cr0,
-    tentative_xcr0_mask, CpuidSimdRaw, FpuSaveArea, SimdPolicy, CR4_OSFXSR, CR4_OSXMMEXCPT,
-    CR4_OSXSAVE, MXCSR_DEFAULT, MXCSR_FALLBACK_MASK, MXCSR_MASK_OFFSET, SAVE_AREA_BYTES, XCR0_AVX,
-    XCR0_X87,
+    apply_cr4_policy, apply_xsave_layout_policy, compute_simd_policy, cpu_fpu_parity_ok,
+    effective_mxcsr_mask, has_baseline_sse2, normalize_cr0, tentative_xcr0_mask, CpuidSimdRaw,
+    FpuSaveArea, SimdPolicy, CR4_OSFXSR, CR4_OSXMMEXCPT, CR4_OSXSAVE, MXCSR_DEFAULT,
+    MXCSR_FALLBACK_MASK, MXCSR_MASK_OFFSET, SAVE_AREA_BYTES, XCR0_AVX, XCR0_X87,
 };
 
 use super::cpu::{cpuid, max_basic_leaf};
@@ -288,6 +288,9 @@ unsafe fn probe_mxcsr_mask() -> u32 {
 pub fn init_bsp() {
     let max_leaf = max_basic_leaf();
     let l1 = cpuid(0x0000_0001, 0);
+    if !has_baseline_sse2(l1.edx) {
+        crate::halt_post_exit(b"[BOOT] ERROR: x86_64 baseline SSE2 required; halting\n");
+    }
     let ebx7 = if max_leaf >= 7 {
         cpuid(0x0000_0007, 0).ebx
     } else {
@@ -327,19 +330,23 @@ pub fn init_bsp() {
         super::cpu::CpuRegs::new(0, 0, 0, 0)
     };
 
-    let policy = compute_simd_policy(CpuidSimdRaw {
+    let Ok(policy) = compute_simd_policy(CpuidSimdRaw {
         max_leaf,
         ecx1: l1.ecx,
         edx1: l1.edx,
         ebx7,
         xcr0_supported_lo,
         xsave_enabled_bytes,
-    })
-    .expect("x86_64 baseline SSE2 required");
-    if policy.use_xsave {
-        assert!(
-            xsave_layout_ok(policy.xcr0_mask, d2),
-            "invalid BSP XSAVE component geometry"
+    }) else {
+        crate::halt_post_exit(b"[BOOT] ERROR: x86_64 baseline SSE2 required; halting\n");
+    };
+    let (policy, xsave_downgraded) =
+        apply_xsave_layout_policy(policy, xsave_layout_ok(policy.xcr0_mask, d2));
+    if xsave_downgraded {
+        crate::kprintln!(
+            "[FPU] bsp: invalid XSAVE AVX component geometry (size={} offset={}); downgrading to FXSAVE",
+            d2.eax,
+            d2.ebx
         );
     }
     let active_footprint = if policy.use_xsave {
@@ -478,7 +485,7 @@ pub fn init_ap(cpu: usize) -> bool {
         avx_size: BSP_AVX_SIZE.load(Ordering::Acquire),
         avx_offset: BSP_AVX_OFFSET.load(Ordering::Acquire),
         xsave_footprint: BSP_XSAVE_FOOTPRINT.load(Ordering::Acquire),
-        layout_ok: true, // init_bsp asserted the same geometry before publication
+        layout_ok: true, // init_bsp validated XSAVE geometry or downgraded to FXSAVE before publication
         mxcsr_mask: MXCSR_MASK.load(Ordering::Acquire),
     };
     if let Some(reason) = probe_mismatch(&bsp, &ap) {

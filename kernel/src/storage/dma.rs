@@ -105,17 +105,15 @@ impl DmaPool {
     /// Allocate `count` single-page frames from the physical allocator for
     /// the port identified by `port_id` (e.g. the PCI segment of the device).
     ///
-    /// Returns `None` if the allocator cannot satisfy the request; frames
+    /// Returns `None` if metadata or physical allocation refuses; frames
     /// already taken stay allocated (they are pinned for the machine's life
     /// either way, so there is nothing to unwind).
     pub fn with_port(port_id: u64, count: usize) -> Option<Self> {
-        let mut addresses = alloc::vec::Vec::with_capacity(count);
-        for _ in 0..count {
-            let f = crate::mm::alloc_frame_range(1)?;
-            addresses.push(f.start);
-        }
         Some(Self {
-            state: DmaPoolState::with_port(port_id, addresses),
+            // Reserve all lifecycle records before pinning the first frame.
+            state: DmaPoolState::from_allocator(port_id, count, || {
+                crate::mm::alloc_frame_range(1).map(|frame| frame.start)
+            })?,
         })
     }
 

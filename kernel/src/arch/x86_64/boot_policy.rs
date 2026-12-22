@@ -9,6 +9,12 @@ pub enum Refusal {
     PitZero,
     PitBadStatus,
     BadCalibration,
+    BspIst1,
+    BspIst2,
+    BspTss,
+    BspCpuSetup,
+    BspStacks,
+    ApicMapping,
 }
 
 impl Refusal {
@@ -21,6 +27,12 @@ impl Refusal {
             Self::PitBadStatus => b"[BOOT] ERROR: PIT returned invalid status; halting\n",
             Self::BadCalibration =>
                 b"[BOOT] ERROR: timer calibration is unusable; halting\n",
+            Self::BspIst1 => b"[BOOT] ERROR: BSP IST1 allocation failed; halting\n",
+            Self::BspIst2 => b"[BOOT] ERROR: BSP IST2 allocation failed; halting\n",
+            Self::BspTss => b"[BOOT] ERROR: BSP TSS unavailable; halting\n",
+            Self::BspCpuSetup => b"[BOOT] ERROR: BSP per-CPU setup failed; halting\n",
+            Self::BspStacks => b"[BOOT] ERROR: BSP IST1 or IST2 missing; halting\n",
+            Self::ApicMapping => b"[BOOT] ERROR: APIC MMIO identity mapping refused; halting\n",
         }
     }
 }
@@ -239,4 +251,29 @@ pub fn calibration_frequencies(
         return Err(bad);
     }
     Ok((bus_hz, tsc_hz))
+}
+
+/// IRQ and exception gates switch stacks independently; neither may be null.
+pub fn interrupt_stacks_ready(ist1: u64, ist2: u64) -> bool {
+    ist1 != 0 && ist2 != 0
+}
+
+/// A sampled TSC interval rather than an absolute counter value. Comparing the
+/// wrapping elapsed count keeps a timeout finite across one counter wrap.
+pub struct TscDeadline {
+    start: u64,
+    ticks: u64,
+}
+
+impl TscDeadline {
+    pub fn from_millis(start: u64, hz: u64, ms: u64) -> Option<Self> {
+        if hz == 0 {
+            return None;
+        }
+        Some(Self { start, ticks: hz.saturating_mul(ms) / 1000 })
+    }
+
+    pub fn expired(&self, now: u64) -> bool {
+        now.wrapping_sub(self.start) >= self.ticks
+    }
 }

@@ -198,15 +198,7 @@ pub fn read_config_u16(bus: u32, dev: u32, func: u32, offset: u32) -> u16 {
 /// Write a 16-bit value to PCI config space.
 pub fn write_config_u16(bus: u32, dev: u32, func: u32, offset: u32, value: u16) {
     let current = read_config_u32(bus, dev, func, offset & !3);
-    // Do not replay write-one-to-clear status bits when writing the command word.
-    // A status-word write still uses the caller's explicit value below.
-    let current = if offset & !3 == 0x04 {
-        current & 0x0000_ffff
-    } else {
-        current
-    };
-    let shift = 8 * (offset & 2);
-    let new_val = (current & !(0xFFFF << shift)) | ((value as u32) << shift);
+    let new_val = crate::hardware::pci_config::merge_config_u16(current, offset, value);
     write_config_u32(bus, dev, func, offset & !3, new_val);
 }
 

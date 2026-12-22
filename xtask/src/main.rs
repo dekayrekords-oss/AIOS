@@ -191,6 +191,11 @@ mod waitq_tests;
 #[cfg(test)]
 mod svcmgr_tests;
 
+// Host tests for PCI config word-merge and RW1C Command/Status masking
+// (`kernel/src/hardware/pci_config.rs`).
+#[cfg(test)]
+mod pci_config_tests;
+
 use std::env;
 use std::process::ExitCode;
 

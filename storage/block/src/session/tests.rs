@@ -746,3 +746,74 @@ fn flushing_does_not_disturb_the_request_path() {
     assert!(s.owned_tokens().is_empty());
     assert_eq!(s.outstanding(), 0);
 }
+
+#[test]
+fn request_storage_refuses_each_reservation_before_publication() {
+    for refused in 0..4 {
+        let mut s = session(1);
+        let mut seen = Vec::new();
+        assert_eq!(s.reserve_requests_with(2, |stage| {
+            seen.push(stage);
+            if stage == refused { Err(SubmitError::AllocationRefused) } else { Ok(()) }
+        }), Err(SubmitError::AllocationRefused));
+        assert_eq!(seen, (0..=refused).collect::<Vec<_>>());
+        assert!(s.in_flight.is_empty() && s.parked.is_empty() && s.ready.is_empty());
+        assert!(s.ledger.is_empty() && s.transport.submitted.is_empty());
+        assert_eq!((s.next_request, s.next_cookie), (1, 1));
+        assert_eq!(s.state(), SessionState::Ready);
+        let id = s.submit_read(0, 1, DmaToken(0x1000), SS as usize, None).unwrap();
+        assert_eq!(id, RequestId(1));
+        assert_eq!(s.transport.submitted[0].cookie, 1);
+    }
+}
+
+fn storage_capacities(s: &BlockIoSession<FakeTransport>) -> [usize; 4] {
+    [s.in_flight.capacity(), s.parked.capacity(), s.ready.capacity(), s.ledger.capacity()]
+}
+
+#[test]
+fn reserved_request_storage_never_grows_during_cancel_reset_and_reap() {
+    let mut s = session(1);
+    s.reserve_requests(4).unwrap();
+    let capacities = storage_capacities(&s);
+    let mut ids = Vec::new();
+    for n in 1..=4 {
+        ids.push(s.submit_read(0, 1, DmaToken(n * 0x1000), SS as usize, None).unwrap());
+        assert_eq!(storage_capacities(&s), capacities);
+    }
+    assert_eq!(s.cancel(ids[1]), Ok(CancelStatus::Queued));
+    assert_eq!(storage_capacities(&s), capacities);
+    s.reset().unwrap();
+    assert_eq!(storage_capacities(&s), capacities);
+    let completions = drain(&mut s, 0);
+    assert_eq!(storage_capacities(&s), capacities);
+    assert_eq!(completions.len(), 4);
+    for id in ids {
+        let completion = completions.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(completion.status, if id == RequestId(2) { ReqStatus::Canceled } else { ReqStatus::Reset });
+    }
+    assert!(s.owned_tokens().is_empty());
+}
+
+#[test]
+fn reserved_request_storage_preserves_failed_reset_ownership_without_growth() {
+    let mut s = session(1);
+    s.reserve_requests(2).unwrap();
+    let capacities = storage_capacities(&s);
+    let a = s.submit_read(0, 1, DmaToken(0x1000), SS as usize, None).unwrap();
+    let b = s.submit_read(0, 1, DmaToken(0x2000), SS as usize, None).unwrap();
+    s.transport.reset_fails = true;
+    assert_eq!(s.reset(), Err(TransportError::DeviceError));
+    assert_eq!(storage_capacities(&s), capacities);
+    let parked = s.poll(None).unwrap();
+    assert_eq!((parked.id, parked.status), (b, ReqStatus::Reset));
+    assert_eq!(s.owned_tokens(), &[DmaToken(0x1000)]);
+    assert!(s.poll(None).is_none());
+    s.transport.reset_fails = false;
+    s.reset().unwrap();
+    let in_flight = s.poll(None).unwrap();
+    assert_eq!((in_flight.id, in_flight.status), (a, ReqStatus::Reset));
+    assert_eq!(storage_capacities(&s), capacities);
+    assert!(s.owned_tokens().is_empty());
+    assert!(s.poll(None).is_none());
+}
