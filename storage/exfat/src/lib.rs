@@ -36,7 +36,6 @@ mod vol;
 #[cfg(any(test, feature = "format"))]
 pub mod format;
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -48,7 +47,7 @@ use aios_vfs::{
 };
 
 pub use tier::TieredFs;
-pub use vol::{ExFatVol, FileInfo};
+pub use vol::{CowOldRun, CowPrepared, ExFatVol, FileInfo};
 
 /// Directory cursor used during path resolution: the root's data length is
 /// chain-determined (`len: None`); a subdirectory's comes from its stream
@@ -79,9 +78,36 @@ struct OpenFile {
     dir_path: Path,
 }
 
+// A handle slot is reserved before any create or truncate reaches disk.
+// IDs remain in insertion order, matching increasing BTreeMap key order.
+struct OpenHandles<T>(Vec<(u64, T)>);
+impl<T> OpenHandles<T> {
+    fn new() -> Self { Self(Vec::new()) }
+    fn reserve_one(&mut self, hook: &mut impl FnMut() -> Result<(), ()>) -> Result<(), VfsError> {
+        if self.0.len() == self.0.capacity() {
+            hook().map_err(|_| VfsError::AllocationRefused)?;
+            self.0.try_reserve(1).map_err(|_| VfsError::AllocationRefused)?;
+        }
+        Ok(())
+    }
+    fn get(&self, key: &u64) -> Option<&T> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+    fn get_mut(&mut self, key: &u64) -> Option<&mut T> {
+        self.0.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+    fn insert(&mut self, key: u64, value: T) {
+        if let Some(v) = self.get_mut(&key) { *v = value; } else { self.0.push((key, value)); }
+    }
+    fn remove(&mut self, key: &u64) -> Option<T> {
+        self.0.iter().position(|(k, _)| k == key).map(|i| self.0.remove(i).1)
+    }
+    fn values(&self) -> impl Iterator<Item = &T> { self.0.iter().map(|(_, v)| v) }
+}
+
 pub struct ExFatFilesystem {
     vol: ExFatVol,
-    open: BTreeMap<u64, OpenFile>,
+    open: OpenHandles<OpenFile>,
     next_handle: u64,
 }
 
@@ -111,7 +137,7 @@ impl ExFatFilesystem {
         let _ = vol.repair();
         Ok(Self {
             vol,
-            open: BTreeMap::new(),
+            open: OpenHandles::new(),
             next_handle: 1,
         })
     }
@@ -291,9 +317,29 @@ impl ExFatFilesystem {
         name: &str,
         fields: &vol::StreamFields,
     ) -> Result<Option<u64>, VfsError> {
-        let (off, old_bytes, _info) =
-            vol
-                .dir_find_set(parent.first, parent.no_chain, parent.len, name)?;
+        Self::commit_stream_switch_tracked(vol, parent, parent_path, name, fields)
+            .map_err(|(e, _)| e)
+    }
+
+    /// Same as [`Self::commit_stream_switch`], returning
+    /// `(err, may_be_published)` on failure. `may_be_published` is `false`
+    /// only when failure occurred provably before any publishing write to the
+    /// directory was attempted (`dir_find_set` or `build_file_set_preserving`).
+    /// Any error from a publishing write (`dir_update_stream` or
+    /// `dir_append_set`, including a multi-sector append where the new entry
+    /// sector lands before a later sector fails) returns `true` so callers
+    /// conservatively keep newly allocated clusters allocated rather than
+    /// freeing a potentially live chain.
+    fn commit_stream_switch_tracked(
+        vol: &mut ExFatVol,
+        parent: &DirRef,
+        parent_path: &str,
+        name: &str,
+        fields: &vol::StreamFields,
+    ) -> Result<Option<u64>, (VfsError, bool)> {
+        let (off, old_bytes, _info) = vol
+            .dir_find_set(parent.first, parent.no_chain, parent.len, name)
+            .map_err(|e| (e, false))?;
         let ss = vol.sector_size();
         let off = off as u64;
         let setlen = old_bytes.len() as u64;
@@ -307,14 +353,198 @@ impl ExFatFilesystem {
                 fields.valid_len,
                 fields.no_chain,
                 fields.data_len,
-            )?;
+            )
+            .map_err(|e| (e, true))?;
             return Ok(parent.len);
         }
-        let set = vol.build_file_set_preserving(name, fields, &old_bytes)?;
-        let dl = Self::dir_append_published(vol, parent, parent_path, &set)?;
-        vol
-            .dir_remove_set(parent.first, parent.no_chain, dl, name)?;
+        let set = vol
+            .build_file_set_preserving(name, fields, &old_bytes)
+            .map_err(|e| (e, false))?;
+        let mut dl = parent.len;
+        vol.dir_append_set(parent.first, parent.no_chain, &mut dl, &set)
+            .map_err(|e| (e, true))?;
+        if let (Some(old), Some(new)) = (parent.len, dl) {
+            if new != old {
+                Self::publish_dir_len(vol, parent_path, parent, new).map_err(|e| (e, true))?;
+            }
+        }
+        vol.dir_remove_set(parent.first, parent.no_chain, dl, name)
+            .map_err(|e| (e, true))?;
         Ok(dl)
+    }
+
+    /// Write using a fallible provider for the single bounded cluster-sized
+    /// COW scratch buffer when overwriting bytes inside the existing file
+    /// length (`pos < data_len`). Pure appends (`pos >= data_len`) do not
+    /// invoke `reserve`. On success `reserve` must leave the buffer empty and
+    /// provide `capacity >= additional`, matching `Vec::try_reserve_exact`.
+    pub fn write_with_cow_reserve(
+        &mut self,
+        handle: Handle,
+        buf: &[u8],
+        reserve: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), VfsError>,
+    ) -> Result<usize, VfsError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let h = handle.0;
+        let (writable, orig_first, no_chain, data_len, pos) = {
+            let f = self.open.get(&h).ok_or(VfsError::InvalidPath)?;
+            (f.writable, f.first, f.no_chain, f.data_len, f.pos)
+        };
+        if !writable {
+            return Err(VfsError::ReadOnly);
+        }
+        let end = pos
+            .checked_add(buf.len() as u64)
+            .ok_or(VfsError::OutOfRange)?;
+        if end > data_len && no_chain {
+            return Err(VfsError::Unsupported);
+        }
+        // Prepare the single bounded cluster scratch buffer BEFORE any stream
+        // growth or on-disk cluster allocation so refusal leaves bitmap, FAT,
+        // directory entries, and handle state untouched.
+        let mut cow_scratch = if pos < data_len {
+            Some(ExFatVol::prepare_cow_scratch_with_reserve(
+                self.vol.cluster_bytes(),
+                reserve,
+            )?)
+        } else {
+            None
+        };
+        // Grow the allocation first so every byte of the write lands inside
+        // it. Appends are already tear-free: the old length stays published
+        // until close, so a cut mid-append leaves the old content intact.
+        let (mut first, grown) = if end > data_len {
+            self.vol.grow_stream_tracked(orig_first, data_len, end)?
+        } else {
+            (orig_first, None)
+        };
+        if let Some(scratch) = cow_scratch.as_deref_mut() {
+            // STORAGE-7: overwriting bytes inside the existing length is
+            // copy-on-write. The changed clusters are written to newly
+            // allocated clusters, the chain switches in ONE sector write
+            // (FAT link for a mid-file overwrite, or an entry commit via
+            // commit_stream_switch — one sector when the entry set fits in
+            // one, link-then-unlink when it straddles, which the STORAGE-6
+            // repair converges by keeping the appended entry), and only then
+            // are the old clusters freed -- so a power cut at any point leaves
+            // the file fully old or fully new, never torn.
+            let ov_len = (end.min(data_len) - pos) as usize;
+            let (dir_first, dir_no_chain, dir_len, name, valid_len, dir_path) = {
+                let f = self.open.get(&h).unwrap();
+                (
+                    f.dir_first,
+                    f.dir_no_chain,
+                    f.dir_len,
+                    f.name.as_str(),
+                    f.valid_len,
+                    &f.dir_path,
+                )
+            };
+            let prepared = match self.vol.cow_prepare_with_scratch(
+                first,
+                no_chain,
+                data_len,
+                pos,
+                &buf[..ov_len],
+                scratch,
+            ) {
+                Ok(p) => p,
+                Err((e, may_be_published)) => {
+                    if !may_be_published {
+                        if let Some((old_tail, added_first, added_count)) = grown {
+                            self.vol.rollback_stream_growth(
+                                old_tail,
+                                added_first,
+                                added_count,
+                                None,
+                            );
+                        }
+                    }
+                    return Err(e);
+                }
+            };
+            let nf = prepared.new_first;
+            if prepared.entry_switch {
+                // Crash-atomic commit: publish the new FirstCluster (and
+                // clear NoFatChain for a whole-allocation COW) BEFORE
+                // freeing anything. The straddle arm publishes a grown
+                // subdirectory's DataLength before retiring the old set.
+                let parent = DirRef {
+                    first: dir_first,
+                    no_chain: dir_no_chain,
+                    len: dir_len,
+                };
+                let dl = match Self::commit_stream_switch_tracked(
+                    &mut self.vol,
+                    &parent,
+                    dir_path.as_display(),
+                    name,
+                    &vol::StreamFields {
+                        first: nf,
+                        valid_len,
+                        no_chain: false,
+                        data_len,
+                        is_dir: false,
+                    },
+                ) {
+                    Ok(dl) => dl,
+                    Err((e, may_be_published)) => {
+                        if !may_be_published {
+                            self.vol.rollback_cow_prepared(prepared);
+                            if let Some((old_tail, added_first, added_count)) = grown {
+                                self.vol.rollback_stream_growth(
+                                    old_tail,
+                                    added_first,
+                                    added_count,
+                                    None,
+                                );
+                            }
+                        }
+                        return Err(e);
+                    }
+                };
+                // Retarget the handle to the new chain NOW, before the old
+                // clusters are freed: a dirty close must never publish a
+                // cluster that free_cow_old has started releasing.
+                let f = self.open.get_mut(&h).unwrap();
+                f.first = nf;
+                f.no_chain = false;
+                f.dir_len = dl;
+            }
+            self.vol.free_cow_old(prepared.old)?;
+            self.vol.flush()?;
+            first = nf;
+            // A grown tail beyond the old length lands in the (new) chain;
+            // those bytes were never visible before, so writing them in
+            // place cannot tear.
+            if end > data_len {
+                self.vol
+                    .write_stream(first, false, end, data_len, &buf[ov_len..])?;
+            }
+        } else if let Err(e) = self
+            .vol
+            .write_stream(first, no_chain, data_len.max(end), pos, buf)
+        {
+            if let Some((old_tail, added_first, added_count)) = grown {
+                self.vol
+                    .rollback_stream_growth(old_tail, added_first, added_count, None);
+            }
+            return Err(e);
+        }
+        let f = self.open.get_mut(&h).unwrap();
+        f.first = first;
+        if pos < data_len {
+            // The allocation is chained after a COW (a whole-allocation COW
+            // of a NoFatChain file clears the bit in the entry above).
+            f.no_chain = false;
+        }
+        f.data_len = f.data_len.max(end);
+        f.valid_len = f.valid_len.max(end);
+        f.dirty = true;
+        f.pos = end;
+        Ok(buf.len())
     }
 
     /// Open using a fallible provider for the handle's owned filename.
@@ -326,7 +556,24 @@ impl ExFatFilesystem {
         &mut self,
         path: &Path,
         flags: OpenFlags,
+        reserve: impl FnMut(&mut String, usize) -> Result<(), ()>,
+    ) -> Result<Handle, VfsError> {
+        self.open_with_reserves(path, flags, reserve, || Ok(()))
+    }
+
+    /// Inject a refusal at an actual new handle-table allocation.
+    pub fn open_with_handle_reserve(
+        &mut self, path: &Path, flags: OpenFlags,
+        hook: impl FnMut() -> Result<(), ()>,
+    ) -> Result<Handle, VfsError> {
+        self.open_with_reserves(path, flags,
+            |name, bytes| name.try_reserve_exact(bytes).map_err(|_| ()), hook)
+    }
+
+    fn open_with_reserves(
+        &mut self, path: &Path, flags: OpenFlags,
         mut reserve: impl FnMut(&mut String, usize) -> Result<(), ()>,
+        mut hook: impl FnMut() -> Result<(), ()>,
     ) -> Result<Handle, VfsError> {
         let (parent, name) = self.resolve_parent(path)?;
         match self
@@ -345,6 +592,7 @@ impl ExFatFilesystem {
                 }
                 let owned_name = Self::own_open_name(name, &mut reserve)?;
                 let parent_path = Path::parse(parent_text(path.as_display()))?;
+                self.open.reserve_one(&mut hook)?;
                 let mut first = info.first_cluster;
                 let mut data_len = info.data_len;
                 let mut valid_len = info.valid_len;
@@ -390,6 +638,7 @@ impl ExFatFilesystem {
                 }
                 let owned_name = Self::own_open_name(name, &mut reserve)?;
                 let parent_path = Path::parse(parent_text(path.as_display()))?;
+                self.open.reserve_one(&mut hook)?;
                 // Create an empty file: entry set with FirstCluster 0 and
                 // zero lengths, appended to the parent directory. The first
                 // write allocates the chain.
@@ -535,120 +784,11 @@ impl FileSystem for ExFatFilesystem {
     }
 
     fn write(&mut self, handle: Handle, buf: &[u8]) -> Result<usize, VfsError> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let h = handle.0;
-        let (writable, first, no_chain, data_len, pos) = {
-            let f = self.open.get(&h).ok_or(VfsError::InvalidPath)?;
-            (f.writable, f.first, f.no_chain, f.data_len, f.pos)
-        };
-        if !writable {
-            return Err(VfsError::ReadOnly);
-        }
-        let end = pos
-            .checked_add(buf.len() as u64)
-            .ok_or(VfsError::OutOfRange)?;
-        // Grow the allocation first so every byte of the write lands inside
-        // it. Appends are already tear-free: the old length stays published
-        // until close, so a cut mid-append leaves the old content intact. A
-        // foreign NoFatChain file cannot be grown by linking -- the flag says
-        // its FAT cells are meaningless -- so that is Unsupported, not a
-        // silent corruption.
-        let mut first = if end > data_len {
-            if no_chain {
-                return Err(VfsError::Unsupported);
-            }
-            self.vol.grow_stream(first, data_len, end)?
-        } else {
-            first
-        };
-        if pos < data_len {
-            // STORAGE-7: overwriting bytes inside the existing length is
-            // copy-on-write. The changed clusters are written to newly
-            // allocated clusters, the chain switches in ONE sector write
-            // (FAT link for a mid-file overwrite, or an entry commit via
-            // dir_switch_stream — one sector when the entry set fits in one,
-            // link-then-unlink when it straddles, which the STORAGE-6 repair
-            // converges by keeping the appended entry), and only then are the
-            // old clusters freed -- so a power cut at any point leaves the
-            // file fully old or fully new, never torn. Leftovers (new
-            // clusters allocated but never switched in, or old clusters not
-            // yet freed) are leaks the STORAGE-6 repair reclaims at mount.
-            let ov_len = (end.min(data_len) - pos) as usize;
-            let (dir_first, dir_no_chain, dir_len, name, valid_len, dir_path) = {
-                let f = self.open.get(&h).unwrap();
-                (
-                    f.dir_first,
-                    f.dir_no_chain,
-                    f.dir_len,
-                    f.name.as_str(),
-                    f.valid_len,
-                    &f.dir_path,
-                )
-            };
-            let (nf, entry_switch, olds) =
-                self.vol
-                    .cow_prepare(first, no_chain, data_len, pos, &buf[..ov_len])?;
-            if entry_switch {
-                // Crash-atomic commit: publish the new FirstCluster (and
-                // clear NoFatChain for a whole-allocation COW) BEFORE
-                // freeing anything. The straddle arm goes through
-                // dir_append_published, so a subdirectory grow publishes
-                // the new DataLength into its own entry before the old set
-                // is removed.
-                let parent = DirRef {
-                    first: dir_first,
-                    no_chain: dir_no_chain,
-                    len: dir_len,
-                };
-                let dl = Self::commit_stream_switch(
-                    &mut self.vol,
-                    &parent,
-                    dir_path.as_display(),
-                    &name,
-                    &vol::StreamFields {
-                        first: nf,
-                        valid_len,
-                        no_chain: false,
-                        data_len,
-                        is_dir: false,
-                    },
-                )?;
-                // Retarget the handle to the new chain NOW, before the old
-                // clusters are freed: a dirty close must never publish a
-                // cluster that free_clusters has started releasing.
-                let f = self.open.get_mut(&h).unwrap();
-                f.first = nf;
-                f.no_chain = false;
-                f.dir_len = dl;
-            }
-            self.vol.free_clusters(&olds)?;
-            self.vol.flush()?;
-            first = nf;
-            // A grown tail beyond the old length lands in the (new) chain;
-            // those bytes were never visible before, so writing them in
-            // place cannot tear.
-            if end > data_len {
-                self.vol
-                    .write_stream(first, false, end, data_len, &buf[ov_len..])?;
-            }
-        } else {
-            self.vol
-                .write_stream(first, no_chain, data_len.max(end), pos, buf)?;
-        }
-        let f = self.open.get_mut(&h).unwrap();
-        f.first = first;
-        if pos < data_len {
-            // The allocation is chained after a COW (a whole-allocation COW
-            // of a NoFatChain file clears the bit in the entry above).
-            f.no_chain = false;
-        }
-        f.data_len = f.data_len.max(end);
-        f.valid_len = f.valid_len.max(end);
-        f.dirty = true;
-        f.pos = end;
-        Ok(buf.len())
+        self.write_with_cow_reserve(handle, buf, |scratch, additional| {
+            scratch
+                .try_reserve_exact(additional)
+                .map_err(|_| VfsError::AllocationRefused)
+        })
     }
 
     fn seek(&mut self, handle: Handle, pos: SeekFrom) -> Result<u64, VfsError> {

@@ -1296,3 +1296,228 @@ fn in_place_disk_handles_survive_read_write_seek_and_read_only_errors() {
     rig.tier.close(ro).unwrap();
     assert_eq!(read_all(&mut open_raw(&map, &l), "/A.TXT"), b"abc!");
 }
+
+
+#[test]
+fn open_table_refusals_preserve_create_truncate_and_cold_cache() {
+    for flags in [OpenFlags::READ, OpenFlags::TRUNCATE, OpenFlags::CREATE] {
+        for refused_kind in ["handle", "cache"] {
+            for under_reserve in [false, true] {
+                let (map, l) = fresh();
+                assert!(l.volume_length >= (1u64 << 20) / l.ss);
+                create_file(&mut open_raw(&map, &l), "/Old", b"original");
+                let mut rig = open_tier(&map, &l, TEST_BUDGET, TEST_BUDGET, -1);
+                let path = if flags.create { p("/New") } else { p("/Old") };
+                let before = map.lock().unwrap().clone();
+                let mut refused = 0;
+                assert_eq!(rig.tier.open_with_entry_reserve(&path, flags, |kind, allocate| {
+                    if kind == refused_kind {
+                        refused += 1;
+                        if under_reserve { Ok(()) } else { Err(()) }
+                    } else { allocate() }
+                }).unwrap_err(), VfsError::AllocationRefused);
+                assert_eq!(refused, 1);
+                assert_eq!(rig.tier.cached_bytes(), 0);
+                assert_eq!(rig.tier.cached_entries(), 0);
+                assert_eq!(*map.lock().unwrap(), before);
+                assert_eq!(*rig.landed.lock().unwrap(), 0);
+                assert_eq!(rig.tier.stat(&p("/Old")).unwrap().len, 8);
+                assert_eq!(rig.tier.stat(&p("/New")).unwrap_err(), VfsError::NotFound);
+                let h = rig.tier.open(&p("/Old"), OpenFlags::READ).unwrap();
+                assert_eq!(h.0, 1, "refusal must not publish or consume a handle");
+                let mut bytes = [0u8; 8];
+                assert_eq!(rig.tier.read(h, &mut bytes).unwrap(), bytes.len());
+                assert_eq!(&bytes, b"original");
+                rig.tier.close(h).unwrap();
+                let retry = rig.tier.open(&path, flags).unwrap();
+                rig.tier.close(retry).unwrap();
+                if flags.truncate || flags.create {
+                    assert_eq!(rig.tier.stat(&path).unwrap().len, 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn warm_handle_table_refusal_keeps_cached_bytes_and_live_cursors() {
+    let (map, l) = fresh();
+    let mut rig = open_tier(&map, &l, TEST_BUDGET, TEST_BUDGET, -1);
+    let path = p("/Warm");
+    let original = rig.tier.open(&path, OpenFlags::CREATE).unwrap();
+    rig.tier.write(original, b"abc").unwrap();
+    rig.tier.seek(original, SeekFrom::Start(1)).unwrap();
+    let mut held = vec![original];
+    let mut full = false;
+    for _ in 0..1024 {
+        let before = map.lock().unwrap().clone();
+        let mut refused = 0;
+        let result = rig.tier.open_with_entry_reserve(&path, OpenFlags::READ, |kind, _| {
+            assert_eq!(kind, "handle");
+            refused += 1;
+            Err(())
+        });
+        match result {
+            Ok(h) => {
+                assert_eq!(refused, 0, "spare capacity must not call the provider");
+                assert_eq!(h.0, held.last().unwrap().0 + 1);
+                held.push(h);
+            }
+            Err(error) => {
+                assert_eq!(error, VfsError::AllocationRefused);
+                assert_eq!(refused, 1);
+                assert_eq!(*map.lock().unwrap(), before);
+                full = true;
+                break;
+            }
+        }
+    }
+    assert!(full, "bounded fill must reach a real handle-table growth request");
+    for under_reserve in [false, true] {
+        let before = map.lock().unwrap().clone();
+        let mut calls = 0;
+        assert_eq!(rig.tier.open_with_entry_reserve(&path, OpenFlags::TRUNCATE, |kind, _| {
+            assert_eq!(kind, "handle");
+            calls += 1;
+            if under_reserve { Ok(()) } else { Err(()) }
+        }).unwrap_err(), VfsError::AllocationRefused);
+        assert_eq!(calls, 1);
+        assert_eq!(*map.lock().unwrap(), before);
+        assert_eq!(rig.tier.cached_entries(), 1);
+        assert_eq!(rig.tier.cached_bytes(), 3);
+        assert_eq!(rig.tier.stat(&path).unwrap().len, 3);
+        assert_eq!(rig.tier.seek(original, SeekFrom::Current(0)).unwrap(), 1);
+        for h in &held[1..] { assert_eq!(rig.tier.seek(*h, SeekFrom::Current(0)).unwrap(), 0); }
+    }
+    let mut bytes = [0u8; 2];
+    assert_eq!(rig.tier.read(original, &mut bytes).unwrap(), 2);
+    assert_eq!(&bytes, b"bc");
+    let next = rig.tier.open(&path, OpenFlags::READ).unwrap();
+    assert_eq!(next.0, held.last().unwrap().0 + 1);
+    rig.tier.close(next).unwrap();
+    for h in held { rig.tier.close(h).unwrap(); }
+    assert_eq!(read_all(&mut open_raw(&map, &l), "/Warm"), b"abc");
+}
+
+#[test]
+fn passthrough_handle_table_refusal_precedes_backing_open() {
+    let (map, l) = fresh();
+    create_file(&mut open_raw(&map, &l), "/Disk", b"disk image");
+    let mut rig = open_tier(&map, &l, 0, 0, -1);
+    let path = p("/Disk");
+    let mut held = vec![rig.tier.open(&path, OpenFlags::READ).unwrap()];
+    let mut full = false;
+    for _ in 0..1024 {
+        let mut calls = 0;
+        let result = rig.tier.open_with_entry_reserve(&path, OpenFlags::READ, |kind, _| {
+            assert_eq!(kind, "handle");
+            calls += 1;
+            Err(())
+        });
+        match result {
+            Err(error) => {
+                assert_eq!(error, VfsError::AllocationRefused);
+                assert_eq!(calls, 1);
+                full = true;
+                break;
+            }
+            Ok(h) => { assert_eq!(calls, 0); held.push(h); }
+        }
+    }
+    assert!(full);
+    rig.tier.seek(held[0], SeekFrom::Start(2)).unwrap();
+    for flags in [OpenFlags::READ, OpenFlags::TRUNCATE] {
+        for under_reserve in [false, true] {
+            let before = map.lock().unwrap().clone();
+            let landed_before = *rig.landed.lock().unwrap();
+            let mut calls = 0;
+            assert_eq!(rig.tier.open_with_entry_reserve(&path, flags, |kind, _| {
+                assert_eq!(kind, "handle"); calls += 1;
+                if under_reserve { Ok(()) } else { Err(()) }
+            }).unwrap_err(), VfsError::AllocationRefused);
+            assert_eq!(calls, 1);
+            assert_eq!(*map.lock().unwrap(), before);
+            assert_eq!(*rig.landed.lock().unwrap(), landed_before);
+            assert_eq!(rig.tier.stat(&path).unwrap().len, 10);
+            assert_eq!(rig.tier.cached_entries(), 0);
+            assert_eq!(rig.tier.cached_bytes(), 0);
+            assert_eq!(rig.tier.seek(held[0], SeekFrom::Current(0)).unwrap(), 2);
+        }
+    }
+    let mut bytes = [0u8; 4];
+    assert_eq!(rig.tier.read(held[0], &mut bytes).unwrap(), 4);
+    assert_eq!(&bytes, b"sk i");
+    let next = rig.tier.open(&path, OpenFlags::READ).unwrap();
+    assert_eq!(next.0, held.last().unwrap().0 + 1);
+    rig.tier.close(next).unwrap();
+    for h in held { rig.tier.close(h).unwrap(); }
+    assert_eq!(read_all(&mut open_raw(&map, &l), "/Disk"), b"disk image");
+}
+
+#[test]
+fn cache_table_refusal_precedes_dirty_eviction_and_sorted_rename_reuses_slot() {
+    let (map, l) = fresh();
+    create_file(&mut open_raw(&map, &l), "/Cold", b"C");
+    let mut rig = open_tier(&map, &l, 1, 1, -1);
+    let writer = rig.tier.open(&p("/Z"), OpenFlags::CREATE).unwrap();
+    rig.tier.write(writer, b"Z").unwrap();
+    let mut fillers = Vec::new();
+    let mut full = false;
+    for i in 0..1024 {
+        let path = p(&format!("/F{i:04}"));
+        let count = rig.tier.cached_entries();
+        let before = map.lock().unwrap().clone();
+        let mut calls = 0;
+        match rig.tier.open_with_entry_reserve(&path, OpenFlags::CREATE, |kind, allocate| {
+            if kind == "cache" { calls += 1; Err(()) } else { allocate() }
+        }) {
+            Ok(h) => { assert_eq!(calls, 0); fillers.push(h); }
+            Err(error) => {
+                assert_eq!(error, VfsError::AllocationRefused);
+                assert_eq!(calls, 1);
+                assert_eq!(rig.tier.cached_entries(), count);
+                assert_eq!(*map.lock().unwrap(), before);
+                assert_eq!(rig.tier.stat(&path).unwrap_err(), VfsError::NotFound);
+                full = true;
+                break;
+            }
+        }
+    }
+    assert!(full, "bounded fill must reach a real cache-table growth request");
+    let count = rig.tier.cached_entries();
+    for under_reserve in [false, true] {
+        let before = map.lock().unwrap().clone();
+        let mut calls = 0;
+        assert_eq!(rig.tier.open_with_entry_reserve(&p("/Cold"), OpenFlags::READ, |kind, allocate| {
+            if kind == "cache" {
+                calls += 1;
+                if under_reserve { Ok(()) } else { Err(()) }
+            } else { allocate() }
+        }).unwrap_err(), VfsError::AllocationRefused);
+        assert_eq!(calls, 1);
+        assert_eq!(*map.lock().unwrap(), before, "dirty victim must not be written back");
+        assert_eq!(rig.tier.cached_entries(), count);
+        assert_eq!(rig.tier.cached_bytes(), 1);
+        assert!(rig.tier.is_cached(&p("/Z")));
+        assert!(!rig.tier.is_cached(&p("/Cold")));
+        assert_eq!(rig.tier.seek(writer, SeekFrom::Current(0)).unwrap(), 1);
+    }
+    // The cache is full, but rename reuses the removed key's storage slot.
+    // RAM-only entries must still merge in sorted key order, not insertion order.
+    rig.tier.rename(&p("/Z"), &p("/A")).unwrap();
+    assert_eq!(rig.tier.cached_entries(), count);
+    assert_eq!(rig.tier.cached_bytes(), 1);
+    assert!(!rig.tier.is_cached(&p("/Z")));
+    assert!(rig.tier.is_cached(&p("/A")));
+    let names: Vec<_> = rig.tier.read_dir(&p("/")).unwrap().into_iter().map(|e| e.name).collect();
+    let mut expected = vec!["Cold".to_string(), "A".to_string()];
+    expected.extend((0..fillers.len()).map(|i| format!("F{i:04}")));
+    assert_eq!(names, expected);
+    rig.tier.seek(writer, SeekFrom::Start(0)).unwrap();
+    let mut byte = [0u8; 1];
+    assert_eq!(rig.tier.read(writer, &mut byte).unwrap(), 1);
+    assert_eq!(&byte, b"Z");
+    rig.tier.close(writer).unwrap();
+    for h in fillers { rig.tier.close(h).unwrap(); }
+    assert_eq!(read_all(&mut open_raw(&map, &l), "/A"), b"Z");
+}

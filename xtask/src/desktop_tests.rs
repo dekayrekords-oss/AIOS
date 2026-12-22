@@ -89,6 +89,10 @@ mod exfat_cluster_buffer_tests;
 mod exfat_dir_chain_tests;
 #[path = "exfat_fat_update_tests.rs"]
 mod exfat_fat_update_tests;
+#[path = "exfat_lookup_entryset_tests.rs"]
+mod exfat_lookup_entryset_tests;
+#[path = "exfat_cow_overwrite_tests.rs"]
+mod exfat_cow_overwrite_tests;
 
 use wm::{
     client_rect, title_bar_rect, Compositor, Rect, Rgb, ScreenInfo, Theme, Wallpaper, WinId,

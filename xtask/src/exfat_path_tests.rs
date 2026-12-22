@@ -428,3 +428,44 @@ fn overwrite_refusal_keeps_file_and_handle_then_retries_straddling_commit() {
         }
     }
 }
+
+#[test]
+fn handle_slot_refusal_preserves_existing_and_uncreated_files() {
+    for flags in [OpenFlags::READ, OpenFlags::TRUNCATE, OpenFlags::CREATE] {
+        let (mut setup, map, writes, l) = fixture(3);
+        save(&mut setup, "/OLD.TXT", b"old bytes");
+        drop(setup);
+        // A fresh mount starts with an empty, unallocated handle table.
+        let mut fs = ExFatFilesystem::open(Box::new(device(&map, &l, &writes))).unwrap();
+        let target = if flags == OpenFlags::CREATE { p("/NEW.TXT") } else { p("/OLD.TXT") };
+        let before = map.lock().unwrap().clone();
+        writes.store(0, Ordering::Relaxed);
+        let mut calls = 0;
+        assert_eq!(fs.open_with_handle_reserve(&target, flags, || {
+            calls += 1;
+            Err(())
+        }).unwrap_err(), VfsError::AllocationRefused);
+        assert_eq!(calls, 1);
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+        assert_eq!(*map.lock().unwrap(), before);
+        assert_eq!(fs.stat(&p("/NEW.TXT")).unwrap_err(), VfsError::NotFound);
+        let h = FileSystem::open(&mut fs, &p("/OLD.TXT"), OpenFlags::READ).unwrap();
+        assert_eq!(h.0, 1);
+        let mut data = [0; 9];
+        assert_eq!(fs.read(h, &mut data).unwrap(), 9);
+        assert_eq!(&data, b"old bytes");
+        let h2 = FileSystem::open(&mut fs, &p("/OLD.TXT"), OpenFlags::READ).unwrap();
+        assert_eq!(h2.0, 2);
+        fs.close(h).unwrap();
+        let mut again = [0; 9];
+        assert_eq!(fs.read(h2, &mut again).unwrap(), 9);
+        assert_eq!(&again, b"old bytes");
+        fs.close(h2).unwrap();
+        let h = FileSystem::open(&mut fs, &target, flags).unwrap();
+        fs.close(h).unwrap();
+        let mut check = ExFatFilesystem::open(Box::new(device(&map, &l, &writes))).unwrap();
+        if flags == OpenFlags::READ { assert_eq!(read(&mut check, "/OLD.TXT"), b"old bytes"); }
+        if flags == OpenFlags::TRUNCATE { assert!(read(&mut check, "/OLD.TXT").is_empty()); }
+        if flags == OpenFlags::CREATE { assert!(read(&mut check, "/NEW.TXT").is_empty()); }
+    }
+}

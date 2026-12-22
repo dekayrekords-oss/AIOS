@@ -269,3 +269,82 @@ fn directory_io_refusals_keep_unlink_before_free_rollback() {
         assert!(volume.find_in_dir(2, &encode_83("NEW.TXT").unwrap()).is_err());
     }
 }
+
+#[test]
+fn handle_slot_refusal_precedes_create_and_truncate() {
+    for flags in [OpenFlags::READ, OpenFlags::TRUNCATE, OpenFlags::CREATE] {
+        let disk = image(1);
+        set_fat(&disk, 3, FAT_EOC);
+        let old = make_entry(&encode_83("OLD.TXT").unwrap(), 0x20, 3, 4);
+        put_entry(&disk, 2, 0, &old);
+        {
+            let mut state = disk.lock().unwrap();
+            let data = (DATA_START + 1) * SECTOR;
+            state.bytes[data..data + 4].copy_from_slice(b"old!");
+            state.writes.clear();
+        }
+        let mut fs = FatFilesystem::open(Box::new(Disk(disk.clone()))).unwrap();
+        let target = Path::parse(if flags == OpenFlags::CREATE { "/NEW.TXT" } else { "/OLD.TXT" }).unwrap();
+        let before = disk.lock().unwrap().bytes.clone();
+        let mut calls = 0;
+        assert_eq!(fs.open_with_handle_reserve(&target, flags, || {
+            calls += 1;
+            Err(())
+        }).unwrap_err(), VfsError::AllocationRefused);
+        assert_eq!(calls, 1);
+        assert_eq!(disk.lock().unwrap().bytes, before);
+        assert!(disk.lock().unwrap().writes.is_empty());
+        assert_eq!(fs.stat(&Path::parse("/NEW.TXT").unwrap()).unwrap_err(), VfsError::NotFound);
+        let h = FileSystem::open(&mut fs, &Path::parse("/OLD.TXT").unwrap(), OpenFlags::READ).unwrap();
+        assert_eq!(h.0, 1);
+        let mut data = [0; 4];
+        assert_eq!(fs.read(h, &mut data).unwrap(), 4);
+        assert_eq!(&data, b"old!");
+        let h2 = FileSystem::open(&mut fs, &Path::parse("/OLD.TXT").unwrap(), OpenFlags::READ).unwrap();
+        assert_eq!(h2.0, 2);
+        fs.close(h).unwrap();
+        let mut again = [0; 4];
+        assert_eq!(fs.read(h2, &mut again).unwrap(), 4);
+        assert_eq!(&again, b"old!");
+        fs.close(h2).unwrap();
+        let h = FileSystem::open(&mut fs, &target, flags).unwrap();
+        fs.close(h).unwrap();
+        let mut check = FatFilesystem::open(Box::new(Disk(disk.clone()))).unwrap();
+        let target_stat = check.stat(&target).unwrap();
+        if flags == OpenFlags::READ { assert_eq!(target_stat.len, 4); }
+        if flags == OpenFlags::TRUNCATE || flags == OpenFlags::CREATE { assert_eq!(target_stat.len, 0); }
+    }
+}
+
+#[test]
+fn mkdir_buffer_refusal_precedes_cluster_allocation_and_retry_succeeds() {
+    for under_reserve in [false, true] {
+        let disk = image(2);
+        let mut fs = FatFilesystem::open(Box::new(Disk(disk.clone()))).unwrap();
+        let target = Path::parse("/NEWDIR").unwrap();
+        let before = disk.lock().unwrap().bytes.clone();
+        let mut calls = 0;
+        assert_eq!(fs.create_dir_with_buffer_reserve(&target, |buffer, bytes| {
+            calls += 1;
+            assert!(buffer.is_empty());
+            assert_eq!(bytes, 2 * SECTOR);
+            if under_reserve { Ok(()) } else { Err(()) }
+        }), Err(VfsError::AllocationRefused));
+        assert_eq!(calls, 1);
+        assert_eq!(disk.lock().unwrap().bytes, before);
+        assert!(disk.lock().unwrap().writes.is_empty());
+        assert_eq!(fat(&disk, 0, 3), 0);
+        assert_eq!(fat(&disk, 1, 3), 0);
+        assert_eq!(fs.stat(&target).unwrap_err(), VfsError::NotFound);
+
+        fs.create_dir(&target).unwrap();
+        assert_ne!(fat(&disk, 0, 3), 0);
+        assert_eq!(fat(&disk, 0, 3), fat(&disk, 1, 3));
+        let new_dir = cluster_bytes(&disk, 3);
+        assert_eq!(new_dir[0], b'.');
+        assert_eq!(&new_dir[32..34], b"..");
+        assert_eq!(new_dir[64], 0);
+        let mut remounted = FatFilesystem::open(Box::new(Disk(disk.clone()))).unwrap();
+        assert!(remounted.stat(&target).is_ok());
+    }
+}

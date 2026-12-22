@@ -19,8 +19,8 @@ mod fat_cache;
 mod save_alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
+#[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -1562,9 +1562,37 @@ impl FatVol {
 }
 
 /// FAT32 filesystem implementing `aios-vfs::FileSystem`.
+// A handle slot is reserved before any create or truncate reaches disk.
+// IDs remain in insertion order, matching increasing BTreeMap key order.
+struct OpenHandles<T>(Vec<(u64, T)>);
+impl<T> OpenHandles<T> {
+    fn new() -> Self { Self(Vec::new()) }
+    fn reserve_one(&mut self, hook: &mut impl FnMut() -> Result<(), ()>) -> Result<(), VfsError> {
+        if self.0.len() == self.0.capacity() {
+            hook().map_err(|_| VfsError::AllocationRefused)?;
+            self.0.try_reserve(1).map_err(|_| VfsError::AllocationRefused)?;
+        }
+        Ok(())
+    }
+    fn get(&self, key: &u64) -> Option<&T> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+    fn get_mut(&mut self, key: &u64) -> Option<&mut T> {
+        self.0.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+    fn insert(&mut self, key: u64, value: T) {
+        if let Some(v) = self.get_mut(&key) { *v = value; } else { self.0.push((key, value)); }
+    }
+    fn remove(&mut self, key: &u64) -> Option<T> {
+        self.0.iter().position(|(k, _)| k == key).map(|i| self.0.remove(i).1)
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize { self.0.len() }
+}
+
 pub struct FatFilesystem {
     vol: FatVol,
-    open: BTreeMap<u64, (u32, u32, u64)>,
+    open: OpenHandles<(u32, u32, u64)>,
     next_handle: u64,
 }
 
@@ -1573,7 +1601,7 @@ impl FatFilesystem {
         let vol = FatVol::open(dev)?;
         Ok(Self {
             vol,
-            open: BTreeMap::new(),
+            open: OpenHandles::new(),
             next_handle: 1,
         })
     }
@@ -1658,6 +1686,18 @@ impl FatFilesystem {
     }
 
     fn make_dir(&mut self, path: &Path) -> Result<(), VfsError> {
+        self.create_dir_with_buffer_reserve(path, |buffer, bytes| {
+            buffer.try_reserve_exact(bytes).map_err(|_| ())
+        })
+    }
+
+    /// Create a directory, reserving its cluster buffer before disk allocation.
+    /// The reservation callback must leave capacity for `bytes` bytes.
+    pub fn create_dir_with_buffer_reserve(
+        &mut self,
+        path: &Path,
+        mut reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), ()>,
+    ) -> Result<(), VfsError> {
         let name = path.file_name().ok_or(VfsError::InvalidPath)?;
         let parent = path.parent().ok_or(VfsError::NotFound)?;
         let (cur, _, _) = self.resolve(&parent, true)?;
@@ -1673,9 +1713,15 @@ impl FatFilesystem {
             Err(VfsError::NotFound) => {}
             Err(e) => return Err(e),
         }
-        let cluster = self.vol.alloc_cluster()?;
         let bpc = self.vol.bpb().bytes_per_cluster() as usize;
-        let mut blank = vec![0u8; bpc];
+        let mut blank = Vec::new();
+        reserve(&mut blank, bpc).map_err(|_| VfsError::AllocationRefused)?;
+        if blank.capacity() < bpc {
+            return Err(VfsError::AllocationRefused);
+        }
+        blank.clear();
+        blank.resize(bpc, 0);
+        let cluster = self.vol.alloc_cluster()?;
         let dot = make_entry(&fixed_name(b"."), ATTR_DIRECTORY, cluster, 0);
         let dotdot = make_entry(&fixed_name(b".."), ATTR_DIRECTORY, cur, 0);
         blank[0..32].copy_from_slice(&dot);
@@ -1706,6 +1752,44 @@ impl FatFilesystem {
         }
         Ok(())
     }
+    pub fn open_with_handle_reserve(&mut self, path: &Path, flags: OpenFlags, mut hook: impl FnMut() -> Result<(), ()>) -> Result<Handle, VfsError> {
+        // The old `is_err()` authorized a create for three different answers: an
+        // absent name, a name taken by a directory, and a lookup that could not be
+        // read at all. The first two keep the verdicts they have always had on
+        // this candidate -- `NotFound` creates, and `NotFile` is the historical
+        // `AlreadyExists` for a name taken by a directory, audited here rather
+        // than assumed -- and only the third changes, to propagate.
+        let mut reserved = false;
+        if flags.create {
+            match self.resolve(path, false) {
+                // The name is there; nothing to create.
+                Ok(_) => {}
+                Err(VfsError::NotFound) => {
+                    self.open.reserve_one(&mut hook)?;
+                    reserved = true;
+                    self.make_new_file(path)?;
+                },
+                Err(VfsError::NotFile) => return Err(VfsError::AlreadyExists),
+                // Everything else is the lookup's own failure, and it is the
+                // caller's to see.
+                Err(e) => return Err(e),
+            }
+        }
+        let (cluster, mut size, attr) = self.resolve(path, false)?;
+        if attr & ATTR_DIRECTORY != 0 {
+            return Err(VfsError::IsDir);
+        }
+        if !reserved { self.open.reserve_one(&mut hook)?; }
+        if flags.truncate {
+            size = 0;
+            self.vol.set_file_size(cluster, 0)?;
+        }
+        let h = self.next_handle;
+        self.next_handle += 1;
+        self.open.insert(h, (cluster, size, 0));
+        Ok(Handle(h))
+    }
+
 }
 
 impl FileSystem for FatFilesystem {
@@ -1731,35 +1815,7 @@ impl FileSystem for FatFilesystem {
     }
 
     fn open(&mut self, path: &Path, flags: OpenFlags) -> Result<Handle, VfsError> {
-        // The old `is_err()` authorized a create for three different answers: an
-        // absent name, a name taken by a directory, and a lookup that could not be
-        // read at all. The first two keep the verdicts they have always had on
-        // this candidate -- `NotFound` creates, and `NotFile` is the historical
-        // `AlreadyExists` for a name taken by a directory, audited here rather
-        // than assumed -- and only the third changes, to propagate.
-        if flags.create {
-            match self.resolve(path, false) {
-                // The name is there; nothing to create.
-                Ok(_) => {}
-                Err(VfsError::NotFound) => self.make_new_file(path)?,
-                Err(VfsError::NotFile) => return Err(VfsError::AlreadyExists),
-                // Everything else is the lookup's own failure, and it is the
-                // caller's to see.
-                Err(e) => return Err(e),
-            }
-        }
-        let (cluster, mut size, attr) = self.resolve(path, false)?;
-        if attr & ATTR_DIRECTORY != 0 {
-            return Err(VfsError::IsDir);
-        }
-        if flags.truncate {
-            size = 0;
-            self.vol.set_file_size(cluster, 0)?;
-        }
-        let h = self.next_handle;
-        self.next_handle += 1;
-        self.open.insert(h, (cluster, size, 0));
-        Ok(Handle(h))
+        self.open_with_handle_reserve(path, flags, || Ok(()))
     }
 
     fn read(&mut self, handle: Handle, buf: &mut [u8]) -> Result<usize, VfsError> {

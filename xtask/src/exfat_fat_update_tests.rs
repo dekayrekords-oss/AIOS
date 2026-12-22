@@ -803,3 +803,177 @@ fn raw_directory_refuses_each_set_name_and_output_reservation() {
     }
     assert!(refused >= 6);
 }
+
+#[test]
+fn cold_cache_load_refusals_precede_directory_append_and_leave_cache_absent() {
+    let (map, l) = fresh_volume(9, 0, 2048);
+    let (dev, _) = RecordingDev::new(&map, &l);
+    let mut setup = ExFatVol::open(Box::new(dev)).unwrap();
+    let cb = setup.cluster_bytes() as usize;
+    let dir = setup.alloc_cluster().unwrap();
+    setup.write_cluster(dir, &vec![0; cb]).unwrap();
+    let mut len = Some(cb as u64);
+    let one = setup.build_file_set("ONE.TXT", false, 0, 0, 0, false).unwrap();
+    let two = setup.build_file_set("TWO.TXT", false, 0, 0, 0, false).unwrap();
+    setup.dir_append_set(dir, false, &mut len, &one).unwrap();
+    let before = map.lock().unwrap().clone();
+    // Seven hooks cover the set copy, the real interpreter's three
+    // reservations, the uppercase key, cache-entry vector and cache index.
+    for fail_at in 0..7 {
+        let (dev, handles) = RecordingDev::new(&map, &l);
+        let mut vol = ExFatVol::open(Box::new(dev)).unwrap();
+        handles.write_ops.lock().unwrap().clear();
+        let mut calls = 0;
+        let mut dl = len;
+        assert_eq!(vol.dir_append_set_with_cache_hooks(dir, false, &mut dl, &two,
+            |buf, n| buf.try_reserve_exact(n).map_err(|_| VfsError::Io),
+            || Ok(()), || {
+                let fail = calls == fail_at;
+                calls += 1;
+                if fail { Err(VfsError::AllocationRefused) } else { Ok(()) }
+            }).unwrap_err(), VfsError::AllocationRefused);
+        assert_eq!(calls, fail_at + 1);
+        assert_eq!(dl, len);
+        assert!(handles.write_ops.lock().unwrap().is_empty());
+        assert_eq!(*map.lock().unwrap(), before);
+        handles.read_ops.lock().unwrap().clear();
+        assert_eq!(dir_names(&mut vol, dir, false, len), vec!["ONE.TXT"]);
+        assert!(handles.read_ops.lock().unwrap().iter().any(|&(lba, _)| lba == l.cluster_lba(dir)));
+    }
+}
+
+#[test]
+fn cached_append_reservation_refusals_keep_disk_write_and_drop_cache() {
+    // A fresh, empty cached directory guarantees the entry vector has no
+    // capacity, so each of the three injected calls is a real reservation.
+    for fail_at in 0..3 {
+        let (map, l) = fresh_volume(9, 0, 2048);
+        let (dev, handles) = RecordingDev::new(&map, &l);
+        let mut vol = ExFatVol::open(Box::new(dev)).unwrap();
+        let cb = vol.cluster_bytes() as usize;
+        let dir = vol.alloc_cluster().unwrap();
+        vol.write_cluster(dir, &vec![0; cb]).unwrap();
+        let mut len = Some(cb as u64);
+        assert!(dir_names(&mut vol, dir, false, len).is_empty());
+        let set = vol.build_file_set("NEW.TXT", false, 0, 0, 0, false).unwrap();
+        handles.write_ops.lock().unwrap().clear();
+        let mut calls = 0;
+        let off = vol.dir_append_set_with_cache_hooks(dir, false, &mut len, &set,
+            |buf, n| buf.try_reserve_exact(n).map_err(|_| VfsError::Io),
+            || Ok(()), || {
+                let fail = calls == fail_at;
+                calls += 1;
+                if fail { Err(VfsError::AllocationRefused) } else { Ok(()) }
+            }).unwrap();
+        assert_eq!(calls, fail_at + 1);
+        assert_eq!(off, 0);
+        assert!(!handles.write_ops.lock().unwrap().is_empty());
+        handles.read_ops.lock().unwrap().clear();
+        assert_eq!(dir_names(&mut vol, dir, false, len), vec!["NEW.TXT"]);
+        assert!(handles.read_ops.lock().unwrap().iter().any(|&(lba, _)| lba == l.cluster_lba(dir)));
+        handles.read_ops.lock().unwrap().clear();
+        assert_eq!(dir_names(&mut vol, dir, false, len), vec!["NEW.TXT"]);
+        assert!(handles.read_ops.lock().unwrap().is_empty());
+        let (dev, _) = RecordingDev::new(&map, &l);
+        let mut remount = ExFatVol::open(Box::new(dev)).unwrap();
+        assert_eq!(dir_names(&mut remount, dir, false, len), vec!["NEW.TXT"]);
+    }
+}
+
+
+#[test]
+fn mount_buffer_refusals_leave_media_unchanged_and_retry_preserves_upcase() {
+    for (bps, spc, clusters) in [(9, 0, 2048), (12, 1, 256)] {
+        let (map, l) = fresh_volume(bps, spc, clusters);
+        assert!(l.volume_length * l.ss >= 1 << 20);
+        let before = map.lock().unwrap().clone();
+        // Main boot region, FAT-sector cache, then the 65,536-entry map.
+        for fail_at in 0..3 {
+            let (dev, handles) = RecordingDev::new(&map, &l);
+            let mut calls = 0;
+            let result = ExFatVol::open_with_mount_reservation_hook(Box::new(dev), || {
+                let refuse = calls == fail_at;
+                calls += 1;
+                if refuse { Err(VfsError::AllocationRefused) } else { Ok(()) }
+            });
+            assert!(matches!(result, Err(VfsError::AllocationRefused)));
+            assert_eq!(calls, fail_at + 1);
+            assert!(handles.write_ops.lock().unwrap().is_empty());
+            assert_eq!(*map.lock().unwrap(), before);
+            if fail_at == 0 {
+                assert_eq!(*handles.read_ops.lock().unwrap(), vec![(0, l.ss as usize)]);
+            }
+        }
+        let (dev, handles) = RecordingDev::new(&map, &l);
+        let mut calls = 0;
+        let vol = ExFatVol::open_with_mount_reservation_hook(Box::new(dev), || {
+            calls += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(vol.bytes_per_sector(), l.ss);
+        assert_eq!(vol.cluster_bytes(), l.cluster_bytes);
+        assert_eq!(vol.root_cluster(), l.root_cluster);
+        // Compressed identity runs, ASCII/Latin-1 mappings, the last map
+        // entry and a supplementary character's two surrogate code units.
+        assert_eq!(vol.try_upcase_name("aAzZéøÿΩ\u{ffff}\u{10000}").unwrap(),
+            vec![0x41, 0x41, 0x5a, 0x5a, 0xc9, 0xd8, 0xff, 0x3a9, 0xffff, 0xd800, 0xdc00]);
+        assert!(vol.upcase_eq("résumé", "RÉSUMÉ"));
+        assert!(handles.write_ops.lock().unwrap().is_empty());
+        assert_eq!(*map.lock().unwrap(), before);
+        let (dev, handles) = RecordingDev::new(&map, &l);
+        assert!(ExFatVol::open(Box::new(dev)).is_ok());
+        assert!(handles.write_ops.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn backup_mount_buffer_refusals_preserve_retry_and_upcase_checksum_order() {
+    for (bps, spc, clusters) in [(9, 0, 2048), (12, 1, 256)] {
+        let (map, l) = fresh_volume(bps, spc, clusters);
+        assert!(l.volume_length * l.ss >= 1 << 20);
+        // Keep sector zero parseable, but make its checksum sector invalid.
+        map.lock().unwrap().get_mut(&11).unwrap()[0] ^= 1;
+        let before = map.lock().unwrap().clone();
+        // The backup boot-region attempt adds one real reservation.
+        for fail_at in 0..4 {
+            let (dev, handles) = RecordingDev::new(&map, &l);
+            let mut calls = 0;
+            let result = ExFatVol::open_with_mount_reservation_hook(Box::new(dev), || {
+                let refuse = calls == fail_at;
+                calls += 1;
+                if refuse { Err(VfsError::AllocationRefused) } else { Ok(()) }
+            });
+            assert!(matches!(result, Err(VfsError::AllocationRefused)));
+            assert_eq!(calls, fail_at + 1);
+            assert!(handles.write_ops.lock().unwrap().is_empty());
+            assert_eq!(*map.lock().unwrap(), before);
+            let backup_read = handles.read_ops.lock().unwrap().contains(&(12, 12 * l.ss as usize));
+            assert_eq!(backup_read, fail_at >= 2);
+        }
+        let (dev, handles) = RecordingDev::new(&map, &l);
+        let mut calls = 0;
+        let vol = ExFatVol::open_with_mount_reservation_hook(Box::new(dev), || {
+            calls += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(calls, 4);
+        assert_eq!(vol.root_cluster(), l.root_cluster);
+        assert!(vol.upcase_eq("résumé", "RÉSUMÉ"));
+        assert!(handles.write_ops.lock().unwrap().is_empty());
+        assert_eq!(*map.lock().unwrap(), before);
+        // The up-case checksum is checked before admitting its expanded map.
+        map.lock().unwrap().get_mut(&l.cluster_lba(l.upcase_first)).unwrap()[0] ^= 1;
+        let corrupt = map.lock().unwrap().clone();
+        let (dev, handles) = RecordingDev::new(&map, &l);
+        let mut calls = 0;
+        let result = ExFatVol::open_with_mount_reservation_hook(Box::new(dev), || {
+            calls += 1;
+            Ok(())
+        });
+        assert!(matches!(result, Err(VfsError::Io)));
+        assert_eq!(calls, 3);
+        assert!(handles.write_ops.lock().unwrap().is_empty());
+        assert_eq!(*map.lock().unwrap(), corrupt);
+    }
+}

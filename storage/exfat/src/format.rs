@@ -185,7 +185,7 @@ pub fn file_entry_set(name: &str, is_dir: bool, first: u32, data_len: u64, no_ch
     let mut chars: Vec<u16> = name.encode_utf16().collect();
     chars.resize(name_entries * 15, 0);
     for (j, c) in chars.iter().enumerate() {
-        let o = 64 + 2 + j * 2; // FileName at byte 2 of the name entry
+        let o = 64 + (j / 15) * 32 + 2 + (j % 15) * 2;
         put16(&mut set, o, *c);
     }
     // Set checksum over the whole set, skipping bytes 2,3 of the primary.

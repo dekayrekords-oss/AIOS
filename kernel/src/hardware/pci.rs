@@ -254,7 +254,7 @@ pub fn enable_memory_bus_master(device: &PciDevice) {
         device.dev,
         device.func,
         0x04,
-        command | (1 << 1) | (1 << 2),
+        (command & 0x0000_ffff) | (1 << 1) | (1 << 2),
     );
 }
 

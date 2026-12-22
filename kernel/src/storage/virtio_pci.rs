@@ -193,7 +193,7 @@ impl VirtioPciDevice {
 
         // Size the BARs with memory decode OFF: sizing writes all-ones into
         // the BAR, and a decoding device would briefly claim that address.
-        pci::write_config_u32(bus, dev, func, 0x04, cmd & !CMD_MEM_SPACE);
+        pci::write_config_u32(bus, dev, func, 0x04, (cmd & 0x0000_ffff) & !CMD_MEM_SPACE);
         let mut bars: [Option<(u64, u64)>; 6] = [None; 6];
         let mut i: usize = 0;
         while i < 6 {
@@ -210,7 +210,13 @@ impl VirtioPciDevice {
             };
         }
         // Decode and bus mastering on, now that the BARs are back in place.
-        pci::write_config_u32(bus, dev, func, 0x04, cmd | CMD_MEM_SPACE | CMD_BUS_MASTER);
+        pci::write_config_u32(
+            bus,
+            dev,
+            func,
+            0x04,
+            (cmd & 0x0000_ffff) | CMD_MEM_SPACE | CMD_BUS_MASTER,
+        );
 
         let mut common = CapRegion::default();
         let mut notify = CapRegion::default();

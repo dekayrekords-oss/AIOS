@@ -51,13 +51,85 @@
 //! full image from exFAT in one pass (a large model pays its full read once,
 //! then every later read is RAM); nothing is streamed lazily.
 
-use alloc::collections::BTreeMap;
+use core::borrow::Borrow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use aios_vfs::{DirEntry, FileSystem, FileType, Handle, OpenFlags, Path, SeekFrom, Stat, VfsError};
 
 use crate::ExFatFilesystem;
+
+/// Sorted entries retain BTreeMap's key order without allocating nodes.
+/// Each new entry is admitted before any cache or backing-file mutation.
+struct EntryTable<K, V> {
+    entries: Vec<(K, V)>,
+}
+
+impl<K: Ord, V> EntryTable<K, V> {
+    fn new() -> Self { Self { entries: Vec::new() } }
+    fn len(&self) -> usize { self.entries.len() }
+    fn is_empty(&self) -> bool { self.entries.is_empty() }
+    fn position<Q: Ord + ?Sized>(&self, key: &Q) -> Result<usize, usize>
+    where K: Borrow<Q> {
+        self.entries.binary_search_by(|(stored, _)| stored.borrow().cmp(key))
+    }
+    fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
+    where K: Borrow<Q> {
+        self.position(key).ok().map(|i| &self.entries[i].1)
+    }
+    fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where K: Borrow<Q> {
+        let i = self.position(key).ok()?;
+        Some(&mut self.entries[i].1)
+    }
+    fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+    where K: Borrow<Q> { self.position(key).is_ok() }
+    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.entries.iter().map(|(key, value)| (key, value))
+    }
+    fn keys(&self) -> impl Iterator<Item = &K> {
+        self.entries.iter().map(|(key, _)| key)
+    }
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.entries.iter_mut().map(|(_, value)| value)
+    }
+    fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    where K: Borrow<Q> {
+        self.position(key).ok().map(|i| self.entries.remove(i).1)
+    }
+    fn clear(&mut self) { self.entries.clear(); }
+    fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
+        self.entries.retain_mut(|(key, value)| keep(key, value));
+    }
+    fn reserve_new(
+        &mut self,
+        kind: &'static str,
+        reserve: &mut impl FnMut(&'static str, &mut dyn FnMut() -> Result<(), ()>) -> Result<(), ()>,
+    ) -> Result<(), VfsError> {
+        if self.entries.len() == self.entries.capacity() {
+            let result = {
+                let mut allocate = || self.entries.try_reserve(1).map_err(|_| ());
+                reserve(kind, &mut allocate)
+            };
+            if result.is_err() || self.entries.len() == self.entries.capacity() {
+                return Err(VfsError::AllocationRefused);
+            }
+        }
+        Ok(())
+    }
+    // Callers either reserved a new slot before publication, or just removed
+    // the old key (rename). Neither insertion nor replacement grows storage.
+    fn insert_reserved(&mut self, key: K, value: V) -> Option<V> {
+        match self.position(&key) {
+            Ok(i) => Some(core::mem::replace(&mut self.entries[i].1, value)),
+            Err(i) => {
+                debug_assert!(self.entries.len() < self.entries.capacity());
+                self.entries.insert(i, (key, value));
+                None
+            }
+        }
+    }
+}
 
 /// One cached file: the RAM image plus its dirty (not yet written back) and
 /// LRU state.
@@ -77,8 +149,8 @@ enum TierHandle {
 /// The tiered filesystem: RAM cache in front of the exFAT volume.
 pub struct TieredFs {
     disk: ExFatFilesystem,
-    ram: BTreeMap<String, RamFile>,
-    handles: BTreeMap<u64, TierHandle>,
+    ram: EntryTable<String, RamFile>,
+    handles: EntryTable<u64, TierHandle>,
     next_handle: u64,
     budget: usize,
     hot_max: usize,
@@ -146,8 +218,8 @@ impl TieredFs {
     pub fn with_budget(disk: ExFatFilesystem, budget: usize, hot_max: usize) -> Self {
         TieredFs {
             disk,
-            ram: BTreeMap::new(),
-            handles: BTreeMap::new(),
+            ram: EntryTable::new(),
+            handles: EntryTable::new(),
             next_handle: 1,
             budget,
             hot_max: hot_max.min(budget),
@@ -287,7 +359,7 @@ impl TieredFs {
         }
         let tick = self.bump_tick();
         self.used += data.len();
-        self.ram.insert(
+        self.ram.insert_reserved(
             key,
             RamFile {
                 data,
@@ -394,7 +466,7 @@ impl FileSystem for TieredFs {
     }
 
     fn open(&mut self, path: &Path, flags: OpenFlags) -> Result<Handle, VfsError> {
-        self.open_with_key_reserve(path, flags, reserve_key)
+        self.open_with_entry_reserve(path, flags, |_, allocate| allocate())
     }
 
     fn read(&mut self, handle: Handle, buf: &mut [u8]) -> Result<usize, VfsError> {
@@ -606,12 +678,14 @@ impl TieredFs {
         }
         // Re-key the RAM entry; a stale cached image at `to` (replaced by
         // the rename on disk) is dropped.
+        // Removing `from` frees a slot even when `to` was not cached.
+        // The re-key below cannot allocate after the namespace commit.
         if let Some(mut f) = self.ram.remove(from_key) {
             if !existed {
                 // RAM-only file: keep it dirty so it publishes at `to`.
                 f.dirty = true;
             }
-            if let Some(old) = self.ram.insert(replacement.expect("reserved cache key"), f) {
+            if let Some(old) = self.ram.insert_reserved(replacement.expect("reserved cache key"), f) {
                 self.used -= old.data.len();
             }
             // Retarget open handles from the old key to the new one, so a
@@ -640,7 +714,7 @@ impl TieredFs {
     ) -> Result<Vec<DirEntry>, VfsError> {
         let mut entries = self.disk.read_dir(path)?;
         let dir_key = key_of(path);
-        for (key, f) in &self.ram {
+        for (key, f) in self.ram.iter() {
             if !cached_parent_matches(Path::parse(key), dir_key)? {
                 continue;
             }
@@ -700,7 +774,44 @@ impl TieredFs {
         path: &Path,
         flags: OpenFlags,
         reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), ()>,
+        keys: impl FnMut(&mut String, usize) -> Result<(), ()>,
+    ) -> Result<Handle, VfsError> {
+        self.open_with_entry_reservations(path, flags, reserve, keys, &mut |_, allocate| allocate())
+    }
+
+    /// Open with fallible table-storage admission. `kind` is "handle" or
+    /// "cache". The provider invokes the supplied real reservation, or
+    /// returns Err to refuse it. An Ok without enough capacity also refuses.
+    /// Only requests that actually need capacity call the provider. All such
+    /// requests finish before eviction, truncation, slurp or backing open.
+    pub fn open_with_entry_reserve(
+        &mut self,
+        path: &Path,
+        flags: OpenFlags,
+        mut entries: impl FnMut(&'static str, &mut dyn FnMut() -> Result<(), ()>) -> Result<(), ()>,
+    ) -> Result<Handle, VfsError> {
+        self.open_with_entry_reservations(path, flags,
+            |data, additional| data.try_reserve_exact(additional).map_err(|_| ()),
+            reserve_key, &mut entries)
+    }
+
+    fn reserve_open_entries(
+        &mut self,
+        cache: bool,
+        entries: &mut impl FnMut(&'static str, &mut dyn FnMut() -> Result<(), ()>) -> Result<(), ()>,
+    ) -> Result<(), VfsError> {
+        self.handles.reserve_new("handle", entries)?;
+        if cache { self.ram.reserve_new("cache", entries)?; }
+        Ok(())
+    }
+
+    fn open_with_entry_reservations(
+        &mut self,
+        path: &Path,
+        flags: OpenFlags,
+        reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), ()>,
         mut keys: impl FnMut(&mut String, usize) -> Result<(), ()>,
+        entries: &mut impl FnMut(&'static str, &mut dyn FnMut() -> Result<(), ()>) -> Result<(), ()>,
     ) -> Result<Handle, VfsError> {
         let key = key_of(path);
         // A mutating open (truncate of an existing file, create of an
@@ -712,8 +823,9 @@ impl TieredFs {
         }
         if self.ram.contains_key(key) {
             let handle_key = owned_key(key, &mut keys)?;
+            self.reserve_open_entries(false, entries)?;
             let tick = self.bump_tick();
-            let old_len = self.ram[key].data.len();
+            let old_len = self.ram.get(key).expect("cached").data.len();
             let f = self.ram.get_mut(key).expect("cached");
             if flags.truncate {
                 f.data.clear();
@@ -723,7 +835,7 @@ impl TieredFs {
             self.used = (self.used as isize + f.data.len() as isize - old_len as isize) as usize;
             let h = self.next_handle;
             self.next_handle += 1;
-            self.handles.insert(h, TierHandle::Ram { key: handle_key, pos: 0 });
+            self.handles.insert_reserved(h, TierHandle::Ram { key: handle_key, pos: 0 });
             return Ok(Handle(h));
         }
         match self.disk.stat(path) {
@@ -739,10 +851,11 @@ impl TieredFs {
                         // and clearing the old image.
                         let cache_key = owned_key(key, &mut keys)?;
                         let handle_key = owned_key(key, &mut keys)?;
+                        self.reserve_open_entries(true, entries)?;
                         self.cache_insert(cache_key, Vec::new(), true)?;
                         let h = self.next_handle;
                         self.next_handle += 1;
-                        self.handles.insert(h, TierHandle::Ram { key: handle_key, pos: 0 });
+                        self.handles.insert_reserved(h, TierHandle::Ram { key: handle_key, pos: 0 });
                         return Ok(Handle(h));
                     }
                 } else if let Ok(expected_len) = usize::try_from(len) {
@@ -750,6 +863,7 @@ impl TieredFs {
                         // Both owners exist before eviction/slurp changes the cache.
                         let cache_key = owned_key(key, &mut keys)?;
                         let handle_key = owned_key(key, &mut keys)?;
+                        self.reserve_open_entries(true, entries)?;
                         let room = match self.ensure_room_with_path_reserve(expected_len, &mut keys) {
                             Ok(()) => true,
                             // Memory refusal must not masquerade as a cache
@@ -765,7 +879,7 @@ impl TieredFs {
                                     self.cache_insert(cache_key, data, false)?;
                                     let h = self.next_handle;
                                     self.next_handle += 1;
-                                    self.handles.insert(h, TierHandle::Ram { key: handle_key, pos: 0 });
+                                    self.handles.insert_reserved(h, TierHandle::Ram { key: handle_key, pos: 0 });
                                     return Ok(Handle(h));
                                 }
                             }
@@ -774,10 +888,13 @@ impl TieredFs {
                 }
                 // Too big to cache, no room, or slurp reservation refused:
                 // passthrough disk handle.
+                // No fallible tier storage remains after the backing open.
+                // Slurp's separate backing handle has already been closed.
+                self.reserve_open_entries(false, entries)?;
                 let h = self.disk.open(path, flags)?;
                 let th = self.next_handle;
                 self.next_handle += 1;
-                self.handles.insert(th, TierHandle::Disk { h, pos: 0 });
+                self.handles.insert_reserved(th, TierHandle::Disk { h, pos: 0 });
                 Ok(Handle(th))
             }
             Ok(Stat {
@@ -790,10 +907,11 @@ impl TieredFs {
                 // publishes (an empty file) at close, like the raw fs.
                 let cache_key = owned_key(key, &mut keys)?;
                 let handle_key = owned_key(key, &mut keys)?;
+                self.reserve_open_entries(true, entries)?;
                 self.cache_insert(cache_key, Vec::new(), true)?;
                 let h = self.next_handle;
                 self.next_handle += 1;
-                self.handles.insert(h, TierHandle::Ram { key: handle_key, pos: 0 });
+                self.handles.insert_reserved(h, TierHandle::Ram { key: handle_key, pos: 0 });
                 Ok(Handle(h))
             }
             Err(e) => Err(e),
