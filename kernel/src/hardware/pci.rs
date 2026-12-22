@@ -38,7 +38,6 @@ pub struct PciDevice {
     pub class_base: u8,
     pub class_sub: u8,
     pub prog_if: u8,
-    pub header_type: u8,
     pub secondary_bus: Option<u32>,
     // BARs: physical base addresses (64-bit aware). 0 = unimplemented.
     pub bars: [u64; 6],
@@ -169,7 +168,6 @@ fn read_device(bus: u32, dev: u32, func: u32) -> Option<(PciDevice, bool)> {
             class_base,
             class_sub,
             prog_if,
-            header_type,
             secondary_bus,
             bars,
             bar_sizes,
