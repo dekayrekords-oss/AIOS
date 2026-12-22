@@ -4,6 +4,9 @@ use aios_vfs::{Path, VfsError};
 #[path = "../../storage/vfs/src/path_parse.rs"]
 mod path_parse;
 
+#[path = "../../kernel/src/storage/boot_alloc.rs"]
+mod boot_alloc;
+
 mod tier_path {
     use aios_vfs::{Path, VfsError};
     include!(concat!(env!("OUT_DIR"), "/tier_path.rs"));
@@ -550,5 +553,9 @@ mod resolver {
             assert_eq!(mounts.close_routed(stale, Handle(1)), Err(VfsError::NotFound));
         }
         assert_eq!(fresh.close_routed(&remount, Handle(1)), Err(VfsError::NotFound));
+    }
+    mod preadmission {
+        use super::*;
+        include!("vfs_mount_preadmission_tests.rs");
     }
 }

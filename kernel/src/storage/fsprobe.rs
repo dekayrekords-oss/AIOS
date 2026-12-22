@@ -330,6 +330,14 @@ fn gate(index: usize, pci: VirtioPciDevice) {
     // Hand the port over: adapter -> sniffed filesystem -> VFS mount. The
     // same kernel image mounts either fixture, side by side.
     let mount_path = path_or_skip!(index, "/data", ());
+    let mut mt = MountTable::new();
+    let reservation = match mt.prepare_mount(&mount_path) {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            crate::kprintln!("[FS] dev{}: skip: mount refused: {:?}", index, error);
+            return;
+        }
+    };
     let dev = BlockPortDevice::new(port);
     let fs: alloc::boxed::Box<dyn FileSystem> = match kind {
         FixtureKind::Fat32 => {
@@ -379,11 +387,7 @@ fn gate(index: usize, pci: VirtioPciDevice) {
             fs
         }
     };
-    let mut mt = MountTable::new();
-    if let Err(error) = mt.mount(&mount_path, fs) {
-        crate::kprintln!("[FS] dev{}: skip: mount refused: {:?}", index, error);
-        return;
-    }
+    reservation.publish(fs);
     if matches!(kind, FixtureKind::ExFat) {
         crate::fileio::set_data_mount_tiered(true);
     }
@@ -815,6 +819,14 @@ fn mount_writable(index: usize, port: BlockPort) {
 /// other failures log `[FS:FAIL]` and return `None`.
 fn open_exfat_rw(index: usize, port: BlockPort) -> Option<MountTable> {
     let mount_path = path_or_skip!(index, "/data", None);
+    let mut mt = MountTable::new();
+    let reservation = match mt.prepare_mount(&mount_path) {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            crate::kprintln!("[FS] dev{}: skip: mount refused: {:?}", index, error);
+            return None;
+        }
+    };
     let dev = BlockPortDevice::new(port);
     let dev = diagnostic_box(index, "writable exFAT block device", dev)?;
     let free = crate::mm::pmm::free_pages() * crate::mm::pmm::PAGE_SIZE;
@@ -835,11 +847,7 @@ fn open_exfat_rw(index: usize, port: BlockPort) -> Option<MountTable> {
             return None;
         }
     };
-    let mut mt = MountTable::new();
-    if let Err(error) = mt.mount(&mount_path, fs) {
-        crate::kprintln!("[FS] dev{}: skip: mount refused: {:?}", index, error);
-        return None;
-    }
+    reservation.publish(fs);
     crate::kprintln!("[FS] dev{}: writable exFAT mounted (gate-local /data)", index);
     Some(mt)
 }

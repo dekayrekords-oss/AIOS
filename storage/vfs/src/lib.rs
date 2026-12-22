@@ -348,6 +348,28 @@ pub struct MountTable {
     next_handle: u64,
 }
 
+/// Admitted mount bookkeeping, held exclusively until publication or cancellation.
+/// Prepare this before opening a filesystem whose constructor can write a device.
+/// Dropping it preserves all mounts and close routes. Reserved capacity may remain,
+/// and its unused close-route identity is never recycled.
+pub struct MountReservation<'a> {
+    table: &'a mut MountTable,
+    key: String,
+    route: CloseRoute,
+}
+
+impl MountReservation<'_> {
+    /// Replace the mount exactly once, using only the key, slot and route already
+    /// admitted. Consuming the reservation releases the exclusive table borrow.
+    /// Mount bookkeeping cannot allocate or refuse here; a replaced filesystem's
+    /// destructor still belongs to that filesystem.
+    pub fn publish(self, fs: Box<dyn FileSystem>) {
+        let Self { table, key, route } = self;
+        table.mounts.retain(|(k, _, _)| *k != key);
+        table.mounts.push((key, fs, route));
+    }
+}
+
 impl MountTable {
     pub fn new() -> Self {
         Self {
@@ -365,17 +387,40 @@ impl MountTable {
             CloseRoute::try_new)
     }
 
-    // The public path uses real fallible reservations. Host tests inject each
-    // admission into this same preparation-before-publication transaction.
+    /// Reserve a mount key, table slot and fresh close route without publishing.
+    /// Call before any filesystem open/repair that may write a device. The token
+    /// holds an exclusive table borrow so no intervening mount can consume its
+    /// slot. Failure preserves existing mounts; cancellation does the same.
+    pub fn prepare_mount(&mut self, point: &Path) -> Result<MountReservation<'_>, VfsError> {
+        self.prepare_mount_with_admission(point,
+            |key, count| key.try_reserve_exact(count).map_err(|_| VfsError::AllocationRefused),
+            |slots, count| slots.try_reserve(count).map_err(|_| VfsError::AllocationRefused),
+            CloseRoute::try_new)
+    }
+
     fn mount_with_admission(
         &mut self,
         point: &Path,
         fs: Box<dyn FileSystem>,
+        reserve_key: impl FnMut(&mut String, usize) -> Result<(), VfsError>,
+        reserve_slot: impl FnMut(&mut Vec<(String, Box<dyn FileSystem>, CloseRoute)>, usize)
+            -> Result<(), VfsError>,
+        identity: impl FnMut() -> Result<CloseRoute, VfsError>,
+    ) -> Result<(), VfsError> {
+        self.prepare_mount_with_admission(point, reserve_key, reserve_slot, identity)?.publish(fs);
+        Ok(())
+    }
+
+    // Both public entry points use this exact admission transaction. Host tests
+    // inject refusal at each step, before any filesystem is opened or published.
+    fn prepare_mount_with_admission(
+        &mut self,
+        point: &Path,
         mut reserve_key: impl FnMut(&mut String, usize) -> Result<(), VfsError>,
         mut reserve_slot: impl FnMut(&mut Vec<(String, Box<dyn FileSystem>, CloseRoute)>, usize)
             -> Result<(), VfsError>,
         mut identity: impl FnMut() -> Result<CloseRoute, VfsError>,
-    ) -> Result<(), VfsError> {
+    ) -> Result<MountReservation<'_>, VfsError> {
         let mut key = String::new();
         reserve_key(&mut key, point.as_display().len())?;
         if key.capacity() < point.as_display().len() {
@@ -387,10 +432,7 @@ impl MountTable {
             return Err(VfsError::AllocationRefused);
         }
         let route = identity()?;
-        // No fallible operation or heap growth follows the first mutation.
-        self.mounts.retain(|(k, _, _)| *k != key);
-        self.mounts.push((key, fs, route));
-        Ok(())
+        Ok(MountReservation { table: self, key, route })
     }
 
     pub fn unmount(&mut self, point: &Path) -> bool {

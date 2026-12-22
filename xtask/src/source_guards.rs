@@ -5210,3 +5210,25 @@ fn smp_waits_use_wrapping_elapsed_tsc_with_existing_fallbacks() {
     assert!(!deadline.contains("saturating_add"));
     assert!(!spin.contains("apic::rdtsc() <") && !wait.contains("apic::rdtsc() >="));
 }
+
+#[test]
+fn storage_probe_reserves_mount_before_exfat_open_and_publishes_without_readmission() {
+    let source = include_str!("../../kernel/src/storage/fsprobe.rs");
+    for name in ["gate", "open_exfat_rw"] {
+        let body = rust_body_without_comments(source, name);
+        assert_ordered(&body, &[
+            "let mut mt = MountTable::new()",
+            "mt.prepare_mount(&mount_path)",
+            "Err(error) => {",
+            "skip: mount refused:",
+            if name == "gate" { "return;" } else { "return None;" },
+            "BlockPortDevice::new(port)",
+            "super::boot_alloc::try_box_construct(||",
+            "aios_exfat::ExFatFilesystem::open(dev)",
+            "reservation.publish(fs)",
+        ]);
+        assert_eq!(body.matches(".prepare_mount(").count(), 1);
+        assert_eq!(body.matches("reservation.publish(fs)").count(), 1);
+        assert!(!body.contains("mt.mount("));
+    }
+}

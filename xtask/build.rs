@@ -90,7 +90,7 @@ fn main() {
     assert!(lines[route_index - 1].starts_with("#[derive("), "keep route traits");
     resolver.push_str(lines[route_index - 1]);
     resolver.push_str(route_line);
-    for prefix in ["impl CloseRoute {", "pub struct Resolved<", "pub struct MountTable {", "impl MountTable {"] {
+    for prefix in ["impl CloseRoute {", "pub struct Resolved<", "pub struct MountTable {", "pub struct MountReservation<", "impl MountReservation<'_> {", "impl MountTable {"] {
         let starts: Vec<_> = lines.iter().enumerate()
             .filter(|(_, line)| line.starts_with(prefix)).map(|(i, _)| i).collect();
         assert_eq!(starts.len(), 1, "one resolver block: {prefix}");
