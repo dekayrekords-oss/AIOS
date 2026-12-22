@@ -453,7 +453,10 @@ pub fn add_mount(
         VfsError::AllocationRefused => "mount path allocation was refused",
         _ => "invalid mount point",
     })?;
-    mount.mount(&p, fs);
+    mount.mount(&p, fs).map_err(|error| match error {
+        VfsError::AllocationRefused => "mount allocation was refused",
+        _ => "mount failed",
+    })?;
     Ok(())
 }
 

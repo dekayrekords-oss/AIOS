@@ -2447,7 +2447,7 @@ mod tests {
 
         let fs = FatFilesystem::open(Box::new(shared.clone())).unwrap();
         let mut mt = MountTable::new();
-        mt.mount(&p("/data"), Box::new(fs));
+        mt.mount(&p("/data"), Box::new(fs)).unwrap();
 
         let mut buf = [0u8; 32];
         let n = {

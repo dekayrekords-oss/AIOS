@@ -13,6 +13,7 @@
 pub mod adapter;
 pub mod backend;
 pub mod blockdev;
+mod boot_alloc;
 pub mod dma;
 pub mod dma_state;
 pub mod fsprobe;

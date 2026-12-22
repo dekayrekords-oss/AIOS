@@ -3605,7 +3605,9 @@ fn filename_legacy_layout(set: &[u8], name_len: usize, upcase: &[u16]) -> Option
     if (0..entries).all(|k| set[64 + k * 32] == ET_NAME && set[65 + k * 32] == 0) && matches_hash(false) {
         return Some(false);
     }
-    if entries > 1 && 66 + name_len * 2 <= set.len() && matches_hash(true) {
+    // The old contiguous writer never overwrote the first flags byte.
+    // Later would-be headers can contain legacy name units or padding.
+    if entries > 1 && set[65] == 0 && 66 + name_len * 2 <= set.len() && matches_hash(true) {
         return Some(true);
     }
     None

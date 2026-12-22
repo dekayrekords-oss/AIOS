@@ -1432,3 +1432,196 @@ fn repair_retiring_legacy_duplicate_preserves_survivor_and_later_file() {
     assert!(vol.lookup(root, false, None, &name).unwrap().is_some());
     assert!(vol.lookup(root, false, None, "AFTER").unwrap().is_some());
 }
+
+#[test]
+fn name_entry_flag_refusals_cover_raw_cached_and_repair_paths() {
+    // Legacy's first flags byte is intact; later header positions may be
+    // payload. Standard entries must keep BOTH real header flags clear.
+    for (legacy, flag_offset) in [(true, 65usize), (false, 65), (false, 97)] {
+        for flag in [1u8, 2, 0x80, 0xff] {
+            let name = if legacy { format!("{}Á", "A".repeat(15)) } else { "A".repeat(16) };
+            let (map, l) = fresh_volume(9, 3, 256);
+            let (dev, handles) = RecordingDev::new(&map, &l);
+            let mut vol = ExFatVol::open(Box::new(dev)).unwrap();
+            let root = vol.root_cluster();
+            let cb = vol.cluster_bytes() as usize;
+            let child_dir = vol.alloc_cluster().unwrap();
+            let child_data = vol.alloc_cluster().unwrap();
+            let old_dup = vol.alloc_cluster().unwrap();
+            let new_dup = vol.alloc_cluster().unwrap();
+            let probe = vol.alloc_cluster().unwrap();
+            let leak = vol.alloc_cluster().unwrap();
+            for (c, payload) in [(child_data, b"keep"), (old_dup, b"old!"), (new_dup, b"new!")] {
+                let mut bytes = vec![0u8; cb];
+                bytes[..4].copy_from_slice(payload);
+                vol.write_cluster(c, &bytes).unwrap();
+            }
+            let child = legacy_file_set("CHILD", child_data, 4);
+            let mut directory = vec![0u8; cb];
+            directory[..child.len()].copy_from_slice(&child);
+            vol.write_cluster(child_dir, &directory).unwrap();
+            let mut good = if legacy {
+                legacy_file_set(&name, child_dir, cb as u64)
+            } else { spec_file_set(&name) };
+            good[4..6].copy_from_slice(&0x10u16.to_le_bytes());
+            good[40..48].copy_from_slice(&(cb as u64).to_le_bytes());
+            good[52..56].copy_from_slice(&child_dir.to_le_bytes());
+            good[56..64].copy_from_slice(&(cb as u64).to_le_bytes());
+            recompute_set_checksum(&mut good);
+            let after = spec_file_set("AFTER");
+            let mut raw = vec![0u8; cb];
+            raw[..good.len()].copy_from_slice(&good);
+            raw[good.len()..good.len() + after.len()].copy_from_slice(&after);
+            vol.write_cluster(probe, &raw).unwrap();
+            // The unmodified control, including A*15+Á's header-lookalike
+            // legacy unit, is visible through the same uncached reader.
+            assert_eq!(vol.lookup(probe, true, Some(cb as u64), &name).unwrap().unwrap().name, name);
+
+            let mut bad = good;
+            bad[flag_offset] = flag;
+            recompute_set_checksum(&mut bad);
+            if flag_offset == 97 {
+                // This malformed STANDARD entry is not independently valid
+                // legacy data; changing its later flags must not hide a
+                // legitimate compatibility fallback in this negative case.
+                let mut legacy_units = vec![b'A' as u16; 15];
+                legacy_units.push(u16::from_le_bytes([ET_NAME, flag]));
+                assert_ne!(fig4_name_hash(&legacy_units), u16::from_le_bytes([bad[36], bad[37]]));
+            }
+            raw[..bad.len()].copy_from_slice(&bad);
+            vol.write_cluster(probe, &raw).unwrap();
+            let mut len = None;
+            for c in [old_dup, new_dup] {
+                vol.dir_append_set(root, false, &mut len, &legacy_file_set("DUP", c, 4)).unwrap();
+            }
+            vol.dir_append_set(root, false, &mut len, &bad).unwrap();
+            vol.dir_append_set(root, false, &mut len, &after).unwrap();
+            let before = map.lock().unwrap().clone();
+            handles.write_ops.lock().unwrap().clear();
+            for (first, no_chain, dir_len) in [(probe, true, Some(cb as u64)), (root, false, None)] {
+                assert!(vol.lookup(first, no_chain, dir_len, &name).unwrap().is_none());
+                assert_eq!(vol.dir_find_set(first, no_chain, dir_len, &name).unwrap_err(), VfsError::NotFound);
+                let entries = vol.list_dir(first, no_chain, dir_len).unwrap();
+                assert!(!entries.iter().any(|e| e.name == name));
+                assert!(entries.iter().any(|e| e.name == "AFTER"));
+                assert_eq!(vol.dir_update_stream(first, no_chain, dir_len, &name,
+                    child_dir, cb as u64, false, cb as u64).unwrap_err(), VfsError::NotFound);
+                assert_eq!(vol.dir_remove_set(first, no_chain, dir_len, &name).unwrap_err(), VfsError::NotFound);
+            }
+            assert_eq!(vol.repair().unwrap(), 0);
+            assert!(handles.write_ops.lock().unwrap().is_empty());
+            assert_eq!(*map.lock().unwrap(), before);
+            for c in [child_dir, child_data, old_dup, new_dup, probe, leak] {
+                assert_ne!(vol.fat_entry(c).unwrap(), 0);
+            }
+            drop(vol);
+            // Mount-time preflight must also refuse all writes despite the
+            // earlier duplicate and orphan allocations; normal reads survive.
+            let (dev, handles) = RecordingDev::new(&map, &l);
+            let mut fs = ExFatFilesystem::open(Box::new(dev)).unwrap();
+            assert!(handles.write_ops.lock().unwrap().is_empty());
+            assert_eq!(*map.lock().unwrap(), before);
+            assert_eq!(fs.open(&Path::parse(&format!("/{name}")).unwrap(), OpenFlags::READ).unwrap_err(), VfsError::NotFound);
+            let handle = fs.open(&Path::parse("/DUP").unwrap(), OpenFlags::READ).unwrap();
+            let mut bytes = [0u8; 4];
+            assert_eq!(fs.read(handle, &mut bytes).unwrap(), 4);
+            assert_eq!(&bytes, b"old!");
+            fs.close(handle).unwrap();
+            assert!(handles.write_ops.lock().unwrap().is_empty());
+            assert_eq!(*map.lock().unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn both_valid_filename_layouts_choose_spec_for_reads_repair_and_rewrite() {
+    let legacy_name = format!("{}Á", "A".repeat(15));
+    let spec_name = format!("{}\u{01bf}", "A".repeat(15));
+    let legacy_units: Vec<u16> = legacy_name.encode_utf16().collect();
+    let spec_units: Vec<u16> = spec_name.encode_utf16().collect();
+    assert_ne!(legacy_units, spec_units);
+    // These distinct names share this filesystem NameHash. With name_len16,
+    // legacy reads unit16 at96 (C1/00); spec reads it at98 (BF/01).
+    assert_eq!(fig4_name_hash(&legacy_units), 0xaaea);
+    assert_eq!(fig4_name_hash(&spec_units), 0xaaea);
+    let (map, l) = fresh_volume(9, 3, 256);
+    let (dev, handles) = RecordingDev::new(&map, &l);
+    let mut vol = ExFatVol::open(Box::new(dev)).unwrap();
+    assert_eq!(vol.try_upcase_name(&legacy_name).unwrap(), legacy_units);
+    assert_eq!(vol.try_upcase_name(&spec_name).unwrap(), spec_units);
+    let cb = vol.cluster_bytes() as usize;
+    let root = vol.root_cluster();
+    let payload = vol.alloc_cluster().unwrap();
+    let raw_dir = vol.alloc_cluster().unwrap();
+    let mut data = vec![0u8; cb];
+    data[..4].copy_from_slice(b"dual");
+    vol.write_cluster(payload, &data).unwrap();
+    let mut both = legacy_file_set(&legacy_name, payload, 4);
+    both[98..100].copy_from_slice(&0x01bfu16.to_le_bytes());
+    recompute_set_checksum(&mut both);
+    assert_eq!(&both[96..100], &[ET_NAME, 0, 0xbf, 1]);
+    for offset in [64, 96] { assert_eq!(&both[offset..offset + 2], &[ET_NAME, 0]); }
+    assert_eq!(u16::from_le_bytes([both[36], both[37]]), fig4_name_hash(&legacy_units));
+    assert_eq!(u16::from_le_bytes([both[36], both[37]]), fig4_name_hash(&spec_units));
+    let mut raw = vec![0u8; cb];
+    // Also prove the legacy interpretation through the real fallback with
+    // only the spec payload changed to a hash mismatch; its headers remain.
+    let mut legacy_only = both.clone();
+    legacy_only[98..100].fill(0);
+    recompute_set_checksum(&mut legacy_only);
+    raw[..legacy_only.len()].copy_from_slice(&legacy_only);
+    vol.write_cluster(raw_dir, &raw).unwrap();
+    assert_eq!(vol.lookup(raw_dir, true, Some(cb as u64), &legacy_name).unwrap().unwrap().name, legacy_name);
+    assert!(vol.lookup(raw_dir, true, Some(cb as u64), &spec_name).unwrap().is_none());
+    raw[..both.len()].copy_from_slice(&both);
+    vol.write_cluster(raw_dir, &raw).unwrap();
+    let mut len = None;
+    vol.dir_append_set(root, false, &mut len, &both).unwrap();
+    // Publish the raw fixture directory too: healthy repair must preserve
+    // both paths and their shared payload, with no fixture-only orphan.
+    let dir = vol.build_file_set("RAW", true, raw_dir, cb as u64, cb as u64, true).unwrap();
+    vol.dir_append_set(root, false, &mut len, &dir).unwrap();
+    for (first, no_chain, dir_len) in [(raw_dir, true, Some(cb as u64)), (root, false, None)] {
+        assert_eq!(vol.lookup(first, no_chain, dir_len, &spec_name).unwrap().unwrap().name, spec_name);
+        assert!(vol.lookup(first, no_chain, dir_len, &legacy_name).unwrap().is_none());
+        assert_eq!(vol.dir_find_set(first, no_chain, dir_len, &spec_name).unwrap().1, both);
+        assert_eq!(vol.dir_find_set(first, no_chain, dir_len, &legacy_name).unwrap_err(), VfsError::NotFound);
+        let entries = vol.list_dir(first, no_chain, dir_len).unwrap();
+        assert!(entries.iter().any(|e| e.name == spec_name));
+        assert!(!entries.iter().any(|e| e.name == legacy_name));
+    }
+    handles.write_ops.lock().unwrap().clear();
+    let before = map.lock().unwrap().clone();
+    assert_eq!(vol.repair().unwrap(), 0);
+    assert!(handles.write_ops.lock().unwrap().is_empty());
+    assert_eq!(*map.lock().unwrap(), before);
+    // A real stream update must preserve the spec name bytes, rather than
+    // migrate the alternative legacy interpretation into a different name.
+    vol.dir_update_stream(root, false, None, &spec_name, payload, 4, false, 4).unwrap();
+    assert!(!handles.write_ops.lock().unwrap().is_empty());
+    let rewritten = vol.dir_find_set(root, false, None, &spec_name).unwrap().1;
+    assert_eq!(&rewritten[64..], &both[64..]);
+    let spec_writer = vol.build_file_set(&spec_name, false, payload, 4, 4, false).unwrap();
+    assert_eq!(&rewritten[64..], &spec_writer[64..]);
+    drop(vol);
+    let (dev, handles) = RecordingDev::new(&map, &l);
+    let mut fs = ExFatFilesystem::open(Box::new(dev)).unwrap();
+    assert!(handles.write_ops.lock().unwrap().is_empty());
+    for prefix in ["", "RAW/"] {
+        let path = Path::parse(&format!("/{prefix}{spec_name}")).unwrap();
+        let handle = fs.open(&path, OpenFlags::READ).unwrap();
+        let mut bytes = [0u8; 4];
+        assert_eq!(fs.read(handle, &mut bytes).unwrap(), 4);
+        assert_eq!(&bytes, b"dual");
+        fs.close(handle).unwrap();
+        let alternative = Path::parse(&format!("/{prefix}{legacy_name}")).unwrap();
+        assert_eq!(fs.open(&alternative, OpenFlags::READ).unwrap_err(), VfsError::NotFound);
+    }
+    drop(fs);
+    let (dev, handles) = RecordingDev::new(&map, &l);
+    let mut remount = ExFatVol::open(Box::new(dev)).unwrap();
+    assert_eq!(remount.repair().unwrap(), 0);
+    assert!(handles.write_ops.lock().unwrap().is_empty());
+    assert_eq!(remount.dir_find_set(root, false, None, &spec_name).unwrap().1[64..], rewritten[64..]);
+    assert!(remount.lookup(root, false, None, &legacy_name).unwrap().is_none());
+}

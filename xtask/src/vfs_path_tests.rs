@@ -172,9 +172,9 @@ mod resolver {
             for refuse_components in [true, false] {
                 let stats = Arc::new(Mutex::new(Vec::new()));
                 let mut mounts = MountTable::new();
-                mounts.mount(&Path::root(), Box::new(ProbeFs { name: "root", stats: stats.clone() }));
+                mounts.mount(&Path::root(), Box::new(ProbeFs { name: "root", stats: stats.clone() })).unwrap();
                 mounts.mount(&Path::parse("/data").unwrap(),
-                    Box::new(ProbeFs { name: "data", stats: stats.clone() }));
+                    Box::new(ProbeFs { name: "data", stats: stats.clone() })).unwrap();
                 let path = Path::parse("/data/item").unwrap();
                 let mut refused = false;
                 let result = mounts.resolve_with_parse(&path, |text| {
@@ -214,7 +214,7 @@ mod resolver {
             let mut mounts = MountTable::new();
             for (point, name) in [("/", "root"), ("/data", "data"), ("/data/sub", "sub")] {
                 mounts.mount(&Path::parse(point).unwrap(),
-                    Box::new(ProbeFs { name, stats: stats.clone() }));
+                    Box::new(ProbeFs { name, stats: stats.clone() })).unwrap();
             }
             let path = Path::parse("/data/sub/item").unwrap();
             let mut calls = 0;
@@ -245,7 +245,7 @@ mod resolver {
         let mut mounts = MountTable::new();
         for point in ["/a", "/", "/a/b", "/else", "/a/bc"] {
             mounts.mount(&Path::parse(point).unwrap(),
-                Box::new(ProbeFs { name: "unused", stats: stats.clone() }));
+                Box::new(ProbeFs { name: "unused", stats: stats.clone() })).unwrap();
         }
         let path = Path::parse("/a/b/item").unwrap();
         let mut capacity_after_reserve = 0;
@@ -322,15 +322,15 @@ mod resolver {
                 mounts.mount(&Path::parse(point).unwrap(), Box::new(StatPolicyFs {
                     probe: ProbeFs { name, stats: stats.clone() },
                     serves: first_serving == Some(depth_order),
-                }));
+                })).unwrap();
             }
             let expected_index = match first_serving { Some(1) => 1, Some(2) => 0, _ => 2 };
-            let expected_route = mounts.mounts[expected_index].2.0.clone();
+            let expected_route = mounts.mounts[expected_index].2.clone();
             let path = Path::parse("/a/b/item").unwrap();
             let resolved = mounts.resolve(&path).unwrap();
             let sub = match first_serving { Some(1) => "b/item", Some(2) => "a/b/item", _ => "item" };
             assert_eq!(resolved.sub.as_display(), sub);
-            assert!(Arc::ptr_eq(&resolved.close_route.0, &expected_route));
+            assert!(resolved.close_route == expected_route);
             drop(resolved);
             let all = vec![("b", String::from("item")), ("a", String::from("b/item")),
                 ("root", String::from("a/b/item"))];
@@ -344,7 +344,7 @@ mod resolver {
         for refuse_components in [true, false] {
             let stats = Arc::new(Mutex::new(Vec::new()));
             let mut mounts = MountTable::new();
-            mounts.mount(&Path::root(), Box::new(ProbeFs { name: "root", stats: stats.clone() }));
+            mounts.mount(&Path::root(), Box::new(ProbeFs { name: "root", stats: stats.clone() })).unwrap();
             let path = Path::parse("/a/item").unwrap();
             let mut refused = false;
             let result = mounts.resolve_with_parse(&path, |text| {
@@ -371,11 +371,184 @@ mod resolver {
         }
         let stats = Arc::new(Mutex::new(Vec::new()));
         let mut mounts = MountTable::new();
-        mounts.mount(&Path::root(), Box::new(ProbeFs { name: "root", stats: stats.clone() }));
+        mounts.mount(&Path::root(), Box::new(ProbeFs { name: "root", stats: stats.clone() })).unwrap();
         let path = Path::root();
         let resolved = mounts.resolve(&path).unwrap();
         assert!(resolved.sub.is_root());
         drop(resolved);
         assert_eq!(*stats.lock().unwrap(), vec![("root", String::new())]);
+    }
+
+    struct MountFs {
+        inner: aios_vfs::MemFs,
+        drops: Arc<std::sync::atomic::AtomicUsize>,
+        closes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for MountFs {
+        fn drop(&mut self) { self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+    }
+
+    impl FileSystem for MountFs {
+        fn stat(&mut self, p: &Path) -> Result<Stat, VfsError> { self.inner.stat(p) }
+        fn open(&mut self, p: &Path, f: OpenFlags) -> Result<Handle, VfsError> { self.inner.open(p, f) }
+        fn read(&mut self, h: Handle, b: &mut [u8]) -> Result<usize, VfsError> { self.inner.read(h, b) }
+        fn write(&mut self, h: Handle, b: &[u8]) -> Result<usize, VfsError> { self.inner.write(h, b) }
+        fn seek(&mut self, h: Handle, p: SeekFrom) -> Result<u64, VfsError> { self.inner.seek(h, p) }
+        fn close(&mut self, h: Handle) -> Result<(), VfsError> {
+            self.closes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.close(h)
+        }
+        fn create_dir(&mut self, p: &Path) -> Result<(), VfsError> { self.inner.create_dir(p) }
+        fn read_dir(&mut self, p: &Path) -> Result<Vec<aios_vfs::DirEntry>, VfsError> { self.inner.read_dir(p) }
+        fn remove(&mut self, p: &Path) -> Result<(), VfsError> { self.inner.remove(p) }
+    }
+
+    fn mount_fs(
+        len: usize,
+        drops: &Arc<std::sync::atomic::AtomicUsize>,
+        closes: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Box<dyn FileSystem> {
+        let mut inner = aios_vfs::MemFs::new();
+        let file = Path::parse("/file").unwrap();
+        let handle = inner.open(&file, OpenFlags::CREATE).unwrap();
+        inner.write(handle, &vec![b'x'; len]).unwrap();
+        inner.close(handle).unwrap();
+        Box::new(MountFs { inner, drops: drops.clone(), closes: closes.clone() })
+    }
+
+    #[test]
+    fn mount_admission_refusals_preserve_previous_filesystem_and_close_route() {
+        use std::cell::Cell;
+        use std::sync::atomic::AtomicU64;
+        for refused in 0..3 {
+            let mut mounts = MountTable::new();
+            let point = Path::parse("/data").unwrap();
+            let file = Path::parse("/data/file").unwrap();
+            let old_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let old_closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let new_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let new_closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            mounts.mount(&point, mount_fs(3, &old_drops, &old_closes)).unwrap();
+            let (handle, route) = {
+                let resolved = mounts.resolve(&file).unwrap();
+                (resolved.fs.open(&resolved.sub, OpenFlags::READ).unwrap(), resolved.close_route)
+            };
+            let identity_calls = Cell::new(0);
+            let slot_calls = Cell::new(0);
+            let exhausted = AtomicU64::new(u64::MAX);
+            let result = mounts.mount_with_admission(
+                &point, mount_fs(11, &new_drops, &new_closes),
+                |key, n| {
+                    if refused == 0 { Err(VfsError::AllocationRefused) }
+                    else { key.try_reserve_exact(n).map_err(|_| VfsError::AllocationRefused) }
+                },
+                |slots, n| {
+                    slot_calls.set(slot_calls.get() + 1);
+                    if refused == 1 { Err(VfsError::AllocationRefused) }
+                    else { slots.try_reserve(n).map_err(|_| VfsError::AllocationRefused) }
+                },
+                || {
+                    identity_calls.set(identity_calls.get() + 1);
+                    CloseRoute::try_new_with_counter(&exhausted)
+                },
+            );
+            assert_eq!(result, Err(VfsError::AllocationRefused));
+            assert_eq!(slot_calls.get(), usize::from(refused > 0));
+            assert_eq!(identity_calls.get(), usize::from(refused == 2));
+            assert_eq!(mounts.mounts_len(), 1);
+            assert_eq!(old_drops.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(new_drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(old_closes.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(new_closes.load(std::sync::atomic::Ordering::SeqCst), 0);
+            {
+                let resolved = mounts.resolve(&file).unwrap();
+                assert_eq!(resolved.close_route.0, route.0);
+                assert_eq!(resolved.fs.stat(&resolved.sub).unwrap().len, 3);
+            }
+            assert_eq!(mounts.close_routed(&route.clone(), handle), Ok(()));
+            assert_eq!(old_closes.load(std::sync::atomic::Ordering::SeqCst), 1);
+            mounts.mount(&point, mount_fs(11, &new_drops, &new_closes)).unwrap();
+            assert_eq!(mounts.mounts_len(), 1);
+            assert_eq!(old_drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(mounts.close_routed(&route, handle), Err(VfsError::NotFound));
+            let resolved = mounts.resolve(&file).unwrap();
+            assert_ne!(resolved.close_route.0, route.0);
+            assert_eq!(resolved.fs.stat(&resolved.sub).unwrap().len, 11);
+            assert_eq!(new_closes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn mount_admission_checks_actual_key_and_slot_capacity_before_publication() {
+        use std::cell::Cell;
+        for missing_key_capacity in [true, false] {
+            let mut mounts = MountTable::new();
+            let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let slot_calls = Cell::new(0);
+            let result = mounts.mount_with_admission(
+                &Path::parse("/data").unwrap(), mount_fs(3, &drops, &closes),
+                |key, n| {
+                    assert_eq!(key.capacity(), 0);
+                    if missing_key_capacity { Ok(()) }
+                    else { key.try_reserve_exact(n).map_err(|_| VfsError::AllocationRefused) }
+                },
+                |slots, _| {
+                    slot_calls.set(slot_calls.get() + 1);
+                    assert_eq!(slots.capacity(), 0);
+                    Ok(())
+                },
+                || panic!("under-reservation must stop before identity admission"),
+            );
+            assert_eq!(result, Err(VfsError::AllocationRefused));
+            assert_eq!(slot_calls.get(), usize::from(!missing_key_capacity));
+            assert_eq!(mounts.mounts_len(), 0);
+            assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn close_route_counter_exhaustion_never_wraps_or_reuses_a_cloned_identity() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let counter = AtomicU64::new(u64::MAX - 1);
+        let last = CloseRoute::try_new_with_counter(&counter).unwrap();
+        let cloned = last.clone();
+        assert_eq!(last.0, u64::MAX - 1);
+        assert_eq!(cloned.0, last.0);
+        for _ in 0..2 {
+            assert!(matches!(CloseRoute::try_new_with_counter(&counter), Err(VfsError::AllocationRefused)));
+            assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+            assert_eq!(cloned.0, u64::MAX - 1);
+        }
+    }
+
+    #[test]
+    fn close_routes_differ_across_replacement_unmount_and_fresh_tables() {
+        // Exercise the public library API as well as the extracted resolver.
+        let mut mounts = aios_vfs::MountTable::new();
+        let point = Path::parse("/data").unwrap();
+        mounts.mount(&point, Box::new(aios_vfs::MemFs::new())).unwrap();
+        let first = mounts.resolve(&point).unwrap().close_route;
+        assert!(first == first.clone());
+        mounts.mount(&point, Box::new(aios_vfs::MemFs::new())).unwrap();
+        let replacement = mounts.resolve(&point).unwrap().close_route;
+        assert!(first != replacement);
+        assert!(mounts.unmount(&point));
+        mounts.mount(&point, Box::new(aios_vfs::MemFs::new())).unwrap();
+        let remount = mounts.resolve(&point).unwrap().close_route;
+        assert!(remount != first);
+        assert!(remount != replacement);
+        let mut fresh = aios_vfs::MountTable::new();
+        fresh.mount(&point, Box::new(aios_vfs::MemFs::new())).unwrap();
+        let other_table = fresh.resolve(&point).unwrap().close_route;
+        assert!(other_table != first);
+        assert!(other_table != replacement);
+        assert!(other_table != remount);
+        for stale in [&first, &replacement] {
+            assert_eq!(mounts.close_routed(stale, Handle(1)), Err(VfsError::NotFound));
+        }
+        assert_eq!(fresh.close_routed(&remount, Handle(1)), Err(VfsError::NotFound));
     }
 }

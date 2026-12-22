@@ -1,4 +1,5 @@
 //! Test the kernel's actual root validation/publication and pre-exit span policy.
+extern crate alloc;
 #[path = "../../kernel/src/acpi/root.rs"]
 mod root;
 use root::{Root, RootSnapshot, MAX_RSDP_BYTES, RSDP_V1_BYTES, RSDP_V2_BYTES};
@@ -528,4 +529,775 @@ fn root_descriptor_filter_admits_exactly_the_literal_five_values() {
         .filter(|raw| root::readable_type::is_admitted(*raw))
         .collect();
     assert_eq!(admitted, [2u32, 4, 6, 9, 10]);
+}
+
+// The included function is extracted verbatim from the kernel at build time.
+mod mm {
+    use std::cell::Cell;
+    thread_local! { static RANGE: Cell<(u64, u64)> = const { Cell::new((0, 0)) }; }
+    pub fn cover(bytes: &[u8]) { RANGE.with(|r| r.set((bytes.as_ptr() as u64, bytes.len() as u64))); }
+    pub fn identity_covers(addr: u64, len: u64) -> bool {
+        RANGE.with(|r| {
+            let (start, size) = r.get();
+            addr >= start && addr.checked_add(len).is_some_and(|end| end <= start + size)
+        })
+    }
+}
+include!(concat!(env!("OUT_DIR"), "/acpi_xsdt.rs"));
+
+#[test]
+fn xsdt_oversized_header_refuses_before_reading_or_reserving_body() {
+    let mut table = vec![0u8; 1024 * 1024 + 1];
+    table[..4].copy_from_slice(b"XSDT");
+    table[4..8].copy_from_slice(&((1024u32 * 1024) + 1).to_le_bytes());
+    mm::cover(&table);
+    assert_eq!(parse_xsdt(table.as_ptr() as u64), None);
+    table[4..8].copy_from_slice(&36u32.to_le_bytes());
+    assert_eq!(parse_xsdt(table.as_ptr() as u64), Some(Vec::new()));
+}
+
+
+// Build real wire headers rather than treating AcpiHeader as a size marker.
+fn root_table(signature: [u8; 4], entries: &[u64], tail: usize) -> Vec<u8> {
+    let stride = match &signature { b"XSDT" => 8, b"RSDT" => 4, _ => panic!("root signature") };
+    assert!(tail < stride);
+    assert_eq!(core::mem::size_of::<AcpiHeader>(), 36);
+    let length = 36 + entries.len() * stride + tail;
+    let header = AcpiHeader {
+        signature,
+        length: u32::try_from(length).unwrap(),
+        revision: 1,
+        checksum: 0,
+        oem_id: *b"TESTOS",
+        oem_table_id: *b"ROOTTEST",
+        oem_revision: 0x0102_0304,
+        creator_id: 0x5445_5354,
+        creator_revision: 0x0506_0708,
+    };
+    let mut bytes = vec![0xa5; length];
+    bytes[0..4].copy_from_slice(&header.signature);
+    bytes[4..8].copy_from_slice(&header.length.to_le_bytes());
+    bytes[8] = header.revision;
+    bytes[9] = header.checksum;
+    bytes[10..16].copy_from_slice(&header.oem_id);
+    bytes[16..24].copy_from_slice(&header.oem_table_id);
+    bytes[24..28].copy_from_slice(&header.oem_revision.to_le_bytes());
+    bytes[28..32].copy_from_slice(&header.creator_id.to_le_bytes());
+    bytes[32..36].copy_from_slice(&header.creator_revision.to_le_bytes());
+    for (index, entry) in entries.iter().enumerate() {
+        let start = 36 + index * stride;
+        if stride == 4 {
+            bytes[start..start + 4].copy_from_slice(&u32::try_from(*entry).unwrap().to_le_bytes());
+        } else {
+            bytes[start..start + 8].copy_from_slice(&entry.to_le_bytes());
+        }
+    }
+    bytes[9] = 0u8.wrapping_sub(bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)));
+    bytes
+}
+
+#[test]
+fn root_walker_decodes_nonempty_xsdt_and_rsdt_at_every_alignment() {
+    for (signature, expected, stride) in [
+        (*b"XSDT", vec![0, 0x1122_3344_5566_7788, u64::MAX], 8),
+        (*b"RSDT", vec![0, 0x89ab_cdef, u32::MAX as u64], 4),
+    ] {
+        for tail in 0..stride {
+            let table = root_table(signature, &expected, tail);
+            assert_eq!(table.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)), 0);
+            for offset in 0..8 {
+                let mut owned = vec![0u8; table.len() + 7];
+                owned[offset..offset + table.len()].copy_from_slice(&table);
+                let bytes = &owned[offset..offset + table.len()];
+                mm::cover(bytes);
+                assert_eq!(parse_xsdt(bytes.as_ptr() as u64), Some(expected.clone()),
+                    "signature {signature:?}, offset {offset}, tail {tail}");
+            }
+        }
+    }
+}
+
+#[test]
+fn root_walker_reservation_refusal_returns_no_entries_and_retry_never_grows() {
+    use std::cell::Cell;
+    for (signature, expected) in [
+        (*b"XSDT", vec![0x1122_3344_5566_7788, 0, u64::MAX]),
+        (*b"RSDT", vec![0x89ab_cdef, 0, u32::MAX as u64]),
+    ] {
+        let table = root_table(signature, &expected, 0);
+        mm::cover(&table);
+        for under_reserve in [false, true] {
+            let calls = Cell::new(0);
+            assert_eq!(walk_root_with_reserve(table.as_ptr() as u64, |entries, count| {
+                calls.set(calls.get() + 1);
+                assert!(entries.is_empty());
+                assert_eq!(entries.capacity(), 0);
+                assert_eq!(count, expected.len());
+                if under_reserve { Ok(()) } else { Err(()) }
+            }), None);
+            assert_eq!(calls.get(), 1);
+        }
+        let capacity = Cell::new(0);
+        let pointer = Cell::new(0);
+        let calls = Cell::new(0);
+        let entries = walk_root_with_reserve(table.as_ptr() as u64, |entries, count| {
+            calls.set(calls.get() + 1);
+            assert_eq!(count, expected.len());
+            entries.try_reserve_exact(count).map_err(|_| ())?;
+            capacity.set(entries.capacity());
+            pointer.set(entries.as_ptr() as usize);
+            Ok(())
+        }).unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(entries, expected);
+        assert_eq!(entries.capacity(), capacity.get());
+        assert_eq!(entries.as_ptr() as usize, pointer.get());
+        assert_eq!(parse_xsdt(table.as_ptr() as u64), Some(expected));
+
+        // Full-span admission must precede even the reservation callback.
+        for covered in [35, 36] {
+            mm::cover(&table[..covered]);
+            assert_eq!(walk_root_with_reserve(table.as_ptr() as u64,
+                |_, _| panic!("uncovered root must not request storage")), None);
+        }
+    }
+}
+
+#[path = "../../kernel/src/acpi/tables.rs"]
+mod tables;
+
+fn sdt_table(signature: [u8; 4], body: &[u8]) -> Vec<u8> {
+    let total_len = tables::ACPI_HEADER_LEN + body.len();
+    let mut bytes = vec![0u8; total_len];
+    bytes[0..4].copy_from_slice(&signature);
+    bytes[4..8].copy_from_slice(&u32::try_from(total_len).unwrap().to_le_bytes());
+    bytes[8] = 1;
+    bytes[10..16].copy_from_slice(b"TESTOS");
+    bytes[16..24].copy_from_slice(b"TBLTESTS");
+    bytes[tables::ACPI_HEADER_LEN..].copy_from_slice(body);
+    bytes[9] = 0u8.wrapping_sub(bytes.iter().fold(0u8, |acc, b| acc.wrapping_add(*b)));
+    bytes
+}
+
+#[test]
+fn firmware_copy_bounds_and_reservation_refusal_never_regrows() {
+    use std::cell::Cell;
+
+    assert_eq!(
+        tables::copy_bytes_with_reserve(&[], |_, _| panic!("empty copy must not reserve")),
+        None
+    );
+    let oversized = vec![0x5au8; tables::MAX_TABLE_BYTES + 1];
+    assert_eq!(
+        tables::copy_bytes_with_reserve(&oversized, |_, _| panic!("oversized copy must not reserve")),
+        None
+    );
+    assert_eq!(tables::try_copy_bytes(&oversized), None);
+
+    let payload = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66];
+    for under_reserve in [false, true] {
+        let calls = Cell::new(0);
+        assert_eq!(
+            tables::copy_bytes_with_reserve(&payload, |_, len| {
+                calls.set(calls.get() + 1);
+                assert_eq!(len, payload.len());
+                if under_reserve { Ok(()) } else { Err(()) }
+            }),
+            None
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    let cap = Cell::new(0);
+    let ptr = Cell::new(0);
+    let copied = tables::copy_bytes_with_reserve(&payload, |out, len| {
+        out.try_reserve_exact(len).map_err(|_| ())?;
+        cap.set(out.capacity());
+        ptr.set(out.as_ptr() as usize);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(copied.as_slice(), &payload);
+    assert_eq!(copied.capacity(), cap.get());
+    assert_eq!(copied.as_ptr() as usize, ptr.get());
+    assert_eq!(tables::try_copy_bytes(&payload), Some(payload.to_vec()));
+}
+
+#[test]
+fn check_sdt_and_check_xsdt_enforce_bounds_checksum_and_fallible_reserve() {
+    use std::cell::Cell;
+    use tables::TableCheckError;
+
+    assert_eq!(
+        tables::check_sdt(&[0u8; 35], b"APIC", "MADT"),
+        Err(TableCheckError::HeaderTooShort { name: "MADT" })
+    );
+    let bad_sig = sdt_table(*b"NOPE", &[1, 2, 3, 4]);
+    assert_eq!(
+        tables::parse_head(&bad_sig),
+        Some(tables::SdtHead { signature: *b"NOPE", length: 40 })
+    );
+    assert_eq!(
+        tables::check_sdt(&bad_sig, b"APIC", "MADT"),
+        Err(TableCheckError::BadSignature { name: "MADT", found: *b"NOPE" })
+    );
+
+    let mut short_decl = sdt_table(*b"APIC", &[0u8; 8]);
+    short_decl[4..8].copy_from_slice(&35u32.to_le_bytes());
+    assert_eq!(
+        tables::check_sdt(&short_decl, b"APIC", "MADT"),
+        Err(TableCheckError::InvalidLength { name: "MADT", declared: 35, available: 44 })
+    );
+    let mut over_avail = sdt_table(*b"APIC", &[0u8; 8]);
+    over_avail[4..8].copy_from_slice(&64u32.to_le_bytes());
+    assert_eq!(
+        tables::check_sdt(&over_avail, b"APIC", "MADT"),
+        Err(TableCheckError::InvalidLength { name: "MADT", declared: 64, available: 44 })
+    );
+
+    let big_body = vec![0u8; tables::MAX_TABLE_BYTES - tables::ACPI_HEADER_LEN + 1];
+    let oversized_valid = sdt_table(*b"APIC", &big_body);
+    assert_eq!(oversized_valid.len(), tables::MAX_TABLE_BYTES + 1);
+    assert_eq!(
+        tables::check_sdt(&oversized_valid, b"APIC", "MADT"),
+        Err(TableCheckError::TableTooLarge { name: "MADT", declared: tables::MAX_TABLE_BYTES + 1 })
+    );
+
+    let mut bad_sum = sdt_table(*b"APIC", &[0u8; 8]);
+    bad_sum[40] ^= 0x01;
+    assert_eq!(
+        tables::check_sdt(&bad_sum, b"APIC", "MADT"),
+        Err(TableCheckError::BadChecksum { name: "MADT", length: 44 })
+    );
+
+    assert_eq!(
+        tables::check_xsdt(&[0u8; 20]),
+        Err(TableCheckError::HeaderTooShort { name: "root table" })
+    );
+    assert_eq!(
+        tables::check_xsdt(&bad_sig),
+        Err(TableCheckError::BadSignature { name: "root table", found: *b"NOPE" })
+    );
+
+    for (sig, name, all_zero, mixed, expected) in [
+        (*b"XSDT", "XSDT", vec![0u64, 0], vec![0u64, 0x1000_0000_2000, 0, 0x3000], vec![0x1000_0000_2000, 0x3000]),
+        (*b"RSDT", "RSDT", vec![0u64], vec![0u64, 0x8000, 0, 0x9000], vec![0x8000, 0x9000]),
+    ] {
+        let empty_root = root_table(sig, &all_zero, 0);
+        assert_eq!(
+            tables::check_xsdt_with_reserve(&empty_root, |_, _| panic!("zero usable entries must not reserve")),
+            Err(TableCheckError::NoUsableEntries { name })
+        );
+
+        let root = root_table(sig, &mixed, 0);
+        for under_reserve in [false, true] {
+            let calls = Cell::new(0);
+            assert_eq!(
+                tables::check_xsdt_with_reserve(&root, |_, count| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(count, expected.len());
+                    if under_reserve { Ok(()) } else { Err(()) }
+                }),
+                Err(TableCheckError::AllocationRefused { name })
+            );
+            assert_eq!(calls.get(), 1);
+        }
+
+        let cap = Cell::new(0);
+        let ptr = Cell::new(0);
+        let got = tables::check_xsdt_with_reserve(&root, |out, count| {
+            out.try_reserve_exact(count).map_err(|_| ())?;
+            cap.set(out.capacity());
+            ptr.set(out.as_ptr() as usize);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(got.capacity(), cap.get());
+        assert_eq!(got.as_ptr() as usize, ptr.get());
+        assert_eq!(tables::check_xsdt(&root), Ok(expected));
+    }
+}
+
+#[test]
+fn check_tables_walk_validates_xsdt_rsdt_madt_and_refuses_oversized_or_unmapped() {
+    use tables::{AcpiProof, TableCheckError};
+
+    let facp = sdt_table(*b"FACP", &[0u8; 16]);
+    let madt = sdt_table(*b"APIC", &[0u8; 16]);
+    let xsdt_addr = 0x2000_0000u64;
+    let unmapped_addr = 0x2000_1000u64;
+    let facp_addr = 0x2000_2000u64;
+    let madt_addr = 0x2000_3000u64;
+
+    let xsdt = root_table(*b"XSDT", &[unmapped_addr, facp_addr, madt_addr], 0);
+    let proof = tables::check_tables_with_reader(0x1000, xsdt_addr, |addr, len| {
+        if addr == xsdt_addr && len <= xsdt.len() {
+            Some(&xsdt[..len])
+        } else if addr == facp_addr && len <= facp.len() {
+            Some(&facp[..len])
+        } else if addr == madt_addr && len <= madt.len() {
+            Some(&madt[..len])
+        } else {
+            None
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        proof,
+        AcpiProof {
+            rsdp: 0x1000,
+            xsdt: xsdt_addr,
+            xsdt_len: xsdt.len(),
+            entries: 3,
+            madt: madt_addr,
+            madt_len: madt.len(),
+        }
+    );
+
+    // Revision-0 RSDT walk also succeeds.
+    let rsdt = root_table(*b"RSDT", &[madt_addr], 0);
+    let rsdt_proof = tables::check_tables_with_reader(0x1000, xsdt_addr, |addr, len| {
+        if addr == xsdt_addr && len <= rsdt.len() {
+            Some(&rsdt[..len])
+        } else if addr == madt_addr && len <= madt.len() {
+            Some(&madt[..len])
+        } else {
+            None
+        }
+    })
+    .unwrap();
+    assert_eq!(rsdt_proof.rsdp, 0x1000);
+    assert_eq!(rsdt_proof.xsdt, xsdt_addr);
+    assert_eq!(rsdt_proof.xsdt_len, rsdt.len());
+    assert_eq!(rsdt_proof.entries, 1);
+    assert_eq!(rsdt_proof.madt, madt_addr);
+    assert_eq!(rsdt_proof.madt_len, madt.len());
+
+    // Unmapped XSDT header, bad root signature, oversized XSDT (must not read body), short XSDT, unmapped body.
+    assert_eq!(
+        tables::check_tables_with_reader(0x1000, xsdt_addr, |_, _| None),
+        Err(TableCheckError::TableUnmapped { name: "XSDT", addr: xsdt_addr, length: 36 })
+    );
+    let bad_root = sdt_table(*b"BAD!", &[0u8; 8]);
+    assert_eq!(
+        tables::check_tables_with_reader(0x1000, xsdt_addr, |addr, len| {
+            assert_eq!(len, 36);
+            (addr == xsdt_addr).then(|| &bad_root[..len])
+        }),
+        Err(TableCheckError::BadSignature { name: "root table", found: *b"BAD!" })
+    );
+    let mut big_xsdt_hdr = [0u8; 36];
+    big_xsdt_hdr[0..4].copy_from_slice(b"XSDT");
+    big_xsdt_hdr[4..8].copy_from_slice(&((tables::MAX_TABLE_BYTES as u32) + 1).to_le_bytes());
+    assert_eq!(
+        tables::check_tables_with_reader(0x1000, xsdt_addr, |addr, len| {
+            assert_eq!(len, 36, "oversized XSDT must refuse before body read");
+            (addr == xsdt_addr).then(|| &big_xsdt_hdr[..])
+        }),
+        Err(TableCheckError::TableTooLarge { name: "XSDT", declared: tables::MAX_TABLE_BYTES + 1 })
+    );
+    let mut short_xsdt_hdr = [0u8; 36];
+    short_xsdt_hdr[0..4].copy_from_slice(b"XSDT");
+    short_xsdt_hdr[4..8].copy_from_slice(&20u32.to_le_bytes());
+    assert_eq!(
+        tables::check_tables_with_reader(0x1000, xsdt_addr, |addr, len| {
+            assert_eq!(len, 36);
+            (addr == xsdt_addr).then(|| &short_xsdt_hdr[..])
+        }),
+        Err(TableCheckError::InvalidLength { name: "XSDT", declared: 20, available: 36 })
+    );
+    assert_eq!(
+        tables::check_tables_with_reader(0x1000, xsdt_addr, |addr, len| {
+            (addr == xsdt_addr && len == 36).then(|| &xsdt[..36])
+        }),
+        Err(TableCheckError::TableUnmapped { name: "XSDT", addr: xsdt_addr, length: xsdt.len() })
+    );
+
+    // XSDT reservation refusal propagates cleanly without panic.
+    assert_eq!(
+        tables::check_tables_with_reader_and_reserve(
+            0x1000,
+            xsdt_addr,
+            |addr, len| (addr == xsdt_addr && len <= xsdt.len()).then(|| &xsdt[..len]),
+            |_, _| Err(()),
+        ),
+        Err(TableCheckError::AllocationRefused { name: "XSDT" })
+    );
+
+    // Missing MADT counts entries and skipped unmapped entries accurately.
+    let no_madt_xsdt = root_table(*b"XSDT", &[unmapped_addr, facp_addr], 0);
+    assert_eq!(
+        tables::check_tables_with_reader(0x1000, xsdt_addr, |addr, len| {
+            if addr == xsdt_addr && len <= no_madt_xsdt.len() {
+                Some(&no_madt_xsdt[..len])
+            } else if addr == facp_addr && len <= facp.len() {
+                Some(&facp[..len])
+            } else {
+                None
+            }
+        }),
+        Err(TableCheckError::MissingMadt { entries: 2, skipped: 1 })
+    );
+
+    // Oversized MADT refuses before reading MADT body; short, unmapped, and bad-checksum MADT refuse.
+    let mut big_madt_hdr = [0u8; 36];
+    big_madt_hdr[0..4].copy_from_slice(b"APIC");
+    big_madt_hdr[4..8].copy_from_slice(&((tables::MAX_TABLE_BYTES as u32) + 1).to_le_bytes());
+    assert_eq!(
+        tables::check_tables_with_reader(0x1000, xsdt_addr, |addr, len| {
+            if addr == xsdt_addr && len <= rsdt.len() {
+                Some(&rsdt[..len])
+            } else if addr == madt_addr {
+                assert_eq!(len, 36, "oversized MADT must refuse before body read");
+                Some(&big_madt_hdr[..])
+            } else {
+                None
+            }
+        }),
+        Err(TableCheckError::TableTooLarge { name: "MADT", declared: tables::MAX_TABLE_BYTES + 1 })
+    );
+
+    let mut short_madt_hdr = [0u8; 36];
+    short_madt_hdr[0..4].copy_from_slice(b"APIC");
+    short_madt_hdr[4..8].copy_from_slice(&35u32.to_le_bytes());
+    assert_eq!(
+        tables::check_tables_with_reader(0x1000, xsdt_addr, |addr, len| {
+            if addr == xsdt_addr && len <= rsdt.len() {
+                Some(&rsdt[..len])
+            } else if addr == madt_addr && len == 36 {
+                Some(&short_madt_hdr[..])
+            } else {
+                None
+            }
+        }),
+        Err(TableCheckError::InvalidLength { name: "MADT", declared: 35, available: 36 })
+    );
+
+    assert_eq!(
+        tables::check_tables_with_reader(0x1000, xsdt_addr, |addr, len| {
+            if addr == xsdt_addr && len <= rsdt.len() {
+                Some(&rsdt[..len])
+            } else if addr == madt_addr && len == 36 {
+                Some(&madt[..36])
+            } else {
+                None
+            }
+        }),
+        Err(TableCheckError::TableUnmapped { name: "MADT", addr: madt_addr, length: madt.len() })
+    );
+
+    let mut bad_madt = madt.clone();
+    bad_madt[40] ^= 0xff;
+    assert_eq!(
+        tables::check_tables_with_reader(0x1000, xsdt_addr, |addr, len| {
+            if addr == xsdt_addr && len <= rsdt.len() {
+                Some(&rsdt[..len])
+            } else if addr == madt_addr && len <= bad_madt.len() {
+                Some(&bad_madt[..len])
+            } else {
+                None
+            }
+        }),
+        Err(TableCheckError::BadChecksum { name: "MADT", length: bad_madt.len() })
+    );
+}
+
+#[test]
+fn table_check_error_display_formats_every_variant_without_heap() {
+    use core::fmt::Write as _;
+    use tables::TableCheckError;
+
+    struct StackFmt {
+        buf: [u8; 160],
+        len: usize,
+    }
+    impl core::fmt::Write for StackFmt {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let bytes = s.as_bytes();
+            if self.len + bytes.len() > self.buf.len() {
+                return Err(core::fmt::Error);
+            }
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+            Ok(())
+        }
+    }
+
+    let cases = [
+        (TableCheckError::RootSnapshotUnavailable, "snapshot is unavailable"),
+        (TableCheckError::HeaderTooShort { name: "MADT" }, "MADT: shorter than its header"),
+        (TableCheckError::BadSignature { name: "MADT", found: *b"NOPE" }, "\"NOPE\""),
+        (TableCheckError::BadSignature { name: "MADT", found: [0xff, 0xfe, 0xfd, 0xfc] }, "\"not-ascii\""),
+        (TableCheckError::TableTooLarge { name: "XSDT", declared: 2_000_000 }, "exceeds limit"),
+        (TableCheckError::InvalidLength { name: "XSDT", declared: 12, available: 36 }, "copy holds 36"),
+        (TableCheckError::BadChecksum { name: "MADT", length: 52 }, "checksum over 52 bytes"),
+        (TableCheckError::NoUsableEntries { name: "XSDT" }, "XSDT: no usable entries"),
+        (TableCheckError::AllocationRefused { name: "XSDT" }, "XSDT: allocation refused"),
+        (TableCheckError::TableUnmapped { name: "MADT", addr: 0x1234, length: 52 }, "0x1234"),
+        (TableCheckError::MissingMadt { entries: 4, skipped: 2 }, "4 XSDT entries, 2 unreadable"),
+    ];
+    for (err, needle) in cases {
+        let mut out = StackFmt { buf: [0u8; 160], len: 0 };
+        write!(&mut out, "{err}").unwrap();
+        let text = core::str::from_utf8(&out.buf[..out.len]).unwrap();
+        assert!(text.contains(needle), "expected {needle:?} in {text:?}");
+    }
+}
+
+#[test]
+fn parse_mcfg_enforces_bounds_checksum_and_segment_zero_bus_range() {
+    let mut body = vec![0u8; 8]; // 8-byte reserved
+    let push_entry = |buf: &mut Vec<u8>, base: u64, seg: u16, start: u8, end: u8| {
+        buf.extend_from_slice(&base.to_le_bytes());
+        buf.extend_from_slice(&seg.to_le_bytes());
+        buf.push(start);
+        buf.push(end);
+        buf.extend_from_slice(&[0u8; 4]);
+    };
+    push_entry(&mut body, 0, 0, 0, 0xff);                // null base skipped
+    push_entry(&mut body, 0xd000_0000, 1, 0, 0xff);      // non-zero segment skipped
+    push_entry(&mut body, 0xd800_0000, 0, 8, 4);         // inverted bus range skipped
+    push_entry(&mut body, 0xe000_0000, 0, 0, 0x3f);      // valid segment-0 ECAM
+    let mcfg = sdt_table(*b"MCFG", &body);
+
+    let region = tables::parse_mcfg_bytes(&mcfg).unwrap();
+    assert_eq!(region.base, 0xe000_0000);
+    assert_eq!(region.start_bus, 0);
+    assert_eq!(region.end_bus, 0x3f);
+
+    let mut bad_sum = mcfg.clone();
+    bad_sum[44] ^= 0x01;
+    assert_eq!(tables::parse_mcfg_bytes(&bad_sum), None);
+
+    let bad_sig = sdt_table(*b"MCFX", &body);
+    assert_eq!(tables::parse_mcfg_bytes(&bad_sig), None);
+
+    let too_short = sdt_table(*b"MCFG", &[0u8; 4]);
+    assert_eq!(tables::parse_mcfg_bytes(&too_short), None);
+
+    let no_seg0 = {
+        let mut b = vec![0u8; 8];
+        push_entry(&mut b, 0xe000_0000, 2, 0, 0xff);
+        sdt_table(*b"MCFG", &b)
+    };
+    assert_eq!(tables::parse_mcfg_bytes(&no_seg0), None);
+
+    let mut oversized_hdr = mcfg.clone();
+    oversized_hdr[4..8].copy_from_slice(&((tables::MAX_TABLE_BYTES as u32) + 1).to_le_bytes());
+    assert_eq!(tables::parse_mcfg_bytes(&oversized_hdr), None);
+
+    let oversized_body = vec![0u8; tables::MAX_TABLE_BYTES - tables::ACPI_HEADER_LEN + 1];
+    let oversized_balanced = sdt_table(*b"MCFG", &oversized_body);
+    assert_eq!(tables::parse_mcfg_bytes(&oversized_balanced), None);
+}
+
+#[test]
+fn parse_dmar_enforces_bounds_checksum_record_integrity_and_reservations() {
+    use tables::{DmarDeviceScope, DmarDrhd, DmarReservation};
+
+    let build_dmar = |records: &[u8]| {
+        let mut body = vec![0u8; 12]; // HAW, flags, 10B reserved
+        body[0] = 38;
+        body.extend_from_slice(records);
+        sdt_table(*b"DMAR", &body)
+    };
+
+    let mut records = Vec::new();
+    // Non-DRHD RMRR (type=1, length=24) skipped cleanly.
+    records.extend_from_slice(&1u16.to_le_bytes());
+    records.extend_from_slice(&24u16.to_le_bytes());
+    records.extend_from_slice(&[0u8; 20]);
+    // DRHD #1: include_all=true, segment=0, base=0xfed9_0000, 1 PCI scope (type 1) + 1 IOAPIC scope (type 3).
+    let drhd1_len = 16u16 + 8 + 8;
+    records.extend_from_slice(&0u16.to_le_bytes());
+    records.extend_from_slice(&drhd1_len.to_le_bytes());
+    records.push(0x01); // flags: INCLUDE_PCI_ALL
+    records.push(0x00); // size
+    records.extend_from_slice(&0u16.to_le_bytes()); // segment
+    records.extend_from_slice(&0xfed9_0000u64.to_le_bytes());
+    records.extend_from_slice(&[1, 8, 0, 0, 0, 2, 3, 4]); // PCI endpoint scope
+    records.extend_from_slice(&[3, 8, 0, 0, 1, 0, 31, 0]); // IOAPIC scope (ignored)
+    // DRHD #2: include_all=false, segment=1, base=0xfed9_1000, 0 scopes.
+    records.extend_from_slice(&0u16.to_le_bytes());
+    records.extend_from_slice(&16u16.to_le_bytes());
+    records.push(0x00);
+    records.push(0x00);
+    records.extend_from_slice(&1u16.to_le_bytes());
+    records.extend_from_slice(&0xfed9_1000u64.to_le_bytes());
+
+    let dmar = build_dmar(&records);
+    let parsed = tables::parse_dmar_bytes(&dmar).unwrap();
+    assert_eq!(
+        (parsed[0].register_base, parsed[0].segment_number, parsed[0].include_all),
+        (0xfed9_0000, 0, true)
+    );
+    let scope0 = &parsed[0].device_scopes[0];
+    assert_eq!(
+        (scope0.scope_type, scope0.start_bus, scope0.device, scope0.function),
+        (1, 2, 3, 4)
+    );
+    assert_eq!(
+        parsed,
+        vec![
+            DmarDrhd {
+                register_base: 0xfed9_0000,
+                segment_number: 0,
+                include_all: true,
+                device_scopes: vec![DmarDeviceScope {
+                    scope_type: 1,
+                    start_bus: 2,
+                    device: 3,
+                    function: 4,
+                }],
+            },
+            DmarDrhd {
+                register_base: 0xfed9_1000,
+                segment_number: 1,
+                include_all: false,
+                device_scopes: Vec::new(),
+            },
+        ]
+    );
+
+    // Reservation refusals at both DeviceScope and Drhd return None cleanly.
+    for target in [DmarReservation::DeviceScope, DmarReservation::Drhd] {
+        let mut seen = Vec::new();
+        let res = tables::parse_dmar_bytes_with_reserve(&dmar, |kind| {
+            seen.push(kind);
+            if kind == target { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(res, None);
+        assert_eq!(seen.last(), Some(&target));
+    }
+
+    // Bad checksum, oversized, short fixed header, trailing bytes, short record, short DRHD, corrupt scope.
+    let mut bad_sum = dmar.clone();
+    bad_sum[48] ^= 0x80;
+    assert_eq!(tables::parse_dmar_bytes(&bad_sum), None);
+
+    let mut oversized_hdr = dmar.clone();
+    oversized_hdr[4..8].copy_from_slice(&((tables::MAX_TABLE_BYTES as u32) + 1).to_le_bytes());
+    assert_eq!(tables::parse_dmar_bytes(&oversized_hdr), None);
+
+    assert_eq!(tables::parse_dmar_bytes(&sdt_table(*b"DMAR", &[0u8; 11])), None);
+
+    let mut trailing = records.clone();
+    trailing.extend_from_slice(&[0u8; 2]);
+    assert_eq!(tables::parse_dmar_bytes(&build_dmar(&trailing)), None);
+
+    let mut zero_len_rec = records.clone();
+    zero_len_rec.extend_from_slice(&[1, 0, 0, 0]);
+    assert_eq!(tables::parse_dmar_bytes(&build_dmar(&zero_len_rec)), None);
+
+    let short_drhd = [0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(tables::parse_dmar_bytes(&build_dmar(&short_drhd)), None);
+
+    let mut bad_scope = Vec::new();
+    bad_scope.extend_from_slice(&0u16.to_le_bytes());
+    bad_scope.extend_from_slice(&24u16.to_le_bytes()); // 16B header + 8B scope area
+    bad_scope.extend_from_slice(&[0u8; 4]);
+    bad_scope.extend_from_slice(&0xfed9_0000u64.to_le_bytes());
+    bad_scope.extend_from_slice(&[1, 12, 0, 0, 0, 0, 0, 0]); // scope_length=12 overruns entry_end
+    assert_eq!(tables::parse_dmar_bytes(&build_dmar(&bad_scope)), None);
+}
+
+#[test]
+fn parse_ivrs_uses_spec_header_dedups_units_and_rejects_malformed_or_overflow() {
+    use std::cell::Cell;
+    use tables::IvrsIvhd;
+
+    let build_ivrs = |blocks: &[u8]| {
+        let mut body = vec![0u8; 12]; // 4B IVinfo + 8B Reserved (total 48B IVRS header)
+        body[0..4].copy_from_slice(&0x0020_0000u32.to_le_bytes());
+        body.extend_from_slice(blocks);
+        sdt_table(*b"IVRS", &body)
+    };
+    let push_ivhd = |buf: &mut Vec<u8>, ty: u8, len: u16, dev: u16, base: u64, seg: u16| {
+        let start = buf.len();
+        buf.resize(start + len as usize, 0);
+        buf[start] = ty;
+        buf[start + 2..start + 4].copy_from_slice(&len.to_le_bytes());
+        buf[start + 4..start + 6].copy_from_slice(&dev.to_le_bytes());
+        buf[start + 8..start + 16].copy_from_slice(&base.to_le_bytes());
+        buf[start + 16..start + 18].copy_from_slice(&seg.to_le_bytes());
+    };
+
+    let mut blocks = Vec::new();
+    // Non-IVHD IVMD (type 0x20, length 32) skipped cleanly.
+    let ivmd_start = blocks.len();
+    blocks.resize(ivmd_start + 32, 0);
+    blocks[ivmd_start] = 0x20;
+    blocks[ivmd_start + 2..ivmd_start + 4].copy_from_slice(&32u16.to_le_bytes());
+    // Type 0x10 IVHD (24B) + duplicate Type 0x11 IVHD (40B) for same (seg=0, base=0xfed8_0000).
+    push_ivhd(&mut blocks, 0x10, 24, 0x0002, 0xfed8_0000, 0);
+    push_ivhd(&mut blocks, 0x11, 40, 0x0002, 0xfed8_0000, 0);
+    // Null-base IVHD skipped.
+    push_ivhd(&mut blocks, 0x10, 24, 0x0003, 0, 0);
+    // Distinct second Type 0x40 IVHD (40B) on segment 1.
+    push_ivhd(&mut blocks, 0x40, 40, 0x0010, 0xfed8_4000, 1);
+
+    let ivrs = build_ivrs(&blocks);
+    let parsed = tables::parse_ivrs_bytes(&ivrs).unwrap();
+    assert_eq!(
+        (parsed[0].register_base, parsed[0].segment_number, parsed[0].device_id),
+        (0xfed8_0000, 0, 0x0002)
+    );
+    assert_eq!(
+        parsed,
+        vec![
+            IvrsIvhd { register_base: 0xfed8_0000, segment_number: 0, device_id: 0x0002 },
+            IvrsIvhd { register_base: 0xfed8_4000, segment_number: 1, device_id: 0x0010 },
+        ]
+    );
+
+    // Reservation refusal returns None cleanly.
+    let calls = Cell::new(0);
+    assert_eq!(
+        tables::parse_ivrs_bytes_with_reserve(&ivrs, || {
+            calls.set(calls.get() + 1);
+            Err(())
+        }),
+        None
+    );
+    assert_eq!(calls.get(), 1);
+
+    // Decoy IVHD pattern embedded inside an IVMD payload must NOT be matched by any byte scan.
+    let mut decoy = vec![0u8; 64];
+    decoy[0] = 0x20; // IVMD
+    decoy[2..4].copy_from_slice(&64u16.to_le_bytes());
+    decoy[8] = 0x10;
+    decoy[10..12].copy_from_slice(&24u16.to_le_bytes());
+    decoy[16..24].copy_from_slice(&0xfed8_0000u64.to_le_bytes());
+    assert_eq!(tables::parse_ivrs_bytes(&build_ivrs(&decoy)), None);
+
+    // Bad checksum, oversized, short fixed header, truncated block, short 0x10/0x11 IVHD.
+    let mut bad_sum = ivrs.clone();
+    bad_sum[48] ^= 0x01;
+    assert_eq!(tables::parse_ivrs_bytes(&bad_sum), None);
+
+    let mut oversized_hdr = ivrs.clone();
+    oversized_hdr[4..8].copy_from_slice(&((tables::MAX_TABLE_BYTES as u32) + 1).to_le_bytes());
+    assert_eq!(tables::parse_ivrs_bytes(&oversized_hdr), None);
+
+    assert_eq!(tables::parse_ivrs_bytes(&sdt_table(*b"IVRS", &[0u8; 11])), None);
+
+    let mut short_0x10 = Vec::new();
+    push_ivhd(&mut short_0x10, 0x10, 20, 0x0002, 0xfed8_0000, 0);
+    assert_eq!(tables::parse_ivrs_bytes(&build_ivrs(&short_0x10)), None);
+
+    let mut short_0x11 = Vec::new();
+    push_ivhd(&mut short_0x11, 0x11, 24, 0x0002, 0xfed8_0000, 0);
+    assert_eq!(tables::parse_ivrs_bytes(&build_ivrs(&short_0x11)), None);
+
+    let mut truncated = blocks.clone();
+    truncated.extend_from_slice(&[0x20, 0, 16, 0, 0, 0]); // declares 16B, only 6B left
+    assert_eq!(tables::parse_ivrs_bytes(&build_ivrs(&truncated)), None);
+
+    // Exceeding MAX_IVHD_UNITS distinct units is refused cleanly.
+    let mut too_many = Vec::new();
+    for i in 0..=(tables::MAX_IVHD_UNITS as u64) {
+        push_ivhd(&mut too_many, 0x10, 24, i as u16, 0xfed8_0000 + i * 0x1000, 0);
+    }
+    assert_eq!(tables::parse_ivrs_bytes(&build_ivrs(&too_many)), None);
 }

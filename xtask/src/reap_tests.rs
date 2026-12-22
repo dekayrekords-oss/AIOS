@@ -161,7 +161,7 @@ fn file_close_route_uses_minting_filesystem_without_path_or_stat() {
     for (id, path, close_result) in [(1, &data, Ok(())), (2, &other, Err(VfsError::Unsupported))] {
         mounts.mount(path, Box::new(CloseFs {
             id, forbid_lookup: forbid_lookup.clone(), closed: closed.clone(), close_result,
-        }));
+        })).unwrap();
     }
     let (first, first_route) = {
         let resolved = mounts.resolve(&Path::parse("/data/file").unwrap()).unwrap();
@@ -188,15 +188,15 @@ fn stale_file_close_route_never_targets_a_replacement_mount_or_table() {
     let make_fs = |id| Box::new(CloseFs {
         id, forbid_lookup: forbid_lookup.clone(), closed: closed.clone(), close_result: Ok(()),
     });
-    mounts.mount(&path, make_fs(1));
+    mounts.mount(&path, make_fs(1)).unwrap();
     let (handle, route) = {
         let resolved = mounts.resolve(&path).unwrap();
         (resolved.fs.open(&resolved.sub, OpenFlags::READ).unwrap(), resolved.close_route)
     };
-    mounts.mount(&path, make_fs(2));
+    mounts.mount(&path, make_fs(2)).unwrap();
     assert_eq!(mounts.close_routed(&route, handle), Err(VfsError::NotFound));
     let mut replacement = MountTable::new();
-    replacement.mount(&path, make_fs(3));
+    replacement.mount(&path, make_fs(3)).unwrap();
     assert_eq!(replacement.close_routed(&route, handle), Err(VfsError::NotFound));
     assert!(closed.lock().unwrap().is_empty());
 }

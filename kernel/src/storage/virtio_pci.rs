@@ -156,28 +156,19 @@ impl VirtioPciDevice {
     /// more than one: a writable scratch disk and a read-only one. Telling
     /// them apart is the point — a driver that reported the same answer for
     /// both would not be reading the device at all.
-    pub fn probe_all() -> Vec<Self> {
-        let mut found = Vec::new();
-        for dev in 0..32u32 {
-            for func in 0..8u32 {
+    /// Allocation refusal skips the entire diagnostic, preserving device roles.
+    pub fn probe_all() -> Result<Vec<Self>, (u32, u32)> {
+        super::boot_alloc::discover_with(
+            |dev, func| {
                 let id = pci::read_config_u32(0, dev, func, 0x00);
-                if id == 0xFFFF_FFFF {
-                    continue;
-                }
                 let vendor = (id & 0xFFFF) as u16;
                 let device = (id >> 16) as u16;
-                if vendor != VIRTIO_VENDOR {
-                    continue;
-                }
-                if device != VIRTIO_BLK_MODERN && device != VIRTIO_BLK_LEGACY {
-                    continue;
-                }
-                if let Some(d) = Self::resolve(0, dev, func) {
-                    found.push(d);
-                }
-            }
-        }
-        found
+                vendor == VIRTIO_VENDOR
+                    && (device == VIRTIO_BLK_MODERN || device == VIRTIO_BLK_LEGACY)
+            },
+            |dev, func| Self::resolve(0, dev, func),
+            |found, additional| found.try_reserve_exact(additional).map_err(|_| ()),
+        )
     }
 
     fn resolve(bus: u32, dev: u32, func: u32) -> Option<Self> {

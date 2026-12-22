@@ -1695,7 +1695,8 @@ pub fn init(_db: &crate::memory::MemoryDb) {
     // An absent or malformed MADT is not a working uniprocessor fallback.
     let madt = match acpi::discover() {
         Ok(m) => m,
-        Err(_) => refuse_boot(super::boot_policy::Refusal::NoMadt.message()),
+        Err(acpi::DiscoverError::MissingOrMalformed) => refuse_boot(super::boot_policy::Refusal::NoMadt.message()),
+        Err(acpi::DiscoverError::AllocationRefused) => refuse_boot(b"[BOOT] ERROR: MADT topology allocation refused; halting\n"),
     };
     // Do not mask the PIC and then return to a partially initialized boot.
     mask_pic();
@@ -1713,10 +1714,11 @@ pub fn init(_db: &crate::memory::MemoryDb) {
     // what is left to validate is the part that would corrupt per-CPU state
     // silently: a duplicate apic id would give two CPUs one `CpuLocal`, and
     // more entries than `MAX_CPUS` would have two cpu_ids alias to slot 0.
-    let mut apic_ids: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    let mut apic_ids = [0u32; percpu::MAX_CPUS];
+    let mut apic_count = 0usize;
     let mut rejected = 0usize;
     for entry in &madt.lapics {
-        if apic_ids.contains(&entry.apic_id) {
+        if apic_ids[..apic_count].contains(&(entry.apic_id as u32)) {
             crate::kprintln!(
                 "[APIC] MADT: rejecting duplicate processor entry apic_id={}",
                 entry.apic_id
@@ -1724,7 +1726,7 @@ pub fn init(_db: &crate::memory::MemoryDb) {
             rejected += 1;
             continue;
         }
-        if apic_ids.len() >= percpu::MAX_CPUS {
+        if apic_count >= percpu::MAX_CPUS {
             crate::kprintln!(
                 "[APIC] MADT: rejecting processor entry apic_id={} (above MAX_CPUS={})",
                 entry.apic_id,
@@ -1733,14 +1735,15 @@ pub fn init(_db: &crate::memory::MemoryDb) {
             rejected += 1;
             continue;
         }
-        apic_ids.push(entry.apic_id);
+        apic_ids[apic_count] = entry.apic_id as u32;
+        apic_count += 1;
     }
-    if apic_ids.is_empty() {
+    if apic_count == 0 {
         refuse_boot(b"[BOOT] ERROR: MADT has no usable local APICs; halting\n");
     }
     crate::kprintln!("[SMP] step 2: register apic ids");
-    percpu::set_apic_ids(&apic_ids);
-    let total = apic_ids.len();
+    percpu::set_apic_ids(&apic_ids[..apic_count]);
+    let total = apic_count;
     crate::kprintln!(
         "[APIC] {total} logical CPUs reported by MADT ({} rejected)",
         rejected
@@ -1750,7 +1753,7 @@ pub fn init(_db: &crate::memory::MemoryDb) {
     // Map the LAPIC + I/O APIC MMIO windows (outside the RAM identity map).
     map_mmio(madt.lapic_base as u64);
     if let Some(io) = madt.ioapics.first() {
-        map_mmio(io.address as u64);
+        map_mmio(io.io_apic_address as u64);
     }
     apic::set_lapic_base(madt.lapic_base as u64);
     apic::enable();
@@ -1863,7 +1866,7 @@ pub fn init(_db: &crate::memory::MemoryDb) {
     // and route a test IRQ.
     ioapic::apply_overrides(&madt.interrupt_overrides);
     if let Some(io) = madt.ioapics.first() {
-        if let Err(message) = ioapic::init(io.address as u64, io.global_irq_base) {
+        if let Err(message) = ioapic::init(io.io_apic_address as u64, io.interrupt_base) {
             refuse_boot(message);
         }
         // This existing accessor returns the raw maximum redirection index
@@ -1873,19 +1876,19 @@ pub fn init(_db: &crate::memory::MemoryDb) {
             Ok(index) => index,
             Err(message) => refuse_boot(message),
         };
-        if !super::boot_policy::ioapic_covers_fixed_gsis(io.global_irq_base, max_pin_index) {
+        if !super::boot_policy::ioapic_covers_fixed_gsis(io.interrupt_base, max_pin_index) {
             refuse_boot(b"[BOOT] ERROR: first I/O APIC cannot route GSI 1, 2 and 12; halting\n");
         }
         crate::kprintln!(
             "[APIC] IOAPIC id={} addr=0x{:x} gsi={} ver=0x{:x} entries={}",
             io.io_apic_id,
-            io.address,
-            io.global_irq_base,
+            io.io_apic_address,
+            io.interrupt_base,
             apic::read_version(),
             max_pin_index + 1
         );
         // Use a global IRQ that exists (e.g., IRQ 1 = keyboard on ISA <> GSIs).
-        let gsi = io.global_irq_base + 1;
+        let gsi = io.interrupt_base + 1;
         ioapic::set_test_irq(gsi);
         ioapic::route_redirection(gsi, ioapic::IOAPIC_TEST_VECTOR);
         crate::kprintln!(

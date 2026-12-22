@@ -52,6 +52,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../kernel/src/main.rs");
     let package = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("package directory"));
     write_ls_fixture(&package);
+    write_acpi_xsdt_fixture(&package);
     write_fallback_present_fixture(&package);
 
     println!("cargo:rerun-if-changed=../storage/exfat/src/tier.rs");
@@ -89,7 +90,7 @@ fn main() {
     assert!(lines[route_index - 1].starts_with("#[derive("), "keep route traits");
     resolver.push_str(lines[route_index - 1]);
     resolver.push_str(route_line);
-    for prefix in ["pub struct Resolved<", "pub struct MountTable {", "impl MountTable {"] {
+    for prefix in ["impl CloseRoute {", "pub struct Resolved<", "pub struct MountTable {", "impl MountTable {"] {
         let starts: Vec<_> = lines.iter().enumerate()
             .filter(|(_, line)| line.starts_with(prefix)).map(|(i, _)| i).collect();
         assert_eq!(starts.len(), 1, "one resolver block: {prefix}");
@@ -288,4 +289,47 @@ fn write_fallback_present_fixture(package: &PathBuf) {
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     fs::write(out.join("fallback_present.rs"), fixture).expect("write fallback presenter include");
+}
+
+// Compile the original standalone root walker with the host coverage shim.
+fn write_acpi_xsdt_fixture(package: &PathBuf) {
+    println!("cargo:rerun-if-changed=../kernel/src/acpi/mod.rs");
+    let source = fs::read_to_string(package.join("../kernel/src/acpi/mod.rs"))
+        .expect("read production ACPI root walker");
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    let mut fixture = String::new();
+    for prefix in ["pub struct AcpiHeader {", "fn parse_xsdt("] {
+        let starts: Vec<_> = lines.iter().enumerate().filter(|(_, line)| line.starts_with(prefix))
+            .map(|(index, _)| index).collect();
+        assert_eq!(starts.len(), 1, "one ACPI block: {prefix}");
+        let index = starts[0];
+        if prefix.starts_with("pub struct") {
+            assert!(lines[index - 1].starts_with("#[derive("));
+            assert!(lines[index - 2].starts_with("#[repr("));
+            fixture.push_str(lines[index - 2]);
+            fixture.push_str(lines[index - 1]);
+        }
+        let mut closed = false;
+        for line in &lines[index..] {
+            fixture.push_str(line);
+            if line.trim_end_matches(['\r', '\n']) == "}" { closed = true; break; }
+        }
+        assert!(closed, "closed ACPI block: {prefix}");
+        fixture.push('\n');
+    }
+    // Expose the exact nested production walker for injected reservation tests.
+    // Its body stays verbatim; the held standalone parser needs no companion.
+    let starts: Vec<_> = lines.iter().enumerate()
+        .filter(|(_, line)| line.starts_with("    fn walk_root_with_reserve("))
+        .map(|(index, _)| index).collect();
+    assert_eq!(starts.len(), 1, "one nested ACPI root walker");
+    let mut closed = false;
+    for line in &lines[starts[0]..] {
+        fixture.push_str(line);
+        if line.trim_end_matches(['\r', '\n']) == "    }" { closed = true; break; }
+    }
+    assert!(closed, "closed nested ACPI root walker");
+    fixture.push('\n');
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    fs::write(out.join("acpi_xsdt.rs"), fixture).expect("write ACPI root fixture");
 }

@@ -4760,18 +4760,19 @@ fn boot_interrupt_failures_refuse_before_timer_start() {
         &[
             "asm!(\"cli\"",
             "let madt = match acpi::discover()",
-            "Err(_) => refuse_boot(super::boot_policy::Refusal::NoMadt.message())",
+            "Err(acpi::DiscoverError::MissingOrMalformed) => refuse_boot(super::boot_policy::Refusal::NoMadt.message())",
+            "Err(acpi::DiscoverError::AllocationRefused) => refuse_boot(b\"[BOOT] ERROR: MADT topology allocation refused; halting\\n\")",
             "mask_pic();",
-            "if apic_ids.is_empty()",
+            "if apic_count == 0",
             "refuse_boot(b\"[BOOT] ERROR: MADT has no usable local APICs;",
             "ioapic::apply_overrides(&madt.interrupt_overrides)",
-            "if let Err(message) = ioapic::init(io.address as u64, io.global_irq_base)",
+            "if let Err(message) = ioapic::init(io.io_apic_address as u64, io.interrupt_base)",
             "refuse_boot(message)",
             "let max_pin_index = match ioapic::redirection_entry_count()",
             "Err(message) => refuse_boot(message)",
-            "if !super::boot_policy::ioapic_covers_fixed_gsis(io.global_irq_base, max_pin_index)",
+            "if !super::boot_policy::ioapic_covers_fixed_gsis(io.interrupt_base, max_pin_index)",
             "refuse_boot(b\"[BOOT] ERROR: first I/O APIC cannot route GSI 1, 2 and 12;",
-            "let gsi = io.global_irq_base + 1;",
+            "let gsi = io.interrupt_base + 1;",
             "match apic::timer_calibrate()",
             "Err(reason) => refuse_boot(reason.message())",
             "apic::timer_start(",
@@ -4813,11 +4814,21 @@ fn boot_interrupt_failures_refuse_before_timer_start() {
         &[
             "crate::mm::identity_covers(madt_addr, len as u64)",
             "core::slice::from_raw_parts(madt_addr as *const u8, len)",
-            "boot_policy::madt_bytes(mapped).ok()?",
-            "let mut processors = Vec::new()",
-            "boot_policy::interrupt_override(entry_data)",
+            "boot_policy::madt_bytes(mapped).ok()",
+            "topology::parse_records_with_reserve(",
+            "boot_policy::interrupt_override,",
+            "DiscoverError::AllocationRefused",
         ],
     );
+    let topology = include_str!("../../kernel/src/acpi/topology.rs");
+    let records = body_without_comments(topology, "parse_records_with_reserve");
+    for (reserve, push) in [
+        ("processors.try_reserve(1)", "processors.push("),
+        ("io_apics.try_reserve(1)", "io_apics.push("),
+        ("interrupt_overrides.try_reserve(1)", "interrupt_overrides.push("),
+    ] {
+        assert_ordered(&records, &[reserve, push]);
+    }
     assert_ordered(
         &body_without_comments(apic, "pit_wait"),
         &[
@@ -5153,7 +5164,7 @@ fn bsp_stack_setup_and_apic_mapping_refuse_before_use() {
     "#).as_str()));
     let boot = rust_body_without_comments(smp, "init");
     assert_ordered(&boot, &[
-        "map_mmio(madt.lapic_base as u64);", "map_mmio(io.address as u64);",
+        "map_mmio(madt.lapic_base as u64);", "map_mmio(io.io_apic_address as u64);",
         "apic::set_lapic_base(", "apic::enable();", "apic::enable_spurious();",
         "let ist1 = crate::arch::x86_64::bsp_ist1();",
         "let ist2 = crate::arch::x86_64::bsp_ist2();",

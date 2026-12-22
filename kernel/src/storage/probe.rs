@@ -355,28 +355,45 @@ fn exercise(index: usize, pci: VirtioPciDevice) {
 /// handed to [`super::fsprobe::run`] with its true enumeration index, so the
 /// filesystem gate reports the same device numbers the block probe used.
 ///
-/// Returns the off-scratch devices for the filesystem gate. Never panics and
-/// never fails the boot: a machine with no virtio-blk device is a normal
-/// configuration, and this is a diagnostic, not a gate.
+/// Returns the off-scratch devices for the filesystem gate. A device-list or
+/// handoff-list allocation refusal logs a skip and returns an empty list.
+/// A machine with no virtio-blk device is a normal configuration, and this
+/// is a diagnostic, not a gate.
 pub fn run() -> alloc::vec::Vec<(usize, VirtioPciDevice)> {
-    let devices = VirtioPciDevice::probe_all();
+    let devices = match VirtioPciDevice::probe_all() {
+        Ok(devices) => devices,
+        Err((dev, func)) => {
+            crate::kprintln!(
+                "[BLK] skip: allocation refused for device list at 00:{:02x}.{}; storage diagnostics skipped",
+                dev, func
+            );
+            return alloc::vec::Vec::new();
+        }
+    };
     if devices.is_empty() {
         crate::kprintln!("[BLK] no virtio-blk device on bus 0");
         return alloc::vec::Vec::new();
     }
 
     let count = devices.len();
-    let mut fixture_devices = alloc::vec::Vec::new();
-    for (i, pci) in devices.into_iter().enumerate() {
-        if i < 2 {
-            exercise(i, pci);
-        } else {
+    let fixture_devices = match super::boot_alloc::handoff_with(
+        devices,
+        exercise,
+        |fixtures, additional| fixtures.try_reserve_exact(additional).map_err(|_| ()),
+    ) {
+        Ok(fixtures) => fixtures,
+        Err(()) => {
             crate::kprintln!(
-                "[BLK] dev{}: off-scratch device, handed to the filesystem gate",
-                i
+                "[BLK] skip: allocation refused for filesystem handoff list; storage diagnostics skipped"
             );
-            fixture_devices.push((i, pci));
+            return alloc::vec::Vec::new();
         }
+    };
+    for (index, _) in &fixture_devices {
+        crate::kprintln!(
+            "[BLK] dev{}: off-scratch device, handed to the filesystem gate",
+            index
+        );
     }
     crate::kprintln!("[BLK] {} device(s) exercised", count);
     fixture_devices

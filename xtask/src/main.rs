@@ -87,6 +87,8 @@ mod sched_model_tests;
 mod primes_report_tests;
 mod shootdown_tests;
 mod storage_validate_tests;
+#[cfg(test)]
+mod boot_storage_probe_tests;
 
 // Host tests for the FAT32 failed-write contract: what a handle, the medium,
 // and a retry each do when the size publication at the end of

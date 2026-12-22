@@ -32,7 +32,8 @@
 //! the classically calibrated suite count is unchanged. The verdict line is
 //! `[FS:FAIL]`, which `xtask/src/protocol.rs::fatal_kernel_line` treats as
 //! fatal; a machine without a fixture device prints the skip note and is not a
-//! failure (that is the normal state of the virtio/smp2 profiles).
+//! failure (that is the normal state of the virtio/smp2 profiles). Allocation
+//! refusals at the diagnostic boxing/listing boundaries also log a skip.
 //!
 //! The DMA-pool balance *after* the filesystem is unreachable from here — the
 //! port is owned by the filesystem by then — so the allocation-balance
@@ -43,6 +44,18 @@ use aios_vfs::{FileSystem, MountTable, OpenFlags, Path, VfsError};
 
 use super::adapter::BlockPort;
 use super::blockdev::BlockPortDevice;
+
+/// A failed diagnostic allocation must not become a fatal fixture verdict.
+/// On refusal the value is dropped normally, just as on an open failure.
+fn diagnostic_box<T>(index: usize, stage: &str, value: T) -> Option<alloc::boxed::Box<T>> {
+    match super::boot_alloc::try_box(value) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            crate::kprintln!("[FS] dev{}: skip: allocation refused for {}", index, stage);
+            None
+        }
+    }
+}
 
 /// STORAGE-2: cumulative sector-read counter for the exFAT fixture device,
 /// so the guest tier test can prove a warm (RAM-tier) model load issues ZERO
@@ -148,8 +161,20 @@ const NOTES_EXPECTED: &[u8] = b"wip notes\n";
 /// Known length of the two multi-cluster fixture files.
 const FIXTURE_FILE_LEN: usize = 5000;
 
-fn p(s: &str) -> Path {
-    Path::parse(s).expect("gate path is a constant")
+macro_rules! path_or_skip {
+    ($index:expr, $path:expr, $ret:expr) => {
+        match Path::parse($path) {
+            Ok(path) => path,
+            Err(VfsError::AllocationRefused) => {
+                crate::kprintln!("[FS] dev{}: skip: allocation refused for path", $index);
+                return $ret;
+            }
+            Err(error) => {
+                crate::kprintln!("[FS:FAIL] dev{}: invalid diagnostic path: {:?}", $index, error);
+                return $ret;
+            }
+        }
+    };
 }
 
 /// The fixture payload pattern: `pattern[i] == (i & 0xff)`, 5000 bytes.
@@ -166,28 +191,13 @@ fn slurp(
     path: &Path,
     cap: usize,
 ) -> Result<alloc::vec::Vec<u8>, VfsError> {
-    let h = fs.open(path, OpenFlags::READ)?;
-    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = fs.read(h, &mut chunk)?;
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&chunk[..n]);
-        if out.len() > cap {
-            break;
-        }
-    }
-    // `close()` is where the reader's deferred flush runs. On a real
-    // virtio medium it can fault, and `[FS:OK]` printed over a faulting
-    // close would claim verification the reader never finished.
-    fs.close(h)?;
-    Ok(out)
+    super::boot_alloc::slurp_with_reserve(fs, path, cap, |out, n| {
+        out.try_reserve(n).map_err(|_| ())
+    })
 }
 
-/// Run the gate for one fixture device. Failures print `[FS:FAIL]`, which
-/// `xtask` treats as fatal.
+/// Run the gate for one fixture device. Diagnostic allocation refusals log
+/// `[FS]` skips; other failures print `[FS:FAIL]`, which `xtask` treats as fatal.
 fn gate(index: usize, pci: VirtioPciDevice) {
     // Record this device's MMIO windows before touching it: a syscall-time
     // read (this checkpoint's whole point) runs on whichever process is
@@ -319,11 +329,23 @@ fn gate(index: usize, pci: VirtioPciDevice) {
 
     // Hand the port over: adapter -> sniffed filesystem -> VFS mount. The
     // same kernel image mounts either fixture, side by side.
+    let mount_path = path_or_skip!(index, "/data", ());
     let dev = BlockPortDevice::new(port);
     let fs: alloc::boxed::Box<dyn FileSystem> = match kind {
         FixtureKind::Fat32 => {
-            match aios_fatfs::FatFilesystem::open(alloc::boxed::Box::new(dev)) {
-                Ok(fs) => alloc::boxed::Box::new(fs),
+            let dev = match diagnostic_box(index, "FAT32 block device", dev) {
+                Some(dev) => dev,
+                None => return,
+            };
+            match aios_fatfs::FatFilesystem::open(dev) {
+                Ok(fs) => match diagnostic_box(index, "FAT32 filesystem", fs) {
+                    Some(fs) => fs,
+                    None => return,
+                },
+                Err(VfsError::AllocationRefused) => {
+                    crate::kprintln!("[FS] dev{}: skip: allocation refused opening FAT32", index);
+                    return;
+                }
                 Err(e) => {
                     crate::kprintln!("[FS:FAIL] dev{}: FAT32 open failed: {:?}", index, e);
                     return;
@@ -332,38 +354,47 @@ fn gate(index: usize, pci: VirtioPciDevice) {
         }
         FixtureKind::ExFat => {
             let dev = CountingDevice { inner: dev };
-            match aios_exfat::ExFatFilesystem::open(alloc::boxed::Box::new(dev)) {
-                // STORAGE-2: the exFAT volume gets a RAM (MemFs) tier at
-                // /data — reads are served from RAM after first use, writes
-                // are written back on close via exFAT's atomic
-                // rename-replace. The RAM budget is derived from free
-                // physical memory (1/4 of it, floored), not hardcoded.
-                Ok(fs) => {
-                    let free = crate::mm::pmm::free_pages() * crate::mm::pmm::PAGE_SIZE;
-                    let budget = (free / 4).max(TIER_BUDGET_FLOOR) as usize;
-                    crate::kprintln!(
-                        "[FS] dev{}: STORAGE-2 tier budget {} MiB (free {} MiB / 4, floor {} MiB)",
-                        index,
-                        budget / (1024 * 1024),
-                        free / (1024 * 1024),
-                        TIER_BUDGET_FLOOR / (1024 * 1024)
-                    );
-                    crate::fileio::set_data_mount_tiered(true);
-                    alloc::boxed::Box::new(aios_exfat::TieredFs::new(fs, budget))
+            let dev = match diagnostic_box(index, "exFAT counting block device", dev) {
+                Some(dev) => dev,
+                None => return,
+            };
+            let free = crate::mm::pmm::free_pages() * crate::mm::pmm::PAGE_SIZE;
+            let budget = (free / 4).max(TIER_BUDGET_FLOOR) as usize;
+            crate::kprintln!("[FS] dev{}: STORAGE-2 tier budget {} MiB (free {} MiB / 4, floor {} MiB)", index, budget / (1024 * 1024), free / (1024 * 1024), TIER_BUDGET_FLOOR / (1024 * 1024));
+            let fs = match super::boot_alloc::try_box_construct(|| {
+                aios_exfat::ExFatFilesystem::open(dev)
+                    .map(|fs| aios_exfat::TieredFs::new(fs, budget))
+            }) {
+                Ok(fs) => fs,
+                Err(super::boot_alloc::ConstructError::AllocationRefused)
+                | Err(super::boot_alloc::ConstructError::Open(VfsError::AllocationRefused)) => {
+                    crate::kprintln!("[FS] dev{}: skip: allocation refused opening exFAT", index);
+                    return;
                 }
-                Err(e) => {
+                Err(super::boot_alloc::ConstructError::Open(e)) => {
                     crate::kprintln!("[FS:FAIL] dev{}: exFAT open failed: {:?}", index, e);
                     return;
                 }
-            }
+            };
+            fs
         }
     };
     let mut mt = MountTable::new();
-    mt.mount(&p("/data"), fs);
+    if let Err(error) = mt.mount(&mount_path, fs) {
+        crate::kprintln!("[FS] dev{}: skip: mount refused: {:?}", index, error);
+        return;
+    }
+    if matches!(kind, FixtureKind::ExFat) {
+        crate::fileio::set_data_mount_tiered(true);
+    }
     crate::kprintln!("[FS] dev{}: {} mounted at /data", index, kind.name());
 
-    let r = match mt.resolve(&p("/data/README.TXT")) {
+    let r = match mt.resolve(&path_or_skip!(index, "/data/README.TXT", ())) {
         Ok(r) => r,
+        Err(VfsError::AllocationRefused) => {
+            crate::kprintln!("[FS] dev{}: skip: allocation refused resolving path", index);
+            return ();
+        }
         Err(e) => {
             crate::kprintln!(
                 "[FS:FAIL] dev{}: resolve /data/README.TXT failed: {:?}",
@@ -375,6 +406,10 @@ fn gate(index: usize, pci: VirtioPciDevice) {
     };
     let readme = match slurp(r.fs, &r.sub, README_EXPECTED.len()) {
         Ok(v) => v,
+        Err(VfsError::AllocationRefused) => {
+            crate::kprintln!("[FS] dev{}: skip: allocation refused reading fixture", index);
+            return;
+        }
         Err(e) => {
             crate::kprintln!(
                 "[FS:FAIL] dev{}: read /data/README.TXT failed: {:?}",
@@ -399,8 +434,12 @@ fn gate(index: usize, pci: VirtioPciDevice) {
         readme.len()
     );
 
-    let r = match mt.resolve(&p("/data/docs/wip/NOTES.TXT")) {
+    let r = match mt.resolve(&path_or_skip!(index, "/data/docs/wip/NOTES.TXT", ())) {
         Ok(r) => r,
+        Err(VfsError::AllocationRefused) => {
+            crate::kprintln!("[FS] dev{}: skip: allocation refused resolving path", index);
+            return ();
+        }
         Err(e) => {
             crate::kprintln!(
                 "[FS:FAIL] dev{}: resolve /data/docs/wip/NOTES.TXT failed: {:?}",
@@ -412,6 +451,10 @@ fn gate(index: usize, pci: VirtioPciDevice) {
     };
     let notes = match slurp(r.fs, &r.sub, NOTES_EXPECTED.len()) {
         Ok(v) => v,
+        Err(VfsError::AllocationRefused) => {
+            crate::kprintln!("[FS] dev{}: skip: allocation refused reading fixture", index);
+            return;
+        }
         Err(e) => {
             crate::kprintln!(
                 "[FS:FAIL] dev{}: read /data/docs/wip/NOTES.TXT failed: {:?}",
@@ -436,7 +479,7 @@ fn gate(index: usize, pci: VirtioPciDevice) {
         notes.len()
     );
 
-    let data = slurp_mounted(&mut mt, &p("/data/DATA.BIN"), FIXTURE_FILE_LEN, index);
+    let data = slurp_mounted(&mut mt, &path_or_skip!(index, "/data/DATA.BIN", ()), FIXTURE_FILE_LEN, index);
     if !data {
         return;
     }
@@ -446,7 +489,7 @@ fn gate(index: usize, pci: VirtioPciDevice) {
         FIXTURE_FILE_LEN
     );
 
-    let scat = slurp_mounted(&mut mt, &p("/data/SCAT.TXT"), FIXTURE_FILE_LEN, index);
+    let scat = slurp_mounted(&mut mt, &path_or_skip!(index, "/data/SCAT.TXT", ()), FIXTURE_FILE_LEN, index);
     if !scat {
         return;
     }
@@ -457,8 +500,12 @@ fn gate(index: usize, pci: VirtioPciDevice) {
     );
 
     {
-        let r = match mt.resolve(&p("/data")) {
+        let r = match mt.resolve(&path_or_skip!(index, "/data", ())) {
             Ok(r) => r,
+            Err(VfsError::AllocationRefused) => {
+                crate::kprintln!("[FS] dev{}: skip: allocation refused resolving path", index);
+                return ();
+            }
             Err(e) => {
                 crate::kprintln!("[FS:FAIL] dev{}: resolve /data failed: {:?}", index, e);
                 return;
@@ -466,20 +513,22 @@ fn gate(index: usize, pci: VirtioPciDevice) {
         };
         let entries = match r.fs.read_dir(&r.sub) {
             Ok(e) => e,
+            Err(VfsError::AllocationRefused) => {
+                crate::kprintln!("[FS] dev{}: skip: allocation refused listing /data", index);
+                return;
+            }
             Err(e) => {
                 crate::kprintln!("[FS:FAIL] dev{}: read_dir /data failed: {:?}", index, e);
                 return;
             }
         };
-        let names: alloc::vec::Vec<alloc::string::String> =
-            entries.iter().map(|e| e.name.clone()).collect();
         for want in ["README.TXT", "DATA.BIN", "SCAT.TXT", "DOCS"] {
-            if !names.iter().any(|n| n == want) {
+            if !entries.iter().any(|entry| entry.name == want) {
                 crate::kprintln!(
-                    "[FS:FAIL] dev{}: root listing missing {} ({:?})",
+                    "[FS:FAIL] dev{}: root listing missing {} ({} entries)",
                     index,
                     want,
-                    names
+                    entries.len()
                 );
                 return;
             }
@@ -487,7 +536,7 @@ fn gate(index: usize, pci: VirtioPciDevice) {
         crate::kprintln!(
             "[FS] dev{}: root listing has {} entries, fixture names all present",
             index,
-            names.len()
+            entries.len()
         );
     }
 
@@ -501,8 +550,12 @@ fn gate(index: usize, pci: VirtioPciDevice) {
     // an `Ok`, which would mean the read-only guarantee leaked. The exact
     // variant is reported so the log says which layer refused.
     {
-        let r = match mt.resolve(&p("/data")) {
+        let r = match mt.resolve(&path_or_skip!(index, "/data", ())) {
             Ok(r) => r,
+            Err(VfsError::AllocationRefused) => {
+                crate::kprintln!("[FS] dev{}: skip: allocation refused resolving path", index);
+                return ();
+            }
             Err(e) => {
                 crate::kprintln!(
                     "[FS:FAIL] dev{}: resolve /data (create) failed: {:?}",
@@ -512,13 +565,17 @@ fn gate(index: usize, pci: VirtioPciDevice) {
                 return;
             }
         };
-        match r.fs.open(&p("NEW.TXT"), OpenFlags::CREATE) {
+        match r.fs.open(&path_or_skip!(index, "NEW.TXT", ()), OpenFlags::CREATE) {
             Err(e @ (VfsError::ReadOnly | VfsError::Io)) => {
                 crate::kprintln!(
                     "[FS] dev{}: create on read-only mount refused {:?}",
                     index,
                     e
                 );
+            }
+            Err(VfsError::AllocationRefused) => {
+                crate::kprintln!("[FS] dev{}: skip: allocation refused during filesystem operation", index);
+                return ();
             }
             Err(e) => {
                 crate::kprintln!(
@@ -535,8 +592,12 @@ fn gate(index: usize, pci: VirtioPciDevice) {
         }
     }
     {
-        let r = match mt.resolve(&p("/data/README.TXT")) {
+        let r = match mt.resolve(&path_or_skip!(index, "/data/README.TXT", ())) {
             Ok(r) => r,
+            Err(VfsError::AllocationRefused) => {
+                crate::kprintln!("[FS] dev{}: skip: allocation refused resolving path", index);
+                return ();
+            }
             Err(e) => {
                 crate::kprintln!(
                     "[FS:FAIL] dev{}: resolve /data/README.TXT (truncate) failed: {:?}",
@@ -553,6 +614,10 @@ fn gate(index: usize, pci: VirtioPciDevice) {
                     index,
                     e
                 );
+            }
+            Err(VfsError::AllocationRefused) => {
+                crate::kprintln!("[FS] dev{}: skip: allocation refused during filesystem operation", index);
+                return ();
             }
             Err(e) => {
                 crate::kprintln!(
@@ -586,6 +651,10 @@ fn gate(index: usize, pci: VirtioPciDevice) {
 fn slurp_mounted(mt: &mut MountTable, mount_path: &Path, expect_len: usize, index: usize) -> bool {
     let r = match mt.resolve(mount_path) {
         Ok(r) => r,
+        Err(VfsError::AllocationRefused) => {
+            crate::kprintln!("[FS] dev{}: skip: allocation refused resolving path", index);
+            return false;
+        }
         Err(e) => {
             crate::kprintln!(
                 "[FS:FAIL] dev{}: resolve {:?} failed: {:?}",
@@ -598,6 +667,10 @@ fn slurp_mounted(mt: &mut MountTable, mount_path: &Path, expect_len: usize, inde
     };
     let bytes = match slurp(r.fs, &r.sub, expect_len) {
         Ok(v) => v,
+        Err(VfsError::AllocationRefused) => {
+            crate::kprintln!("[FS] dev{}: skip: allocation refused reading fixture", index);
+            return false;
+        }
         Err(e) => {
             crate::kprintln!(
                 "[FS:FAIL] dev{}: read {:?} failed: {:?}",
@@ -706,8 +779,16 @@ fn writable(index: usize, pci: VirtioPciDevice) {
 /// itself succeed first, is a normal, not-a-failure configuration).
 fn mount_writable(index: usize, port: BlockPort) {
     let dev = BlockPortDevice::new(port);
-    let fs = match aios_fatfs::FatFilesystem::open(alloc::boxed::Box::new(dev)) {
+    let dev = match diagnostic_box(index, "writable FAT32 block device", dev) {
+        Some(dev) => dev,
+        None => return,
+    };
+    let fs = match aios_fatfs::FatFilesystem::open(dev) {
         Ok(fs) => fs,
+        Err(VfsError::AllocationRefused) => {
+            crate::kprintln!("[FS] dev{}: skip: allocation refused opening writable FAT32", index);
+            return;
+        }
         Err(e) => {
             crate::kprintln!(
                 "[FS] dev{}: writable-volume FAT32 open failed: {:?}",
@@ -717,7 +798,11 @@ fn mount_writable(index: usize, port: BlockPort) {
             return;
         }
     };
-    match crate::fileio::add_mount("/wdata", alloc::boxed::Box::new(fs)) {
+    let fs = match diagnostic_box(index, "writable FAT32 filesystem", fs) {
+        Some(fs) => fs,
+        None => return,
+    };
+    match crate::fileio::add_mount("/wdata", fs) {
         Ok(()) => crate::kprintln!("[FS] dev{}: writable FAT32 mounted at /wdata", index),
         Err(e) => crate::kprintln!("[FS] dev{}: add_mount failed: {}", index, e),
     }
@@ -726,30 +811,35 @@ fn mount_writable(index: usize, port: BlockPort) {
 // ------------------------------------------- writable exFAT gate (STORAGE-4)
 
 /// Open the writable exFAT volume on `port` into a fresh gate-local mount
-/// table at `/data`. `[FS:FAIL]` + `None` on failure.
+/// table at `/data`. Allocation refusal logs a skip and returns `None`;
+/// other failures log `[FS:FAIL]` and return `None`.
 fn open_exfat_rw(index: usize, port: BlockPort) -> Option<MountTable> {
+    let mount_path = path_or_skip!(index, "/data", None);
     let dev = BlockPortDevice::new(port);
-    let fs = match aios_exfat::ExFatFilesystem::open(alloc::boxed::Box::new(dev)) {
-        // STORAGE-2: the writable exFAT volume is tiered as well, so this
-        // gate's create/write/close exercises the RAM tier's write-back.
-        Ok(fs) => {
-            let free = crate::mm::pmm::free_pages() * crate::mm::pmm::PAGE_SIZE;
-            let budget = (free / 4).max(TIER_BUDGET_FLOOR) as usize;
-            crate::kprintln!(
-                "[FS] dev{}: STORAGE-2 tier budget {} MiB on writable exFAT (free {} MiB / 4)",
-                index,
-                budget / (1024 * 1024),
-                free / (1024 * 1024)
-            );
-            aios_exfat::TieredFs::new(fs, budget)
+    let dev = diagnostic_box(index, "writable exFAT block device", dev)?;
+    let free = crate::mm::pmm::free_pages() * crate::mm::pmm::PAGE_SIZE;
+    let budget = (free / 4).max(TIER_BUDGET_FLOOR) as usize;
+    crate::kprintln!("[FS] dev{}: STORAGE-2 tier budget {} MiB on writable exFAT (free {} MiB / 4)", index, budget / (1024 * 1024), free / (1024 * 1024));
+    let fs = match super::boot_alloc::try_box_construct(|| {
+        aios_exfat::ExFatFilesystem::open(dev)
+            .map(|fs| aios_exfat::TieredFs::new(fs, budget))
+    }) {
+        Ok(fs) => fs,
+        Err(super::boot_alloc::ConstructError::AllocationRefused)
+        | Err(super::boot_alloc::ConstructError::Open(VfsError::AllocationRefused)) => {
+            crate::kprintln!("[FS] dev{}: skip: allocation refused opening writable exFAT", index);
+            return None;
         }
-        Err(e) => {
+        Err(super::boot_alloc::ConstructError::Open(e)) => {
             crate::kprintln!("[FS:FAIL] dev{}: writable exFAT open failed: {:?}", index, e);
             return None;
         }
     };
     let mut mt = MountTable::new();
-    mt.mount(&p("/data"), alloc::boxed::Box::new(fs));
+    if let Err(error) = mt.mount(&mount_path, fs) {
+        crate::kprintln!("[FS] dev{}: skip: mount refused: {:?}", index, error);
+        return None;
+    }
     crate::kprintln!("[FS] dev{}: writable exFAT mounted (gate-local /data)", index);
     Some(mt)
 }
@@ -759,15 +849,23 @@ fn open_exfat_rw(index: usize, port: BlockPort) -> Option<MountTable> {
 /// error.
 fn rw_create_read(index: usize, mt: &mut MountTable, rel: &str, payload: &[u8]) -> bool {
     {
-        let r = match mt.resolve(&p("/data")) {
+        let r = match mt.resolve(&path_or_skip!(index, "/data", false)) {
             Ok(r) => r,
+            Err(VfsError::AllocationRefused) => {
+                crate::kprintln!("[FS] dev{}: skip: allocation refused resolving path", index);
+                return false;
+            }
             Err(e) => {
                 crate::kprintln!("[FS:FAIL] dev{}: resolve /data failed: {:?}", index, e);
                 return false;
             }
         };
-        let h = match r.fs.open(&p(rel), OpenFlags::CREATE) {
+        let h = match r.fs.open(&path_or_skip!(index, rel, false), OpenFlags::CREATE) {
             Ok(h) => h,
+            Err(VfsError::AllocationRefused) => {
+                crate::kprintln!("[FS] dev{}: skip: allocation refused during filesystem operation", index);
+                return false;
+            }
             Err(e) => {
                 crate::kprintln!("[FS:FAIL] dev{}: create /data/{rel} failed: {:?}", index, e);
                 return false;
@@ -779,15 +877,26 @@ fn rw_create_read(index: usize, mt: &mut MountTable, rel: &str, payload: &[u8]) 
                 Ok(n) if n > 0 => off += n,
                 Ok(_) => {
                     crate::kprintln!("[FS:FAIL] dev{}: write /data/{rel} made no progress", index);
+                    let _ = r.fs.close(h);
+                    return false;
+                }
+                Err(VfsError::AllocationRefused) => {
+                    crate::kprintln!("[FS] dev{}: skip: allocation refused during filesystem operation", index);
+                    let _ = r.fs.close(h);
                     return false;
                 }
                 Err(e) => {
                     crate::kprintln!("[FS:FAIL] dev{}: write /data/{rel} failed: {:?}", index, e);
+                    let _ = r.fs.close(h);
                     return false;
                 }
             }
         }
         if let Err(e) = r.fs.close(h) {
+            if e == VfsError::AllocationRefused {
+                crate::kprintln!("[FS] dev{}: skip: allocation refused closing /data/{rel}", index);
+                return false;
+            }
             crate::kprintln!("[FS:FAIL] dev{}: close /data/{rel} failed: {:?}", index, e);
             return false;
         }
@@ -797,9 +906,20 @@ fn rw_create_read(index: usize, mt: &mut MountTable, rel: &str, payload: &[u8]) 
 
 /// Read `/data/<rel>` back through VFS and compare to `expect`.
 fn rw_expect_bytes(index: usize, mt: &mut MountTable, rel: &str, expect: &[u8]) -> bool {
-    let full = p(&alloc::format!("/data/{rel}"));
+    let mut full_text = alloc::string::String::new();
+    if full_text.try_reserve_exact(6usize.saturating_add(rel.len())).is_err() {
+        crate::kprintln!("[FS] dev{}: skip: allocation refused for path", index);
+        return false;
+    }
+    full_text.push_str("/data/");
+    full_text.push_str(rel);
+    let full = path_or_skip!(index, &full_text, false);
     let r = match mt.resolve(&full) {
         Ok(r) => r,
+        Err(VfsError::AllocationRefused) => {
+            crate::kprintln!("[FS] dev{}: skip: allocation refused resolving path", index);
+            return false;
+        }
         Err(e) => {
             crate::kprintln!(
                 "[FS:FAIL] dev{}: resolve {} failed: {:?}",
@@ -812,6 +932,10 @@ fn rw_expect_bytes(index: usize, mt: &mut MountTable, rel: &str, expect: &[u8]) 
     };
     let got = match slurp(r.fs, &r.sub, expect.len() + 1) {
         Ok(v) => v,
+        Err(VfsError::AllocationRefused) => {
+            crate::kprintln!("[FS] dev{}: skip: allocation refused reading fixture", index);
+            return false;
+        }
         Err(e) => {
             crate::kprintln!(
                 "[FS:FAIL] dev{}: re-read {} failed: {:?}",
@@ -837,14 +961,18 @@ fn rw_expect_bytes(index: usize, mt: &mut MountTable, rel: &str, expect: &[u8]) 
 
 /// `stat` `/data/<rel>` through VFS and require `NotFound`.
 fn rw_expect_notfound(index: usize, mt: &mut MountTable, rel: &str) -> bool {
-    let r = match mt.resolve(&p("/data")) {
+    let r = match mt.resolve(&path_or_skip!(index, "/data", false)) {
         Ok(r) => r,
+        Err(VfsError::AllocationRefused) => {
+            crate::kprintln!("[FS] dev{}: skip: allocation refused resolving path", index);
+            return false;
+        }
         Err(e) => {
             crate::kprintln!("[FS:FAIL] dev{}: resolve /data failed: {:?}", index, e);
             return false;
         }
     };
-    match r.fs.stat(&p(rel)) {
+    match r.fs.stat(&path_or_skip!(index, rel, false)) {
         Err(VfsError::NotFound) => true,
         Ok(s) => {
             crate::kprintln!(
@@ -853,6 +981,10 @@ fn rw_expect_notfound(index: usize, mt: &mut MountTable, rel: &str) -> bool {
                 s.len
             );
             false
+        }
+        Err(VfsError::AllocationRefused) => {
+            crate::kprintln!("[FS] dev{}: skip: allocation refused during filesystem operation", index);
+            return false;
         }
         Err(e) => {
             crate::kprintln!("[FS:FAIL] dev{}: stat /data/{rel} failed: {:?}", index, e);
@@ -863,15 +995,23 @@ fn rw_expect_notfound(index: usize, mt: &mut MountTable, rel: &str) -> bool {
 
 /// `rename(from, to)` within the `/data` mount, through VFS.
 fn rw_rename(index: usize, mt: &mut MountTable, from: &str, to: &str) -> bool {
-    let r = match mt.resolve(&p("/data")) {
+    let r = match mt.resolve(&path_or_skip!(index, "/data", false)) {
         Ok(r) => r,
+        Err(VfsError::AllocationRefused) => {
+            crate::kprintln!("[FS] dev{}: skip: allocation refused resolving path", index);
+            return false;
+        }
         Err(e) => {
             crate::kprintln!("[FS:FAIL] dev{}: resolve /data failed: {:?}", index, e);
             return false;
         }
     };
-    match r.fs.rename(&p(from), &p(to)) {
+    match r.fs.rename(&path_or_skip!(index, from, false), &path_or_skip!(index, to, false)) {
         Ok(()) => true,
+        Err(VfsError::AllocationRefused) => {
+            crate::kprintln!("[FS] dev{}: skip: allocation refused during filesystem operation", index);
+            return false;
+        }
         Err(e) => {
             crate::kprintln!(
                 "[FS:FAIL] dev{}: rename {from} -> {to} failed: {:?}",
@@ -900,12 +1040,14 @@ fn exfat_rw_gate(index: usize, pci: VirtioPciDevice, port: BlockPort) {
     };
     // 5000-byte deterministic payload: two clusters at 4 KiB, so the write
     // path crosses a cluster boundary.
-    let payload: alloc::vec::Vec<u8> = (0..5000u32)
-        .map(|i| ((i.wrapping_mul(7).wrapping_add(3)) & 0xFF) as u8)
-        .collect();
-    let persist: alloc::vec::Vec<u8> = (0..1000u32)
-        .map(|i| ((i.wrapping_mul(13).wrapping_add(0x5A)) & 0xFF) as u8)
-        .collect();
+    let mut payload = alloc::vec::Vec::new();
+    let mut persist = alloc::vec::Vec::new();
+    if payload.try_reserve_exact(5000).is_err() || persist.try_reserve_exact(1000).is_err() {
+        crate::kprintln!("[FS] dev{}: skip: allocation refused for fixture payload", index);
+        return;
+    }
+    payload.extend((0..5000u32).map(|i| ((i.wrapping_mul(7).wrapping_add(3)) & 0xFF) as u8));
+    persist.extend((0..1000u32).map(|i| ((i.wrapping_mul(13).wrapping_add(0x5A)) & 0xFF) as u8));
 
     // 1. create + write + read back.
     if !rw_create_read(index, &mut mt, "GATE.TXT", &payload) {
@@ -919,14 +1061,22 @@ fn exfat_rw_gate(index: usize, pci: VirtioPciDevice, port: BlockPort) {
 
     // 2. cross-directory rename: SUB/INNER.TXT -> MOVED.TXT.
     {
-        let r = match mt.resolve(&p("/data")) {
+        let r = match mt.resolve(&path_or_skip!(index, "/data", ())) {
             Ok(r) => r,
+            Err(VfsError::AllocationRefused) => {
+                crate::kprintln!("[FS] dev{}: skip: allocation refused resolving path", index);
+                return ();
+            }
             Err(e) => {
                 crate::kprintln!("[FS:FAIL] dev{}: resolve /data failed: {:?}", index, e);
                 return;
             }
         };
-        if let Err(e) = r.fs.create_dir(&p("SUB")) {
+        if let Err(e) = r.fs.create_dir(&path_or_skip!(index, "SUB", ())) {
+            if e == VfsError::AllocationRefused {
+                crate::kprintln!("[FS] dev{}: skip: allocation refused during create_dir SUB", index);
+                return;
+            }
             crate::kprintln!("[FS:FAIL] dev{}: create_dir SUB failed: {:?}", index, e);
             return;
         }
@@ -975,14 +1125,22 @@ fn exfat_rw_gate(index: usize, pci: VirtioPciDevice, port: BlockPort) {
 
     // 5. remove.
     {
-        let r = match mt.resolve(&p("/data")) {
+        let r = match mt.resolve(&path_or_skip!(index, "/data", ())) {
             Ok(r) => r,
+            Err(VfsError::AllocationRefused) => {
+                crate::kprintln!("[FS] dev{}: skip: allocation refused resolving path", index);
+                return ();
+            }
             Err(e) => {
                 crate::kprintln!("[FS:FAIL] dev{}: resolve /data failed: {:?}", index, e);
                 return;
             }
         };
-        if let Err(e) = r.fs.remove(&p("OTHER.TXT")) {
+        if let Err(e) = r.fs.remove(&path_or_skip!(index, "OTHER.TXT", ())) {
+            if e == VfsError::AllocationRefused {
+                crate::kprintln!("[FS] dev{}: skip: allocation refused during remove OTHER.TXT", index);
+                return;
+            }
             crate::kprintln!("[FS:FAIL] dev{}: remove OTHER.TXT failed: {:?}", index, e);
             return;
         }
@@ -1029,7 +1187,7 @@ fn exfat_rw_gate(index: usize, pci: VirtioPciDevice, port: BlockPort) {
     // guards on that mount point. The exFAT RW volume gets its own path so
     // those tests skip here exactly as on the read-only exfat profile, while
     // SYS_FILE_* still has a real read-write exFAT to resolve against.
-    if let Some(fs) = mt.take(&p("/data")) {
+    if let Some(fs) = mt.take(&path_or_skip!(index, "/data", ())) {
         match crate::fileio::add_mount("/xdata", fs) {
             Ok(()) => crate::kprintln!("[FS] dev{}: writable exFAT mounted at /xdata", index),
             Err(e) => crate::kprintln!("[FS] dev{}: add_mount failed: {}", index, e),

@@ -1087,3 +1087,36 @@ fn smp_tsc_deadline_preserves_uncalibrated_and_zero_waits() {
         assert!(deadline.expired(start.wrapping_add(ticks)));
     }
 }
+
+#[path = "../../kernel/src/acpi/topology.rs"]
+mod topology;
+
+#[test]
+fn madt_topology_reservations_refuse_independently_and_success_preserves_records() {
+    use topology::Reservation;
+    let cpu = [0, 8, 7, 3, 1, 0, 0, 0];
+    let io = io_record(0);
+    let iso = [2, 10, 0, 9, 23, 0, 0, 0, 0x0f, 0];
+    let mut records = Vec::new();
+    records.extend_from_slice(&cpu);
+    records.extend_from_slice(&io);
+    records.extend_from_slice(&iso);
+    let bytes = madt(&records);
+    let validated = madt_bytes(Some(&bytes)).unwrap();
+    let base = madt_lapic_base(validated).unwrap();
+    for target in [Reservation::Processors, Reservation::IoApics, Reservation::Overrides] {
+        let mut seen = Vec::new();
+        let result = topology::parse_records_with_reserve(validated, base, interrupt_override, |kind| {
+            seen.push(kind);
+            if kind == target { Err(()) } else { Ok(()) }
+        });
+        assert!(matches!(result, Err(())));
+        assert_eq!(seen.last(), Some(&target));
+    }
+    let info = topology::parse_records_with_reserve(validated, base, interrupt_override, |_| Ok(()))
+        .unwrap().unwrap();
+    assert_eq!(info.local_apic_addr, 0xfee0_0000);
+    assert_eq!((info.processors[0].acpi_processor_uid, info.processors[0].apic_id, info.processors[0].enabled), (7, 3, true));
+    assert_eq!((info.io_apics[0].io_apic_id, info.io_apics[0].io_apic_address, info.io_apics[0].interrupt_base), (2, 0xfec0_0000, 0));
+    assert_eq!((info.interrupt_overrides[0].bus, info.interrupt_overrides[0].source, info.interrupt_overrides[0].global_vector, info.interrupt_overrides[0].flags), (0, 9, 23, 15));
+}

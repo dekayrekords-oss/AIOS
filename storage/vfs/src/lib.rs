@@ -22,7 +22,6 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// Errors every filesystem can raise; backends map their own errors into it.
@@ -307,10 +306,24 @@ impl core::fmt::Display for Path {
 }
 
 /// Identity of the filesystem that minted an open handle. Cloning it does
-/// not allocate. A removed/replaced mount can never alias this identity,
-/// even if its index or allocator address is reused.
-#[derive(Clone)]
-pub struct CloseRoute(Arc<()>);
+/// not allocate. Tokens never recycle, including across different mount tables.
+/// Exhaustion refuses a new mount instead of aliasing a stale close route.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CloseRoute(u64);
+
+impl CloseRoute {
+    fn try_new() -> Result<Self, VfsError> {
+        static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+        Self::try_new_with_counter(&NEXT)
+    }
+
+    fn try_new_with_counter(next: &core::sync::atomic::AtomicU64) -> Result<Self, VfsError> {
+        use core::sync::atomic::Ordering;
+        next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+            .map(Self)
+            .map_err(|_| VfsError::AllocationRefused)
+    }
+}
 
 /// A resolved lookup: the owning FS plus the path relative to its root.
 pub struct Resolved<'a> {
@@ -344,10 +357,40 @@ impl MountTable {
     }
 
     /// Mount `fs` at `point` (e.g. `/data`), replacing any previous mount.
-    pub fn mount(&mut self, point: &Path, fs: Box<dyn FileSystem>) {
-        let key = point.as_display().to_string();
+    /// Refusal drops the supplied filesystem and leaves existing mounts intact.
+    pub fn mount(&mut self, point: &Path, fs: Box<dyn FileSystem>) -> Result<(), VfsError> {
+        self.mount_with_admission(point, fs,
+            |key, count| key.try_reserve_exact(count).map_err(|_| VfsError::AllocationRefused),
+            |slots, count| slots.try_reserve(count).map_err(|_| VfsError::AllocationRefused),
+            CloseRoute::try_new)
+    }
+
+    // The public path uses real fallible reservations. Host tests inject each
+    // admission into this same preparation-before-publication transaction.
+    fn mount_with_admission(
+        &mut self,
+        point: &Path,
+        fs: Box<dyn FileSystem>,
+        mut reserve_key: impl FnMut(&mut String, usize) -> Result<(), VfsError>,
+        mut reserve_slot: impl FnMut(&mut Vec<(String, Box<dyn FileSystem>, CloseRoute)>, usize)
+            -> Result<(), VfsError>,
+        mut identity: impl FnMut() -> Result<CloseRoute, VfsError>,
+    ) -> Result<(), VfsError> {
+        let mut key = String::new();
+        reserve_key(&mut key, point.as_display().len())?;
+        if key.capacity() < point.as_display().len() {
+            return Err(VfsError::AllocationRefused);
+        }
+        key.push_str(point.as_display());
+        reserve_slot(&mut self.mounts, 1)?;
+        if self.mounts.len() == self.mounts.capacity() {
+            return Err(VfsError::AllocationRefused);
+        }
+        let route = identity()?;
+        // No fallible operation or heap growth follows the first mutation.
         self.mounts.retain(|(k, _, _)| *k != key);
-        self.mounts.push((key, fs, CloseRoute(Arc::new(()))));
+        self.mounts.push((key, fs, route));
+        Ok(())
     }
 
     pub fn unmount(&mut self, point: &Path) -> bool {
@@ -470,7 +513,7 @@ impl MountTable {
     /// allocate. Missing identities refuse instead of closing a foreign handle.
     pub fn close_routed(&mut self, route: &CloseRoute, handle: Handle) -> Result<(), VfsError> {
         let slot = self.mounts.iter_mut()
-            .find(|(_, _, candidate)| Arc::ptr_eq(&candidate.0, &route.0))
+            .find(|(_, _, candidate)| candidate.0 == route.0)
             .ok_or(VfsError::NotFound)?;
         slot.1.close(handle)
     }
@@ -817,13 +860,13 @@ mod tests {
             .unwrap();
         rootfs.write(h, b"R").unwrap();
         rootfs.close(h).expect("close() on a memfs cannot fail");
-        mt.mount(&Path::root(), Box::new(rootfs));
+        mt.mount(&Path::root(), Box::new(rootfs)).unwrap();
 
         let mut datafs = MemFs::new();
         let h = datafs.open(&p("/inner.txt"), OpenFlags::CREATE).unwrap();
         datafs.write(h, b"D").unwrap();
         datafs.close(h).expect("close() on a memfs cannot fail");
-        mt.mount(&p("/data"), Box::new(datafs));
+        mt.mount(&p("/data"), Box::new(datafs)).unwrap();
         assert_eq!(mt.mounts_len(), 2);
 
         // deepest mount wins: /data/inner.txt -> data FS, sub "inner.txt"
@@ -847,7 +890,7 @@ mod tests {
     #[test]
     fn mount_table_handle_space_unique() {
         let mut mt = MountTable::new();
-        mt.mount(&Path::root(), Box::new(MemFs::new()));
+        mt.mount(&Path::root(), Box::new(MemFs::new())).unwrap();
         let h1 = mt.alloc_handle();
         let h2 = mt.alloc_handle();
         assert_ne!(h1, h2);
