@@ -76,6 +76,8 @@ use aios_text_render::PixelFormat;
 
 #[path = "exfat_dev_range_tests.rs"]
 mod exfat_dev_range_tests;
+#[path = "exfat_cluster_buffer_tests.rs"]
+mod exfat_cluster_buffer_tests;
 
 use wm::{
     client_rect, title_bar_rect, Compositor, Rect, Rgb, ScreenInfo, Theme, Wallpaper, WinId,

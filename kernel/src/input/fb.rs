@@ -23,6 +23,8 @@
 //! copy separately. Neither allocates or logs, and both stamp outside `with_surface`.
 
 use core::cell::UnsafeCell;
+use crate::{graphics as console_graphics, desktop::session as console_session};
+use super::fallback_notice::Notice;
 
 use aios_ps2kbd::{Damage, LineEdit};
 use aios_text_render::{draw_cell, PixelFormat as CrateFormat, Surface, TextTerminal};
@@ -351,25 +353,39 @@ enum Blit {
     },
 }
 
+struct NoticeCell(UnsafeCell<Notice>);
+// The same BSP shell-thread owner as CONS; no IRQ touches this latch.
+unsafe impl Sync for NoticeCell {}
+static FALLBACK_NOTICE: NoticeCell = NoticeCell(UnsafeCell::new(Notice::new()));
+
 fn present(c: &mut Cons, dmg: Damage) {
-    if dmg.is_empty() {
+    let notice = unsafe { &mut *FALLBACK_NOTICE.0.get() };
+    present_with_notice(c, dmg, notice);
+}
+
+fn present_with_notice(c: &mut Cons, dmg: Damage, notice: &mut Notice) {
+    // Only begin() arms this private console; its sole kernel caller is the
+    // post-session shell handoff. Before that, even explicit presents stay inert.
+    if !c.on || !console_session::display_available() {
+        return;
+    }
+    if dmg.is_empty() && !notice.pending() {
         return;
     }
     let timing_on = c.timing_enabled;
     let tsc_start = if timing_on { now_tsc() } else { 0 };
 
     let first = !c.bordered;
-    let Some(desc) = crate::graphics::descriptor() else {
+    let Some(desc) = console_graphics::descriptor() else {
         return;
     };
     let Some(vp) = c.vp else {
         return;
     };
     let fmt = match desc.format {
-        crate::graphics::PixelFormat::Bgr => CrateFormat::GOP_BGR,
-        crate::graphics::PixelFormat::Rgb => CrateFormat::GOP_RGB,
+        console_graphics::PixelFormat::Bgr => CrateFormat::GOP_BGR,
+        console_graphics::PixelFormat::Rgb => CrateFormat::GOP_RGB,
     };
-    let full = dmg.full || first;
     let Some(off) = c.off.as_mut() else {
         return;
     };
@@ -378,6 +394,10 @@ fn present(c: &mut Cons, dmg: Damage) {
         return;
     };
 
+    // Initialize the backing state once, after the viewport/buffer are usable.
+    // Pending retries use that same text and force a complete transfer.
+    notice.prepare(&mut c.term, &mut c.edit, console_graphics::fallback_reason());
+    let full = dmg.full || first || notice.pending();
     let blit = if full {
         if c.term.render_into(&mut surface).is_err() {
             return;
@@ -420,20 +440,36 @@ fn present(c: &mut Cons, dmg: Damage) {
     let mut tsc_locked = 0u64;
     let mut tsc_copied = 0u64;
     let is_full_frame = matches!(blit, Blit::Full);
+    // False only when this pass owed a border and the surface cut it off.
+    let mut framed = true;
 
-    let painted = crate::graphics::with_surface(|hw| {
+    // Ownership may have changed since rasterization. Never touch the screen
+    // for a compositor, including one installed while its borrow is held.
+    if !console_session::display_available() {
+        return;
+    }
+    let painted = console_graphics::with_surface(|hw| {
+        if !console_session::display_available() {
+            return false;
+        }
         if timing_on {
             tsc_locked = now_tsc();
         }
         if first {
+            // Bottom-right border pixel, when this layout has a bottom border.
+            let mut border_end = None;
             if vp.offset_x >= 4 && vp.offset_y >= 4 {
                 hw.fill_rect(
                     vp.offset_x.saturating_sub(4),
                     vp.offset_y.saturating_sub(4),
                     vp.pix_w + 8,
                     vp.pix_h + 8,
-                    crate::graphics::Color::CYAN,
+                    console_graphics::Color::CYAN,
                 );
+                border_end = Some((
+                    vp.offset_x + vp.pix_w + 3,
+                    vp.offset_y + vp.pix_h + 3,
+                ));
             } else if vp.offset_y >= 2 {
                 // Top and bottom accent lines when console spans screen width
                 hw.fill_rect(
@@ -441,12 +477,25 @@ fn present(c: &mut Cons, dmg: Damage) {
                     vp.offset_y.saturating_sub(2),
                     vp.screen_w,
                     2,
-                    crate::graphics::Color::CYAN,
+                    console_graphics::Color::CYAN,
                 );
                 let bot_y = vp.offset_y + vp.pix_h;
                 if bot_y < vp.screen_h {
-                    hw.fill_rect(0, bot_y, vp.screen_w, 2, crate::graphics::Color::CYAN);
+                    hw.fill_rect(0, bot_y, vp.screen_w, 2, console_graphics::Color::CYAN);
+                    border_end = Some((vp.screen_w - 1, (bot_y + 2).min(vp.screen_h) - 1));
                 }
+            }
+            // fill_rect clips silently. Repeat the last border pixel through the
+            // counted blit, so a clipped border is seen and stays owed.
+            if let Some((x, y)) = border_end {
+                let cyan = [console_graphics::Color::CYAN.to_pixel_val(desc.format)];
+                framed = hw.blit_subrect(
+                    &cyan,
+                    1,
+                    console_graphics::surface::SubRect::new(0, 0, 1, 1),
+                    x,
+                    y,
+                ) == 1;
             }
         }
         match blit {
@@ -454,7 +503,7 @@ fn present(c: &mut Cons, dmg: Damage) {
                 transferred = hw.blit_subrect(
                     off,
                     vp.pix_w,
-                    crate::graphics::surface::SubRect::new(0, 0, vp.pix_w, vp.pix_h),
+                    console_graphics::surface::SubRect::new(0, 0, vp.pix_w, vp.pix_h),
                     vp.offset_x,
                     vp.offset_y,
                 );
@@ -468,7 +517,7 @@ fn present(c: &mut Cons, dmg: Damage) {
                 transferred = hw.blit_subrect(
                     off,
                     vp.pix_w,
-                    crate::graphics::surface::SubRect::new(sub_x, sub_y, sub_w, sub_h),
+                    console_graphics::surface::SubRect::new(sub_x, sub_y, sub_w, sub_h),
                     vp.offset_x + sub_x,
                     vp.offset_y + sub_y,
                 );
@@ -477,13 +526,22 @@ fn present(c: &mut Cons, dmg: Damage) {
         if timing_on {
             tsc_copied = now_tsc();
         }
+        true
     })
-    .is_some();
+    .unwrap_or(false);
 
     let tsc_done = if timing_on { now_tsc() } else { 0 };
 
     if painted {
-        c.bordered = true;
+        // The summary and the first-frame border stay pending together until one
+        // full pass lands every text pixel and the whole border.
+        let grid = vp.pix_w.checked_mul(vp.pix_h);
+        if is_full_frame && framed {
+            notice.acknowledge(transferred, grid);
+            if grid == Some(transferred) {
+                c.bordered = true;
+            }
+        }
         c.stats.record_transfer(transferred, is_full_frame);
         if timing_on {
             c.latest_timing = PresentationTimings {

@@ -52,6 +52,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../kernel/src/main.rs");
     let package = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("package directory"));
     write_ls_fixture(&package);
+    write_fallback_present_fixture(&package);
 
     println!("cargo:rerun-if-changed=../storage/exfat/src/tier.rs");
     let tier = fs::read_to_string(package.join("../storage/exfat/src/tier.rs"))
@@ -261,4 +262,30 @@ fn main() {
     }
     fs::write(out.join("shell_launch.rs"), launch).expect("write shell launch include");
 
+}
+
+// The private console is mounted through its non-extracted presentation core.
+fn write_fallback_present_fixture(package: &PathBuf) {
+    println!("cargo:rerun-if-changed=../kernel/src/input/fb.rs");
+    let source = fs::read_to_string(package.join("../kernel/src/input/fb.rs"))
+        .expect("read real fallback presenter");
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    let mut fixture = String::new();
+    for prefix in ["struct Cons {", "pub struct PresentationTimings {", "enum Blit {", "fn present_with_notice("] {
+        let starts: Vec<_> = lines.iter().enumerate()
+            .filter(|(_, line)| line.starts_with(prefix)).map(|(i, _)| i).collect();
+        assert_eq!(starts.len(), 1, "one fallback block: {prefix}");
+        let mut closed = false;
+        for line in &lines[starts[0]..] {
+            fixture.push_str(line);
+            if line.trim_end_matches(['\r', '\n']) == "}" {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "closed fallback block: {prefix}");
+        fixture.push('\n');
+    }
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    fs::write(out.join("fallback_present.rs"), fixture).expect("write fallback presenter include");
 }

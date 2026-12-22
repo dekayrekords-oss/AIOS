@@ -1019,3 +1019,21 @@ fn post_exit_refusal_keeps_serial_and_multipart_reason() {
         b"!! KERNEL PANIC: MemoryDb mismatch at main.rs:470\n"
     );
 }
+
+#[path = "fallback_present_fixture.rs"]
+mod fallback_present_fixture;
+
+#[test]
+fn post_exit_refusal_fallback_handoff_waits_for_successful_presentation() {
+    fallback_present_fixture::handoff_waits_for_complete_presentation();
+}
+
+#[test]
+fn post_exit_refusal_fallback_early_context_does_not_consume_notice() {
+    fallback_present_fixture::early_context_keeps_latch_and_backing_untouched();
+}
+
+#[test]
+fn post_exit_refusal_fallback_border_waits_for_a_complete_first_frame() {
+    fallback_present_fixture::border_stays_pending_until_a_complete_frame();
+}

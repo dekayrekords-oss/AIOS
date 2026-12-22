@@ -28,6 +28,7 @@
 
 extern crate alloc;
 
+mod cluster_buffer;
 mod ondisk;
 mod tier;
 mod vol;

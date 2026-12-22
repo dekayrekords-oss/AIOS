@@ -355,11 +355,11 @@ impl ExFatVol {
         if !self.in_heap(c) {
             return Err(VfsError::Io);
         }
-        let mut buf = vec![0u8; self.cluster_bytes as usize];
-        self.dev
-            .read(self.cluster_lba(c), &mut buf)
-            .map_err(|_| VfsError::Io)?;
-        Ok(buf)
+        let lba = self.cluster_lba(c);
+        let bytes = usize::try_from(self.cluster_bytes).map_err(|_| VfsError::Io)?;
+        crate::cluster_buffer::read(bytes, |buf| {
+            self.dev.read(lba, buf).map_err(|_| VfsError::Io)
+        })
     }
 
     /// Read `buf` starting at byte `off` within sector `lba`. When the range
@@ -1231,22 +1231,24 @@ impl ExFatVol {
         if no_chain {
             return Err(VfsError::Unsupported);
         }
-        let c = self.alloc_cluster()?;
-        let zero = vec![0u8; self.cluster_bytes as usize];
-        self.write_cluster(c, &zero)?;
-        let mut cl = first;
-        loop {
-            let next = self.fat_entry(cl)?;
-            if next == FAT_EOC {
-                self.set_fat_entry(cl, c)?;
-                break;
+        let bytes = usize::try_from(self.cluster_bytes).map_err(|_| VfsError::Io)?;
+        crate::cluster_buffer::zeroed_then(bytes, |zero| {
+            let c = self.alloc_cluster()?;
+            self.write_cluster(c, zero)?;
+            let mut cl = first;
+            loop {
+                let next = self.fat_entry(cl)?;
+                if next == FAT_EOC {
+                    self.set_fat_entry(cl, c)?;
+                    break;
+                }
+                if next == FAT_BAD || !self.in_heap(next) {
+                    return Err(VfsError::Io);
+                }
+                cl = next;
             }
-            if next == FAT_BAD || !self.in_heap(next) {
-                return Err(VfsError::Io);
-            }
-            cl = next;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Append one entry set to a directory: find the end-of-directory

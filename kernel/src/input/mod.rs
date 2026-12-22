@@ -10,6 +10,7 @@
 //! from the shell.
 
 mod fb;
+mod fallback_notice;
 mod i8042;
 pub(crate) mod mirror;
 mod telemetry;
