@@ -80,7 +80,21 @@ pub struct ExFatVol {
     /// (STORAGE-3): name resolution, listing and appends then stop
     /// re-reading and re-parsing the whole directory on every call. See
     /// [`DirCache`] for the coherence rule.
-    dir_cache: BTreeMap<u32, DirCache>,
+    dir_cache: DirCaches,
+}
+
+// A fallibly grown directory-cache index. Publication cannot allocate after
+// reserve_one succeeds; lookups and removal remain keyed by first cluster.
+struct DirCaches(Vec<(u32, DirCache)>);
+impl DirCaches {
+    fn new() -> Self { Self(Vec::new()) }
+    fn contains_key(&self, k: &u32) -> bool { self.0.iter().any(|(key, _)| key == k) }
+    fn get(&self, k: &u32) -> Option<&DirCache> { self.0.iter().find(|(key, _)| key == k).map(|(_, v)| v) }
+    fn get_mut(&mut self, k: &u32) -> Option<&mut DirCache> { self.0.iter_mut().find(|(key, _)| key == k).map(|(_, v)| v) }
+    fn remove(&mut self, k: &u32) { if let Some(i) = self.0.iter().position(|(key, _)| key == k) { self.0.remove(i); } }
+    fn clear(&mut self) { self.0.clear(); }
+    fn reserve_one(&mut self) -> Result<(), VfsError> { self.0.try_reserve_exact(1).map_err(|_| VfsError::AllocationRefused) }
+    fn insert_reserved(&mut self, k: u32, v: DirCache) { self.0.push((k, v)); }
 }
 
 /// One cached directory entry set: its byte offset and length in the
@@ -225,17 +239,17 @@ impl ExFatVol {
             bitmap_first: 0,
             bitmap_len: 0,
             fat_cache_lba: u64::MAX,
-            fat_cache: Vec::new(),
+            fat_cache: crate::cluster_buffer::zeroed(ss as usize)?,
             bm_cache_cl: 0,
             bm_cache: Vec::new(),
             upcase: Vec::new(),
-            dir_cache: BTreeMap::new(),
+            dir_cache: DirCaches::new(),
         };
 
         // Root directory (always FAT-chained per section 3.1.10): find the
         // allocation bitmap and up-case table entries.
         let root_raw = vol.read_raw_dir(boot.root_cluster, false, None)?;
-        let sets = parse_entry_sets(&root_raw);
+        let sets = parse_entry_sets(&root_raw)?;
         let bitmap_set = sets
             .iter()
             .find(|s| s.etype == ET_BITMAP)
@@ -307,6 +321,21 @@ impl ExFatVol {
 
     // ------------------------------------------------------------------ FAT
 
+    /// Ensure `self.fat_cache` holds active FAT sector `sector` without heap
+    /// allocation. Invalidates `fat_cache_lba` before reading so a failed read
+    /// never leaves stale metadata tagging partially overwritten bytes.
+    fn fat_load_sector(&mut self, sector: u64) -> Result<(), VfsError> {
+        if self.fat_cache_lba == sector {
+            return Ok(());
+        }
+        self.fat_cache_lba = u64::MAX;
+        self.dev
+            .read(sector, &mut self.fat_cache)
+            .map_err(|_| VfsError::Io)?;
+        self.fat_cache_lba = sector;
+        Ok(())
+    }
+
     /// FatEntry[c]. `c` must name a cluster of this heap.
     pub fn fat_entry(&mut self, c: u32) -> Result<u32, VfsError> {
         if !self.in_heap(c) {
@@ -315,13 +344,7 @@ impl ExFatVol {
         let ss = self.ss as usize;
         let cell = c as usize * 4;
         let sector = self.fat_lba + (cell / ss) as u64;
-        if self.fat_cache_lba != sector {
-            self.fat_cache = vec![0u8; ss];
-            self.dev
-                .read(sector, &mut self.fat_cache)
-                .map_err(|_| VfsError::Io)?;
-            self.fat_cache_lba = sector;
-        }
+        self.fat_load_sector(sector)?;
         Ok(le32(&self.fat_cache, cell % ss))
     }
 
@@ -402,6 +425,7 @@ impl ExFatVol {
         if !self.in_heap(first) {
             return Err(VfsError::Io);
         }
+        let max_len = usize::try_from(len).map_err(|_| VfsError::Io)?;
         let cb = self.cluster_bytes;
         // The chain can never be longer than the heap, so clamp the request:
         // a whole-directory read passes a large cap, and the loop below
@@ -411,16 +435,21 @@ impl ExFatVol {
         // whole-directory read passes a large cap, but the chain usually
         // ends after one cluster and zeroing a capped-capacity buffer per
         // call dominated small-file creates in the fs bench.
-        let mut out = Vec::with_capacity(cb as usize);
+        let mut out = Vec::new();
         let mut cl = first;
         for _ in 0..n_clusters {
             if !self.in_heap(cl) {
                 return Err(VfsError::Io);
             }
-            let full = self.read_cluster(cl)?;
-            let take = (len as usize).min(out.len() + full.len()) - out.len();
-            out.extend_from_slice(&full[..take]);
-            if out.len() as u64 >= len {
+            let mut full = self.read_cluster(cl)?;
+            let take = (max_len - out.len()).min(full.len());
+            if out.is_empty() {
+                full.truncate(take);
+                out = full;
+            } else {
+                crate::cluster_buffer::extend(&mut out, &full[..take])?;
+            }
+            if out.len() >= max_len {
                 break;
             }
             let next = self.fat_entry(cl)?;
@@ -454,14 +483,11 @@ impl ExFatVol {
             if !self.in_heap(first) || first as u64 + n > self.cluster_count as u64 + 2 {
                 return Err(VfsError::Io);
             }
-            let mut out = vec![0u8; cap as usize];
-            self.read_dev_range(self.cluster_lba(first), 0, &mut out)?;
-            out.truncate(cap as usize);
-            Ok(out)
+            let lba = self.cluster_lba(first);
+            let bytes = usize::try_from(cap).map_err(|_| VfsError::Io)?;
+            crate::cluster_buffer::read(bytes, |out| self.read_dev_range(lba, 0, out))
         } else {
-            let mut out = self.read_chain_bytes(first, cap)?;
-            out.truncate(cap as usize);
-            Ok(out)
+            self.read_chain_bytes(first, cap)
         }
     }
 
@@ -643,31 +669,26 @@ impl ExFatVol {
         let ss = self.ss as usize;
         let cell = c as usize * 4;
         let sector = self.fat_lba + (cell / ss) as u64;
-        if self.fat_cache_lba != sector {
-            self.fat_cache = vec![0u8; ss];
-            self.dev
-                .read(sector, &mut self.fat_cache)
-                .map_err(|_| VfsError::Io)?;
-            self.fat_cache_lba = sector;
-        }
+        self.fat_load_sector(sector)?;
         let off = cell % ss;
-        // Candidate sector, built from the cache without touching it.
-        let mut cand = self.fat_cache.clone();
-        cand[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        // Invalidate before staging the candidate cell in place: the device is
+        // written first across every FAT copy, and the cache is re-tagged as
+        // valid only after every copy accepts the sector. On any write error
+        // `fat_cache_lba` stays `u64::MAX`, so the next `fat_entry` re-syncs
+        // from the active FAT no matter which mirror copy failed.
+        self.fat_cache_lba = u64::MAX;
+        self.fat_cache[off..off + 4].copy_from_slice(&v.to_le_bytes());
         for f in 0..self.nfats {
             let base = self.fat_offset + f * self.fat_length;
             if self
                 .dev
-                .write(base + (cell / ss) as u64, &cand)
+                .write(base + (cell / ss) as u64, &self.fat_cache)
                 .is_err()
             {
-                // The cache must never describe bytes that are not on the
-                // primary; drop it so the next fat_entry re-reads.
-                self.fat_cache_lba = u64::MAX;
                 return Err(VfsError::Io);
             }
         }
-        self.fat_cache = cand;
+        self.fat_cache_lba = sector;
         Ok(())
     }
 
@@ -1145,18 +1166,19 @@ impl ExFatVol {
     /// Parse and cache the directory at `first` (chained only) unless it is
     /// already cached. Oversized or NoFatChain directories are left
     /// uncached; callers fall back to the raw per-call path for them.
-    fn dir_cache_load(
+    fn dir_cache_prepare(
         &mut self,
         first: u32,
         no_chain: bool,
         data_len: Option<u64>,
-    ) -> Result<(), VfsError> {
+        hook: &mut dyn FnMut() -> Result<(), VfsError>,
+    ) -> Result<Option<DirCache>, VfsError> {
         if first == 0 || no_chain || self.dir_cache.contains_key(&first) {
-            return Ok(());
+            return Ok(None);
         }
         let raw = self.read_raw_dir(first, false, data_len)?;
         if raw.len() > MAX_CACHED_DIR_BYTES {
-            return Ok(());
+            return Ok(None);
         }
         let mut dc = DirCache {
             raw_len: raw.len(),
@@ -1187,19 +1209,28 @@ impl ExFatVol {
             }
             let set = &raw[i..i + setlen];
             if set_checksum(set) == le16(set, 2) {
-                let rs = RawSet {
-                    etype: t,
-                    bytes: set.to_vec(),
-                };
+                let mut bytes = Vec::new();
+                hook()?;
+                bytes.try_reserve_exact(set.len()).map_err(|_| VfsError::AllocationRefused)?;
+                bytes.extend_from_slice(set);
+                let rs = RawSet { etype: t, bytes };
                 // Read the stream NameHash only for a set interpret_file_set
                 // accepts (>= 96 bytes): a checksum-valid 32-byte primary
                 // (SecondaryCount 0) has no offset 36, and le16 would index
                 // past the end — the same rule the append path already uses.
-                let info = interpret_file_set(&rs, &self.upcase);
+                let info = interpret_file_set_hook(&rs, &self.upcase, hook)?;
                 let (up, hash) = match &info {
-                    Some(fi) => (self.upcase_name(&fi.name), le16(set, 32 + 4)),
+                    Some(fi) => {
+                        let mut up = Vec::new();
+                        hook()?;
+                        up.try_reserve_exact(fi.name.encode_utf16().count()).map_err(|_| VfsError::AllocationRefused)?;
+                        up.extend(fi.name.encode_utf16().map(|c| self.upcase.get(c as usize).copied().unwrap_or(c)));
+                        (up, le16(set, 32 + 4))
+                    },
                     None => (Vec::new(), 0),
                 };
+                if dc.entries.len() == dc.entries.capacity() { hook()?; }
+                dc.entries.try_reserve(1).map_err(|_| VfsError::AllocationRefused)?;
                 dc.entries.push(CachedEntry {
                     off: i,
                     setlen,
@@ -1215,8 +1246,13 @@ impl ExFatVol {
         // it uncached, so reads fall back to the raw parse and an append
         // returns Io there exactly as on the uncached path -- the cached
         // append must never write past the buffer at raw.len().
-        if found_end {
-            self.dir_cache.insert(first, dc);
+        Ok(if found_end { Some(dc) } else { None })
+    }
+
+    fn dir_cache_load(&mut self, first: u32, no_chain: bool, data_len: Option<u64>) -> Result<(), VfsError> {
+        if let Some(dc) = self.dir_cache_prepare(first, no_chain, data_len, &mut || Ok(()))? {
+            self.dir_cache.reserve_one()?;
+            self.dir_cache.insert_reserved(first, dc);
         }
         Ok(())
     }
@@ -1264,31 +1300,61 @@ impl ExFatVol {
         dir_len: &mut Option<u64>,
         set: &[u8],
     ) -> Result<u64, VfsError> {
-        if first != 0 && !no_chain {
-            self.dir_cache_load(first, false, *dir_len)?;
-            if self.dir_cache.contains_key(&first) {
-                return self.dir_append_set_cached(first, dir_len, set);
+        self.dir_append_set_with_reserve(first, no_chain, dir_len, set, |data, additional| {
+            data.try_reserve_exact(additional).map_err(|_| VfsError::Io)
+        })
+    }
+
+    /// Same as [`Self::dir_append_set`], using `reserve` for the append tail
+    /// buffer so callers and host tests can control reservation before any
+    /// directory cache load, directory growth, or disk write occurs.
+    pub fn dir_append_set_with_reserve(
+        &mut self,
+        first: u32,
+        no_chain: bool,
+        dir_len: &mut Option<u64>,
+        set: &[u8],
+        reserve: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), VfsError>,
+    ) -> Result<u64, VfsError> {
+        self.dir_append_set_with_parser_hook(first, no_chain, dir_len, set, reserve, || Ok(()))
+    }
+
+    /// Inject refusal at the shared interpreter after the device accepts the append.
+    pub fn dir_append_set_with_parser_hook(
+        &mut self, first: u32, no_chain: bool, dir_len: &mut Option<u64>, set: &[u8],
+        reserve: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), VfsError>,
+        mut hook: impl FnMut() -> Result<(), VfsError>,
+    ) -> Result<u64, VfsError> {
+        crate::cluster_buffer::append_tail_then_with_reserve(set, ET_END, reserve, |tail| {
+            if first != 0 && !no_chain {
+                self.dir_cache_load(first, false, *dir_len)?;
+                if self.dir_cache.contains_key(&first) {
+                    return self.dir_append_set_cached(first, dir_len, set, tail, &mut hook);
+                }
             }
-        }
-        self.dir_append_set_raw(first, no_chain, dir_len, set)
+            self.dir_append_set_raw(first, no_chain, dir_len, tail)
+        })
     }
 
     /// Cached fast path of [`Self::dir_append_set`]: the end marker and the
     /// chain length come from the in-memory parse, so an append is one small
-    /// write instead of a full-directory read + scan. The tail is written to
-    /// the device FIRST; the cache is updated only on success and dropped on
-    /// any error (the device-first rule).
+    /// write instead of a full-directory read + scan. The append tail buffer
+    /// is already reserved before `dir_cache_load` and `dir_grow`, and the
+    /// tail is written to the device FIRST; the cache is updated only on
+    /// success and dropped on any write error (the device-first rule).
     fn dir_append_set_cached(
         &mut self,
         first: u32,
         dir_len: &mut Option<u64>,
         set: &[u8],
+        tail: &[u8],
+        hook: &mut dyn FnMut() -> Result<(), VfsError>,
     ) -> Result<u64, VfsError> {
         let (o, mut raw_len) = {
             let dc = self.dir_cache.get(&first).ok_or(VfsError::Io)?;
             (dc.end_off, dc.raw_len)
         };
-        let need = o + set.len() + 32;
+        let need = o.checked_add(tail.len()).ok_or(VfsError::Io)?;
         while raw_len < need {
             if let Err(e) = self.dir_grow(first, false) {
                 self.dir_cache.remove(&first);
@@ -1302,10 +1368,7 @@ impl ExFatVol {
         // Write only the set plus one fresh (zeroed) end-marker entry --
         // not the whole tail of the directory, which would make appends
         // quadratic in directory size.
-        let mut tail = vec![0u8; set.len() + 32];
-        tail[..set.len()].copy_from_slice(set);
-        tail[set.len()] = ET_END;
-        if let Err(e) = self.write_chain_range(first, o as u64, &tail) {
+        if let Err(e) = self.write_chain_range(first, o as u64, tail) {
             self.dir_cache.remove(&first);
             return Err(e);
         }
@@ -1316,8 +1379,13 @@ impl ExFatVol {
                     etype: set[0],
                     bytes: set.to_vec(),
                 };
-                interpret_file_set(&rs, &self.upcase)
-                    .map(|info| (info.clone(), self.upcase_name(&info.name)))
+                match interpret_file_set_hook(&rs, &self.upcase, hook) {
+                    Ok(info) => info.map(|info| (info.clone(), self.upcase_name(&info.name))),
+                    Err(_) => {
+                        self.dir_cache.remove(&first);
+                        return Ok(o as u64);
+                    }
+                }
             } else {
                 None
             };
@@ -1350,9 +1418,9 @@ impl ExFatVol {
         first: u32,
         no_chain: bool,
         dir_len: &mut Option<u64>,
-        set: &[u8],
+        tail: &[u8],
     ) -> Result<u64, VfsError> {
-        let mut raw = self.read_raw_dir(first, no_chain, *dir_len)?;
+        let raw = self.read_raw_dir(first, no_chain, *dir_len)?;
         // The end-of-directory marker is a whole entry with EntryType 0x00
         // at an entry boundary -- scan entry-aligned, or a zero byte inside
         // another entry (a SecondaryCount, a checksum byte, ...) would be
@@ -1370,30 +1438,34 @@ impl ExFatVol {
         if o % 32 != 0 {
             return Err(VfsError::Io);
         }
+        let mut raw_len = raw.len();
+        drop(raw);
+        let need = o.checked_add(tail.len()).ok_or(VfsError::Io)?;
+        if !no_chain && need > MAX_DIR_BYTES as usize {
+            return Err(VfsError::Io);
+        }
+        let cb = usize::try_from(self.cluster_bytes).map_err(|_| VfsError::Io)?;
         // The set plus a fresh end marker must fit: grow the directory (a
         // cluster at a time, so a set spanning more than one cluster of
-        // headroom still lands) until they do. The cap in `read_raw_dir`
-        // bounds the loop: when the buffer stops growing the volume's
-        // directory area is exhausted and that is `Io`, not a spin.
-        let need = o + set.len() + 32;
-        while raw.len() < need {
-            let before = raw.len();
+        // headroom still lands) until they do. Track the grown length
+        // directly (capped at `MAX_DIR_BYTES`, matching `read_raw_dir`)
+        // rather than re-reading the entire directory after `dir_grow`
+        // has already mutated bitmap and FAT.
+        while raw_len < need {
+            let before = raw_len;
             self.dir_grow(first, no_chain)?;
             if let Some(dl) = dir_len.as_mut() {
                 *dl += self.cluster_bytes;
             }
-            raw = self.read_raw_dir(first, no_chain, *dir_len)?;
-            if raw.len() <= before {
+            raw_len = raw_len.saturating_add(cb).min(MAX_DIR_BYTES as usize);
+            if raw_len <= before {
                 return Err(VfsError::Io);
             }
         }
         // Write only the set plus one fresh (zeroed) end-marker entry --
         // not the whole tail of the directory, which would make appends
         // quadratic in directory size.
-        let mut tail = vec![0u8; set.len() + 32];
-        tail[..set.len()].copy_from_slice(set);
-        tail[set.len()] = ET_END;
-        self.write_chain_range(first, o as u64, &tail)?;
+        self.write_chain_range(first, o as u64, tail)?;
         Ok(o as u64)
     }
 
@@ -1467,7 +1539,7 @@ impl ExFatVol {
                     etype: t,
                     bytes: set.to_vec(),
                 };
-                if let Some(info) = interpret_file_set(&rs, &self.upcase) {
+                if let Some(info) = interpret_file_set(&rs, &self.upcase)? {
                     if self.upcase_name(&info.name) == want {
                         return Ok((i, rs.bytes, info));
                     }
@@ -1701,7 +1773,7 @@ impl ExFatVol {
         self.mark_chain_live(self.root_cluster, false, 0, &mut walk.live)?;
         self.mark_chain_live(self.bitmap_first, false, self.bitmap_len, &mut walk.live)?;
         let root_raw = self.read_raw_dir(self.root_cluster, false, None)?;
-        for rs in parse_entry_sets(&root_raw) {
+        for rs in parse_entry_sets(&root_raw)? {
             if rs.etype == ET_UPCASE {
                 let first = le32(&rs.bytes, 20);
                 let len = le64(&rs.bytes, 24);
@@ -1822,7 +1894,7 @@ impl ExFatVol {
                     etype: t,
                     bytes: bytes.to_vec(),
                 };
-                if let Some(info) = interpret_file_set(&rs, &self.upcase) {
+                if let Some(info) = interpret_file_set(&rs, &self.upcase)? {
                     sets.push((i, setlen, info));
                 }
             }
@@ -1885,21 +1957,30 @@ impl ExFatVol {
         no_chain: bool,
         data_len: Option<u64>,
     ) -> Result<Vec<FileInfo>, VfsError> {
-        if first != 0 && !no_chain {
-            self.dir_cache_load(first, false, data_len)?;
-            if let Some(dc) = self.dir_cache.get(&first) {
-                return Ok(dc
-                    .entries
-                    .iter()
-                    .filter(|e| e.in_use)
-                    .filter_map(|e| e.info.clone())
-                    .collect());
-            }
+        self.list_dir_with_reservation_hook(first, no_chain, data_len, || Ok(()))
+    }
+
+    /// The hook permits deterministic refusal at the actual reservation sites.
+    pub fn list_dir_with_reservation_hook(
+        &mut self, first: u32, no_chain: bool, data_len: Option<u64>,
+        mut hook: impl FnMut() -> Result<(), VfsError>,
+    ) -> Result<Vec<FileInfo>, VfsError> {
+        if let Some(dc) = self.dir_cache.get(&first) {
+            if first != 0 && !no_chain { return clone_dir_entries(dc, &mut hook); }
+        }
+        if let Some(dc) = self.dir_cache_prepare(first, no_chain, data_len, &mut hook)? {
+            let out = clone_dir_entries(&dc, &mut hook)?;
+            if self.dir_cache.0.len() == self.dir_cache.0.capacity() { hook()?; }
+            self.dir_cache.reserve_one()?;
+            self.dir_cache.insert_reserved(first, dc);
+            return Ok(out);
         }
         let raw = self.read_raw_dir(first, no_chain, data_len)?;
         let mut out = Vec::new();
-        for set in parse_entry_sets(&raw) {
-            if let Some(info) = interpret_file_set(&set, &self.upcase) {
+        for set in parse_entry_sets_hook(&raw, &mut hook)? {
+            if let Some(info) = interpret_file_set_hook(&set, &self.upcase, &mut hook)? {
+                if out.len() == out.capacity() { hook()?; }
+                out.try_reserve(1).map_err(|_| VfsError::AllocationRefused)?;
                 out.push(info);
             }
         }
@@ -1949,6 +2030,22 @@ impl ExFatVol {
     }
 }
 
+// Clone cached results without an infallible String or Vec allocation.
+fn clone_dir_entries(dc: &DirCache, hook: &mut dyn FnMut() -> Result<(), VfsError>) -> Result<Vec<FileInfo>, VfsError> {
+    let mut out = Vec::new();
+    for info in dc.entries.iter().filter(|e| e.in_use).filter_map(|e| e.info.as_ref()) {
+        let mut name = String::new();
+        hook()?;
+        name.try_reserve_exact(info.name.len()).map_err(|_| VfsError::AllocationRefused)?;
+        name.push_str(&info.name);
+        if out.len() == out.capacity() { hook()?; }
+        out.try_reserve(1).map_err(|_| VfsError::AllocationRefused)?;
+        out.push(FileInfo { name, is_dir: info.is_dir, first_cluster: info.first_cluster,
+            data_len: info.data_len, valid_len: info.valid_len, no_chain: info.no_chain });
+    }
+    Ok(out)
+}
+
 /// One raw directory entry set: the primary entry type plus the full bytes
 /// of the set (checksum already verified by the parser).
 #[derive(Debug, Clone)]
@@ -1962,7 +2059,10 @@ pub struct RawSet {
 /// end-of-directory are handled per the spec; unrecognized in-use primaries
 /// are returned as-is so the caller can decide (mount needs 0x81/0x82 even
 /// though they are not files).
-pub fn parse_entry_sets(raw: &[u8]) -> Vec<RawSet> {
+pub fn parse_entry_sets(raw: &[u8]) -> Result<Vec<RawSet>, VfsError> {
+    parse_entry_sets_hook(raw, &mut || Ok(()))
+}
+fn parse_entry_sets_hook(raw: &[u8], hook: &mut dyn FnMut() -> Result<(), VfsError>) -> Result<Vec<RawSet>, VfsError> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i + 32 <= raw.len() {
@@ -1981,10 +2081,13 @@ pub fn parse_entry_sets(raw: &[u8]) -> Vec<RawSet> {
             // redefine bytes 1..20 (BitmapFlags / TableChecksum + reserved),
             // so there is no SecondaryCount/SetChecksum to verify — the set
             // is always exactly one entry.
-            out.push(RawSet {
-                etype: t,
-                bytes: raw[i..i + 32].to_vec(),
-            });
+            let mut bytes = Vec::new();
+            hook()?;
+            bytes.try_reserve_exact(32).map_err(|_| VfsError::AllocationRefused)?;
+            bytes.extend_from_slice(&raw[i..i + 32]);
+            if out.len() == out.capacity() { hook()?; }
+            out.try_reserve(1).map_err(|_| VfsError::AllocationRefused)?;
+            out.push(RawSet { etype: t, bytes });
             i += 32;
             continue;
         }
@@ -1995,26 +2098,32 @@ pub fn parse_entry_sets(raw: &[u8]) -> Vec<RawSet> {
         }
         let set = &raw[i..i + setlen];
         if set_checksum(set) == le16(set, 2) {
-            out.push(RawSet {
-                etype: t,
-                bytes: set.to_vec(),
-            });
+            let mut bytes = Vec::new();
+            hook()?;
+            bytes.try_reserve_exact(set.len()).map_err(|_| VfsError::AllocationRefused)?;
+            bytes.extend_from_slice(set);
+            if out.len() == out.capacity() { hook()?; }
+            out.try_reserve(1).map_err(|_| VfsError::AllocationRefused)?;
+            out.push(RawSet { etype: t, bytes });
         }
         // A checksum mismatch renders the set unrecognized: skip its entries.
         i += setlen;
     }
-    out
+    Ok(out)
 }
 
 /// Interpret a file entry set (0x85 + 0xC0 + >=1 x 0xC1) into a FileInfo.
 /// Returns None for anything else (or a malformed set).
-fn interpret_file_set(set: &RawSet, upcase: &[u16]) -> Option<FileInfo> {
+fn interpret_file_set(set: &RawSet, upcase: &[u16]) -> Result<Option<FileInfo>, VfsError> {
+    interpret_file_set_hook(set, upcase, &mut || Ok(()))
+}
+fn interpret_file_set_hook(set: &RawSet, upcase: &[u16], hook: &mut dyn FnMut() -> Result<(), VfsError>) -> Result<Option<FileInfo>, VfsError> {
     if set.etype != ET_FILE || set.bytes.len() < 96 {
-        return None;
+        return Ok(None);
     }
     let n = set.bytes[1] as usize;
     if n < 2 || set.bytes[32] != ET_STREAM {
-        return None;
+        return Ok(None);
     }
     let stream = &set.bytes[32..64];
     let no_chain = stream[1] & 0x02 != 0;
@@ -2023,44 +2132,53 @@ fn interpret_file_set(set: &RawSet, upcase: &[u16]) -> Option<FileInfo> {
     let first = le32(stream, 20);
     let data_len = le64(stream, 24);
     if set.bytes[64] != ET_NAME || name_len == 0 || name_len > 255 {
-        return None;
+        return Ok(None);
     }
     let avail_chars = n.saturating_sub(1) * 15;
     if name_len > avail_chars {
-        return None;
+        return Ok(None);
     }
-    let mut chars = Vec::with_capacity(name_len);
+    let mut chars = Vec::new();
+    hook()?;
+    chars.try_reserve_exact(name_len).map_err(|_| VfsError::AllocationRefused)?;
     for j in 0..name_len {
         // Name entries: EntryType @0, GeneralSecondaryFlags @1, FileName @2.
         let o = 64 + 2 + j * 2;
         if o + 2 > set.bytes.len() {
-            return None;
+            return Ok(None);
         }
         chars.push(le16(&set.bytes, o));
     }
     // NameHash is a quick mismatch detector; the up-cased comparison is the
     // authority. Verify the stored hash matches the name we decoded before
     // trusting the set (section 7.6.4).
-    let up: Vec<u16> = chars
-        .iter()
-        .map(|&c| upcase.get(c as usize).copied().unwrap_or(c))
-        .collect();
-    let hash_bytes: Vec<u8> = up.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let mut hash_bytes = Vec::new();
+    hook()?;
+    hash_bytes.try_reserve_exact(chars.len() * 2).map_err(|_| VfsError::AllocationRefused)?;
+    for &c in &chars {
+        hash_bytes.extend_from_slice(&upcase.get(c as usize).copied().unwrap_or(c).to_le_bytes());
+    }
     if name_hash(&hash_bytes) != le16(stream, 4) {
-        return None;
+        return Ok(None);
     }
     let is_dir = le16(&set.bytes, 4) & ATTR_DIRECTORY != 0;
     if first == 0 && data_len != 0 {
-        return None;
+        return Ok(None);
     }
-    Some(FileInfo {
-        name: String::from_utf16_lossy(&chars),
+    let mut name = String::new();
+    hook()?;
+    name.try_reserve_exact(chars.len() * 3).map_err(|_| VfsError::AllocationRefused)?;
+    for decoded in core::char::decode_utf16(chars) {
+        name.push(decoded.unwrap_or(core::char::REPLACEMENT_CHARACTER));
+    }
+    Ok(Some(FileInfo {
+        name,
         is_dir,
         first_cluster: first,
         data_len,
         valid_len,
         no_chain,
-    })
+    }))
 }
 
 /// Decompress an up-case table (section 7.2.5) into the 65536-entry map.

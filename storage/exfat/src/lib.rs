@@ -38,8 +38,6 @@ pub mod format;
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::string::ToString;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use aios_storage_block::BoxBlockDevice;
@@ -87,6 +85,12 @@ pub struct ExFatFilesystem {
     next_handle: u64,
 }
 
+// Path's normalized display form has no leading/trailing or empty interior
+// components. Root and a single-component file both have an empty parent.
+fn parent_text(path: &str) -> &str {
+    path.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("")
+}
+
 impl ExFatFilesystem {
     /// Whether the underlying device accepts writes (read-only attachment
     /// -> false). STORAGE-2's tier uses this to refuse mutating opens.
@@ -124,8 +128,8 @@ impl ExFatFilesystem {
             no_chain: false,
             len: None,
         };
-        let comps: Vec<&str> = path.components().collect();
-        if comps.is_empty() {
+        let mut comps = path.as_display().split('/').peekable();
+        if path.is_root() {
             return if want_dir {
                 Ok(FileInfo {
                     name: String::new(),
@@ -139,8 +143,8 @@ impl ExFatFilesystem {
                 Err(VfsError::NotFile)
             };
         }
-        for (i, comp) in comps.iter().enumerate() {
-            let last = i == comps.len() - 1;
+        while let Some(comp) = comps.next() {
+            let last = comps.peek().is_none();
             let found = self
                 .vol
                 .lookup(dir.first, dir.no_chain, dir.len, comp)?
@@ -175,17 +179,27 @@ impl ExFatFilesystem {
     }
 
     /// Resolve `path`'s parent directory and final component name.
-    fn resolve_parent(&mut self, path: &Path) -> Result<(DirRef, String), VfsError> {
-        let name = path.file_name().ok_or(VfsError::InvalidPath)?.to_string();
-        let parent = path.parent().unwrap_or_else(Path::root);
+    fn resolve_parent<'a>(&mut self, path: &'a Path) -> Result<(DirRef, &'a str), VfsError> {
+        Self::resolve_parent_text(&mut self.vol, path.as_display())
+    }
+
+    // `path` is the normalized display text of a Path, or a parent slice of
+    // that text. Borrowing only the volume lets an open handle supply its
+    // name and directory path without cloning either during a stream commit.
+    fn resolve_parent_text<'a>(
+        vol: &mut ExFatVol,
+        path: &'a str,
+    ) -> Result<(DirRef, &'a str), VfsError> {
+        let name = path.rsplit('/').next().filter(|name| !name.is_empty())
+            .ok_or(VfsError::InvalidPath)?;
+        let parent = parent_text(path);
         let mut dir = DirRef {
-            first: self.vol.root_cluster(),
+            first: vol.root_cluster(),
             no_chain: false,
             len: None,
         };
-        for comp in parent.components() {
-            let found = self
-                .vol
+        for comp in parent.split('/').filter(|comp| !comp.is_empty()) {
+            let found = vol
                 .lookup(dir.first, dir.no_chain, dir.len, comp)?
                 .ok_or(VfsError::NotFound)?;
             if !found.is_dir {
@@ -207,12 +221,13 @@ impl ExFatFilesystem {
     /// boundary is not one sector write and can tear (the directory would
     /// fail the set checksum, vanish from lookup, and the mount-time repair
     /// would free its whole subtree).
-    fn publish_dir_len(&mut self, dir_path: &Path, parent: &DirRef, new_len: u64) -> Result<(), VfsError> {
-        let (gp, name) = self.resolve_parent(dir_path)?;
-        let gp_path = dir_path.parent().unwrap_or_else(Path::root);
-        self.commit_stream_switch(
+    fn publish_dir_len(vol: &mut ExFatVol, dir_path: &str, parent: &DirRef, new_len: u64) -> Result<(), VfsError> {
+        let (gp, name) = Self::resolve_parent_text(vol, dir_path)?;
+        let gp_path = parent_text(dir_path);
+        Self::commit_stream_switch(
+            vol,
             &gp,
-            &gp_path,
+            gp_path,
             &name,
             &vol::StreamFields {
                 first: parent.first,
@@ -231,17 +246,17 @@ impl ExFatFilesystem {
     /// chain-determined). Returns the directory's (possibly grown)
     /// DataLength.
     fn dir_append_published(
-        &mut self,
+        vol: &mut ExFatVol,
         parent: &DirRef,
-        parent_path: &Path,
+        parent_path: &str,
         set: &[u8],
     ) -> Result<Option<u64>, VfsError> {
         let mut dl = parent.len;
-        self.vol
+        vol
             .dir_append_set(parent.first, parent.no_chain, &mut dl, set)?;
         if let (Some(old), Some(new)) = (parent.len, dl) {
             if new != old {
-                self.publish_dir_len(parent_path, parent, new)?;
+                Self::publish_dir_len(vol, parent_path, parent, new)?;
             }
         }
         Ok(dl)
@@ -270,20 +285,20 @@ impl ExFatFilesystem {
     ///
     /// The caller must free the old chain ONLY after this returns Ok.
     fn commit_stream_switch(
-        &mut self,
+        vol: &mut ExFatVol,
         parent: &DirRef,
-        parent_path: &Path,
+        parent_path: &str,
         name: &str,
         fields: &vol::StreamFields,
     ) -> Result<Option<u64>, VfsError> {
         let (off, old_bytes, _info) =
-            self.vol
+            vol
                 .dir_find_set(parent.first, parent.no_chain, parent.len, name)?;
-        let ss = self.vol.sector_size();
+        let ss = vol.sector_size();
         let off = off as u64;
         let setlen = old_bytes.len() as u64;
         if off / ss == (off + setlen - 1) / ss {
-            self.vol.dir_update_stream(
+            vol.dir_update_stream(
                 parent.first,
                 parent.no_chain,
                 parent.len,
@@ -295,31 +310,24 @@ impl ExFatFilesystem {
             )?;
             return Ok(parent.len);
         }
-        let set = self.vol.build_file_set_preserving(name, fields, &old_bytes)?;
-        let dl = self.dir_append_published(parent, parent_path, &set)?;
-        self.vol
+        let set = vol.build_file_set_preserving(name, fields, &old_bytes)?;
+        let dl = Self::dir_append_published(vol, parent, parent_path, &set)?;
+        vol
             .dir_remove_set(parent.first, parent.no_chain, dl, name)?;
         Ok(dl)
     }
-}
 
-impl FileSystem for ExFatFilesystem {
-    fn stat(&mut self, path: &Path) -> Result<Stat, VfsError> {
-        if let Ok(d) = self.resolve(path, true) {
-            let _ = d;
-            return Ok(Stat {
-                len: 0,
-                file_type: FileType::Dir,
-            });
-        }
-        let info = self.resolve(path, false)?;
-        Ok(Stat {
-            len: info.data_len,
-            file_type: FileType::File,
-        })
-    }
-
-    fn open(&mut self, path: &Path, flags: OpenFlags) -> Result<Handle, VfsError> {
+    /// Open using a fallible provider for the handle's owned filename.
+    /// On success the provider must leave the text unchanged and provide
+    /// capacity >= len + additional, as String::try_reserve_exact does.
+    /// Both filename and parent path are owned before any disk mutation or
+    /// handle publication. The FileSystem entry uses the normal provider.
+    pub fn open_with_name_reserve(
+        &mut self,
+        path: &Path,
+        flags: OpenFlags,
+        mut reserve: impl FnMut(&mut String, usize) -> Result<(), ()>,
+    ) -> Result<Handle, VfsError> {
         let (parent, name) = self.resolve_parent(path)?;
         match self
             .vol
@@ -335,6 +343,8 @@ impl FileSystem for ExFatFilesystem {
                         VfsError::IsDir
                     });
                 }
+                let owned_name = Self::own_open_name(name, &mut reserve)?;
+                let parent_path = Path::parse(parent_text(path.as_display()))?;
                 let mut first = info.first_cluster;
                 let mut data_len = info.data_len;
                 let mut valid_len = info.valid_len;
@@ -368,8 +378,8 @@ impl FileSystem for ExFatFilesystem {
                         dir_first: parent.first,
                         dir_no_chain: parent.no_chain,
                         dir_len: parent.len,
-                        name,
-                        dir_path: path.parent().unwrap_or_else(Path::root),
+                        name: owned_name,
+                        dir_path: parent_path,
                     },
                 );
                 Ok(Handle(h))
@@ -378,12 +388,13 @@ impl FileSystem for ExFatFilesystem {
                 if !flags.create {
                     return Err(VfsError::NotFound);
                 }
+                let owned_name = Self::own_open_name(name, &mut reserve)?;
+                let parent_path = Path::parse(parent_text(path.as_display()))?;
                 // Create an empty file: entry set with FirstCluster 0 and
                 // zero lengths, appended to the parent directory. The first
                 // write allocates the chain.
                 let set = self.vol.build_file_set(&name, false, 0, 0, 0, false)?;
-                let parent_path = path.parent().unwrap_or_else(Path::root);
-                let dl = self.dir_append_published(&parent, &parent_path, &set)?;
+                let dl = Self::dir_append_published(&mut self.vol, &parent, parent_path.as_display(), &set)?;
                 let h = self.next_handle;
                 self.next_handle += 1;
                 self.open.insert(
@@ -399,13 +410,116 @@ impl FileSystem for ExFatFilesystem {
                         dir_first: parent.first,
                         dir_no_chain: parent.no_chain,
                         dir_len: dl,
-                        name,
-                        dir_path: path.parent().unwrap_or_else(Path::root),
+                        name: owned_name,
+                        dir_path: parent_path,
                     },
                 );
                 Ok(Handle(h))
             }
         }
+    }
+
+    /// List using a fallible provider for the returned entry vector. Names
+    /// move out of the backend listing; neither conversion nor push clones
+    /// them or grows the output after the single reservation.
+    /// The provider must supply capacity >= len + additional on success.
+    pub fn read_dir_with_reserve(
+        &mut self,
+        path: &Path,
+        mut reserve: impl FnMut(&mut Vec<DirEntry>, usize) -> Result<(), ()>,
+    ) -> Result<Vec<DirEntry>, VfsError> {
+        let info = self.resolve(path, true)?;
+        let len = if path.is_root() { None } else { Some(info.data_len) };
+        let entries = self.vol.list_dir(info.first_cluster, info.no_chain, len)?;
+        let mut output = Vec::new();
+        if !entries.is_empty()
+            && (reserve(&mut output, entries.len()).is_err() || output.capacity() < entries.len())
+        {
+            return Err(VfsError::AllocationRefused);
+        }
+        for entry in entries {
+            output.push(DirEntry {
+                name: entry.name,
+                file_type: if entry.is_dir { FileType::Dir } else { FileType::File },
+                len: if entry.is_dir { 0 } else { entry.data_len },
+            });
+        }
+        Ok(output)
+    }
+
+    /// Create a directory after fallibly reserving its zeroed first cluster.
+    /// The provider must leave the vector empty and provide at least
+    /// `additional` bytes of capacity, as Vec::try_reserve_exact does.
+    /// Lookup/type errors precede reservation; reservation precedes any
+    /// cluster claim, directory write or publication.
+    pub fn create_dir_with_cluster_reserve(
+        &mut self,
+        path: &Path,
+        reserve: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), ()>,
+    ) -> Result<(), VfsError> {
+        let (parent, name) = self.resolve_parent(path)?;
+        if self
+            .vol
+            .lookup(parent.first, parent.no_chain, parent.len, &name)?
+            .is_some()
+        {
+            return Err(VfsError::AlreadyExists);
+        }
+        // A new directory starts with one zeroed cluster holding just the
+        // end-of-directory marker; entries are appended from there.
+        let cb = self.vol.cluster_bytes();
+        let bytes = cb as usize;
+        let mut cluster = Vec::new();
+        if reserve(&mut cluster, bytes).is_err() || cluster.capacity() < bytes {
+            return Err(VfsError::AllocationRefused);
+        }
+        cluster.resize(bytes, 0);
+        cluster[0] = ET_END;
+        // No directory-buffer allocation remains after this first claim.
+        let c = self.vol.alloc_cluster()?;
+        self.vol.write_cluster(c, &cluster)?;
+        let set = self.vol.build_file_set(&name, true, c, cb, cb, false)?;
+        Self::dir_append_published(&mut self.vol, &parent, parent_text(path.as_display()), &set)?;
+        self.vol.flush()?;
+        Ok(())
+    }
+
+    fn own_open_name(
+        text: &str,
+        reserve: &mut impl FnMut(&mut String, usize) -> Result<(), ()>,
+    ) -> Result<String, VfsError> {
+        let mut name = String::new();
+        if !text.is_empty()
+            && (reserve(&mut name, text.len()).is_err() || name.capacity() < text.len())
+        {
+            return Err(VfsError::AllocationRefused);
+        }
+        name.push_str(text);
+        Ok(name)
+    }
+
+}
+
+impl FileSystem for ExFatFilesystem {
+    fn stat(&mut self, path: &Path) -> Result<Stat, VfsError> {
+        if let Ok(d) = self.resolve(path, true) {
+            let _ = d;
+            return Ok(Stat {
+                len: 0,
+                file_type: FileType::Dir,
+            });
+        }
+        let info = self.resolve(path, false)?;
+        Ok(Stat {
+            len: info.data_len,
+            file_type: FileType::File,
+        })
+    }
+
+    fn open(&mut self, path: &Path, flags: OpenFlags) -> Result<Handle, VfsError> {
+        self.open_with_name_reserve(path, flags, |name, bytes| {
+            name.try_reserve_exact(bytes).map_err(|_| ())
+        })
     }
 
     fn read(&mut self, handle: Handle, buf: &mut [u8]) -> Result<usize, VfsError> {
@@ -468,9 +582,9 @@ impl FileSystem for ExFatFilesystem {
                     f.dir_first,
                     f.dir_no_chain,
                     f.dir_len,
-                    f.name.clone(),
+                    f.name.as_str(),
                     f.valid_len,
-                    f.dir_path.clone(),
+                    &f.dir_path,
                 )
             };
             let (nf, entry_switch, olds) =
@@ -488,9 +602,10 @@ impl FileSystem for ExFatFilesystem {
                     no_chain: dir_no_chain,
                     len: dir_len,
                 };
-                let dl = self.commit_stream_switch(
+                let dl = Self::commit_stream_switch(
+                    &mut self.vol,
                     &parent,
-                    &dir_path,
+                    dir_path.as_display(),
                     &name,
                     &vol::StreamFields {
                         first: nf,
@@ -575,9 +690,10 @@ impl FileSystem for ExFatFilesystem {
                 no_chain: f.dir_no_chain,
                 len: f.dir_len,
             };
-            self.commit_stream_switch(
+            Self::commit_stream_switch(
+                &mut self.vol,
                 &parent,
-                &f.dir_path,
+                f.dir_path.as_display(),
                 &f.name,
                 &vol::StreamFields {
                     first: f.first,
@@ -593,40 +709,15 @@ impl FileSystem for ExFatFilesystem {
     }
 
     fn create_dir(&mut self, path: &Path) -> Result<(), VfsError> {
-        let (parent, name) = self.resolve_parent(path)?;
-        if self
-            .vol
-            .lookup(parent.first, parent.no_chain, parent.len, &name)?
-            .is_some()
-        {
-            return Err(VfsError::AlreadyExists);
-        }
-        // A new directory starts with one zeroed cluster holding just the
-        // end-of-directory marker; entries are appended from there.
-        let c = self.vol.alloc_cluster()?;
-        let cb = self.vol.cluster_bytes();
-        let mut cluster = vec![0u8; cb as usize];
-        cluster[0] = ET_END;
-        self.vol.write_cluster(c, &cluster)?;
-        let set = self.vol.build_file_set(&name, true, c, cb, cb, false)?;
-        let parent_path = path.parent().unwrap_or_else(Path::root);
-        self.dir_append_published(&parent, &parent_path, &set)?;
-        self.vol.flush()?;
-        Ok(())
+        self.create_dir_with_cluster_reserve(path, |data, additional| {
+            data.try_reserve_exact(additional).map_err(|_| ())
+        })
     }
 
     fn read_dir(&mut self, path: &Path) -> Result<Vec<DirEntry>, VfsError> {
-        let info = self.resolve(path, true)?;
-        let len = if path.is_root() { None } else { Some(info.data_len) };
-        let entries = self.vol.list_dir(info.first_cluster, info.no_chain, len)?;
-        Ok(entries
-            .into_iter()
-            .map(|e| DirEntry {
-                name: e.name,
-                file_type: if e.is_dir { FileType::Dir } else { FileType::File },
-                len: if e.is_dir { 0 } else { e.data_len },
-            })
-            .collect())
+        self.read_dir_with_reserve(path, |entries, additional| {
+            entries.try_reserve_exact(additional).map_err(|_| ())
+        })
     }
 
     fn remove(&mut self, path: &Path) -> Result<(), VfsError> {
@@ -693,12 +784,11 @@ impl FileSystem for ExFatFilesystem {
         // Compared component-wise, up-case, because lookups are up-case
         // insensitive.
         if sinfo.is_dir {
-            let from_comps: alloc::vec::Vec<&str> = from.components().collect();
-            let to_comps: alloc::vec::Vec<&str> = to.components().collect();
-            if to_comps.len() >= from_comps.len()
+            let from_comps = from.as_display().split('/');
+            let to_comps = to.as_display().split('/');
+            if to_comps.clone().count() >= from_comps.clone().count()
                 && from_comps
-                    .iter()
-                    .zip(to_comps.iter())
+                    .zip(to_comps)
                     .all(|(a, b)| self.vol.upcase_name(a) == self.vol.upcase_name(b))
             {
                 return Err(VfsError::InvalidInput);
@@ -742,8 +832,7 @@ impl FileSystem for ExFatFilesystem {
             sinfo.valid_len,
             sinfo.no_chain,
         )?;
-        let dparent_path = to.parent().unwrap_or_else(Path::root);
-        self.dir_append_published(&dparent, &dparent_path, &set)?;
+        Self::dir_append_published(&mut self.vol, &dparent, parent_text(to.as_display()), &set)?;
         // Retire the replaced destination (its entry precedes the new one in
         // the directory, so dir_remove_set unlinks the old one first) and
         // free its chain now that the new name is durable.

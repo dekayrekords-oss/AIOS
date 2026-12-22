@@ -15,6 +15,8 @@ pub mod wm;
 
 #[path = "filecmd_cat_tests.rs"]
 mod filecmd_cat_tests;
+#[path = "exfat_path_tests.rs"]
+mod exfat_path_tests;
 
 // Real close paths. The pure siblings are the kernel sources. `compositor`,
 // `info`, and `llm_bridge_glue` stand in for kernel services this crate does
@@ -38,6 +40,11 @@ mod topbar;
 mod shell_caps_tests;
 #[path = "vfs_path_tests.rs"]
 mod vfs_path_tests;
+
+#[path = "../../kernel/src/hardware/pci_scan.rs"]
+mod pci_scan;
+#[path = "pci_scan_tests.rs"]
+mod pci_scan_tests;
 #[path = "../../kernel/src/desktop/sysinfo.rs"]
 mod sysinfo;
 #[path = "../../kernel/src/desktop/layout.rs"]
@@ -78,6 +85,10 @@ use aios_text_render::PixelFormat;
 mod exfat_dev_range_tests;
 #[path = "exfat_cluster_buffer_tests.rs"]
 mod exfat_cluster_buffer_tests;
+#[path = "exfat_dir_chain_tests.rs"]
+mod exfat_dir_chain_tests;
+#[path = "exfat_fat_update_tests.rs"]
+mod exfat_fat_update_tests;
 
 use wm::{
     client_rect, title_bar_rect, Compositor, Rect, Rgb, ScreenInfo, Theme, Wallpaper, WinId,

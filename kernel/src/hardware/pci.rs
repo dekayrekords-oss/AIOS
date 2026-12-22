@@ -12,8 +12,9 @@ use log::info;
 use crate::arch::x86_64::pci as arch_pci;
 use crate::arch::x86_64::serial::SerialWriter;
 
+use super::pci_scan;
+
 const VENDOR_NONE: u16 = 0xFFFF;
-const MAX_BUS_DEPTH: u32 = 12;
 
 /// Read a 32-bit PCI config register (ECAM when available).
 pub fn read_config_u32(bus: u32, dev: u32, func: u32, offset: u32) -> u32 {
@@ -50,7 +51,7 @@ pub struct PciDevice {
 pub const EDU_VENDOR: u16 = 0x1234;
 pub const EDU_DEVICE: u16 = 0x11e8;
 
-fn read_device(bus: u32, dev: u32, func: u32) -> Option<PciDevice> {
+fn read_device(bus: u32, dev: u32, func: u32) -> Option<(PciDevice, bool)> {
     let id = arch_pci::read_config_u32(bus, dev, func, 0x00);
     let vendor = (id & 0xFFFF) as u16;
     if vendor == VENDOR_NONE {
@@ -65,7 +66,9 @@ fn read_device(bus: u32, dev: u32, func: u32) -> Option<PciDevice> {
     let class_base = ((rev_class >> 24) & 0xFF) as u8;
 
     let header = arch_pci::read_config_u32(bus, dev, func, 0x0C);
-    let header_type = ((header >> 16) & 0x7F) as u8;
+    let header_raw = ((header >> 16) & 0xFF) as u8;
+    let header_type = header_raw & 0x7F;
+    let multifunction = header_raw & 0x80 != 0;
 
     let secondary_bus = if class_base == 0x06 && class_sub == 0x04 {
         Some(arch_pci::read_config_u8(bus, dev, func, 0x19) as u32)
@@ -84,7 +87,7 @@ fn read_device(bus: u32, dev: u32, func: u32) -> Option<PciDevice> {
 
     // Save command register and disable decode during sizing.
     let cmd = arch_pci::read_config_u32(bus, dev, func, 0x04);
-    arch_pci::write_config_u32(bus, dev, func, 0x04, cmd & !0x03); // disable IO + memory decode
+    arch_pci::write_config_u32(bus, dev, func, 0x04, cmd & 0x0000_fffc); // disable IO + memory decode
 
     let mut bars = [0u64; 6];
     let mut bar_sizes = [0u64; 6];
@@ -153,31 +156,68 @@ fn read_device(bus: u32, dev: u32, func: u32) -> Option<PciDevice> {
     }
 
     // Restore command register.
-    arch_pci::write_config_u32(bus, dev, func, 0x04, cmd);
+    arch_pci::write_config_u32(bus, dev, func, 0x04, cmd & 0x0000_ffff);
 
-    Some(PciDevice {
-        bus,
-        dev,
-        func,
-        vendor,
-        device,
-        revision,
-        class_base,
-        class_sub,
-        prog_if,
-        header_type,
-        secondary_bus,
-        bars,
-        bar_sizes,
-        bar_is_64,
-        bar_is_io,
-        bar_prefetch,
-    })
+    Some((
+        PciDevice {
+            bus,
+            dev,
+            func,
+            vendor,
+            device,
+            revision,
+            class_base,
+            class_sub,
+            prog_if,
+            header_type,
+            secondary_bus,
+            bars,
+            bar_sizes,
+            bar_is_64,
+            bar_is_io,
+            bar_prefetch,
+        },
+        multifunction,
+    ))
+}
+
+struct LiveScan<'a, F: FnMut(&PciDevice)> {
+    visit: &'a mut F,
+    pending: Option<(u8, u8, u8, PciDevice)>,
+}
+
+impl<F: FnMut(&PciDevice)> pci_scan::BusAccess for LiveScan<'_, F> {
+    fn read(&mut self, bus: u8, dev: u8, func: u8) -> Option<pci_scan::FnInfo> {
+        let (device, multifunction) = read_device(bus as u32, dev as u32, func as u32)?;
+        let secondary_bus = device.secondary_bus.and_then(|b| u8::try_from(b).ok());
+        let info = pci_scan::FnInfo {
+            multifunction,
+            secondary_bus,
+        };
+        self.pending = Some((bus, dev, func, device));
+        Some(info)
+    }
+
+    fn visit(&mut self, bus: u8, dev: u8, func: u8, _info: pci_scan::FnInfo) {
+        if let Some((pb, pd, pf, device)) = self.pending.take() {
+            if pb == bus && pd == dev && pf == func {
+                (self.visit)(&device);
+                return;
+            }
+            debug_assert!(false, "pci scan visit order mismatch");
+            let _ = device;
+        }
+        debug_assert!(false, "pci scan visit without pending device");
+    }
 }
 
 /// Invoke `visit` for every PCI function present on the machine.
 fn scan<F: FnMut(&PciDevice)>(visit: &mut F) {
-    scan_bus(0, 0, visit);
+    let mut access = LiveScan {
+        visit,
+        pending: None,
+    };
+    pci_scan::scan_hierarchy(&mut access);
 }
 
 /// Find the first function matching a vendor and device identifier.
@@ -216,31 +256,6 @@ pub fn enable_memory_bus_master(device: &PciDevice) {
         0x04,
         command | (1 << 1) | (1 << 2),
     );
-}
-
-fn scan_bus<F: FnMut(&PciDevice)>(bus: u32, depth: u32, visit: &mut F) {
-    if depth > MAX_BUS_DEPTH {
-        return;
-    }
-    for dev in 0..32u32 {
-        let func0 = match read_device(bus, dev, 0) {
-            Some(d) => d,
-            None => continue,
-        };
-        visit(&func0);
-
-        if func0.header_type & 0x80 != 0 {
-            for func in 1..8u32 {
-                if let Some(d) = read_device(bus, dev, func) {
-                    visit(&d);
-                }
-            }
-        }
-
-        if let Some(secondary) = func0.secondary_bus {
-            scan_bus(secondary, depth + 1, visit);
-        }
-    }
 }
 
 fn vendor_name(vendor: u16) -> &'static str {

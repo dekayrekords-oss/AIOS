@@ -9,6 +9,17 @@ mod tier_path {
     include!(concat!(env!("OUT_DIR"), "/tier_path.rs"));
 
     #[test]
+    fn tier_lookup_keys_borrow_the_normalized_path_storage() {
+        for text in ["/", "file", "/data/file", "//data//sub/file/"] {
+            let path = Path::parse(text).unwrap();
+            let key = key_of(&path);
+            assert_eq!(key, path.as_display());
+            assert_eq!(key.as_ptr(), path.as_display().as_ptr());
+            assert_eq!(key.len(), path.as_display().len());
+        }
+    }
+
+    #[test]
     fn tier_parent_checks_refuse_storage_errors_without_reparenting_entries() {
         for dir in ["", "data"] {
             assert_eq!(cached_parent_matches(Err(VfsError::AllocationRefused), dir),

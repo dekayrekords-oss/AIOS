@@ -52,7 +52,7 @@
 //! then every later read is RAM); nothing is streamed lazily.
 
 use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use aios_vfs::{DirEntry, FileSystem, FileType, Handle, OpenFlags, Path, SeekFrom, Stat, VfsError};
@@ -87,15 +87,46 @@ pub struct TieredFs {
     tmp_counter: u64,
 }
 
-fn key_of(path: &Path) -> String {
-    path.as_display().to_string()
+fn key_of(path: &Path) -> &str {
+    path.as_display()
+}
+
+// Reserve before mutating even an existing key: rename can then retarget
+// every handle without allocating after the on-disk namespace changes.
+fn reserve_key_capacity(
+    key: &mut String,
+    required: usize,
+    reserve: &mut impl FnMut(&mut String, usize) -> Result<(), ()>,
+) -> Result<(), VfsError> {
+    if key.capacity() < required {
+        let additional = required.saturating_sub(key.len());
+        if reserve(key, additional).is_err() || key.capacity() < required {
+            return Err(VfsError::AllocationRefused);
+        }
+    }
+    Ok(())
+}
+
+fn owned_key(
+    text: &str,
+    reserve: &mut impl FnMut(&mut String, usize) -> Result<(), ()>,
+) -> Result<String, VfsError> {
+    let mut key = String::new();
+    reserve_key_capacity(&mut key, text.len(), reserve)?;
+    key.push_str(text);
+    Ok(key)
+}
+
+fn reserve_key(key: &mut String, additional: usize) -> Result<(), ()> {
+    key.try_reserve_exact(additional).map_err(|_| ())
 }
 
 // Keep the old invalid-key treatment, but never hide a path storage refusal
 // as an absent cache entry (or as a child of the root directory).
 fn cached_parent_matches(parsed: Result<Path, VfsError>, dir_key: &str) -> Result<bool, VfsError> {
     match parsed {
-        Ok(path) => Ok(path.parent().map(|p| key_of(&p)).unwrap_or_default() == dir_key),
+        Ok(path) => Ok(key_of(&path).rsplit_once('/').map(|(parent, _)| parent)
+            .unwrap_or("") == dir_key),
         Err(VfsError::AllocationRefused) => Err(VfsError::AllocationRefused),
         Err(_) => Ok(dir_key.is_empty()),
     }
@@ -143,7 +174,7 @@ impl TieredFs {
     }
 
     pub fn is_cached(&self, path: &Path) -> bool {
-        self.ram.contains_key(&key_of(path))
+        self.ram.contains_key(key_of(path))
     }
 
     fn bump_tick(&mut self) -> u64 {
@@ -203,23 +234,44 @@ impl TieredFs {
 
     /// Make room for `need` more cached bytes, evicting LRU entries (clean
     /// first; dirty entries are written back before eviction).
+    /// Eviction is incremental: a later refusal leaves earlier victims
+    /// evicted, but does not remove or write back the refused victim.
     fn ensure_room(&mut self, need: usize) -> Result<(), VfsError> {
+        self.ensure_room_with_path_reserve(need, &mut reserve_key)
+    }
+
+    fn ensure_room_with_path_reserve(
+        &mut self,
+        need: usize,
+        reserve: &mut impl FnMut(&mut String, usize) -> Result<(), ()>,
+    ) -> Result<(), VfsError> {
         while self.used + need > self.budget && !self.ram.is_empty() {
-            // LRU among clean entries, else LRU overall (written back).
-            let victim = self
-                .ram
-                .iter()
-                .filter(|(_, f)| !f.dirty)
-                .min_by_key(|(_, f)| f.tick)
-                .map(|(k, _)| k.clone())
-                .or_else(|| self.ram.iter().min_by_key(|(_, f)| f.tick).map(|(k, _)| k.clone()));
-            let Some(victim) = victim else { break };
-            if self.ram[&victim].dirty {
-                let path = Path::parse(&victim)?;
-                self.write_back(&path)?;
+            // Preserve clean-first LRU and the map's key-order tie break.
+            // Keep the ordinal instead of allocating a copy of the victim key.
+            let victim = self.ram.iter().enumerate()
+                .filter(|(_, (_, f))| !f.dirty)
+                .min_by_key(|(_, (_, f))| f.tick)
+                .or_else(|| self.ram.iter().enumerate().min_by_key(|(_, (_, f))| f.tick))
+                .map(|(index, (_, f))| (index, f.dirty));
+            let Some((victim, dirty)) = victim else { break };
+            if dirty {
+                let key = self.ram.keys().nth(victim).expect("victim present");
+                let path = Path::parse(key)?;
+                self.write_back_with_path_reserve(&path, reserve)?;
             }
-            let f = self.ram.remove(&victim).expect("victim present");
-            self.used -= f.data.len();
+            // write_back does not change the RAM map's keys. Remove exactly
+            // the selected entry, only after its dirty image is durable.
+            let mut index = 0;
+            let mut freed = 0;
+            self.ram.retain(|_, f| {
+                let keep = index != victim;
+                index += 1;
+                if !keep {
+                    freed = f.data.len();
+                }
+                keep
+            });
+            self.used -= freed;
         }
         Ok(())
     }
@@ -230,7 +282,7 @@ impl TieredFs {
             return Ok(()); // too big to cache; caller falls back to disk
         }
         self.ensure_room(data.len())?;
-        if let Some(old) = self.ram.remove(&key) {
+        if let Some(old) = self.ram.remove(key.as_str()) {
             self.used -= old.data.len();
         }
         let tick = self.bump_tick();
@@ -257,18 +309,39 @@ impl TieredFs {
     /// used: it frees the old chain at open time, before any new data has
     /// landed.
     fn write_back(&mut self, path: &Path) -> Result<(), VfsError> {
+        self.write_back_with_path_reserve(path, &mut reserve_key)
+    }
+
+    fn write_back_with_path_reserve(
+        &mut self,
+        path: &Path,
+        reserve: &mut impl FnMut(&mut String, usize) -> Result<(), ()>,
+    ) -> Result<(), VfsError> {
         let key = key_of(path);
-        let Some(f) = self.ram.get_mut(&key) else {
+        let Some(f) = self.ram.get_mut(key) else {
             return Ok(());
         };
-        self.tmp_counter += 1;
-        let name = match key.rfind('/') {
-            Some(i) => &key[i + 1..],
-            None => key.as_str(),
+        let next_counter = self.tmp_counter + 1;
+        let (parent, name) = match key.rfind('/') {
+            Some(i) => (&key[..i], &key[i + 1..]),
+            None => ("", key),
         };
         let mut temp_name_buf = [0u8; MAX_TEMP_NAME_UTF8];
-        let temp_name = format_temp_name(self.tmp_counter, name, &mut temp_name_buf)?;
-        let temp = path.parent().unwrap_or_else(Path::root).join(temp_name);
+        let temp_name = format_temp_name(next_counter, name, &mut temp_name_buf)?;
+        // Both the joined text and Path normalization reserve fallibly,
+        // before stale-temp removal or any other backing-device mutation.
+        let needed = parent.len().checked_add(usize::from(!parent.is_empty()))
+            .and_then(|n| n.checked_add(temp_name.len()))
+            .ok_or(VfsError::AllocationRefused)?;
+        let mut temp_text = String::new();
+        reserve_key_capacity(&mut temp_text, needed, reserve)?;
+        if !parent.is_empty() {
+            temp_text.push_str(parent);
+            temp_text.push('/');
+        }
+        temp_text.push_str(temp_name);
+        let temp = Path::parse(&temp_text)?;
+        self.tmp_counter = next_counter;
         let disk = &mut self.disk;
         // A stale temp with this name (e.g. from an earlier crashed write
         // back, since the counter restarts per mount) must not bleed its
@@ -311,7 +384,7 @@ impl TieredFs {
 impl FileSystem for TieredFs {
     fn stat(&mut self, path: &Path) -> Result<Stat, VfsError> {
         let key = key_of(path);
-        if let Some(f) = self.ram.get(&key) {
+        if let Some(f) = self.ram.get(key) {
             return Ok(Stat {
                 len: f.data.len() as u64,
                 file_type: FileType::File,
@@ -321,21 +394,21 @@ impl FileSystem for TieredFs {
     }
 
     fn open(&mut self, path: &Path, flags: OpenFlags) -> Result<Handle, VfsError> {
-        self.open_inner(path, flags, |data, additional| {
-            data.try_reserve_exact(additional).map_err(|_| ())
-        })
+        self.open_with_key_reserve(path, flags, reserve_key)
     }
 
     fn read(&mut self, handle: Handle, buf: &mut [u8]) -> Result<usize, VfsError> {
-        let Some(mut th) = self.handles.remove(&handle.0) else {
+        let Some(th) = self.handles.get_mut(&handle.0) else {
             return Err(VfsError::InvalidPath);
         };
-        // NOTE: no early returns inside the match — the handle must be
-        // re-inserted on EVERY path, or a rejected op would orphan it.
-        let r = match &mut th {
+        // Keep the map entry in place through success and every refusal.
+        let r = match th {
             TierHandle::Ram { key, pos } => {
-                let tick = self.bump_tick();
-                match self.ram.get_mut(key) {
+                // Split field access avoids borrowing all of self while a
+                // handle is borrowed; preserve the original RAM-only tick.
+                self.tick += 1;
+                let tick = self.tick;
+                match self.ram.get_mut(key.as_str()) {
                 None => Err(VfsError::NotFound),
                 Some(f) => {
                     f.tick = tick;
@@ -359,7 +432,6 @@ impl FileSystem for TieredFs {
                 Err(e) => Err(e),
             },
         };
-        self.handles.insert(handle.0, th);
         r
     }
 
@@ -370,11 +442,11 @@ impl FileSystem for TieredFs {
     }
 
     fn seek(&mut self, handle: Handle, pos: SeekFrom) -> Result<u64, VfsError> {
-        let Some(mut th) = self.handles.remove(&handle.0) else {
+        let Some(th) = self.handles.get_mut(&handle.0) else {
             return Err(VfsError::InvalidPath);
         };
-        let r = match &mut th {
-            TierHandle::Ram { key, pos: p } => match self.ram.get(key) {
+        let r = match th {
+            TierHandle::Ram { key, pos: p } => match self.ram.get(key.as_str()) {
                 None => Err(VfsError::NotFound),
                 Some(f) => {
                     let len = f.data.len() as u64;
@@ -399,7 +471,6 @@ impl FileSystem for TieredFs {
                 Err(e) => Err(e),
             },
         };
-        self.handles.insert(handle.0, th);
         r
     }
 
@@ -409,7 +480,7 @@ impl FileSystem for TieredFs {
         };
         match th {
             TierHandle::Ram { key, .. } => {
-                if self.ram.get(&key).map(|f| f.dirty).unwrap_or(false) {
+                if self.ram.get(key.as_str()).map(|f| f.dirty).unwrap_or(false) {
                     let path = Path::parse(&key)?;
                     self.write_back(&path)?;
                 }
@@ -424,36 +495,12 @@ impl FileSystem for TieredFs {
     }
 
     fn read_dir(&mut self, path: &Path) -> Result<Vec<DirEntry>, VfsError> {
-        let mut entries = self.disk.read_dir(path)?;
-        let dir_key = key_of(path);
-        let ram_only: Vec<(String, usize)> = self
-            .ram
-            .iter()
-            .filter_map(|(k, f)| match cached_parent_matches(Path::parse(k), &dir_key) {
-                Ok(true) => Some(Ok((k.clone(), f.data.len()))),
-                Ok(false) => None,
-                Err(error) => Some(Err(error)),
-            })
-            .collect::<Result<Vec<_>, VfsError>>()?;
-        for (k, len) in ram_only {
-            let name = match k.rfind('/') {
-                Some(i) => k[i + 1..].to_string(),
-                None => k,
-            };
-            if !entries.iter().any(|e| e.name == name) {
-                entries.push(DirEntry {
-                    name,
-                    file_type: FileType::File,
-                    len: len as u64,
-                });
-            }
-        }
-        Ok(entries)
+        self.read_dir_with_key_reserve(path, reserve_key)
     }
 
     fn remove(&mut self, path: &Path) -> Result<(), VfsError> {
         let key = key_of(path);
-        let in_ram = self.ram.contains_key(&key);
+        let in_ram = self.ram.contains_key(key);
         // Remove on disk FIRST: if the device fails, the RAM entry (dirty
         // bytes included) must stay so no new content is lost — the on-disk
         // file still has the previous image and the remove can be retried.
@@ -464,7 +511,7 @@ impl FileSystem for TieredFs {
             Err(VfsError::NotFound) if in_ram => {}
             Err(e) => return Err(e),
         }
-        if let Some(f) = self.ram.remove(&key) {
+        if let Some(f) = self.ram.remove(key) {
             self.used -= f.data.len();
         }
         Ok(())
@@ -473,12 +520,9 @@ impl FileSystem for TieredFs {
     fn flush_cache(&mut self) -> Result<(), VfsError> {
         // Write back every dirty entry, then drop the whole RAM tier. On a
         // read-only volume nothing can be dirty, so this is a pure drop.
-        let keys: Vec<String> = self.ram.keys().cloned().collect();
-        for k in keys {
-            if self.ram[&k].dirty {
-                let path = Path::parse(&k)?;
-                self.write_back(&path)?;
-            }
+        while let Some((key, _)) = self.ram.iter().find(|(_, f)| f.dirty) {
+            let path = Path::parse(key)?;
+            self.write_back(&path)?;
         }
         self.ram.clear();
         self.used = 0;
@@ -486,9 +530,24 @@ impl FileSystem for TieredFs {
     }
 
     fn rename(&mut self, from: &Path, to: &Path) -> Result<(), VfsError> {
+        self.rename_with_key_reserve(from, to, reserve_key)
+    }
+}
+
+impl TieredFs {
+    /// Rename with a fallible key-capacity provider. The provider must leave
+    /// the existing text intact and guarantee capacity >= len + additional
+    /// on success, as String::try_reserve_exact does. All reservations finish
+    /// before write-back, disk rename, or RAM/handle retargeting.
+    pub fn rename_with_key_reserve(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        mut reserve: impl FnMut(&mut String, usize) -> Result<(), ()>,
+    ) -> Result<(), VfsError> {
         let from_key = key_of(from);
         let to_key = key_of(to);
-        let in_ram = self.ram.contains_key(&from_key);
+        let in_ram = self.ram.contains_key(from_key);
         // Decide BEFORE any write-back: a RAM-only file (created through
         // the tier, never published) must NOT be written to disk at the
         // OLD path — it moves purely in RAM and publishes at the NEW path
@@ -505,10 +564,25 @@ impl FileSystem for TieredFs {
         if !existed && !in_ram {
             return Err(VfsError::NotFound);
         }
+        // A namespace commit must not be followed by fallible key copies.
+        // Capacity growth alone leaves every handle's text and cursor intact.
+        let replacement = if in_ram {
+            let key = owned_key(to_key, &mut reserve)?;
+            for th in self.handles.values_mut() {
+                if let TierHandle::Ram { key, .. } = th {
+                    if key.as_str() == from_key {
+                        reserve_key_capacity(key, to_key.len(), &mut reserve)?;
+                    }
+                }
+            }
+            Some(key)
+        } else {
+            None
+        };
         // Flush a dirty RAM image before the on-disk rename so the rename
         // moves the NEW content, not the old. If the disk rename then
         // fails, the RAM entry is still at `from` — consistent.
-        if existed && self.ram.get(&from_key).map(|f| f.dirty).unwrap_or(false) {
+        if existed && self.ram.get(from_key).map(|f| f.dirty).unwrap_or(false) {
             self.write_back(from)?;
         }
         if existed {
@@ -532,31 +606,67 @@ impl FileSystem for TieredFs {
         }
         // Re-key the RAM entry; a stale cached image at `to` (replaced by
         // the rename on disk) is dropped.
-        if let Some(mut f) = self.ram.remove(&from_key) {
+        if let Some(mut f) = self.ram.remove(from_key) {
             if !existed {
                 // RAM-only file: keep it dirty so it publishes at `to`.
                 f.dirty = true;
             }
-            if let Some(old) = self.ram.insert(to_key.clone(), f) {
+            if let Some(old) = self.ram.insert(replacement.expect("reserved cache key"), f) {
                 self.used -= old.data.len();
             }
             // Retarget open handles from the old key to the new one, so a
             // write through a pre-rename handle lands in the renamed file.
             for th in self.handles.values_mut() {
                 if let TierHandle::Ram { key, .. } = th {
-                    if *key == from_key {
-                        *key = to_key.clone();
+                    if key.as_str() == from_key {
+                        key.clear();
+                        key.push_str(to_key);
                     }
                 }
             }
-        } else if let Some(old) = self.ram.remove(&to_key) {
+        } else if let Some(old) = self.ram.remove(to_key) {
             self.used -= old.data.len();
         }
         Ok(())
     }
-}
 
-impl TieredFs {
+    /// Read the merged directory using fallible ownership for RAM-only names.
+    /// Existing disk entries keep their order; new names follow RAM key order.
+    /// The provider has the same capacity contract as rename_with_key_reserve.
+    pub fn read_dir_with_key_reserve(
+        &mut self,
+        path: &Path,
+        mut reserve: impl FnMut(&mut String, usize) -> Result<(), ()>,
+    ) -> Result<Vec<DirEntry>, VfsError> {
+        let mut entries = self.disk.read_dir(path)?;
+        let dir_key = key_of(path);
+        for (key, f) in &self.ram {
+            if !cached_parent_matches(Path::parse(key), dir_key)? {
+                continue;
+            }
+            let name = key.rsplit_once('/').map(|(_, name)| name).unwrap_or(key.as_str());
+            if !entries.iter().any(|entry| entry.name == name) {
+                entries.try_reserve(1).map_err(|_| VfsError::AllocationRefused)?;
+                let name = owned_key(name, &mut reserve)?;
+                entries.push(DirEntry { name, file_type: FileType::File, len: f.data.len() as u64 });
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Open with a fallible key-capacity provider (same contract as rename).
+    /// The provider also reserves temporary path text for dirty eviction.
+    /// Buffer admission continues to use the normal fallible slurp reserve.
+    pub fn open_with_key_reserve(
+        &mut self,
+        path: &Path,
+        flags: OpenFlags,
+        reserve: impl FnMut(&mut String, usize) -> Result<(), ()>,
+    ) -> Result<Handle, VfsError> {
+        self.open_with_reservations(path, flags,
+            |data, additional| data.try_reserve_exact(additional).map_err(|_| ()), reserve)
+    }
+
     /// Open `path` with a caller-supplied reservation callback for the
     /// cold-file `slurp` buffer. `FileSystem::open` calls this same path with
     /// `Vec::try_reserve_exact`; host tests use it to inject reservation
@@ -568,7 +678,7 @@ impl TieredFs {
         flags: OpenFlags,
         reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), ()>,
     ) -> Result<Handle, VfsError> {
-        self.open_inner(path, flags, reserve)
+        self.open_with_reservations(path, flags, reserve, reserve_key)
     }
 
     /// Write `buf` to `handle` with a caller-supplied reservation callback for
@@ -585,11 +695,12 @@ impl TieredFs {
         self.write_inner(handle, buf, reserve)
     }
 
-    fn open_inner(
+    fn open_with_reservations(
         &mut self,
         path: &Path,
         flags: OpenFlags,
         reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), ()>,
+        mut keys: impl FnMut(&mut String, usize) -> Result<(), ()>,
     ) -> Result<Handle, VfsError> {
         let key = key_of(path);
         // A mutating open (truncate of an existing file, create of an
@@ -599,10 +710,11 @@ impl TieredFs {
         if flags.truncate {
             self.ensure_writable()?;
         }
-        if self.ram.contains_key(&key) {
+        if self.ram.contains_key(key) {
+            let handle_key = owned_key(key, &mut keys)?;
             let tick = self.bump_tick();
-            let old_len = self.ram[&key].data.len();
-            let f = self.ram.get_mut(&key).expect("cached");
+            let old_len = self.ram[key].data.len();
+            let f = self.ram.get_mut(key).expect("cached");
             if flags.truncate {
                 f.data.clear();
                 f.dirty = true;
@@ -611,7 +723,7 @@ impl TieredFs {
             self.used = (self.used as isize + f.data.len() as isize - old_len as isize) as usize;
             let h = self.next_handle;
             self.next_handle += 1;
-            self.handles.insert(h, TierHandle::Ram { key, pos: 0 });
+            self.handles.insert(h, TierHandle::Ram { key: handle_key, pos: 0 });
             return Ok(Handle(h));
         }
         match self.disk.stat(path) {
@@ -625,23 +737,37 @@ impl TieredFs {
                         // A truncating open discards the existing bytes; start
                         // an empty dirty RAM entry directly instead of slurping
                         // and clearing the old image.
-                        self.cache_insert(key.clone(), Vec::new(), true)?;
+                        let cache_key = owned_key(key, &mut keys)?;
+                        let handle_key = owned_key(key, &mut keys)?;
+                        self.cache_insert(cache_key, Vec::new(), true)?;
                         let h = self.next_handle;
                         self.next_handle += 1;
-                        self.handles.insert(h, TierHandle::Ram { key, pos: 0 });
+                        self.handles.insert(h, TierHandle::Ram { key: handle_key, pos: 0 });
                         return Ok(Handle(h));
                     }
                 } else if let Ok(expected_len) = usize::try_from(len) {
-                    if expected_len <= self.hot_max && self.ensure_room(expected_len).is_ok() {
-                        if let Some(data) =
-                            self.slurp_with_reserve(path, expected_len, reserve)?
-                        {
-                            if data.len() <= self.hot_max {
-                                self.cache_insert(key.clone(), data, false)?;
-                                let h = self.next_handle;
-                                self.next_handle += 1;
-                                self.handles.insert(h, TierHandle::Ram { key, pos: 0 });
-                                return Ok(Handle(h));
+                    if expected_len <= self.hot_max {
+                        // Both owners exist before eviction/slurp changes the cache.
+                        let cache_key = owned_key(key, &mut keys)?;
+                        let handle_key = owned_key(key, &mut keys)?;
+                        let room = match self.ensure_room_with_path_reserve(expected_len, &mut keys) {
+                            Ok(()) => true,
+                            // Memory refusal must not masquerade as a cache
+                            // miss after an incremental eviction.
+                            Err(VfsError::AllocationRefused) => return Err(VfsError::AllocationRefused),
+                            Err(_) => false,
+                        };
+                        if room {
+                            if let Some(data) =
+                                self.slurp_with_reserve(path, expected_len, reserve)?
+                            {
+                                if data.len() <= self.hot_max {
+                                    self.cache_insert(cache_key, data, false)?;
+                                    let h = self.next_handle;
+                                    self.next_handle += 1;
+                                    self.handles.insert(h, TierHandle::Ram { key: handle_key, pos: 0 });
+                                    return Ok(Handle(h));
+                                }
                             }
                         }
                     }
@@ -662,10 +788,12 @@ impl TieredFs {
                 self.ensure_writable()?;
                 // RAM-only until close; dirty so an unwritten create still
                 // publishes (an empty file) at close, like the raw fs.
-                self.cache_insert(key.clone(), Vec::new(), true)?;
+                let cache_key = owned_key(key, &mut keys)?;
+                let handle_key = owned_key(key, &mut keys)?;
+                self.cache_insert(cache_key, Vec::new(), true)?;
                 let h = self.next_handle;
                 self.next_handle += 1;
-                self.handles.insert(h, TierHandle::Ram { key, pos: 0 });
+                self.handles.insert(h, TierHandle::Ram { key: handle_key, pos: 0 });
                 Ok(Handle(h))
             }
             Err(e) => Err(e),
@@ -678,16 +806,19 @@ impl TieredFs {
         buf: &[u8],
         mut reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), ()>,
     ) -> Result<usize, VfsError> {
-        let Some(mut th) = self.handles.remove(&handle.0) else {
+        let Some(th) = self.handles.get_mut(&handle.0) else {
             return Err(VfsError::InvalidPath);
         };
-        // NOTE: no early returns inside the match — the handle must be
-        // re-inserted on EVERY path, or a rejected op would orphan it.
-        let r = match &mut th {
+        // Keep the map entry in place through success and every refusal.
+        let mut evict_after_write = false;
+        let r = match th {
             TierHandle::Ram { key, pos } => {
-                let tick = self.bump_tick();
-                let old_len = self.ram.get(key).map(|f| f.data.len()).unwrap_or(0);
-                let delta = match self.ram.get_mut(key) {
+                // Split field access avoids borrowing all of self while a
+                // handle is borrowed; preserve the original RAM-only tick.
+                self.tick += 1;
+                let tick = self.tick;
+                let old_len = self.ram.get(key.as_str()).map(|f| f.data.len()).unwrap_or(0);
+                let delta = match self.ram.get_mut(key.as_str()) {
                     None => Err(VfsError::NotFound),
                     Some(f) => {
                         let start_end = usize::try_from(*pos)
@@ -725,10 +856,8 @@ impl TieredFs {
                         // Growth past the budget evicts LRU entries (the
                         // just-written entry is MRU and dirty, so clean
                         // victims go first).
-                        match self.ensure_room(0) {
-                            Ok(()) => Ok(buf.len()),
-                            Err(e) => Err(e),
-                        }
+                        evict_after_write = true;
+                        Ok(buf.len())
                     }
                     Err(e) => Err(e),
                 }
@@ -738,7 +867,12 @@ impl TieredFs {
                 Err(e) => Err(e),
             },
         };
-        self.handles.insert(handle.0, th);
+        // The handle borrow ends before eviction borrows all of self.
+        // used, dirty data and the cursor have already advanced, even when
+        // a victim's write-back subsequently refuses (the existing order).
+        if evict_after_write {
+            self.ensure_room(0)?;
+        }
         r
     }
 }
