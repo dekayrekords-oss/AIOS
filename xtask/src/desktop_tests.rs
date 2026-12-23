@@ -3054,6 +3054,113 @@ fn boot_test_session() {
     assert!(session::boot(), "host desktop session must boot at 1280x800");
 }
 
+fn assert_first_borrow_refusal_rolls_back(
+    arm: impl FnOnce() -> wm::BorrowRefusal,
+    expected_log: &str,
+) {
+    session::reset_for_test();
+    llm_bridge_glue::reset();
+    let logs = crate::desktop_host::captured_logs::capture();
+    let presents_before = compositor::transfer_calls();
+    let refusals_before = wm::reentrancy_refusals();
+    let refusal = arm();
+
+    // The hook attempts a real nested global borrow and the existing `with`
+    // guard refuses it. No surface callback or hardware blit substitutes a
+    // fabricated successful paint/present result.
+    assert!(!session::boot(), "a refused first paint/damage cannot commit");
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals_before.wrapping_add(1));
+    assert!(!session::is_running());
+    assert_eq!(compositor::transfer_calls(), presents_before,
+        "a refused initial paint must not reach the device transfer callback");
+    assert_eq!(llm_bridge_glue::starts(), 0, "a failed frame cannot start transport");
+    assert!(!wm::compositor_installed(), "rollback releases this attempt's owner");
+    assert_eq!(wm::window_count(), 0);
+    assert!(!session::bar_window().is_valid());
+    assert!(!session::terminal_window().is_valid());
+    assert!(session::fb_takeover_allowed(), "complete rollback leaves the fallback usable");
+    let refused_logs = logs.take();
+    assert_eq!(refused_logs.iter().filter(|line| line.as_str() == expected_log).count(), 1);
+    assert!(!refused_logs.iter().any(|line| line == session::READY_MARKER));
+
+    // One refusal does not make the session terminal: a new complete attempt
+    // paints and presents, then emits exactly one READY.
+    assert!(session::boot(), "a clean attempt after complete rollback can retry");
+    assert!(session::is_running());
+    assert_eq!(compositor::transfer_calls(), presents_before + 1);
+    assert_eq!(logs.take().iter().filter(|line| line.as_str() == session::READY_MARKER).count(), 1);
+}
+
+#[test]
+fn first_window_paint_borrow_refusals_roll_back_before_ready_and_allow_retry() {
+    let _lock = host_lock();
+    let _cleanup = SessionCleanup;
+    for (paint, title) in [(1, "AIOS"), (2, "Terminal"), (3, "System info")] {
+        let expected = format!("[DESKTOP] the {title} window paint was refused; rolling back");
+        assert_first_borrow_refusal_rolls_back(
+            || wm::refuse_surface_borrow_for_test(paint),
+            &expected,
+        );
+    }
+}
+
+#[test]
+fn first_damage_borrow_refusal_rolls_back_before_ready_and_allows_retry() {
+    let _lock = host_lock();
+    let _cleanup = SessionCleanup;
+    assert_first_borrow_refusal_rolls_back(
+        wm::refuse_damage_borrow_for_test,
+        "[DESKTOP] first-frame damage for AIOS / Terminal / System info was refused; rolling back",
+    );
+}
+
+
+#[test]
+fn initial_paint_status_does_not_change_runtime_damage_refusal_policy() {
+    let _lock = host_lock();
+    let _cleanup = SessionCleanup;
+    boot_test_session();
+    let logs = crate::desktop_host::captured_logs::capture();
+    let before = compositor::transfer_calls();
+    let refusals = wm::reentrancy_refusals();
+    let refusal = wm::refuse_damage_borrow_for_test();
+    wm::damage_all();
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals.wrapping_add(1));
+    wm::damage_all();
+    assert!(compositor::present() > 0, "runtime refusal must not poison later presentation");
+    assert_eq!(compositor::transfer_calls(), before + 1);
+    assert!(session::is_running());
+    assert!(logs.take().is_empty(), "only initial painting owes a first-frame diagnostic");
+}
+
+#[test]
+fn initial_damage_reporter_runs_once_after_window_manager_borrow_is_released() {
+    let _lock = host_lock();
+    let _cleanup = SessionCleanup;
+    boot_test_session();
+    static REPORTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    fn report_damage() {
+        assert!(wm::is_ready(), "the reporter must run outside the compositor borrow");
+        REPORTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    REPORTS.store(0, core::sync::atomic::Ordering::Relaxed);
+    assert!(wm::begin_initial_paint(report_damage));
+    let before = compositor::transfer_calls();
+    let refusals = wm::reentrancy_refusals();
+    let refusal = wm::refuse_damage_borrow_for_test();
+    wm::damage_all();
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals.wrapping_add(1));
+    for _ in 0..3 {
+        assert_eq!(compositor::present(), 0);
+    }
+    assert_eq!(REPORTS.load(core::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(wm::reentrancy_refusals(), refusals.wrapping_add(1), "reporting must not re-enter a live borrow");
+    assert_eq!(compositor::transfer_calls(), before, "consuming log debt must not reopen transfer");
+}
+
 fn bar_pixels(bar: WinId) -> Vec<u32> {
     wm::with_window_surface(bar, |surface| surface.words().to_vec()).expect("bar surface")
 }
@@ -3649,6 +3756,7 @@ mod compositor {
 
     std::thread_local! {
         static REFUSE_ALLOCATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static TRANSFER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     struct SessionPixels;
@@ -3685,7 +3793,14 @@ mod compositor {
     }
 
     pub fn present() -> usize {
-        wm::compose_and_present(|report, _, _| report.pixels)
+        wm::compose_and_present(|report, _, _| {
+            TRANSFER_CALLS.with(|calls| calls.set(calls.get() + 1));
+            report.pixels
+        })
+    }
+
+    pub fn transfer_calls() -> usize {
+        TRANSFER_CALLS.with(|calls| calls.get())
     }
 }
 

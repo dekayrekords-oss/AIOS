@@ -69,7 +69,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use aios_ps2kbd::{EventQueue, Key, KeyEvent};
 use aios_text_render::{glyph_or_fallback, PixelFormat, Surface, GLYPH_H, GLYPH_W};
@@ -932,6 +932,8 @@ impl<'a> Canvas<'a> {
 /// geometry, pixel-format and threading contracts.
 pub struct Compositor {
     screen: ScreenInfo,
+    // Registered by the desktop session, copied out before calling it.
+    initial_damage_reporter: Option<fn()>,
     /// Where this compositor's surfaces come from.
     alloc: &'static dyn PixelAllocator,
     back: PixelBuf,
@@ -992,6 +994,7 @@ impl Compositor {
         damage.mark_all();
         Ok(Self {
             screen,
+            initial_damage_reporter: None,
             alloc,
             back,
             wallpaper: Wallpaper::VerticalGradient {
@@ -2025,12 +2028,78 @@ static REENTRANCY_REFUSALS: AtomicU32 = AtomicU32::new(0);
 /// leaves the global, so a live borrow cannot hide an installed one.
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
+// Initial session painting is checked outside boot's extracted fixture body.
+// The desktop owner arms this before its first bar paint. A refusal blocks all
+// transfers until rollback; an unrefused presentation attempt ends this phase.
+const INITIAL_PAINT_ACTIVE: u8 = 1;
+const INITIAL_PAINT_REFUSED: u8 = 2;
+const INITIAL_DAMAGE_LOG: u8 = 4;
+static INITIAL_PAINT: AtomicU8 = AtomicU8::new(0);
+
+pub fn begin_initial_paint(report_damage: fn()) -> bool {
+    INITIAL_PAINT.store(INITIAL_PAINT_ACTIVE, Ordering::Relaxed);
+    with(|c| c.initial_damage_reporter = Some(report_damage)).is_some()
+}
+
+pub fn refuse_initial_paint() {
+    INITIAL_PAINT.fetch_or(INITIAL_PAINT_REFUSED, Ordering::Relaxed);
+}
+
+/// Take only the diagnostic debt; the refusal remains sticky until rollback.
+fn take_initial_damage_refusal() -> bool {
+    INITIAL_PAINT.fetch_and(!INITIAL_DAMAGE_LOG, Ordering::Relaxed) & INITIAL_DAMAGE_LOG != 0
+}
+
+
 /// How many re-entrant entries have been refused. Zero in a correct program.
 /// `compose_and_present` holds this borrow across the blit; the blit does not
 /// re-enter `wm`. Every other path releases the borrow before calling out.
 #[cfg(test)]
 pub fn reentrancy_refusals() -> u32 {
     REENTRANCY_REFUSALS.load(Ordering::Relaxed)
+}
+
+// Fault injection uses a real nested `with` so the borrow guard, rather than
+// a fake paint result, supplies the refusal. These hooks never enter a
+// production kernel build; a guard disarms them when a host assertion unwinds.
+#[cfg(test)]
+static SURFACE_REFUSAL_AFTER: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static DAMAGE_REFUSAL: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub struct BorrowRefusal;
+
+#[cfg(test)]
+impl Drop for BorrowRefusal {
+    fn drop(&mut self) {
+        SURFACE_REFUSAL_AFTER.store(0, Ordering::Relaxed);
+        DAMAGE_REFUSAL.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Refuse the nth following window-surface borrow once, then recover.
+#[cfg(test)]
+pub fn refuse_surface_borrow_for_test(n: usize) -> BorrowRefusal {
+    assert!(n != 0);
+    assert_eq!(SURFACE_REFUSAL_AFTER.swap(n, Ordering::Relaxed), 0);
+    assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    BorrowRefusal
+}
+
+/// Refuse the next global full-damage borrow once, then recover.
+#[cfg(test)]
+pub fn refuse_damage_borrow_for_test() -> BorrowRefusal {
+    assert!(!DAMAGE_REFUSAL.swap(true, Ordering::Relaxed));
+    assert_eq!(SURFACE_REFUSAL_AFTER.load(Ordering::Relaxed), 0);
+    BorrowRefusal
+}
+
+#[cfg(test)]
+fn refused_borrow_for_test<R>() -> Option<R> {
+    assert_eq!(with(|_| with(|_| ())), Some(None));
+    None
 }
 
 /// Take the borrow, run `f`, release it. `None` when the compositor is not
@@ -2087,6 +2156,7 @@ pub fn init_with_ownership(
         None => match Compositor::new_with(screen, alloc) {
             Ok(compositor) => {
                 *slot = Some(compositor);
+                INITIAL_PAINT.store(0, Ordering::Relaxed);
                 INSTALLED.store(true, Ordering::Release);
                 Ok(Startup::New)
             }
@@ -2123,6 +2193,7 @@ pub fn dispose_owned() -> Result<(), WmError> {
     let result = match slot.take() {
         Some(compositor) => {
             compositor.dispose();
+            INITIAL_PAINT.store(0, Ordering::Relaxed);
             INSTALLED.store(false, Ordering::Release);
             Ok(())
         }
@@ -2234,6 +2305,13 @@ pub fn popup_active(win: WinId) -> Option<bool> {
 
 /// See [`Compositor::with_window_surface`].
 pub fn with_window_surface<R>(win: WinId, f: impl FnOnce(&mut Surface<'_>) -> R) -> Option<R> {
+    #[cfg(test)]
+    if SURFACE_REFUSAL_AFTER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+        left.checked_sub(1)
+    }) == Ok(1) {
+        return refused_borrow_for_test();
+    }
+
     with(|c| c.with_window_surface(win, f)).flatten()
 }
 
@@ -2249,7 +2327,19 @@ pub fn damage_window_rect(win: WinId, rect: Rect) -> bool {
 
 /// See [`Compositor::damage_all`].
 pub fn damage_all() {
-    with(|c| c.damage_all());
+    if !damage_all_admitted()
+        && INITIAL_PAINT.load(Ordering::Relaxed) & INITIAL_PAINT_ACTIVE != 0
+    {
+        INITIAL_PAINT.fetch_or(INITIAL_PAINT_REFUSED | INITIAL_DAMAGE_LOG, Ordering::Relaxed);
+    }
+}
+
+fn damage_all_admitted() -> bool {
+    #[cfg(test)]
+    if DAMAGE_REFUSAL.swap(false, Ordering::Relaxed) {
+        return refused_borrow_for_test::<()>().is_some();
+    }
+    with(|c| c.damage_all()).is_some()
 }
 
 /// See [`Compositor::compose`].
@@ -2262,6 +2352,19 @@ pub fn compose() -> ComposeReport {
 pub fn compose_and_present(
     present: impl FnOnce(&ComposeReport, &[u32], ScreenInfo) -> usize,
 ) -> usize {
+    if INITIAL_PAINT.load(Ordering::Relaxed) & INITIAL_PAINT_REFUSED != 0 {
+        if INITIAL_PAINT.load(Ordering::Relaxed) & INITIAL_DAMAGE_LOG != 0 {
+            // Copy the function pointer while borrowed, then release the borrow
+            // before logging. Failed acquisition leaves the diagnostic pending.
+            if let Some(report_damage) = with(|c| c.initial_damage_reporter).flatten() {
+                if take_initial_damage_refusal() {
+                    report_damage();
+                }
+            }
+        }
+        return 0;
+    }
+    INITIAL_PAINT.store(0, Ordering::Relaxed);
     with(|c| c.compose_and_present(present)).unwrap_or(0)
 }
 

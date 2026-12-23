@@ -195,8 +195,12 @@ fn heap_need() -> usize {
 const HEAP_SLACK: usize = 256 * 1024;
 
 fn paint_bar(s: &Session, data: &BarData) -> bool {
+    if !s.running && !wm::begin_initial_paint(report_initial_damage_refusal) {
+        check_initial_paint(s, false, layout::BAR_TITLE);
+        return false;
+    }
     let look = s.look;
-    wm::with_window_surface(s.bar, |surface| {
+    let painted = wm::with_window_surface(s.bar, |surface| {
         let Some(reason) = s.terminal_notice else {
             topbar::paint(surface, data, &look);
             return;
@@ -224,7 +228,26 @@ fn paint_bar(s: &Session, data: &BarData) -> bool {
             surface, topbar::PAD_X, h.saturating_sub(super::look::GLYPH_PX * scale) / 2,
             text, look.bar_fg, scale,
         );
-    }).is_some()
+    }).is_some();
+    check_initial_paint(s, painted, layout::BAR_TITLE);
+    painted
+}
+
+fn check_initial_paint(s: &Session, painted: bool, title: &str) {
+    if !s.running && !painted {
+        wm::refuse_initial_paint();
+        crate::kprintln!("[DESKTOP] the {} window paint was refused; rolling back", title);
+    }
+}
+
+/// Registered with the window manager outside the fixture-extracted boot body.
+/// The window manager calls this once, with its borrow released, when a refused
+/// initial damage call blocks presentation. No session borrow is needed here.
+fn report_initial_damage_refusal() {
+    crate::kprintln!(
+        "[DESKTOP] first-frame damage for {} / {} / {} was refused; rolling back",
+        layout::BAR_TITLE, layout::TERM_TITLE, layout::INFO_TITLE
+    );
 }
 
 fn repaint_bar_notice(s: &mut Session) {
@@ -247,15 +270,17 @@ fn paint_term(s: &mut Session) {
         return;
     }
     let look = s.look;
-    wm::with_window_surface(s.term, |surface| {
+    let painted = wm::with_window_surface(s.term, |surface| {
         s.win.render(surface, &look);
-    });
+    }).is_some();
+    check_initial_paint(s, painted, layout::TERM_TITLE);
     s.last_cursor = s.win.cursor();
 }
 
 fn paint_info(s: &Session, data: &BarData) {
     let look = s.look;
-    wm::with_window_surface(s.info, |surface| sysinfo::paint(surface, data, &look));
+    let painted = wm::with_window_surface(s.info, |surface| sysinfo::paint(surface, data, &look)).is_some();
+    check_initial_paint(s, painted, layout::INFO_TITLE);
 }
 
 /// Repaint what an edit changed into the terminal window's client surface and

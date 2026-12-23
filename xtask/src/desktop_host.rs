@@ -11,12 +11,55 @@
 
 // `session.rs` and `assistant_window.rs` call `crate::kprintln!`. Exporting
 // the macro puts that path at this crate's root for the unit tests. The body
-// only typechecks the format string. The guest logger is a different crate.
+// records a line only while a host test captures it. The guest logger is a
+// different crate.
 #[macro_export]
 macro_rules! kprintln {
     ($($arg:tt)*) => {{
-        let _ = format_args!($($arg)*);
+        $crate::desktop_host::captured_logs::record(format_args!($($arg)*));
     }};
+}
+
+/// Scoped capture for assertions over the real session's diagnostic calls.
+pub mod captured_logs {
+    std::thread_local! {
+        static LINES: std::cell::RefCell<Option<Vec<String>>> = const {
+            std::cell::RefCell::new(None)
+        };
+    }
+
+    pub struct Capture;
+
+    pub fn capture() -> Capture {
+        LINES.with(|lines| {
+            let mut lines = lines.borrow_mut();
+            assert!(lines.is_none(), "nested desktop log capture");
+            *lines = Some(Vec::new());
+        });
+        Capture
+    }
+
+    impl Capture {
+        pub fn take(&self) -> Vec<String> {
+            LINES.with(|lines| {
+                std::mem::take(lines.borrow_mut().as_mut().expect("active desktop log capture"))
+            })
+        }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            LINES.with(|lines| *lines.borrow_mut() = None);
+        }
+    }
+
+    pub fn record(args: core::fmt::Arguments<'_>) {
+        LINES.with(|lines| {
+            if let Some(lines) = lines.borrow_mut().as_mut() {
+                lines.push(format!("{args}"));
+            }
+        });
+    }
 }
 
 pub mod arch {
