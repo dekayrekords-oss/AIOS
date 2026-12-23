@@ -2038,6 +2038,10 @@ static INITIAL_PAINT: AtomicU8 = AtomicU8::new(0);
 
 pub fn begin_initial_paint(report_damage: fn()) -> bool {
     INITIAL_PAINT.store(INITIAL_PAINT_ACTIVE, Ordering::Relaxed);
+    #[cfg(test)]
+    if BEGIN_INITIAL_PAINT_REFUSAL.swap(false, Ordering::Relaxed) {
+        return refused_borrow_for_test::<()>().is_some();
+    }
     with(|c| c.initial_damage_reporter = Some(report_damage)).is_some()
 }
 
@@ -2063,6 +2067,8 @@ pub fn reentrancy_refusals() -> u32 {
 // a fake paint result, supplies the refusal. These hooks never enter a
 // production kernel build; a guard disarms them when a host assertion unwinds.
 #[cfg(test)]
+static BEGIN_INITIAL_PAINT_REFUSAL: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
 static SURFACE_REFUSAL_AFTER: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
@@ -2074,15 +2080,26 @@ pub struct BorrowRefusal;
 #[cfg(test)]
 impl Drop for BorrowRefusal {
     fn drop(&mut self) {
+        BEGIN_INITIAL_PAINT_REFUSAL.store(false, Ordering::Relaxed);
         SURFACE_REFUSAL_AFTER.store(0, Ordering::Relaxed);
         DAMAGE_REFUSAL.store(false, Ordering::Relaxed);
     }
+}
+
+/// Refuse the next initial-paint registration borrow once, then recover.
+#[cfg(test)]
+pub fn refuse_initial_paint_begin_borrow_for_test() -> BorrowRefusal {
+    assert!(!BEGIN_INITIAL_PAINT_REFUSAL.swap(true, Ordering::Relaxed));
+    assert_eq!(SURFACE_REFUSAL_AFTER.load(Ordering::Relaxed), 0);
+    assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    BorrowRefusal
 }
 
 /// Refuse the nth following window-surface borrow once, then recover.
 #[cfg(test)]
 pub fn refuse_surface_borrow_for_test(n: usize) -> BorrowRefusal {
     assert!(n != 0);
+    assert!(!BEGIN_INITIAL_PAINT_REFUSAL.load(Ordering::Relaxed));
     assert_eq!(SURFACE_REFUSAL_AFTER.swap(n, Ordering::Relaxed), 0);
     assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
     BorrowRefusal
@@ -2091,6 +2108,7 @@ pub fn refuse_surface_borrow_for_test(n: usize) -> BorrowRefusal {
 /// Refuse the next global full-damage borrow once, then recover.
 #[cfg(test)]
 pub fn refuse_damage_borrow_for_test() -> BorrowRefusal {
+    assert!(!BEGIN_INITIAL_PAINT_REFUSAL.load(Ordering::Relaxed));
     assert!(!DAMAGE_REFUSAL.swap(true, Ordering::Relaxed));
     assert_eq!(SURFACE_REFUSAL_AFTER.load(Ordering::Relaxed), 0);
     BorrowRefusal

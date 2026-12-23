@@ -3233,6 +3233,77 @@ fn assert_first_borrow_refusal_rolls_back(
 }
 
 #[test]
+fn first_initial_paint_begin_borrow_refusal_rolls_back_before_ready_and_allows_retry() {
+    let _lock = host_lock();
+    let _cleanup = SessionCleanup;
+    session::reset_for_test();
+    llm_bridge_glue::reset();
+    let logs = crate::desktop_host::captured_logs::capture();
+    let presents_before = compositor::transfer_calls();
+    let refusals_before = wm::reentrancy_refusals();
+    let refusal = wm::refuse_initial_paint_begin_borrow_for_test();
+
+    // Refuse only `wm::begin_initial_paint` (leaving `with_window_surface` and
+    // `damage_all` unrefused) so only `paint_bar`'s initial-paint registration
+    // branch can reject this boot attempt.
+    assert!(!session::boot(), "a refused begin_initial_paint cannot commit");
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals_before.wrapping_add(1));
+    assert!(!session::is_running());
+    assert_eq!(
+        compositor::transfer_calls(),
+        presents_before,
+        "a refused begin_initial_paint must not reach the device transfer callback"
+    );
+    assert_eq!(llm_bridge_glue::starts(), 0, "a failed frame cannot start transport");
+    assert!(!wm::compositor_installed(), "rollback releases this attempt's owner");
+    assert_eq!(wm::window_count(), 0);
+    assert!(!session::bar_window().is_valid());
+    assert!(!session::terminal_window().is_valid());
+    assert!(session::fb_takeover_allowed(), "complete rollback leaves the fallback usable");
+    let refused_logs = logs.take();
+    assert_eq!(
+        refused_logs
+            .iter()
+            .filter(|line| line.as_str() == "[DESKTOP] the AIOS window paint was refused; rolling back")
+            .count(),
+        1,
+        "begin_initial_paint refusal must log the AIOS paint reason exactly once"
+    );
+    assert_eq!(
+        refused_logs
+            .iter()
+            .filter(|line| line.as_str() == "[DESKTOP] first frame was not presented")
+            .count(),
+        1,
+        "exhausted refused present must log the first-frame failure once"
+    );
+    assert!(!refused_logs.iter().any(|line| line == session::READY_MARKER));
+
+    // Also verify `begin_initial_paint` returns false directly when no
+    // compositor is installed, then that a clean retry boots normally and a
+    // real live compositor borrow refuses `begin_initial_paint`.
+    fn noop_damage_reporter() {}
+    assert!(!wm::begin_initial_paint(noop_damage_reporter));
+
+    assert!(session::boot(), "a clean attempt after complete rollback can retry");
+    assert!(session::is_running());
+    assert_eq!(compositor::transfer_calls(), presents_before + 1);
+    assert_eq!(
+        logs.take()
+            .iter()
+            .filter(|line| line.as_str() == session::READY_MARKER)
+            .count(),
+        1
+    );
+
+    let live_refusals = wm::reentrancy_refusals();
+    let nested = wm::with_back_buffer(|_, _| wm::begin_initial_paint(noop_damage_reporter));
+    assert_eq!(nested, Some(false), "live compositor borrow must refuse begin_initial_paint");
+    assert_eq!(wm::reentrancy_refusals(), live_refusals.wrapping_add(1));
+}
+
+#[test]
 fn first_window_paint_borrow_refusals_roll_back_before_ready_and_allow_retry() {
     let _lock = host_lock();
     let _cleanup = SessionCleanup;
