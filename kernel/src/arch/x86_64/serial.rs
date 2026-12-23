@@ -16,6 +16,9 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 #[path = "serial_rx.rs"]
 mod serial_rx;
 
+#[path = "serial_probe.rs"]
+mod serial_probe;
+
 const COM1: u16 = 0x3F8;
 
 const THR: u16 = COM1; // Transmitter Holding Register
@@ -24,9 +27,6 @@ const FCR: u16 = COM1 + 2; // FIFO Control Register
 const LCR: u16 = COM1 + 3; // Line Control Register
 const MCR: u16 = COM1 + 4; // Modem Control Register
 const LSR: u16 = COM1 + 5; // Line Status Register
-
-/// Transmitter Holding Register Empty.
-const LSR_THRE: u8 = 0x20;
 
 /// Spin bound for the transmitter to come round, in status reads.
 ///
@@ -48,6 +48,9 @@ const LSR_NOT_INJECTING: u16 = 0xFFFF;
 
 /// A byte has been refused and the port has not been seen empty since.
 static TX_STUCK: AtomicBool = AtomicBool::new(false);
+
+/// COM1 presence: UNPROBED (pre-init, keep B74 behavior) / PRESENT / ABSENT.
+static SERIAL_PORT: AtomicU8 = AtomicU8::new(serial_probe::PORT_UNPROBED);
 
 /// Characters refused since this boot. Monotonic.
 static TX_CHARS: AtomicU64 = AtomicU64::new(0);
@@ -100,7 +103,17 @@ fn in_u8(port: u16) -> u8 {
 }
 
 /// Initialize COM1 to 115200 baud, 8 data bits, no parity, 1 stop bit.
+///
+/// Probes for an absent/floating COM1 first (scratch-register round-trip and
+/// 0xFF LSR sentinel). If absent, records state and leaves the port untouched so
+/// TX paths count lost bytes instead of treating 0xFF as THR-empty.
 pub fn init() {
+    let present = serial_probe::probe_present(|p| in_u8(p), |p, v| out_u8(p, v), COM1);
+    if !present {
+        SERIAL_PORT.store(serial_probe::PORT_ABSENT, Ordering::Relaxed);
+        TX_LAST_LSR.store(serial_probe::LSR_FLOATING, Ordering::Relaxed);
+        return;
+    }
     out_u8(IER, 0x00); // No interrupts.
     out_u8(LCR, 0x80); // Enable divisor latch (DLAB).
     out_u8(THR, 0x01); // Divisor low: 115200 baud.
@@ -108,6 +121,7 @@ pub fn init() {
     out_u8(LCR, 0x03); // 8N1.
     out_u8(FCR, 0xC7); // Enable + clear FIFO, 14-byte threshold.
     out_u8(MCR, 0x0B); // IRQs enabled, RTS/DSR set.
+    SERIAL_PORT.store(serial_probe::PORT_PRESENT, Ordering::Relaxed);
 }
 
 /// Read the line status register, or the value [`inject_tx_stuck`] substituted.
@@ -120,7 +134,7 @@ fn read_lsr() -> u8 {
 }
 
 fn transmitter_empty() -> bool {
-    read_lsr() & LSR_THRE != 0
+    serial_probe::lsr_tx_ready(read_lsr(), SERIAL_PORT.load(Ordering::Relaxed))
 }
 
 /// Wait, bounded, for the port to take another byte.
@@ -160,11 +174,17 @@ fn record_refusal() {
 
 /// Fatal-path UART output, independent of the console and logger.
 /// Poll the real LSR at most TX_SPINS times; never update notices, injection
-/// state or splice witnesses. The caller can stop its message on a timeout.
-/// This best-effort path deliberately does not serialize with other CPUs.
+/// state, shared counters, or splice witnesses. The caller can stop its message
+/// on a timeout. This best-effort path deliberately does not serialize with
+/// other CPUs.
 pub fn write_byte_raw_bounded(byte: u8) -> bool {
+    let state = SERIAL_PORT.load(Ordering::Relaxed);
+    if serial_probe::port_absent(state) {
+        return false;
+    }
     for _ in 0..TX_SPINS {
-        if in_u8(LSR) & LSR_THRE != 0 {
+        let lsr = in_u8(LSR);
+        if serial_probe::lsr_tx_ready(lsr, state) {
             out_u8(THR, byte);
             return true;
         }
@@ -173,14 +193,29 @@ pub fn write_byte_raw_bounded(byte: u8) -> bool {
     false
 }
 
+fn record_absent_loss() {
+    if serial_probe::absent_loss_opens_episode(TX_STUCK.swap(true, Ordering::Relaxed)) {
+        TX_EPISODES.fetch_add(1, Ordering::Relaxed);
+    }
+    TX_LAST_LSR.store(serial_probe::LSR_FLOATING, Ordering::Relaxed);
+    TX_CHARS.fetch_add(1, Ordering::Relaxed);
+    // No notice: there is no present port to report on, and arming notice would
+    // recurse through kprintln -> write_byte while absent.
+}
+
 /// Send one byte, or refuse it.
 ///
 /// A refused byte is not handed to the port: a holding register that never
 /// emptied will not empty because a byte was written to it, and counting such a
 /// byte as sent would report output that never happened. What happens instead is
 /// `TX_SPINS` status reads -- one, if a refusal is already under way -- and then
-/// the tallies move and a notice is owed.
+/// the tallies move and a notice is owed. An absent/floating COM1 is treated as
+/// not ready: the byte is counted as lost and no port I/O is performed.
 pub fn write_byte(byte: u8) {
+    if serial_probe::port_absent(SERIAL_PORT.load(Ordering::Relaxed)) {
+        record_absent_loss();
+        return;
+    }
     if !transmitter_ready() {
         record_refusal();
         return;
@@ -228,6 +263,9 @@ fn write_notice_if_owed() {
 
 /// Non-blocking read of a received byte.
 pub fn read_byte() -> Option<u8> {
+    if serial_probe::port_absent(SERIAL_PORT.load(Ordering::Relaxed)) {
+        return None;
+    }
     serial_rx::poll_byte(read_lsr, || in_u8(COM1))
 }
 

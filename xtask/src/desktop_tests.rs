@@ -57,6 +57,9 @@ mod assistant_window;
 mod session;
 #[path = "../../kernel/src/arch/x86_64/serial_rx.rs"]
 mod serial_rx;
+
+#[path = "../../kernel/src/arch/x86_64/serial_probe.rs"]
+mod serial_probe;
 #[path = "../../kernel/src/spawn_refs.rs"]
 mod spawn_refs;
 #[path = "filecmd_ls_tests.rs"]
@@ -1277,6 +1280,143 @@ fn serial_rx_drains_line_errors_and_preserves_valid_bytes_including_0xff() {
 }
 
 #[test]
+fn serial_probe_detects_present_16550_scratch_roundtrip() {
+    use std::cell::Cell;
+    // Model a present 16550: LSR is a normal value, SCR round-trips.
+    // Non-zero sentinel proves the probe restores the saved SCR value.
+    let scr = Cell::new(0x5Bu8);
+    let base: u16 = 0x3F8;
+    let lsr_port = base + serial_probe::LSR_OFFSET;
+    let scr_port = base + serial_probe::SCR_OFFSET;
+    let present = serial_probe::probe_present(
+        |port| match port {
+            p if p == lsr_port => 0x60, // THRE|TEMT, present UART
+            p if p == scr_port => scr.get(),
+            _ => panic!("unexpected read port {port:#06x}"),
+        },
+        |port, val| match port {
+            p if p == scr_port => scr.set(val),
+            _ => panic!("unexpected write port {port:#06x} val={val:#04x}"),
+        },
+        base,
+    );
+    assert!(present, "present 16550 with working SCR must be detected");
+    assert_eq!(scr.get(), 0x5B, "probe must restore SCR on success");
+}
+
+#[test]
+fn serial_probe_rejects_floating_bus_all_ff() {
+    use std::cell::Cell;
+    let writes = Cell::new(0usize);
+    let base: u16 = 0x3F8;
+    let lsr_port = base + serial_probe::LSR_OFFSET;
+    let present = serial_probe::probe_present(
+        |port| match port {
+            p if p == lsr_port => 0xFF,
+            _ => panic!("unexpected read port {port:#06x} on floating bus"),
+        },
+        |_port, _val| {
+            writes.set(writes.get() + 1);
+        },
+        base,
+    );
+    assert!(!present, "floating bus 0xFF must be detected absent");
+    assert_eq!(writes.get(), 0, "floating 0xFF LSR must not touch SCR");
+}
+
+#[test]
+fn serial_probe_rejects_scratch_mismatch_and_restores() {
+    use std::cell::Cell;
+    let base: u16 = 0x3F8;
+    let lsr_port = base + serial_probe::LSR_OFFSET;
+    let scr_port = base + serial_probe::SCR_OFFSET;
+    // Absent/odd port: reads return 0x00, writes ignored (scratch does not round-trip).
+    let scr = Cell::new(0x00u8); // stuck value
+    let writes: std::cell::RefCell<Vec<(u16, u8)>> = std::cell::RefCell::new(Vec::new());
+    let present = serial_probe::probe_present(
+        |port| match port {
+            p if p == lsr_port => 0x00,
+            p if p == scr_port => scr.get(),
+            _ => panic!("unexpected read port {port:#06x}"),
+        },
+        |port, val| match port {
+            p if p == scr_port => {
+                writes.borrow_mut().push((port, val));
+                // do not update scr: simulates no round-trip
+            }
+            _ => panic!("unexpected write port {port:#06x} val={val:#04x}"),
+        },
+        base,
+    );
+    assert!(!present, "scratch register mismatch must be detected absent");
+    assert_eq!(
+        *writes.borrow(),
+        vec![(scr_port, 0x5A), (scr_port, 0x00)],
+        "probe writes pattern then restores saved SCR on mismatch"
+    );
+}
+
+#[test]
+fn serial_probe_rejects_scratch_stuck_ff_after_non_ff_lsr() {
+    use std::cell::Cell;
+    let base: u16 = 0x3F8;
+    let lsr_port = base + serial_probe::LSR_OFFSET;
+    let scr_port = base + serial_probe::SCR_OFFSET;
+    let scr = Cell::new(0xFFu8); // stuck at 0xFF
+    let writes: std::cell::RefCell<Vec<(u16, u8)>> = std::cell::RefCell::new(Vec::new());
+    let saw_lsr = Cell::new(false);
+    let saw_scr = Cell::new(false);
+    let present = serial_probe::probe_present(
+        |port| match port {
+            p if p == lsr_port => { saw_lsr.set(true); 0x60 }
+            p if p == scr_port => { saw_scr.set(true); scr.get() }
+            _ => panic!("unexpected read port {port:#06x}"),
+        },
+        |port, val| match port {
+            p if p == scr_port => { writes.borrow_mut().push((port, val)); /* stuck */ }
+            _ => panic!("unexpected write port {port:#06x} val={val:#04x}"),
+        },
+        base,
+    );
+    assert!(saw_lsr.get(), "probe must read LSR");
+    assert!(saw_scr.get(), "probe must reach SCR step when LSR is not 0xFF");
+    assert!(!present, "SCR that cannot round-trip must be detected absent");
+    assert_eq!(
+        *writes.borrow(),
+        vec![(scr_port, 0x5A), (scr_port, 0xFF)],
+        "probe writes pattern then restores saved SCR on stuck-FF mismatch"
+    );
+}
+
+#[test]
+fn serial_probe_state_machine_preserves_preprobe_and_counts_absent_loss() {
+    // UNPROBED must not be treated as absent (early boot keeps B74 TX attempt).
+    assert!(!serial_probe::port_absent(serial_probe::PORT_UNPROBED));
+    assert!(!serial_probe::port_absent(serial_probe::PORT_PRESENT));
+    assert!(serial_probe::port_absent(serial_probe::PORT_ABSENT));
+
+    // Real TX-ready decision by probe state.
+    // UNPROBED: preserve B74 (THRE bit alone, including floating 0xFF).
+    assert!(serial_probe::lsr_tx_ready(serial_probe::LSR_FLOATING, serial_probe::PORT_UNPROBED), "unprobed keeps B74 THRE behavior");
+    assert!(serial_probe::lsr_tx_ready(0x60, serial_probe::PORT_UNPROBED), "unprobed THRE ready");
+    assert!(!serial_probe::lsr_tx_ready(0x00, serial_probe::PORT_UNPROBED), "unprobed THRE clear not ready");
+    // PRESENT: reject floating 0xFF false-ready, accept real THRE.
+    assert!(!serial_probe::lsr_tx_ready(serial_probe::LSR_FLOATING, serial_probe::PORT_PRESENT), "present floating 0xFF must not be treated as tx-ready");
+    assert!(serial_probe::lsr_tx_ready(0x60, serial_probe::PORT_PRESENT), "present THRE+TEMT is tx-ready");
+    assert!(serial_probe::lsr_tx_ready(serial_probe::LSR_THRE, serial_probe::PORT_PRESENT), "present THRE is tx-ready");
+    assert!(!serial_probe::lsr_tx_ready(0x00, serial_probe::PORT_PRESENT), "present THRE clear not tx-ready");
+    // ABSENT: never ready.
+    assert!(!serial_probe::lsr_tx_ready(0x60, serial_probe::PORT_ABSENT), "absent is never tx-ready");
+    assert!(!serial_probe::lsr_tx_ready(serial_probe::LSR_FLOATING, serial_probe::PORT_ABSENT), "absent floating is never tx-ready");
+
+    // Absent-loss accounting used by serial::record_absent_loss(): atomic
+    // swap(true) on TX_STUCK opens one episode only on the first loss of a run.
+    assert!(serial_probe::absent_loss_opens_episode(false), "first absent loss opens an episode");
+    assert!(!serial_probe::absent_loss_opens_episode(true), "continued stuck run does not open another episode");
+    assert!(!serial_probe::absent_loss_opens_episode(true), "still stuck: no new episode");
+}
+
+#[test]
 fn serial_read_byte_routes_through_shared_rx_policy() {
     fn fn_body<'a>(source: &'a str, signature: &str) -> &'a str {
         source
@@ -1295,8 +1435,8 @@ fn serial_read_byte_routes_through_shared_rx_policy() {
     assert!(compact(serial).contains(compact("#[path = \"serial_rx.rs\"] mod serial_rx;").as_str()));
     assert_eq!(
         compact(fn_body(serial, "pub fn read_byte() -> Option<u8> {")),
-        compact("serial_rx::poll_byte(read_lsr, || in_u8(COM1))"),
-        "serial::read_byte must delegate exclusively to serial_rx::poll_byte"
+        compact("if serial_probe::port_absent(SERIAL_PORT.load(Ordering::Relaxed)) { return None; } serial_rx::poll_byte(read_lsr, || in_u8(COM1))"),
+        "serial::read_byte must skip port I/O only when COM1 is absent and otherwise delegate to serial_rx::poll_byte"
     );
 
     let shell = include_str!("../../kernel/src/shell.rs");

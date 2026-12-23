@@ -184,16 +184,76 @@ fn x2apic_refusal_precedes_lapic_mmio_and_mode_writes() {
         source.chars().filter(|c| !c.is_whitespace()).collect()
     }
     let serial = include_str!("../../kernel/src/arch/x86_64/serial.rs");
-    assert_eq!(compact(body(serial, "write_byte_raw_bounded")), compact(r#"
-        byte: u8) -> bool {
-            for _ in 0..TX_SPINS {
-                if in_u8(LSR) & LSR_THRE != 0 {
-                    out_u8(THR, byte);
-                    return true;
-                }
-                core::hint::spin_loop();
+    let probe = include_str!("../../kernel/src/arch/x86_64/serial_probe.rs");
+
+    // Probe before configuring UART regs; only ABSENT skips TX (UNPROBED keeps B74 path).
+    assert_eq!(compact(body(serial, "init")), compact(r#") {
+        let present = serial_probe::probe_present(|p| in_u8(p), |p, v| out_u8(p, v), COM1);
+        if !present {
+            SERIAL_PORT.store(serial_probe::PORT_ABSENT, Ordering::Relaxed);
+            TX_LAST_LSR.store(serial_probe::LSR_FLOATING, Ordering::Relaxed);
+            return;
+        }
+        out_u8(IER, 0x00); // No interrupts.
+        out_u8(LCR, 0x80); // Enable divisor latch (DLAB).
+        out_u8(THR, 0x01); // Divisor low: 115200 baud.
+        out_u8(IER, 0x00); // Divisor high: 0.
+        out_u8(LCR, 0x03); // 8N1.
+        out_u8(FCR, 0xC7); // Enable + clear FIFO, 14-byte threshold.
+        out_u8(MCR, 0x0B); // IRQs enabled, RTS/DSR set.
+        SERIAL_PORT.store(serial_probe::PORT_PRESENT, Ordering::Relaxed);
+    "#));
+
+    assert_eq!(compact(body(serial, "write_byte_raw_bounded")), compact(r#"byte: u8) -> bool {
+        let state = SERIAL_PORT.load(Ordering::Relaxed);
+        if serial_probe::port_absent(state) {
+            return false;
+        }
+        for _ in 0..TX_SPINS {
+            let lsr = in_u8(LSR);
+            if serial_probe::lsr_tx_ready(lsr, state) {
+                out_u8(THR, byte);
+                return true;
             }
-            false
+            core::hint::spin_loop();
+        }
+        false
+    "#));
+    assert_eq!(compact(body(serial, "record_absent_loss")), compact(r#") {
+        if serial_probe::absent_loss_opens_episode(TX_STUCK.swap(true, Ordering::Relaxed)) {
+            TX_EPISODES.fetch_add(1, Ordering::Relaxed);
+        }
+        TX_LAST_LSR.store(serial_probe::LSR_FLOATING, Ordering::Relaxed);
+        TX_CHARS.fetch_add(1, Ordering::Relaxed);
+        // No notice: there is no present port to report on, and arming notice would
+        // recurse through kprintln -> write_byte while absent.
+    "#));
+    assert_eq!(compact(body(serial, "write_byte")), compact(r#"byte: u8) {
+        if serial_probe::port_absent(SERIAL_PORT.load(Ordering::Relaxed)) {
+            record_absent_loss();
+            return;
+        }
+        if !transmitter_ready() {
+            record_refusal();
+            return;
+        }
+        write_notice_if_owed();
+        out_u8(THR, byte);
+        TX_AT_LINE_START.store(byte == b'\n', Ordering::Relaxed);
+        // The byte that left. The splice witness is a no-op unless a test armed it,
+        // and this runs only while the caller holds the console.
+        crate::logger::witness_push(byte);
+    "#));
+    // Pin the probe helpers the raw/read path delegates to.
+    assert_eq!(compact(body(probe, "port_absent")), compact(r#"state: u8) -> bool {
+        state == PORT_ABSENT
+    "#));
+    assert_eq!(compact(body(probe, "lsr_tx_ready")), compact(r#"lsr: u8, state: u8) -> bool {
+        match state {
+            PORT_ABSENT => false,
+            PORT_PRESENT => lsr != LSR_FLOATING && (lsr & LSR_THRE) != 0,
+            _ => (lsr & LSR_THRE) != 0, // UNPROBED: exact B74 behavior
+        }
     "#));
     assert_eq!(compact(body(serial, "in_u8")), compact(r#"
         port: u16) -> u8 {
@@ -213,10 +273,16 @@ fn x2apic_refusal_precedes_lapic_mmio_and_mode_writes() {
     "#));
     for constant in [
         "const COM1: u16 = 0x3F8;", "const THR: u16 = COM1;",
-        "const LSR: u16 = COM1 + 5;", "const LSR_THRE: u8 = 0x20;",
-        "const TX_SPINS: u32 = 100_000;",
+        "const LSR: u16 = COM1 + 5;", "const TX_SPINS: u32 = 100_000;",
     ] {
         assert!(serial.contains(constant), "raw UART contract changed: {constant}");
+    }
+    for constant in [
+        "pub const LSR_THRE: u8 = 0x20;", "pub const LSR_FLOATING: u8 = 0xFF;",
+        "pub const PORT_UNPROBED: u8 = 0;", "pub const PORT_PRESENT: u8 = 1;",
+        "pub const PORT_ABSENT: u8 = 2;",
+    ] {
+        assert!(probe.contains(constant), "raw UART probe contract changed: {constant}");
     }
 }
 
