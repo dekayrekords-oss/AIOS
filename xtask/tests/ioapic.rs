@@ -344,3 +344,465 @@ fn smp_records_admitted_bsp_before_ioapic_routes() {
         .expect("test route");
     assert!(admitted < set && set < init && init < route);
 }
+
+static OVERRIDE_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct IoapicStateGuard<'a> {
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> Drop for IoapicStateGuard<'a> {
+    fn drop(&mut self) {
+        ioapic::apply_overrides(&[]);
+        ioapic::set_bsp_apic_id(0);
+    }
+}
+
+fn lock_ioapic_state() -> IoapicStateGuard<'static> {
+    let lock = OVERRIDE_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ioapic::apply_overrides(&[]);
+    ioapic::set_bsp_apic_id(0);
+    IoapicStateGuard { _lock: lock }
+}
+
+#[test]
+fn refused_override_route_and_unmask_transaction_masks_vector_zero_and_keeps_unrelated_bsp_route() {
+    let _guard = lock_ioapic_state();
+
+    for bsp in [42u8, 254u8] {
+        ioapic::set_bsp_apic_id(bsp);
+        ioapic::apply_overrides(&[
+            acpi::InterruptOverride { bus: 0, source: 12, global_vector: 12, flags: 0x05 },
+            acpi::InterruptOverride { bus: 0, source: 12, global_vector: 12, flags: 0x0f },
+            acpi::InterruptOverride { bus: 0, source: 1, global_vector: 1, flags: 0x0d },
+        ]);
+        assert!(ioapic::is_override_refused(12));
+        assert!(!ioapic::is_override_refused(1));
+        assert!(!ioapic::is_override_refused(2));
+
+        let regs = RefCell::new([0u32; 0x100]);
+        // Seed GSI 12 with a stale unmasked vector so refusal must actively write
+        // masked vector-0 without touching the high word.
+        {
+            let mut r = regs.borrow_mut();
+            r[0x28] = 0x20;
+            r[0x29] = 0x99 << 24;
+        }
+
+        let mut writes = Vec::new();
+        ioapic::route_redirection_using(12, 0, ioapic::PS2_MOUSE_VECTOR, |reg, val| {
+            regs.borrow_mut()[reg as usize] = val;
+            writes.push((reg, val));
+        });
+        assert_eq!(writes, [(0x28, 1 << 16)]);
+        assert_eq!(
+            ioapic::read_redirection_using(12, 0, |reg| regs.borrow()[reg as usize]),
+            (1 << 16, 0x99 << 24)
+        );
+
+        // Subsequent unmask on the refused pin must neither read nor write any register.
+        let mut unmask_reads = Vec::new();
+        let mut unmask_writes = Vec::new();
+        ioapic::unmask_using(
+            12,
+            0,
+            |reg| {
+                unmask_reads.push(reg);
+                regs.borrow()[reg as usize]
+            },
+            |reg, val| {
+                regs.borrow_mut()[reg as usize] = val;
+                unmask_writes.push((reg, val));
+            },
+        );
+        assert!(unmask_reads.is_empty());
+        assert!(unmask_writes.is_empty());
+        assert_eq!(regs.borrow()[0x28], 1 << 16);
+
+        // Unrelated overridden pin (GSI 1, active-high level) retains its override
+        // flags and BSP destination across masked route and unmask.
+        writes.clear();
+        ioapic::route_redirection_using(1, 0, ioapic::IOAPIC_TEST_VECTOR, |reg, val| {
+            regs.borrow_mut()[reg as usize] = val;
+            writes.push((reg, val));
+        });
+        assert_eq!(
+            writes,
+            [
+                (0x12, u32::from(ioapic::IOAPIC_TEST_VECTOR) | (1 << 16) | (1 << 15)),
+                (0x13, u32::from(bsp) << 24),
+            ]
+        );
+        writes.clear();
+        ioapic::unmask_using(
+            1,
+            0,
+            |reg| regs.borrow()[reg as usize],
+            |reg, val| {
+                regs.borrow_mut()[reg as usize] = val;
+                writes.push((reg, val));
+            },
+        );
+        assert_eq!(writes, [(0x12, u32::from(ioapic::IOAPIC_TEST_VECTOR) | (1 << 15))]);
+        assert_eq!(regs.borrow()[0x13], u32::from(bsp) << 24);
+
+        // Unrelated default pin (GSI 2) retains ISA defaults and BSP destination.
+        writes.clear();
+        ioapic::route_redirection_using(2, 0, 0x42, |reg, val| {
+            regs.borrow_mut()[reg as usize] = val;
+            writes.push((reg, val));
+        });
+        assert_eq!(writes, [(0x14, 0x42 | (1 << 16)), (0x15, u32::from(bsp) << 24)]);
+        writes.clear();
+        ioapic::unmask_using(
+            2,
+            0,
+            |reg| regs.borrow()[reg as usize],
+            |reg, val| {
+                regs.borrow_mut()[reg as usize] = val;
+                writes.push((reg, val));
+            },
+        );
+        assert_eq!(writes, [(0x14, 0x42)]);
+        assert_eq!(regs.borrow()[0x15], u32::from(bsp) << 24);
+
+        // Non-zero base writes the exact relative low register, and out-of-range
+        // refused pins (< base or > base + 119) perform zero writes.
+        writes.clear();
+        ioapic::route_redirection_using(12, 8, ioapic::PS2_MOUSE_VECTOR, |reg, val| {
+            writes.push((reg, val));
+        });
+        assert_eq!(writes, [(0x18, 1 << 16)]);
+        writes.clear();
+        ioapic::route_redirection_using(12, 16, ioapic::PS2_MOUSE_VECTOR, |reg, val| {
+            writes.push((reg, val));
+        });
+        assert!(writes.is_empty());
+    }
+
+    // Out-of-range refused pin above `base + 119` must also perform zero writes.
+    ioapic::apply_overrides(&[
+        acpi::InterruptOverride { bus: 1, source: 0, global_vector: 120, flags: 0x05 },
+        acpi::InterruptOverride { bus: 1, source: 0, global_vector: 120, flags: 0x0f },
+    ]);
+    assert!(ioapic::is_override_refused(120));
+    let mut oob_writes = Vec::new();
+    ioapic::route_redirection_using(120, 0, ioapic::PS2_MOUSE_VECTOR, |reg, val| {
+        oob_writes.push((reg, val));
+    });
+    assert!(oob_writes.is_empty());
+
+    // Overflowed low GSI (17th distinct override) takes the same refused branch
+    // while stored slots retain their flags and BSP destination.
+    ioapic::set_bsp_apic_id(42);
+    let mut overflow: Vec<acpi::InterruptOverride> = (20u32..36)
+        .map(|gsi| acpi::InterruptOverride { bus: 1, source: 0, global_vector: gsi, flags: 0x0f })
+        .collect();
+    overflow.push(acpi::InterruptOverride { bus: 0, source: 12, global_vector: 12, flags: 0x05 });
+    ioapic::apply_overrides(&overflow);
+    assert!(ioapic::is_override_refused(12));
+    assert!(!ioapic::is_override_refused(20));
+
+    let mut writes = Vec::new();
+    ioapic::route_redirection_using(12, 0, ioapic::PS2_MOUSE_VECTOR, |reg, val| {
+        writes.push((reg, val));
+    });
+    assert_eq!(writes, [(0x28, 1 << 16)]);
+    writes.clear();
+    ioapic::route_redirection_using(20, 0, ioapic::IOAPIC_TEST_VECTOR, |reg, val| {
+        writes.push((reg, val));
+    });
+    assert_eq!(
+        writes,
+        [
+            (0x38, u32::from(ioapic::IOAPIC_TEST_VECTOR) | (1 << 16) | (1 << 15) | (1 << 13)),
+            (0x39, 42u32 << 24),
+        ]
+    );
+
+    // Confirm production hardware entry points delegate directly to the shared
+    // callback transactions with `ioapic_read` / `ioapic_write`.
+    let src = include_str!("../../kernel/src/arch/x86_64/ioapic.rs");
+    assert!(src.contains("route_redirection_using(global_irq, base, vector, ioapic_write);"));
+    assert!(src.contains("read_redirection_using(global_irq, base, ioapic_read)"));
+    assert!(src.contains("unmask_using(global_irq, base, ioapic_read, ioapic_write);"));
+}
+
+#[test]
+fn irq12_admission_fixture_driven_by_real_ioapic_override_refusal_and_unmask_guard() {
+    let _guard = lock_ioapic_state();
+
+    struct MiniI8042 {
+        mode: u8,
+        pending: Option<u8>,
+        out: Option<(u8, bool)>,
+        mouse_disable_cmds: u32,
+    }
+    impl MiniI8042 {
+        fn new() -> Self {
+            Self {
+                mode: aios_ps2kbd::MODE_TRANSLATE | aios_ps2kbd::MODE_SYS,
+                pending: None,
+                out: None,
+                mouse_disable_cmds: 0,
+            }
+        }
+        fn read_status(&self) -> u8 {
+            match self.out {
+                Some((_, true)) => aios_ps2kbd::STATUS_OBF | aios_ps2kbd::STATUS_AUX,
+                Some((_, false)) => aios_ps2kbd::STATUS_OBF,
+                None => 0,
+            }
+        }
+        fn read_data(&mut self) -> u8 {
+            self.out.take().map(|(b, _)| b).unwrap_or(0)
+        }
+        fn write_cmd(&mut self, cmd: u8) {
+            match cmd {
+                aios_ps2kbd::CMD_DISABLE_KBD => self.mode |= aios_ps2kbd::MODE_DISABLE_KBD,
+                aios_ps2kbd::CMD_ENABLE_KBD => self.mode &= !aios_ps2kbd::MODE_DISABLE_KBD,
+                aios_ps2kbd::CMD_DISABLE_MOUSE => self.mode |= aios_ps2kbd::MODE_DISABLE_MOUSE,
+                aios_ps2kbd::CMD_ENABLE_MOUSE => self.mode &= !aios_ps2kbd::MODE_DISABLE_MOUSE,
+                aios_ps2kbd::CMD_IFACE_TEST => self.out = Some((0x00, false)),
+                aios_ps2kbd::CMD_READ_MODE => self.out = Some((self.mode, false)),
+                aios_ps2kbd::CMD_WRITE_MODE | aios_ps2kbd::CMD_WRITE_AUX => {
+                    self.pending = Some(cmd);
+                }
+                _ => {}
+            }
+        }
+        fn write_data(&mut self, byte: u8) {
+            match self.pending.take() {
+                Some(aios_ps2kbd::CMD_WRITE_MODE) => self.mode = byte,
+                Some(aios_ps2kbd::CMD_WRITE_AUX) => {
+                    if byte == aios_ps2kbd::MOUSE_DISABLE_SCAN {
+                        self.mouse_disable_cmds += 1;
+                    }
+                    self.out = Some((aios_ps2kbd::PS2_ACK, true));
+                }
+                _ => {
+                    if byte == aios_ps2kbd::KBD_ENABLE_SCAN {
+                        self.out = Some((aios_ps2kbd::PS2_ACK, false));
+                    }
+                }
+            }
+        }
+    }
+
+    let decode_iso = |record: &[u8]| -> Option<(u8, u8, u32, u16)> {
+        if record.len() < 10 || record[0] != 2 || record[1] as usize != record.len() {
+            return None;
+        }
+        Some((
+            record[2],
+            record[3],
+            u32::from_le_bytes([record[4], record[5], record[6], record[7]]),
+            u16::from_le_bytes([record[8], record[9]]),
+        ))
+    };
+    let build_madt = |isos: &[(u8, u32, u16)]| -> Vec<u8> {
+        let mut madt = vec![0u8; 44];
+        madt[..4].copy_from_slice(b"APIC");
+        madt[8] = 1;
+        madt[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+        madt.extend_from_slice(&[1, 12, 2, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0]);
+        for &(source, gsi, flags) in isos {
+            let mut rec = [2u8, 10, 0, source, 0, 0, 0, 0, 0, 0];
+            rec[4..8].copy_from_slice(&gsi.to_le_bytes());
+            rec[8..10].copy_from_slice(&flags.to_le_bytes());
+            madt.extend_from_slice(&rec);
+        }
+        let len = madt.len() as u32;
+        madt[4..8].copy_from_slice(&len.to_le_bytes());
+        madt[9] = 0u8.wrapping_sub(madt.iter().fold(0u8, |s, &b| s.wrapping_add(b)));
+        madt
+    };
+
+    // 1. Conflicting GSI 12 MADT drives the real kernel ioapic override/route/unmask
+    //    path through `bring_up_i8042` without any fake vector-0 shim.
+    let conflict_madt = build_madt(&[(12, 12, 0x05), (12, 12, 0x0f), (1, 1, 0x0d)]);
+    let info = acpi::parse_records_with_reserve(&conflict_madt, 0xfee0_0000, decode_iso, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    ioapic::set_bsp_apic_id(42);
+    ioapic::apply_overrides(&info.interrupt_overrides);
+
+    let ps2 = RefCell::new(MiniI8042::new());
+    let regs = RefCell::new([0u32; 0x100]);
+    regs.borrow_mut()[0x28] = 0x20; // stale unmasked vector before bring-up
+    let writes = RefCell::new(Vec::<(u32, u32)>::new());
+    let unmask_invoked = RefCell::new(0u32);
+
+    let report = aios_ps2kbd::bring_up_i8042(
+        64,
+        || ps2.borrow().read_status(),
+        || ps2.borrow_mut().read_data(),
+        |cmd| ps2.borrow_mut().write_cmd(cmd),
+        |byte| ps2.borrow_mut().write_data(byte),
+        || 0,
+        |_| {},
+        || {
+            let outcome = aios_ps2kbd::verify_masked_irq12_route(
+                ioapic::PS2_MOUSE_VECTOR,
+                |_| true,
+                |vector| {
+                    ioapic::route_redirection_using(12, 0, vector, |reg, val| {
+                        regs.borrow_mut()[reg as usize] = val;
+                        writes.borrow_mut().push((reg, val));
+                    });
+                },
+                || ioapic::read_redirection_using(12, 0, |reg| regs.borrow()[reg as usize]).0,
+            );
+            let outcome = aios_ps2kbd::classify_irq12_override_policy(
+                outcome,
+                ioapic::is_override_refused(12),
+            );
+            aios_ps2kbd::verify_masked_irq12_destination(
+                outcome,
+                ioapic::bsp_apic_id(),
+                || ioapic::read_redirection_using(12, 0, |reg| regs.borrow()[reg as usize]).1,
+            )
+        },
+        || {
+            *unmask_invoked.borrow_mut() += 1;
+            aios_ps2kbd::unmask_irq12_route(
+                ioapic::PS2_MOUSE_VECTOR,
+                |vector| {
+                    ioapic::route_redirection_using(12, 0, vector, |reg, val| {
+                        regs.borrow_mut()[reg as usize] = val;
+                        writes.borrow_mut().push((reg, val));
+                    });
+                },
+                || ioapic::read_redirection_using(12, 0, |reg| regs.borrow()[reg as usize]).0,
+                || {
+                    ioapic::unmask_using(
+                        12,
+                        0,
+                        |reg| regs.borrow()[reg as usize],
+                        |reg, val| {
+                            regs.borrow_mut()[reg as usize] = val;
+                            writes.borrow_mut().push((reg, val));
+                        },
+                    );
+                },
+            )
+        },
+    );
+    assert!(report.ready);
+    assert!(!report.mouse_ready);
+    assert_eq!(report.reason, "ok");
+    assert_eq!(report.mouse_reason, aios_ps2kbd::IRQ12_OVERRIDE_CONFLICT);
+    assert!(report.controller_isolated);
+    assert_eq!(
+        report.irq12_state,
+        aios_ps2kbd::Irq12RouteState::VerifiedMasked {
+            lo: aios_ps2kbd::IOAPIC_REDIR_MASKED
+        }
+    );
+    assert_eq!(ps2.borrow().mouse_disable_cmds, 1);
+    assert_eq!(*unmask_invoked.borrow(), 0);
+    assert_eq!(*writes.borrow(), [(0x28, aios_ps2kbd::IOAPIC_REDIR_MASKED)]);
+
+    // Even a direct defense-in-depth `unmask_using` call on refused GSI 12 writes nothing.
+    writes.borrow_mut().clear();
+    ioapic::unmask_using(
+        12,
+        0,
+        |reg| regs.borrow()[reg as usize],
+        |reg, val| {
+            regs.borrow_mut()[reg as usize] = val;
+            writes.borrow_mut().push((reg, val));
+        },
+    );
+    assert!(writes.borrow().is_empty());
+    assert_eq!(regs.borrow()[0x28], aios_ps2kbd::IOAPIC_REDIR_MASKED);
+
+    // 2. Positive control: consistent GSI 12 override routes to BSP 42 and unmasks cleanly.
+    let ok_madt = build_madt(&[(12, 12, 0x05)]);
+    let ok_info = acpi::parse_records_with_reserve(&ok_madt, 0xfee0_0000, decode_iso, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    ioapic::set_bsp_apic_id(42);
+    ioapic::apply_overrides(&ok_info.interrupt_overrides);
+
+    let ok_ps2 = RefCell::new(MiniI8042::new());
+    let ok_regs = RefCell::new([0u32; 0x100]);
+    let ok_writes = RefCell::new(Vec::<(u32, u32)>::new());
+
+    let ok_report = aios_ps2kbd::bring_up_i8042(
+        64,
+        || ok_ps2.borrow().read_status(),
+        || ok_ps2.borrow_mut().read_data(),
+        |cmd| ok_ps2.borrow_mut().write_cmd(cmd),
+        |byte| ok_ps2.borrow_mut().write_data(byte),
+        || 0,
+        |_| {},
+        || {
+            let outcome = aios_ps2kbd::verify_masked_irq12_route(
+                ioapic::PS2_MOUSE_VECTOR,
+                |_| true,
+                |vector| {
+                    ioapic::route_redirection_using(12, 0, vector, |reg, val| {
+                        ok_regs.borrow_mut()[reg as usize] = val;
+                        ok_writes.borrow_mut().push((reg, val));
+                    });
+                },
+                || ioapic::read_redirection_using(12, 0, |reg| ok_regs.borrow()[reg as usize]).0,
+            );
+            let outcome = aios_ps2kbd::classify_irq12_override_policy(
+                outcome,
+                ioapic::is_override_refused(12),
+            );
+            aios_ps2kbd::verify_masked_irq12_destination(
+                outcome,
+                ioapic::bsp_apic_id(),
+                || ioapic::read_redirection_using(12, 0, |reg| ok_regs.borrow()[reg as usize]).1,
+            )
+        },
+        || {
+            aios_ps2kbd::unmask_irq12_route(
+                ioapic::PS2_MOUSE_VECTOR,
+                |vector| {
+                    ioapic::route_redirection_using(12, 0, vector, |reg, val| {
+                        ok_regs.borrow_mut()[reg as usize] = val;
+                        ok_writes.borrow_mut().push((reg, val));
+                    });
+                },
+                || ioapic::read_redirection_using(12, 0, |reg| ok_regs.borrow()[reg as usize]).0,
+                || {
+                    ioapic::unmask_using(
+                        12,
+                        0,
+                        |reg| ok_regs.borrow()[reg as usize],
+                        |reg, val| {
+                            ok_regs.borrow_mut()[reg as usize] = val;
+                            ok_writes.borrow_mut().push((reg, val));
+                        },
+                    );
+                },
+            )
+        },
+    );
+    assert!(ok_report.ready);
+    assert!(ok_report.mouse_ready);
+    assert_eq!(ok_report.reason, "ok");
+    assert_eq!(ok_report.mouse_reason, "ok");
+    assert_eq!(
+        ok_report.irq12_state,
+        aios_ps2kbd::Irq12RouteState::Active {
+            lo: u32::from(ioapic::PS2_MOUSE_VECTOR)
+        }
+    );
+    assert_eq!(
+        *ok_writes.borrow(),
+        [
+            (0x28, u32::from(ioapic::PS2_MOUSE_VECTOR) | aios_ps2kbd::IOAPIC_REDIR_MASKED),
+            (0x29, 42u32 << 24),
+            (0x28, u32::from(ioapic::PS2_MOUSE_VECTOR)),
+        ]
+    );
+    assert_eq!(ok_regs.borrow()[0x29], 42u32 << 24);
+    assert_eq!(ok_ps2.borrow().mouse_disable_cmds, 0);
+}

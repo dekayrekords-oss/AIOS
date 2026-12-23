@@ -58,8 +58,9 @@ pub struct OverrideSlot {
 /// Fixed-capacity MADT interrupt-source override table shared by `topology`,
 /// `ioapic`, and host tests.
 ///
-/// Updates run in O(1) bounded work per record (at most `MAX_OVERRIDES` +
-/// `MAX_REFUSED_HIGH` comparisons) with no early truncation: exact duplicates
+/// Updates run in O(1) bounded work per record (at most
+/// `2 * (MAX_OVERRIDES + MAX_REFUSED_HIGH)` = 64 comparisons across compound
+/// helper scans) with no early truncation: exact duplicates
 /// are dropped, distinct consistent overrides are retained, and conflicts or
 /// overflow isolate affected GSIs as [`RouteOverride::Refused`] (exact for all
 /// low GSIs `< 32` and up to `MAX_REFUSED_HIGH` distinct high GSIs `>= 32`;

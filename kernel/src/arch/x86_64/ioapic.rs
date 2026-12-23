@@ -266,6 +266,17 @@ fn max_pin_from_version(version: u32) -> Result<u32, &'static [u8]> {
 /// exists, and default to active-high/edge otherwise.
 pub fn route_redirection(global_irq: u32, vector: u8) {
     let base = IOAPIC_GLOBAL_BASE.load(core::sync::atomic::Ordering::SeqCst);
+    route_redirection_using(global_irq, base, vector, ioapic_write);
+}
+
+/// Shared override-aware route transaction used by [`route_redirection`] and
+/// host register fixtures.
+pub(crate) fn route_redirection_using(
+    global_irq: u32,
+    base: u32,
+    vector: u8,
+    mut ioapic_write: impl FnMut(u32, u32),
+) {
     let destination = bsp_apic_id();
     let flags = match snapshot_overrides().lookup(global_irq) {
         RouteOverride::Default => None,
@@ -315,32 +326,53 @@ pub(crate) fn route_redirection_with(
 /// Read back a redirection entry as `(lo, hi)`.
 pub fn read_redirection(global_irq: u32) -> (u32, u32) {
     let base = IOAPIC_GLOBAL_BASE.load(core::sync::atomic::Ordering::SeqCst);
+    read_redirection_using(global_irq, base, ioapic_read)
+}
+
+/// Shared register readback transaction used by [`read_redirection`] and host
+/// register fixtures.
+pub(crate) fn read_redirection_using(
+    global_irq: u32,
+    base: u32,
+    mut read: impl FnMut(u32) -> u32,
+) -> (u32, u32) {
     if global_irq < base {
         return (0, 0);
     }
     let index = global_irq - base;
     (
-        ioapic_read(0x10 + 2 * index),
-        ioapic_read(0x10 + 2 * index + 1),
+        read(0x10 + 2 * index),
+        read(0x10 + 2 * index + 1),
     )
 }
 
 /// Unmask a previously routed line so it can deliver.
 pub fn unmask(global_irq: u32) {
+    let base = IOAPIC_GLOBAL_BASE.load(core::sync::atomic::Ordering::SeqCst);
+    unmask_using(global_irq, base, ioapic_read, ioapic_write);
+}
+
+/// Shared override-aware unmask transaction used by [`unmask`] and host
+/// register fixtures.
+pub(crate) fn unmask_using(
+    global_irq: u32,
+    base: u32,
+    read: impl FnMut(u32) -> u32,
+    mut write: impl FnMut(u32, u32),
+) {
     if snapshot_overrides().lookup(global_irq) == RouteOverride::Refused {
         crate::kprintln!(
             "[APIC] ERROR: refusing IOAPIC unmask for GSI {global_irq} (conflicting or overflowed MADT override)"
         );
         return;
     }
-    let (lo, hi) = read_redirection(global_irq);
-    let reg_lo = redir_lo_reg(global_irq);
-    ioapic_write(reg_lo, lo & !REDIR_MASKED);
+    let (lo, hi) = read_redirection_using(global_irq, base, read);
+    let reg_lo = redir_lo_reg_for_base(global_irq, base);
+    write(reg_lo, lo & !REDIR_MASKED);
     let _ = hi;
 }
 
-fn redir_lo_reg(global_irq: u32) -> u32 {
-    let base = IOAPIC_GLOBAL_BASE.load(core::sync::atomic::Ordering::SeqCst);
+fn redir_lo_reg_for_base(global_irq: u32, base: u32) -> u32 {
     let index = global_irq.saturating_sub(base);
     0x10 + 2 * index
 }
