@@ -298,6 +298,62 @@ pub(crate) fn emit_bytes(bytes: &[u8]) {
     crate::arch::x86_64::serial::pump(bytes);
 }
 
+/// Acquire the normal console lock (bounded ordinary admission) and invoke
+/// `build` only if the lock was acquired. When bounded acquisition times out
+/// (`guard.silent`), returns `false` without calling `build` or touching the
+/// UART so callers leave any one-shot latch pending for a later drain.
+pub(crate) fn emit_locked_with<const N: usize>(
+    build: impl FnOnce(&mut [u8; N]) -> usize,
+) -> bool {
+    let guard = lock_console(terminal::Admission::Ordinary);
+    if guard.silent {
+        return false;
+    }
+    let mut buf = [0u8; N];
+    let len = build(&mut buf).min(N);
+    if len > 0 {
+        crate::arch::x86_64::serial::pump(&buf[..len]);
+    }
+    drop(guard);
+    true
+}
+
+/// Try once, without waiting, stealing, or bypassing `CONSOLE_OWNER`, to
+/// acquire the console lock and pump bytes built under that lock.
+///
+/// Returns `true` only if the lock was acquired (`build` ran under the lock
+/// and any non-empty slice it wrote was pumped before releasing the lock).
+/// Returns `false` immediately without invoking `build` or touching the UART
+/// when another CPU holds the console.
+pub(crate) fn try_emit_locked_with<const N: usize>(
+    owner: u64,
+    build: impl FnOnce(&mut [u8; N]) -> usize,
+) -> bool {
+    if owner == 0 {
+        return false;
+    }
+    let flags = crate::arch::x86_64::smp::flags_and_cli();
+    if CONSOLE_OWNER
+        .compare_exchange(0, owner, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        crate::arch::x86_64::smp::restore_flags(flags);
+        return false;
+    }
+    let guard = ConsoleGuard {
+        release: Some(owner),
+        flags,
+        silent: false,
+    };
+    let mut buf = [0u8; N];
+    let len = build(&mut buf).min(N);
+    if len > 0 {
+        crate::arch::x86_64::serial::pump(&buf[..len]);
+    }
+    drop(guard);
+    true
+}
+
 /// Record one byte that actually left for the UART. The console test reads
 /// this back. No-op unless the test has armed the witness, and the caller
 /// already holds the console, so the bytes stay in UART order.

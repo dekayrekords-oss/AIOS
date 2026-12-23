@@ -336,3 +336,185 @@ pub fn low_page_available(
     }
     covered
 }
+
+/// Failure steps where an AP halts permanently during `ap_main`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApHaltReason {
+    FpuInit,
+    LaunchWait,
+    ClaimOnline,
+    MarkParked,
+}
+
+impl ApHaltReason {
+    /// Non-zero atomic latch encoding (`1..=4`, reserving `0` for empty and
+    /// bit 7 for the print-once claim flag).
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::FpuInit => 1,
+            Self::LaunchWait => 2,
+            Self::ClaimOnline => 3,
+            Self::MarkParked => 4,
+        }
+    }
+
+    /// Decode a latched reason code (ignoring the printed bit).
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code & 0x7f {
+            1 => Some(Self::FpuInit),
+            2 => Some(Self::LaunchWait),
+            3 => Some(Self::ClaimOnline),
+            4 => Some(Self::MarkParked),
+            _ => None,
+        }
+    }
+
+    /// Short distinct failure description for each AP halt branch.
+    pub fn step(self) -> &'static [u8] {
+        match self {
+            Self::FpuInit => b"fpu init_ap failed",
+            Self::LaunchWait => b"launch wait rejected",
+            Self::ClaimOnline => b"claim_online failed",
+            Self::MarkParked => b"mark_parked failed",
+        }
+    }
+}
+
+/// Stack buffer large enough for any formatted AP halt reason line (`usize::MAX`
+/// has 20 decimal digits on 64-bit targets).
+pub const AP_HALT_REASON_CAP: usize = 96;
+
+/// Format one short AP halt reason into a caller-provided stack buffer without
+/// allocating, taking locks, or panicking. Returns the written byte slice.
+pub fn format_ap_halt_reason(
+    buf: &mut [u8; AP_HALT_REASON_CAP],
+    cpu: usize,
+    reason: ApHaltReason,
+) -> &[u8] {
+    fn push(buf: &mut [u8; AP_HALT_REASON_CAP], len: &mut usize, bytes: &[u8]) {
+        let room = buf.len().saturating_sub(*len);
+        let take = bytes.len().min(room);
+        buf[*len..*len + take].copy_from_slice(&bytes[..take]);
+        *len += take;
+    }
+
+    let mut len = 0usize;
+    push(buf, &mut len, b"[SMP] AP cpu");
+    let mut digits = [0u8; 20];
+    let mut n = cpu;
+    let mut d = digits.len();
+    loop {
+        d -= 1;
+        digits[d] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 || d == 0 {
+            break;
+        }
+    }
+    push(buf, &mut len, &digits[d..]);
+    push(buf, &mut len, b": ");
+    push(buf, &mut len, reason.step());
+    push(buf, &mut len, b"; halting\n");
+    &buf[..len]
+}
+
+/// Per-CPU atomic latch storing one AP's first halt reason and a one-shot
+/// printed flag so either the AP (under a non-waiting console try-lock) or the
+/// BSP (at its SMP summary or before the first desktop frame) prints it once.
+pub struct ApHaltLatch(core::sync::atomic::AtomicU8);
+
+impl ApHaltLatch {
+    const EMPTY: u8 = 0;
+    const PRINTED_BIT: u8 = 0x80;
+
+    pub const fn new() -> Self {
+        Self(core::sync::atomic::AtomicU8::new(Self::EMPTY))
+    }
+
+    /// Record the first halt reason for this AP. Never overwrites a prior
+    /// reason and never clears the printed bit.
+    pub fn record(&self, reason: ApHaltReason) -> bool {
+        self.0
+            .compare_exchange(
+                Self::EMPTY,
+                reason.code(),
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// True while a halt reason is latched and not yet claimed for printing.
+    pub fn has_pending(&self) -> bool {
+        let state = self.0.load(core::sync::atomic::Ordering::Acquire);
+        state != Self::EMPTY && (state & Self::PRINTED_BIT) == 0
+    }
+
+    /// Atomically claim an unprinted latched reason. At most one caller across
+    /// AP try-lock and BSP drains can observe `Some(reason)` for this slot.
+    pub fn claim_for_print(&self) -> Option<ApHaltReason> {
+        let mut current = self.0.load(core::sync::atomic::Ordering::Acquire);
+        loop {
+            if current == Self::EMPTY || (current & Self::PRINTED_BIT) != 0 {
+                return None;
+            }
+            let reason = ApHaltReason::from_code(current)?;
+            match self.0.compare_exchange(
+                current,
+                current | Self::PRINTED_BIT,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(reason),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// Claim an unprinted latched reason and format it into `buf`, returning
+    /// the written byte length (`0` if empty or already claimed).
+    pub fn claim_and_format(
+        &self,
+        buf: &mut [u8; AP_HALT_REASON_CAP],
+        cpu: usize,
+    ) -> usize {
+        let Some(reason) = self.claim_for_print() else {
+            return 0;
+        };
+        format_ap_halt_reason(buf, cpu, reason).len()
+    }
+}
+
+/// Pending AP halt slot passed to a locked console emitter so the latch's
+/// printed bit is set only after the console lock is actually acquired.
+pub struct ApHaltClaim<'a> {
+    latch: &'a ApHaltLatch,
+    cpu: usize,
+}
+
+impl ApHaltClaim<'_> {
+    /// Atomically claim the latched reason and format it into `buf`, returning
+    /// the written byte length (`0` if already claimed).
+    pub fn claim_and_format(self, buf: &mut [u8; AP_HALT_REASON_CAP]) -> usize {
+        self.latch.claim_and_format(buf, self.cpu)
+    }
+}
+
+/// Drain every latched, not-yet-printed AP halt reason (`1..latches.len()`).
+///
+/// `emit_locked` must call `claim.claim_and_format(buf)` only after acquiring
+/// the console lock and return `false` without claiming when bounded lock
+/// acquisition is refused, leaving the latch pending for a later drain.
+pub fn drain_ap_halt_latches(
+    latches: &[ApHaltLatch],
+    mut emit_locked: impl FnMut(ApHaltClaim<'_>) -> bool,
+) {
+    for (cpu, latch) in latches.iter().enumerate().skip(1) {
+        if !latch.has_pending() {
+            continue;
+        }
+        if !emit_locked(ApHaltClaim { latch, cpu }) {
+            break;
+        }
+    }
+}

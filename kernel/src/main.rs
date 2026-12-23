@@ -539,6 +539,10 @@ extern "C" fn boot_tail(passed: *const core::ffi::c_void) -> ! {
         crate::kprintln!("[BOOTMODE] desktop boot: the self-test battery is skipped");
     }
 
+    // Drain any AP halt reasons latched after the SMP summary before presenting
+    // the first desktop frame.
+    arch::x86_64::smp::report_latched_ap_halts();
+
     // The desktop session (DESKTOP-3): a framebuffer brings up the window
     // manager, the top bar, the terminal window that hosts this shell and the
     // system-info window, and prints `[DESKTOP:READY]` once the first frame

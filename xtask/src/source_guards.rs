@@ -5369,8 +5369,8 @@ fn ap_counters_and_parking_cannot_bypass_the_bsp_launch_decision() {
         "if !claimed", "ONLINE.fetch_add(", "BARRIER_ARRIVED.fetch_add(", "if !cl.mark_parked()"]);
     assert!(!ap.contains("accept_launch()"), "an AP cannot accept its own launch");
     assert!(!ap.contains("mark_launch_failed()"), "no stale wait sample may revoke acceptance");
-    assert!(ap.contains("if !percpu::cpu_slot(cpu).finish_launch_wait() { loop { unsafe { asm!(\"cli; hlt\", options(nomem, nostack)) }; } }"));
-    assert!(ap.contains("if !claimed { loop { unsafe { asm!(\"cli; hlt\", options(nomem, nostack)) }; } }"));
+    assert!(ap.contains("if !percpu::cpu_slot(cpu).finish_launch_wait() { emit_ap_halt_reason(cpu, super::boot_policy::ApHaltReason::LaunchWait); loop { unsafe { asm!(\"cli; hlt\", options(nomem, nostack)) }; } }"));
+    assert!(ap.contains("if !claimed { emit_ap_halt_reason(cpu, super::boot_policy::ApHaltReason::ClaimOnline); loop { unsafe { asm!(\"cli; hlt\", options(nomem, nostack)) }; } }"));
     let decision = normalize(&rust_body_without_comments(bringup, "finish_launch_wait"));
     assert_ordered(&decision, &["compare_exchange(", "CpuState::Starting as u8", "CpuState::Failed as u8",
         "Ok(_) => false", "Err(winner) => CpuState::from_u8(winner) == CpuState::Accepted"]);
@@ -5413,4 +5413,212 @@ fn kernel_fatal_exceptions_use_terminal_console_admission_before_the_optional_ra
         &["if !matches!(admission, Admission::Fatal)", "return false", "owner.swap(token, Ordering::AcqRel)"]);
     assert_ordered(&rust_body_without_comments(panic, "panic"),
         &["logger::emit_fatal(format_args!(", "pre_exit_panic(info)", "paint_fatal_panic(info)", "loop {"]);
+}
+
+#[test]
+fn ap_fpu_init_failure_emits_distinct_reason_before_halt() {
+    let smp = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let ap = normalize(&rust_body_without_comments(smp, "ap_main"));
+    let branch = "if !super::fpu::init_ap(cpu) { \
+        emit_ap_halt_reason(cpu, super::boot_policy::ApHaltReason::FpuInit); \
+        loop { unsafe { asm!(\"cli; hlt\", options(nomem, nostack)) }; } }";
+    assert!(
+        ap.contains(branch),
+        "fpu::init_ap failure must emit ApHaltReason::FpuInit immediately before halting"
+    );
+}
+
+#[test]
+fn ap_launch_wait_rejection_emits_distinct_reason_before_halt() {
+    let smp = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let ap = normalize(&rust_body_without_comments(smp, "ap_main"));
+    let branch = "if !percpu::cpu_slot(cpu).finish_launch_wait() { \
+        emit_ap_halt_reason(cpu, super::boot_policy::ApHaltReason::LaunchWait); \
+        loop { unsafe { asm!(\"cli; hlt\", options(nomem, nostack)) }; } }";
+    assert!(
+        ap.contains(branch),
+        "finish_launch_wait rejection must emit ApHaltReason::LaunchWait immediately before halting"
+    );
+}
+
+#[test]
+fn ap_claim_online_failure_emits_distinct_reason_before_halt() {
+    let smp = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let ap = normalize(&rust_body_without_comments(smp, "ap_main"));
+    let branch = "if !claimed { \
+        emit_ap_halt_reason(cpu, super::boot_policy::ApHaltReason::ClaimOnline); \
+        loop { unsafe { asm!(\"cli; hlt\", options(nomem, nostack)) }; } }";
+    assert!(
+        ap.contains(branch),
+        "claim_online failure must emit ApHaltReason::ClaimOnline immediately before halting"
+    );
+}
+
+#[test]
+fn ap_mark_parked_failure_emits_distinct_reason_before_halt() {
+    let smp = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let ap = normalize(&rust_body_without_comments(smp, "ap_main"));
+    let branch = "if !cl.mark_parked() { \
+        emit_ap_halt_reason(cpu, super::boot_policy::ApHaltReason::MarkParked); \
+        loop { unsafe { asm!(\"cli; hlt\", options(nomem, nostack)) }; } }";
+    assert!(
+        ap.contains(branch),
+        "mark_parked failure must emit ApHaltReason::MarkParked immediately before halting"
+    );
+}
+
+#[test]
+fn ap_halt_reason_uses_per_cpu_latch_and_non_waiting_console_try_lock() {
+    let smp = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let logger = include_str!("../../kernel/src/logger.rs");
+    let policy = include_str!("../../kernel/src/arch/x86_64/boot_policy.rs");
+    let percpu = include_str!("../../kernel/src/percpu/mod.rs");
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    let ap = normalize(&rust_body_without_comments(smp, "ap_main"));
+    let variants = [
+        "super::boot_policy::ApHaltReason::FpuInit",
+        "super::boot_policy::ApHaltReason::LaunchWait",
+        "super::boot_policy::ApHaltReason::ClaimOnline",
+        "super::boot_policy::ApHaltReason::MarkParked",
+    ];
+    assert_ordered(&ap, &variants);
+    for variant in variants {
+        assert_eq!(
+            ap.matches(variant).count(),
+            1,
+            "each AP halt reason must belong to one site: {variant}"
+        );
+    }
+
+    let emitter = normalize(&rust_body_without_comments(smp, "emit_ap_halt_reason"));
+    assert_ordered(&emitter, &[
+        "AP_HALT_LATCHES.get(cpu)",
+        "latch.record(reason)",
+        "if !latch.has_pending()",
+        "crate::logger::try_emit_locked_with::<{ super::boot_policy::AP_HALT_REASON_CAP }>(",
+        "percpu::slot_token(cpu)",
+        "latch.claim_and_format(buf, cpu)",
+    ]);
+    for forbidden in [
+        "write_byte_raw_bounded", "serial::write_byte", "serial::write_str", "serial::pump",
+        "kprintln!", "info!", "warn!", "error!", "format!",
+        "alloc", "Vec", "String", "Box", "graphics::",
+        "panic!", "unwrap", "expect", "unsafe",
+    ] {
+        assert!(!emitter.contains(forbidden), "emit_ap_halt_reason must not use {forbidden}");
+    }
+
+    let try_lock = normalize(&rust_body_without_comments(logger, "try_emit_locked_with"));
+    assert_ordered(&try_lock, &[
+        "if owner == 0 { return false; }",
+        "flags_and_cli()",
+        "CONSOLE_OWNER .compare_exchange(0, owner, Ordering::AcqRel, Ordering::Acquire)",
+        "restore_flags(flags);",
+        "return false;",
+        "let guard = ConsoleGuard { release: Some(owner), flags, silent: false, };",
+        "let len = build(&mut buf).min(N);",
+        "crate::arch::x86_64::serial::pump(&buf[..len]);",
+        "drop(guard);",
+    ]);
+    for forbidden in [
+        "loop", "while", "spin_loop", "claim_after_timeout",
+        "console_held_here", "write_byte_raw_bounded", "lock_console",
+        "alloc", "Vec", "String", "Box", "panic!", "unwrap", "expect", "unsafe",
+    ] {
+        assert!(!try_lock.contains(forbidden), "try_emit_locked_with must not use {forbidden}");
+    }
+
+    let formatter = normalize(&rust_body_without_comments(policy, "format_ap_halt_reason"));
+    let claim = normalize(&rust_body_without_comments(policy, "claim_for_print"));
+    let token = normalize(&rust_body_without_comments(percpu, "slot_token"));
+    assert_ordered(&claim, &["Self::PRINTED_BIT", "compare_exchange(", "current | Self::PRINTED_BIT"]);
+    assert!(token.contains("CPUS[slot_index(cpu_id)].0.get() as u64"));
+    for (name, body) in [
+        ("boot_policy::format_ap_halt_reason", formatter.as_str()),
+        ("boot_policy::claim_for_print", claim.as_str()),
+        ("percpu::slot_token", token.as_str()),
+    ] {
+        for forbidden in ["alloc", "Vec", "String", "Box", "format!", "panic!", "unwrap", "expect", "unsafe"] {
+            assert!(!body.contains(forbidden), "{name} must not use {forbidden}");
+        }
+    }
+}
+
+#[test]
+fn bsp_drains_latched_ap_halt_reasons_under_console_lock_at_summary_and_pre_desktop() {
+    let smp = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let main_src = include_str!("../../kernel/src/main.rs");
+    let logger = include_str!("../../kernel/src/logger.rs");
+    let input = include_str!("../../kernel/src/input/mod.rs");
+    let shell = include_str!("../../kernel/src/shell.rs");
+    let policy = include_str!("../../kernel/src/arch/x86_64/boot_policy.rs");
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    let report = normalize(&rust_body_without_comments(smp, "report_latched_ap_halts"));
+    assert_ordered(&report, &[
+        "super::boot_policy::drain_ap_halt_latches(&AP_HALT_LATCHES, |claim|",
+        "crate::logger::emit_locked_with::<{ super::boot_policy::AP_HALT_REASON_CAP }>(|buf|",
+        "claim.claim_and_format(buf)",
+    ]);
+    assert!(
+        !report.contains("emit_bytes") && !report.contains("write_byte_raw_bounded"),
+        "BSP drain must claim inside emit_locked_with, never before acquiring the lock or via raw UART"
+    );
+
+    let locked = normalize(&rust_body_without_comments(logger, "emit_locked_with"));
+    assert_ordered(&locked, &[
+        "let guard = lock_console(terminal::Admission::Ordinary);",
+        "if guard.silent { return false; }",
+        "let len = build(&mut buf).min(N);",
+        "crate::arch::x86_64::serial::pump(&buf[..len]);",
+        "drop(guard);",
+    ]);
+    for forbidden in ["write_byte_raw_bounded", "claim_after_timeout", "alloc", "panic!", "unsafe"] {
+        assert!(!locked.contains(forbidden), "emit_locked_with must not use {forbidden}");
+    }
+
+    let drain = normalize(&rust_body_without_comments(policy, "drain_ap_halt_latches"));
+    assert_ordered(&drain, &[
+        "latches.iter().enumerate().skip(1)",
+        "if !latch.has_pending()",
+        "if !emit_locked(ApHaltClaim { latch, cpu })",
+        "break;",
+    ]);
+    assert!(
+        !drain.contains("claim_for_print") && !drain.contains("claim_and_format"),
+        "drain_ap_halt_latches must not mark a latch printed before emit_locked acquires the console"
+    );
+
+    let init = normalize(&rust_body_without_comments(smp, "init"));
+    assert_ordered(&init, &[
+        "report_per_cpu(online_target)",
+        "[SMP] stage3: per-CPU state, AP parking and exactly-once init",
+        "report_latched_ap_halts();",
+        "let arm = apic::timer_arm_snapshot();",
+        "[TEST:PASS] smp cpus=",
+    ]);
+
+    let tail = normalize(&rust_body_without_comments(main_src, "boot_tail"));
+    assert_ordered(&tail, &[
+        "arch::x86_64::smp::init(db);",
+        "arch::x86_64::smp::report_latched_ap_halts();",
+        "if !desktop::session::boot()",
+    ]);
+
+    // Post-desktop periodic BSP drain for late APs whose try-lock was refused.
+    let fb_service = normalize(&rust_body_without_comments(input, "fb_service"));
+    assert!(
+        fb_service.contains("crate::arch::x86_64::smp::report_latched_ap_halts();"),
+        "input::fb_service must drain late AP halt latches on the periodic BSP loop"
+    );
+    let read_line = normalize(&rust_body_without_comments(shell, "read_line"));
+    assert!(
+        read_line.contains("crate::input::fb_service();"),
+        "shell::read_line must keep invoking input::fb_service"
+    );
 }

@@ -639,6 +639,11 @@ fn slot_index(cpu_id: usize) -> usize {
     }
 }
 
+/// Unique `CpuLocal` address token for `cpu_id`, without forming a reference.
+pub fn slot_token(cpu_id: usize) -> u64 {
+    CPUS[slot_index(cpu_id)].0.get() as u64
+}
+
 /// Lookups that could not be attributed to a CPU *after* the apic-id table was
 /// registered.
 ///

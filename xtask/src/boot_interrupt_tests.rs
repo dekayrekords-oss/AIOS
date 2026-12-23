@@ -1617,3 +1617,274 @@ fn ordinary_waiter_cannot_steal_a_live_fatal_owner_or_inherit_admission() {
     assert!(!logger_terminal::claim_after_timeout(Admission::Ordinary, &owner, 4));
     assert_eq!(owner.load(Ordering::Acquire), 3);
 }
+
+#[test]
+fn ap_halt_reasons_format_distinct_bounded_lines_with_cpu_id() {
+    use boot_policy::{format_ap_halt_reason, ApHaltReason, AP_HALT_REASON_CAP};
+    let cases = [
+        (ApHaltReason::FpuInit, 1u8, &b"fpu init_ap failed"[..]),
+        (ApHaltReason::LaunchWait, 2u8, &b"launch wait rejected"[..]),
+        (ApHaltReason::ClaimOnline, 3u8, &b"claim_online failed"[..]),
+        (ApHaltReason::MarkParked, 4u8, &b"mark_parked failed"[..]),
+    ];
+    let mut seen = Vec::new();
+    for (reason, expected_code, expected_step) in cases {
+        assert_eq!(reason.code(), expected_code);
+        assert_eq!(ApHaltReason::from_code(expected_code), Some(reason));
+        assert_eq!(ApHaltReason::from_code(expected_code | 0x80), Some(reason));
+        assert_eq!(reason.step(), expected_step);
+        let mut buf = [0u8; AP_HALT_REASON_CAP];
+        let line = format_ap_halt_reason(&mut buf, 1, reason);
+        let expected = format!(
+            "[SMP] AP cpu1: {}; halting\n",
+            core::str::from_utf8(expected_step).unwrap()
+        );
+        assert_eq!(line, expected.as_bytes());
+        assert!(line.len() <= AP_HALT_REASON_CAP);
+        assert!(!seen.contains(&line.to_vec()), "duplicate AP halt reason");
+        seen.push(line.to_vec());
+    }
+    for invalid in [0u8, 5, 0x7f, 0x80, 0x85, 0xff] {
+        assert_eq!(ApHaltReason::from_code(invalid), None);
+    }
+    for cpu in [0usize, 15, usize::MAX] {
+        let mut buf = [0u8; AP_HALT_REASON_CAP];
+        let line = format_ap_halt_reason(&mut buf, cpu, ApHaltReason::LaunchWait);
+        let expected = format!("[SMP] AP cpu{cpu}: launch wait rejected; halting\n");
+        assert_eq!(line, expected.as_bytes());
+        assert!(line.len() <= AP_HALT_REASON_CAP);
+    }
+}
+
+#[test]
+fn ap_halt_latch_try_lock_and_bsp_drain_emit_exactly_once() {
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+    use boot_policy::{
+        drain_ap_halt_latches, format_ap_halt_reason, ApHaltClaim, ApHaltLatch, ApHaltReason,
+        AP_HALT_REASON_CAP,
+    };
+
+    struct MockConsoleGuard<'a> {
+        owner: &'a AtomicU64,
+        active: &'a AtomicUsize,
+        token: u64,
+    }
+
+    impl Drop for MockConsoleGuard<'_> {
+        fn drop(&mut self) {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            let _ = self.owner.compare_exchange(
+                self.token,
+                0,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    fn try_acquire<'a>(
+        owner: &'a AtomicU64,
+        active: &'a AtomicUsize,
+        token: u64,
+    ) -> Option<MockConsoleGuard<'a>> {
+        if owner
+            .compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let prev = active.fetch_add(1, Ordering::SeqCst);
+            let guard = MockConsoleGuard { owner, active, token };
+            assert_eq!(prev, 0, "concurrent console writer collision");
+            Some(guard)
+        } else {
+            None
+        }
+    }
+
+    fn acquire_bounded<'a>(
+        owner: &'a AtomicU64,
+        active: &'a AtomicUsize,
+        token: u64,
+        max_spins: u32,
+    ) -> Option<MockConsoleGuard<'a>> {
+        for _ in 0..max_spins {
+            if let Some(guard) = try_acquire(owner, active, token) {
+                return Some(guard);
+            }
+            std::thread::yield_now();
+        }
+        None
+    }
+
+    fn drain_with_bounded_lock(
+        latches: &[ApHaltLatch],
+        owner: &AtomicU64,
+        active: &AtomicUsize,
+        token: u64,
+        max_spins: u32,
+        mut push: impl FnMut(&[u8]),
+    ) {
+        drain_ap_halt_latches(latches, |claim: ApHaltClaim<'_>| {
+            let Some(_guard) = acquire_bounded(owner, active, token, max_spins) else {
+                return false;
+            };
+            let mut buf = [0u8; AP_HALT_REASON_CAP];
+            let len = claim.claim_and_format(&mut buf);
+            if len > 0 {
+                push(&buf[..len]);
+            }
+            true
+        });
+    }
+
+    // 1. Uncontended AP try-lock: AP claims under console lock and prints once;
+    //    subsequent BSP drains emit nothing.
+    let latches: [ApHaltLatch; 5] = [const { ApHaltLatch::new() }; 5];
+    let console = AtomicU64::new(0);
+    let active = AtomicUsize::new(0);
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    assert!(latches[1].record(ApHaltReason::FpuInit));
+    assert!(latches[1].has_pending());
+    {
+        let _guard = try_acquire(&console, &active, 0x1001).expect("console free");
+        let mut buf = [0u8; AP_HALT_REASON_CAP];
+        let len = latches[1].claim_and_format(&mut buf, 1);
+        assert!(len > 0);
+        lines.push(buf[..len].to_vec());
+    }
+    assert!(!latches[1].has_pending());
+    drain_with_bounded_lock(&latches, &console, &active, 0xB500, 4, |b| lines.push(b.to_vec()));
+    assert_eq!(lines, vec![b"[SMP] AP cpu1: fpu init_ap failed; halting\n".to_vec()]);
+
+    // 2. Contended AP try-lock + bounded BSP refusal: both leave the latch
+    //    pending (printed bit stays clear) until a later BSP drain acquires the
+    //    console lock, then emits once and subsequent drains are no-ops.
+    console.store(0xDEAD, Ordering::Release);
+    assert!(latches[2].record(ApHaltReason::LaunchWait));
+    assert!(try_acquire(&console, &active, 0x1002).is_none());
+    assert!(latches[2].has_pending());
+    drain_with_bounded_lock(&latches, &console, &active, 0xB500, 4, |b| lines.push(b.to_vec()));
+    assert!(
+        latches[2].has_pending(),
+        "refused/timed-out BSP console acquisition must leave latch pending for retry"
+    );
+    assert_eq!(lines.len(), 1);
+    console.store(0, Ordering::Release);
+    drain_with_bounded_lock(&latches, &console, &active, 0xB500, 4, |b| lines.push(b.to_vec()));
+    drain_with_bounded_lock(&latches, &console, &active, 0xB500, 4, |b| lines.push(b.to_vec()));
+    assert!(!latches[2].has_pending());
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[1].as_slice(), &b"[SMP] AP cpu2: launch wait rejected; halting\n"[..]);
+
+    // 3. Duplicate AP re-entry never overwrites the first reason or re-arms
+    //    an already-printed slot.
+    let mut buf = [0u8; AP_HALT_REASON_CAP];
+    assert!(!latches[1].record(ApHaltReason::ClaimOnline));
+    assert!(!latches[1].has_pending());
+    assert_eq!(latches[1].claim_and_format(&mut buf, 1), 0);
+    assert!(latches[3].record(ApHaltReason::ClaimOnline));
+    assert!(!latches[3].record(ApHaltReason::MarkParked));
+    drain_with_bounded_lock(&latches, &console, &active, 0xB500, 4, |b| lines.push(b.to_vec()));
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[2].as_slice(), &b"[SMP] AP cpu3: claim_online failed; halting\n"[..]);
+
+    // 4. Late AP publication after both SMP-summary and pre-desktop drains have
+    //    already completed, with the AP try-lock refused by ongoing BSP output:
+    //    the post-desktop periodic BSP drain reports it once.
+    drain_with_bounded_lock(&latches, &console, &active, 0xB500, 4, |b| lines.push(b.to_vec()));
+    assert_eq!(lines.len(), 3);
+    console.store(0xB500, Ordering::Release);
+    assert!(latches[4].record(ApHaltReason::MarkParked));
+    assert!(try_acquire(&console, &active, 0x1004).is_none());
+    assert!(latches[4].has_pending());
+    console.store(0, Ordering::Release);
+    drain_with_bounded_lock(&latches, &console, &active, 0xB500, 4, |b| lines.push(b.to_vec()));
+    drain_with_bounded_lock(&latches, &console, &active, 0xB500, 4, |b| lines.push(b.to_vec()));
+    assert!(!latches[4].has_pending());
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[3].as_slice(), &b"[SMP] AP cpu4: mark_parked failed; halting\n"[..]);
+
+    // 5. Concurrent AP try-lock vs BSP locked banner + bounded drains across
+    //    15 AP slots: panic-safe RAII release, bounded waits, zero lock
+    //    collisions/splices, and every AP reason prints exactly once.
+    let reasons = [
+        ApHaltReason::FpuInit,
+        ApHaltReason::LaunchWait,
+        ApHaltReason::ClaimOnline,
+        ApHaltReason::MarkParked,
+    ];
+    for _round in 0..16 {
+        let shared_latches: Arc<[ApHaltLatch; 16]> =
+            Arc::new([const { ApHaltLatch::new() }; 16]);
+        let owner = Arc::new(AtomicU64::new(0));
+        let active_writers = Arc::new(AtomicUsize::new(0));
+        let log: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let start = Arc::new(Barrier::new(2));
+
+        let ap_latches = Arc::clone(&shared_latches);
+        let ap_owner = Arc::clone(&owner);
+        let ap_active = Arc::clone(&active_writers);
+        let ap_log = Arc::clone(&log);
+        let ap_start = Arc::clone(&start);
+        let ap_thread = std::thread::spawn(move || {
+            ap_start.wait();
+            for cpu in 1..16usize {
+                let reason = reasons[(cpu - 1) % reasons.len()];
+                let _ = ap_latches[cpu].record(reason);
+                if !ap_latches[cpu].has_pending() {
+                    continue;
+                }
+                let token = 0x1000 + cpu as u64;
+                if let Some(_guard) = try_acquire(&ap_owner, &ap_active, token) {
+                    let mut local = [0u8; AP_HALT_REASON_CAP];
+                    let n = ap_latches[cpu].claim_and_format(&mut local, cpu);
+                    if n > 0 {
+                        ap_log.lock().unwrap().push(local[..n].to_vec());
+                    }
+                }
+            }
+        });
+
+        start.wait();
+        let mut banner_emitted = false;
+        if let Some(_guard) = acquire_bounded(&owner, &active_writers, 1, 64) {
+            log.lock().unwrap().push(b"[TEST:PASS] smp cpus=1\n".to_vec());
+            banner_emitted = true;
+        }
+        drain_with_bounded_lock(&shared_latches[..], &owner, &active_writers, 1, 4, |bytes| {
+            log.lock().unwrap().push(bytes.to_vec());
+        });
+        ap_thread.join().unwrap();
+        if !banner_emitted {
+            let _guard = try_acquire(&owner, &active_writers, 1)
+                .expect("console lock must be free after AP worker exits");
+            log.lock().unwrap().push(b"[TEST:PASS] smp cpus=1\n".to_vec());
+        }
+        drain_with_bounded_lock(&shared_latches[..], &owner, &active_writers, 1, 1, |bytes| {
+            log.lock().unwrap().push(bytes.to_vec());
+        });
+
+        assert_eq!(owner.load(Ordering::Acquire), 0);
+        assert_eq!(active_writers.load(Ordering::Acquire), 0);
+        let recorded = log.lock().unwrap();
+        assert_eq!(recorded.len(), 16, "1 BSP banner + 15 AP reasons");
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|l| l.as_slice() == &b"[TEST:PASS] smp cpus=1\n"[..])
+                .count(),
+            1
+        );
+        for cpu in 1..16usize {
+            assert!(!shared_latches[cpu].has_pending());
+            let mut expect_buf = [0u8; AP_HALT_REASON_CAP];
+            let expected = format_ap_halt_reason(
+                &mut expect_buf,
+                cpu,
+                reasons[(cpu - 1) % reasons.len()],
+            );
+            let count = recorded.iter().filter(|l| l.as_slice() == expected).count();
+            assert_eq!(count, 1, "cpu{cpu} must print exactly once");
+        }
+    }
+}

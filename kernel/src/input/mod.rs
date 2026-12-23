@@ -294,6 +294,7 @@ pub fn telemetry_rejected() {
 /// With the desktop session up this is the session's whole service step: drain
 /// the mirror into the terminal window, refresh the clock, recompose and blit.
 pub fn fb_service() {
+    crate::arch::x86_64::smp::report_latched_ap_halts();
     if crate::desktop::session::is_running() {
         crate::desktop::session::service();
     } else if mirror::pending() {

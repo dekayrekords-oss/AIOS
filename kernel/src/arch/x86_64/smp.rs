@@ -1336,6 +1336,42 @@ pub fn restore_flags(f: u64) {
     }
 }
 
+/// Per-CPU atomic latches holding each AP's first halt reason and its
+/// print-once claim bit (slot 0 is unused; APs occupy `1..MAX_CPUS`).
+static AP_HALT_LATCHES: [super::boot_policy::ApHaltLatch; percpu::MAX_CPUS] =
+    [const { super::boot_policy::ApHaltLatch::new() }; percpu::MAX_CPUS];
+
+/// Record one AP halt reason in this CPU's atomic latch and make one
+/// non-waiting try-lock attempt to print it under the normal console lock.
+/// If the console is busy, the latch stays pending for the BSP summary.
+fn emit_ap_halt_reason(cpu: usize, reason: super::boot_policy::ApHaltReason) {
+    if cpu == 0 {
+        return;
+    }
+    let Some(latch) = AP_HALT_LATCHES.get(cpu) else {
+        return;
+    };
+    let _ = latch.record(reason);
+    if !latch.has_pending() {
+        return;
+    }
+    let _ = crate::logger::try_emit_locked_with::<{ super::boot_policy::AP_HALT_REASON_CAP }>(
+        percpu::slot_token(cpu),
+        |buf| latch.claim_and_format(buf, cpu),
+    );
+}
+
+/// Print any latched, not-yet-printed AP halt reasons under the normal console
+/// lock, claiming each slot's printed bit only after the lock is acquired so a
+/// refused console acquisition leaves the reason pending for a later drain.
+pub fn report_latched_ap_halts() {
+    super::boot_policy::drain_ap_halt_latches(&AP_HALT_LATCHES, |claim| {
+        crate::logger::emit_locked_with::<{ super::boot_policy::AP_HALT_REASON_CAP }>(|buf| {
+            claim.claim_and_format(buf)
+        })
+    });
+}
+
 /// The per-AP entry called by the trampoline (`RCX` holds cpu_id).
 ///
 /// Stage 3 ends with every AP parked in its own HLT loop. Nothing is ever
@@ -1355,8 +1391,12 @@ extern "C" fn ap_main(cpu_id: u64) -> ! {
     let entry_cr0 = unsafe { crate::mm::vmm::enable_write_protect() };
     percpu::cpu_slot_mut(cpu).set_entry_cr0(entry_cr0);
     if !super::fpu::init_ap(cpu) {
-        // `init_ap` emitted the single mismatch diagnostic. Keep this CPU out of
-        // the online barrier so the BSP and compatible APs continue normally.
+        // `init_ap` emitted the single mismatch diagnostic when it won
+        // publication; latch and try-print the AP halt reason unconditionally
+        // so lost-publication returns and contended consoles still report why
+        // this AP halted. Keep this CPU out of the online barrier so the BSP
+        // and compatible APs continue normally.
+        emit_ap_halt_reason(cpu, super::boot_policy::ApHaltReason::FpuInit);
         loop {
             unsafe { asm!("cli; hlt", options(nomem, nostack)) };
         }
@@ -1372,6 +1412,7 @@ extern "C" fn ap_main(cpu_id: u64) -> ! {
     // The last wait sample is advisory: acceptance may have won since then.
     // One CAS either cancels Starting or observes the BSP's Accepted decision.
     if !percpu::cpu_slot(cpu).finish_launch_wait() {
+        emit_ap_halt_reason(cpu, super::boot_policy::ApHaltReason::LaunchWait);
         loop {
             unsafe { asm!("cli; hlt", options(nomem, nostack)) };
         }
@@ -1426,6 +1467,7 @@ extern "C" fn ap_main(cpu_id: u64) -> ! {
     if !claimed {
         // Failed/duplicate entries publish neither an online CPU nor a barrier
         // arrival. A failed slot has no transition back to an admissible state.
+        emit_ap_halt_reason(cpu, super::boot_policy::ApHaltReason::ClaimOnline);
         loop {
             unsafe { asm!("cli; hlt", options(nomem, nostack)) };
         }
@@ -1460,6 +1502,7 @@ extern "C" fn ap_main(cpu_id: u64) -> ! {
     apic::timer_stop();
     cl.set_timer_state(0, false);
     if !cl.mark_parked() {
+        emit_ap_halt_reason(cpu, super::boot_policy::ApHaltReason::MarkParked);
         loop {
             unsafe { asm!("cli; hlt", options(nomem, nostack)) };
         }
@@ -2168,6 +2211,7 @@ pub fn init(db: &crate::memory::MemoryDb) {
         "[SMP] stage3: per-CPU state, AP parking and exactly-once init {}",
         if verdict { "OK" } else { "FAILED" }
     );
+    report_latched_ap_halts();
 
     // 13. Acceptance banner. Emitted last, after the parked-state evidence, so
     // `smp cpus=N` can never be printed for a configuration whose APs are not
