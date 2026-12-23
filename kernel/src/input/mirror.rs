@@ -53,6 +53,11 @@ pub fn pop() -> Option<u8> {
     Some(byte)
 }
 
+/// Observe a pending overflow without acknowledging it for the consumer.
+pub(crate) fn truncation_pending() -> bool {
+    TRUNC.load(Ordering::Acquire)
+}
+
 pub fn take_truncated() -> bool {
     // AcqRel: observe a producer's Release store of `true`, and publish the
     // clear. A later full-ring store of `true` that lands after this swap

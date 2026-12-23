@@ -4851,3 +4851,45 @@ fn i8042_keyboard_bring_up_failure_branches_report_honest_reason_and_stay_off_au
     );
     assert!(init_body.contains("; serial fallback"));
 }
+
+#[path = "../../kernel/src/boot_drop.rs"]
+mod boot_drop;
+#[path = "../../kernel/src/input/mirror.rs"]
+mod boot_drop_mirror;
+
+#[test]
+fn boot_drop_summary_exact_and_repeatable() {
+    let mut buf = [0xff; 64];
+    assert_eq!(boot_drop::summary(0, false, &mut buf), None);
+    for (count, flag) in [(1, false), (0, true), (123, true), (u64::MAX, true)] {
+        let expected = format!("[BOOT] drops: console={count} mirror_trunc={}\n", flag as u8);
+        for _ in 0..2 {
+            assert_eq!(boot_drop::summary(count, flag, &mut buf), Some(expected.as_str()));
+        }
+    }
+}
+
+#[test]
+fn boot_drop_snapshot_preserves_consumer_signal() {
+    use boot_drop_mirror as mirror;
+    mirror::arm();
+    assert!(!mirror::truncation_pending());
+    mirror::write_bytes(&[b'x'; 4096]);
+    for _ in 0..2 {
+        assert!(mirror::truncation_pending());
+    }
+    assert!(mirror::take_truncated());
+    assert!(!mirror::take_truncated());
+}
+
+#[test]
+fn boot_drop_source_guards() {
+    let shell = include_str!("../../kernel/src/shell.rs");
+    let armed = shell.split_once("crate::input::arm_shell();").unwrap().1;
+    let sample = armed.split_once("loop {").unwrap().0;
+    assert_eq!(shell.matches("boot_drop::summary(").count(), 1);
+    assert!(sample.contains("crate::logger::console_drops()"));
+    assert!(sample.contains("crate::input::mirror::truncation_pending()"));
+    assert!(!sample.contains("take_truncated"));
+    assert!(sample.contains("arch::serial_write(line)"));
+}

@@ -19,6 +19,9 @@ use crate::syscall::{CAP_CONSOLE_READ, CAP_CONSOLE_WRITE};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+#[path = "boot_drop.rs"]
+mod boot_drop;
+
 const PROMPT: &str = "aios> ";
 pub(crate) const LINE_MAX: usize = 128;
 pub(crate) const WORDS_MAX: usize = 8;
@@ -26,6 +29,16 @@ pub(crate) const WORDS_MAX: usize = 8;
 /// Run the interactive shell until reset/reboot.
 pub fn run(db: &MemoryDb) -> ! {
     crate::input::arm_shell();
+    // Snapshot once before the first prompt. The mirror only records loss
+    // since arm_shell, while the console counter covers the whole boot.
+    let mut buf = [0u8; 64];
+    if let Some(line) = boot_drop::summary(
+        crate::logger::console_drops(),
+        crate::input::mirror::truncation_pending(),
+        &mut buf,
+    ) {
+        arch::serial_write(line);
+    }
     loop {
         arch::serial_write(PROMPT);
         crate::input::fb_prompt();
