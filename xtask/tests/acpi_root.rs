@@ -543,6 +543,7 @@ mod mm {
         })
     }
 }
+use tables::{parse_head, ACPI_HEADER_LEN, MAX_TABLE_BYTES};
 include!(concat!(env!("OUT_DIR"), "/acpi_xsdt.rs"));
 
 #[test]
@@ -1300,4 +1301,224 @@ fn parse_ivrs_uses_spec_header_dedups_units_and_rejects_malformed_or_overflow() 
         push_ivhd(&mut too_many, 0x10, 24, i as u16, 0xfed8_0000 + i * 0x1000, 0);
     }
     assert_eq!(tables::parse_ivrs_bytes(&build_ivrs(&too_many)), None);
+}
+
+#[test]
+fn parse_mcfg_rejects_unaligned_wrapping_noncanonical_and_ram_overlapping_windows() {
+    let build_mcfg = |entries: &[(u64, u16, u8, u8)]| {
+        let mut body = vec![0u8; 8]; // 8-byte reserved
+        for &(base, seg, start, end) in entries {
+            body.extend_from_slice(&base.to_le_bytes());
+            body.extend_from_slice(&seg.to_le_bytes());
+            body.push(start);
+            body.push(end);
+            body.extend_from_slice(&[0u8; 4]);
+        }
+        sdt_table(*b"MCFG", &body)
+    };
+
+    // Unaligned (< 1 MiB), u64-wrapping, and non-canonical (>= 1<<47) segment-0
+    // entries must be skipped rather than admitted.
+    for &(bad_base, start, end) in &[
+        (0xe000_0001u64, 0u8, 0u8),
+        (0xe000_1000u64, 0u8, 0u8),
+        (0xffff_ffff_fff0_0000u64, 0u8, 0u8),
+        (0xffff_ffff_f000_0000u64, 0u8, 0xffu8),
+        (1u64 << 47, 0u8, 0u8),
+        ((1u64 << 47) - (1u64 << 20), 0u8, 1u8),
+    ] {
+        assert_eq!(
+            tables::parse_mcfg_bytes(&build_mcfg(&[(bad_base, 0, start, end)])),
+            None,
+            "bad MCFG base {bad_base:#x} buses {start}..={end} must be refused"
+        );
+    }
+
+    // Valid upper-boundary lower-half canonical ECAM window is admitted after
+    // skipping an invalid earlier segment-0 entry.
+    let top_valid = (1u64 << 47) - (16u64 << 20);
+    let mcfg = build_mcfg(&[
+        (0xe000_1000, 0, 0, 15),
+        (top_valid, 0, 0, 15),
+    ]);
+    assert_eq!(
+        tables::parse_mcfg_bytes(&mcfg),
+        Some(tables::McfgRegion {
+            base: top_valid,
+            start_bus: 0,
+            end_bus: 15,
+        })
+    );
+
+    // Per-bus ECAM window check must refuse RAM-straddling, wrapping,
+    // non-canonical, and out-of-range buses, while accepting a bus above RAM.
+    assert_eq!(
+        tables::ecam_bus_window(0x0ff0_0000, 0, 1, 0, 0x0ff8_0000),
+        None
+    );
+    assert_eq!(
+        tables::ecam_bus_window(0x0ff0_0000, 0, 1, 1, 0x0ff8_0000),
+        Some(0x1000_0000)
+    );
+    assert_eq!(
+        tables::ecam_bus_window(0xffff_ffff_fff0_0000, 0, 0, 0, 0x1000_0000),
+        None
+    );
+    assert_eq!(
+        tables::ecam_bus_window(1u64 << 47, 0, 0, 0, 0x1000_0000),
+        None
+    );
+    assert_eq!(
+        tables::ecam_bus_window(0xe000_0000, 1, 4, 0, 0x1000_0000),
+        None
+    );
+    assert_eq!(
+        tables::ecam_bus_window(0xe000_0000, 1, 4, 5, 0x1000_0000),
+        None
+    );
+}
+
+#[test]
+fn parse_dmar_and_ivrs_reject_null_misaligned_wrapping_and_noncanonical_bases() {
+    let build_dmar = |base: u64| {
+        let mut body = vec![0u8; 12];
+        body[0] = 38;
+        body.extend_from_slice(&0u16.to_le_bytes()); // DRHD
+        body.extend_from_slice(&16u16.to_le_bytes()); // length
+        body.push(0x01); // include_all
+        body.push(0x00);
+        body.extend_from_slice(&0u16.to_le_bytes()); // segment
+        body.extend_from_slice(&base.to_le_bytes());
+        sdt_table(*b"DMAR", &body)
+    };
+    for bad_base in [
+        0u64,
+        0xfed9_0001,
+        0xffff_ffff_ffff_f000,
+        0xffff_ffff_ffff_e000,
+        1u64 << 47,
+    ] {
+        assert_eq!(
+            tables::parse_dmar_bytes(&build_dmar(bad_base)),
+            None,
+            "bad DMAR register_base {bad_base:#x} must be refused"
+        );
+    }
+    let dmar_top = (1u64 << 47) - 0x1000;
+    let parsed_dmar = tables::parse_dmar_bytes(&build_dmar(dmar_top)).unwrap();
+    assert_eq!(parsed_dmar.len(), 1);
+    assert_eq!(parsed_dmar[0].register_base, dmar_top);
+
+    let build_ivrs = |bases: &[u64]| {
+        let mut body = vec![0u8; 12];
+        body[0..4].copy_from_slice(&0x0020_0000u32.to_le_bytes());
+        for (i, &base) in bases.iter().enumerate() {
+            let start = body.len();
+            body.resize(start + 24, 0);
+            body[start] = 0x10;
+            body[start + 2..start + 4].copy_from_slice(&24u16.to_le_bytes());
+            body[start + 4..start + 6].copy_from_slice(&((i + 2) as u16).to_le_bytes());
+            body[start + 8..start + 16].copy_from_slice(&base.to_le_bytes());
+        }
+        sdt_table(*b"IVRS", &body)
+    };
+    for bad_base in [
+        0xfed8_0001u64,
+        0xffff_ffff_ffff_e000,
+        1u64 << 47,
+        (1u64 << 47) - 0x2000,
+    ] {
+        assert_eq!(
+            tables::parse_ivrs_bytes(&build_ivrs(&[bad_base])),
+            None,
+            "bad IVRS register_base {bad_base:#x} must be refused"
+        );
+    }
+    // Null IVHD entry is still skipped cleanly when a valid sibling exists, and
+    // the exact 3-page upper canonical boundary is admitted.
+    let ivrs_top = (1u64 << 47) - 0x3000;
+    let parsed_ivrs = tables::parse_ivrs_bytes(&build_ivrs(&[0, ivrs_top])).unwrap();
+    assert_eq!(parsed_ivrs.len(), 1);
+    assert_eq!(parsed_ivrs[0].register_base, ivrs_top);
+}
+
+#[test]
+fn post_exit_acpi_parsers_verify_root_table_checksum_before_walking() {
+    // Exercise the verbatim-extracted production `parse_checked_xsdt` directly
+    // against mapped valid, corrupt-checksum, uncovered, oversized, short, and
+    // wrong-signature root tables.
+    assert_eq!(parse_checked_xsdt(0), None);
+    for (sig, expected) in [
+        (*b"XSDT", vec![0x2000_0000u64, 0x3000_0000]),
+        (*b"RSDT", vec![0x8000u64, 0x9000]),
+    ] {
+        let valid = root_table(sig, &expected, 0);
+        mm::cover(&valid);
+        assert_eq!(parse_checked_xsdt(valid.as_ptr() as u64), Some(expected.clone()));
+
+        // Corrupt either the header checksum byte (offset 9) or an entry byte
+        // (offset 36): raw `parse_xsdt` still walks the table, while production
+        // `parse_checked_xsdt` refuses it and returns no entries.
+        for corrupt in [9usize, 36] {
+            let mut bad = valid.clone();
+            bad[corrupt] ^= 0x01;
+            mm::cover(&bad);
+            assert!(parse_xsdt(bad.as_ptr() as u64).is_some());
+            assert_eq!(parse_checked_xsdt(bad.as_ptr() as u64), None);
+        }
+
+        // Uncovered header (35B) and uncovered body (36B) are refused before walk.
+        for covered in [35usize, 36] {
+            mm::cover(&valid[..covered]);
+            assert_eq!(parse_checked_xsdt(valid.as_ptr() as u64), None);
+        }
+
+        // Declared length above MAX_TABLE_BYTES or below ACPI_HEADER_LEN is refused.
+        let mut oversized = valid.clone();
+        oversized[4..8].copy_from_slice(&((MAX_TABLE_BYTES as u32) + 1).to_le_bytes());
+        mm::cover(&oversized);
+        assert_eq!(parse_checked_xsdt(oversized.as_ptr() as u64), None);
+
+        let mut short = valid.clone();
+        short[4..8].copy_from_slice(&35u32.to_le_bytes());
+        mm::cover(&short);
+        assert_eq!(parse_checked_xsdt(short.as_ptr() as u64), None);
+    }
+
+    let wrong_sig = sdt_table(*b"NOPE", &[0u8; 8]);
+    mm::cover(&wrong_sig);
+    assert_eq!(parse_checked_xsdt(wrong_sig.as_ptr() as u64), None);
+
+    // Supplementary wiring evidence: every post-exit table walker routes through
+    // `parse_checked_xsdt` (not raw `parse_xsdt`), and PCI ECAM admission uses
+    // `crate::acpi::ecam_bus_window` with masked dev/func offsets.
+    let acpi_mod = include_str!("../../kernel/src/acpi/mod.rs");
+    fn fn_slice<'a>(src: &'a str, sig: &str) -> &'a str {
+        let start = src.find(sig).unwrap_or_else(|| panic!("missing {sig}"));
+        let rest = &src[start..];
+        let end = rest.find("\n}\n").map(|i| i + 3).unwrap_or(rest.len());
+        &rest[..end]
+    }
+    for sig in [
+        "fn parse_mcfg_region(",
+        "pub fn parse_madt(",
+        "pub fn parse_ivrs(",
+        "pub fn parse_dmar(",
+    ] {
+        let body = fn_slice(acpi_mod, sig);
+        assert!(
+            body.contains("parse_checked_xsdt("),
+            "{sig} must validate root table checksum via parse_checked_xsdt"
+        );
+        assert!(
+            !body.contains("parse_xsdt("),
+            "{sig} must not call unchecked parse_xsdt directly"
+        );
+    }
+
+    let pci = include_str!("../../kernel/src/arch/x86_64/pci.rs");
+    let ecam_region = fn_slice(pci, "fn ecam_region_for(");
+    assert!(ecam_region.contains("crate::acpi::ecam_bus_window("));
+    let ecam_addr = fn_slice(pci, "fn ecam_addr(");
+    assert!(ecam_addr.contains("dev & 0x1F") && ecam_addr.contains("func & 0x07"));
 }

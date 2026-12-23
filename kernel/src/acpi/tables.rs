@@ -359,6 +359,41 @@ pub fn check_tables_with_reader<'a>(
     })
 }
 
+/// Validate an identity-mappable 4 KiB-aligned lower-half canonical MMIO window.
+fn mmio_window_valid(base: u64, size: u64) -> bool {
+    const CANONICAL_LOW_LIMIT: u64 = 1u64 << 47;
+    base != 0
+        && base & 0xfff == 0
+        && base
+            .checked_add(size)
+            .is_some_and(|end| end <= CANONICAL_LOW_LIMIT)
+}
+
+/// Validate and compute the 1 MiB identity-mappable ECAM bus window for `bus`.
+/// Refuses unaligned, wrapping, non-canonical, out-of-range, or RAM-overlapping windows.
+pub fn ecam_bus_window(
+    base: u64,
+    start_bus: u8,
+    end_bus: u8,
+    bus: u32,
+    mem_top: u64,
+) -> Option<u64> {
+    const ECAM_BUS_WINDOW: u64 = 1 << 20;
+    const CANONICAL_LOW_LIMIT: u64 = 1u64 << 47;
+    if base == 0 || base & (ECAM_BUS_WINDOW - 1) != 0 || start_bus > end_bus {
+        return None;
+    }
+    if bus < u32::from(start_bus) || bus > u32::from(end_bus) {
+        return None;
+    }
+    let window = base.checked_add((bus as u64) << 20)?;
+    let window_end = window.checked_add(ECAM_BUS_WINDOW)?;
+    if window_end > CANONICAL_LOW_LIMIT || window < mem_top {
+        return None;
+    }
+    Some(window)
+}
+
 /// Validate a complete MCFG table slice (signature, length cap, checksum) and
 /// return the first valid segment-0 ECAM region.
 pub fn parse_mcfg_bytes(bytes: &[u8]) -> Option<McfgRegion> {
@@ -374,7 +409,8 @@ pub fn parse_mcfg_bytes(bytes: &[u8]) -> Option<McfgRegion> {
         let segment = u16::from_le_bytes([chunk[8], chunk[9]]);
         let start_bus = chunk[10];
         let end_bus = chunk[11];
-        if base != 0 && segment == 0 && start_bus <= end_bus {
+        if segment == 0 && ecam_bus_window(base, start_bus, end_bus, u32::from(end_bus), 0).is_some()
+        {
             return Some(McfgRegion {
                 base,
                 start_bus,
@@ -428,27 +464,30 @@ pub fn parse_ivrs_bytes_with_reserve(
             ]);
             let segment_number =
                 u16::from_le_bytes([table_data[offset + 16], table_data[offset + 17]]);
-            if register_base != 0
-                && !ivhds.iter().any(|existing| {
+            if register_base != 0 {
+                if !mmio_window_valid(register_base, 0x3000) {
+                    return None;
+                }
+                if !ivhds.iter().any(|existing| {
                     existing.segment_number == segment_number
                         && existing.register_base == register_base
-                })
-            {
-                if ivhds.len() >= MAX_IVHD_UNITS {
-                    return None;
+                }) {
+                    if ivhds.len() >= MAX_IVHD_UNITS {
+                        return None;
+                    }
+                    if ivhds.len() == ivhds.capacity() {
+                        reserve().ok()?;
+                    }
+                    ivhds.try_reserve(1).ok()?;
+                    if ivhds.capacity() <= ivhds.len() {
+                        return None;
+                    }
+                    ivhds.push(IvrsIvhd {
+                        register_base,
+                        segment_number,
+                        device_id,
+                    });
                 }
-                if ivhds.len() == ivhds.capacity() {
-                    reserve().ok()?;
-                }
-                ivhds.try_reserve(1).ok()?;
-                if ivhds.capacity() <= ivhds.len() {
-                    return None;
-                }
-                ivhds.push(IvrsIvhd {
-                    register_base,
-                    segment_number,
-                    device_id,
-                });
             }
         }
         offset = entry_end;
@@ -503,6 +542,9 @@ pub fn parse_dmar_bytes_with_reserve(
                 table_data[offset + 14],
                 table_data[offset + 15],
             ]);
+            if !mmio_window_valid(register_base, 0x1000) {
+                return None;
+            }
             let mut scopes: Vec<DmarDeviceScope> = Vec::new();
             let mut scope_offset = offset + 16;
             while scope_offset < entry_end {

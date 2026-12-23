@@ -11,7 +11,9 @@ mod tables;
 mod topology;
 pub use root::check_rsdp;
 use root::RootSnapshot;
-pub use tables::{check_xsdt, AcpiProof, DmarDrhd, IvrsIvhd, McfgRegion, TableCheckError};
+pub use tables::{
+    check_xsdt, ecam_bus_window, AcpiProof, DmarDrhd, IvrsIvhd, McfgRegion, TableCheckError,
+};
 use tables::{parse_head, ACPI_HEADER_LEN, MAX_TABLE_BYTES};
 pub use topology::{InterruptOverride, IoApicEntry, MadtInfo, MadtProcessor};
 
@@ -249,8 +251,23 @@ fn mapped_named_table(
     Some(unsafe { core::slice::from_raw_parts(addr as *const u8, head.length) })
 }
 
+/// Validate the saved root table's signature, bounded span, identity mapping,
+/// and ACPI checksum before walking its entries.
+fn parse_checked_xsdt(xsdt_phys: u64) -> Option<Vec<u64>> {
+    let hdr = mapped_firmware_slice(xsdt_phys, ACPI_HEADER_LEN)?;
+    let head = parse_head(hdr)?;
+    let (sig, name) = match &head.signature {
+        b"XSDT" => (b"XSDT", "XSDT"),
+        b"RSDT" => (b"RSDT", "RSDT"),
+        _ => return None,
+    };
+    let full = mapped_firmware_slice(xsdt_phys, head.length)?;
+    tables::check_sdt(full, sig, name).ok()?;
+    parse_xsdt(xsdt_phys)
+}
+
 fn parse_mcfg_region() -> Option<McfgRegion> {
-    let entries = parse_xsdt(find_xsdt()?)?;
+    let entries = parse_checked_xsdt(find_xsdt()?)?;
     for &entry_addr in entries.iter() {
         let Some(table) = mapped_named_table("MCFG", "MCFG candidate header", entry_addr, b"MCFG")
         else {
@@ -286,7 +303,7 @@ pub fn mcfg_region() -> Option<McfgRegion> {
 /// Parse the MADT to discover CPU and interrupt-controller topology.
 pub fn parse_madt() -> Result<Option<MadtInfo>, DiscoverError> {
     let Some(root) = find_xsdt() else { return Ok(None) };
-    let Some(entries) = parse_xsdt(root) else { return Ok(None) };
+    let Some(entries) = parse_checked_xsdt(root) else { return Ok(None) };
 
     let mut madt_addr: u64 = 0;
     for &entry_addr in entries.iter() {
@@ -367,7 +384,7 @@ pub fn check_tables() -> Result<AcpiProof, TableCheckError> {
 
 /// Parse the IVRS (AMD I/O Virtualization Reporting Structure) table.
 pub fn parse_ivrs() -> Option<Vec<IvrsIvhd>> {
-    let entries = parse_xsdt(find_xsdt()?)?;
+    let entries = parse_checked_xsdt(find_xsdt()?)?;
     for &entry_addr in entries.iter() {
         let Some(table) = mapped_named_table("IVRS", "IVRS candidate header", entry_addr, b"IVRS")
         else {
@@ -380,7 +397,7 @@ pub fn parse_ivrs() -> Option<Vec<IvrsIvhd>> {
 
 /// Parse the DMAR (Intel VT-d) table and return the list of DRHD units.
 pub fn parse_dmar() -> Option<Vec<DmarDrhd>> {
-    let entries = parse_xsdt(find_xsdt()?)?;
+    let entries = parse_checked_xsdt(find_xsdt()?)?;
     for &entry_addr in entries.iter() {
         let Some(table) = mapped_named_table("DMAR", "DMAR candidate header", entry_addr, b"DMAR")
         else {

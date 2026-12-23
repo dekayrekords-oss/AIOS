@@ -300,7 +300,12 @@ fn write_acpi_xsdt_fixture(package: &PathBuf) {
         .expect("read production ACPI root walker");
     let lines: Vec<_> = source.split_inclusive('\n').collect();
     let mut fixture = String::new();
-    for prefix in ["pub struct AcpiHeader {", "fn parse_xsdt("] {
+    for prefix in [
+        "pub struct AcpiHeader {",
+        "fn parse_xsdt(",
+        "fn mapped_firmware_slice(",
+        "fn parse_checked_xsdt(",
+    ] {
         let starts: Vec<_> = lines.iter().enumerate().filter(|(_, line)| line.starts_with(prefix))
             .map(|(index, _)| index).collect();
         assert_eq!(starts.len(), 1, "one ACPI block: {prefix}");

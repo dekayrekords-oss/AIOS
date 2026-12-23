@@ -55,8 +55,8 @@ fn in_u32(port: u16) -> u32 {
 
 fn ecam_addr(base: u64, bus: u32, dev: u32, func: u32, offset: u32) -> u64 {
     base + ((bus as u64) << 20)
-        + ((dev as u64) << 15)
-        + ((func as u64) << 12)
+        + (((dev & 0x1F) as u64) << 15)
+        + (((func & 0x07) as u64) << 12)
         + ((offset as u64) & 0xFFC)
 }
 
@@ -106,15 +106,15 @@ fn ecam_region_for(bus: u32) -> Option<u64> {
         return None;
     }
     let region = crate::acpi::mcfg_region()?;
-    if bus < region.start_bus as u32 || bus > region.end_bus as u32 {
-        return None;
-    }
-    // ECAM is MMIO above the top of usable RAM. If firmware ever reports an
-    // MCFG base inside RAM, an identity mapping there would alias live memory,
-    // so refuse ECAM and let callers take the port-IO path.
-    if region.base != 0 && region.base + ECAM_BUS_WINDOW <= crate::mm::mem_top() {
-        return None;
-    }
+    // Refuse out-of-range, unaligned, wrapping, non-canonical, or
+    // RAM-overlapping ECAM windows and fall back to port I/O.
+    crate::acpi::ecam_bus_window(
+        region.base,
+        region.start_bus,
+        region.end_bus,
+        bus,
+        crate::mm::mem_top(),
+    )?;
     Some(region.base)
 }
 
