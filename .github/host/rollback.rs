@@ -27,6 +27,14 @@ use std::collections::VecDeque;
 // same keyboard and text crates as in the existing window manager tests.
 #[path = "../../kernel/src/desktop/wm.rs"]
 mod transfer_wm;
+// The shell run prefix samples the boot-drop counters before its first
+// prompt. Use the real formatter; the two counters are host doubles that
+// report no loss, so the prefix writes no summary line on this host.
+#[path = "../../kernel/src/boot_drop.rs"]
+mod boot_drop;
+mod logger {
+    pub(crate) fn console_drops() -> u64 { 0 }
+}
 
 // `$crate::` is required: a bare function name in a macro_rules! body resolves
 // where the macro is *used* (inside guest_test/desktop), not where it is defined.
@@ -345,6 +353,9 @@ pub mod llm_bridge_glue {
 /// serial never reaches it, so the console writes nothing.
 pub mod input {
     pub fn arm_shell() { crate::shell_wiring::arm_shell(); }
+    pub mod mirror {
+        pub(crate) fn truncation_pending() -> bool { false }
+    }
     pub fn poll_shell_byte() -> Option<u8> { None }
     pub fn fb_prompt() { crate::record("prompt"); }
     pub fn fb_service() { crate::machine(|m| m.serial_idle += 1); }
@@ -1390,7 +1401,7 @@ mod arch {
     }
 }
 mod shell {
-    use crate::{arch, memory::MemoryDb};
+    use crate::{arch, boot_drop, memory::MemoryDb};
     include!(env!("AIOS_SHELL_LINE_PATH"));
     include!(env!("AIOS_SHELL_RUN_PATH"));
 }
