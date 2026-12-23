@@ -303,11 +303,9 @@ pub(crate) fn route_redirection_with(
     destination: u8,
     mut write: impl FnMut(u32, u32),
 ) {
-    if global_irq < base {
+    let Some(reg_lo) = redir_lo_reg_for_base(global_irq, base) else {
         return;
-    }
-    let index = global_irq - base;
-    let reg_lo = 0x10 + 2 * index;
+    };
     let reg_hi = reg_lo + 1;
 
     let mut lo = vector as u32 | REDIR_MASKED;
@@ -336,14 +334,10 @@ pub(crate) fn read_redirection_using(
     base: u32,
     mut read: impl FnMut(u32) -> u32,
 ) -> (u32, u32) {
-    if global_irq < base {
+    let Some(reg_lo) = redir_lo_reg_for_base(global_irq, base) else {
         return (0, 0);
-    }
-    let index = global_irq - base;
-    (
-        read(0x10 + 2 * index),
-        read(0x10 + 2 * index + 1),
-    )
+    };
+    (read(reg_lo), read(reg_lo + 1))
 }
 
 /// Unmask a previously routed line so it can deliver.
@@ -366,15 +360,23 @@ pub(crate) fn unmask_using(
         );
         return;
     }
+    let Some(reg_lo) = redir_lo_reg_for_base(global_irq, base) else {
+        return;
+    };
     let (lo, hi) = read_redirection_using(global_irq, base, read);
-    let reg_lo = redir_lo_reg_for_base(global_irq, base);
     write(reg_lo, lo & !REDIR_MASKED);
     let _ = hi;
 }
 
-fn redir_lo_reg_for_base(global_irq: u32, base: u32) -> u32 {
-    let index = global_irq.saturating_sub(base);
-    0x10 + 2 * index
+/// Return the 8-bit low redirection register selector (`0x10..=0xfe`) for
+/// `global_irq` relative to `base`, or `None` when `global_irq < base` or
+/// `index > 119` (matching the 8-bit `IOREGSEL` limit in `max_pin_from_version`).
+fn redir_lo_reg_for_base(global_irq: u32, base: u32) -> Option<u32> {
+    let index = global_irq.checked_sub(base)?;
+    if index > 119 {
+        return None;
+    }
+    Some(0x10 + 2 * index)
 }
 
 /// The IRQ handler for our I/O APIC test vector: bump the counter.

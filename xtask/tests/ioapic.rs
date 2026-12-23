@@ -872,3 +872,349 @@ fn irq12_admission_fixture_driven_by_real_ioapic_override_refusal_and_unmask_gua
     assert_eq!(ok_regs.borrow()[0x29], 42u32 << 24);
     assert_eq!(ok_ps2.borrow().mouse_disable_cmds, 0);
 }
+
+#[test]
+fn nonzero_base_route_read_and_unmask_address_relative_redirection_registers() {
+    let _guard = lock_ioapic_state();
+
+    // 1. Boot-admitted non-zero base (`base = 1`, allowed by `ioapic_covers_fixed_gsis`
+    //    for fixed GSIs 1, 2, 12): GSI 1 -> pin 0 (0x10/0x11), GSI 12 -> pin 11 (0x26/0x27).
+    ioapic::set_bsp_apic_id(42);
+    ioapic::apply_overrides(&[
+        acpi::InterruptOverride { bus: 0, source: 12, global_vector: 12, flags: 0x0f },
+    ]);
+    assert!(!ioapic::is_override_refused(12));
+
+    let regs = RefCell::new([0u32; 0x100]);
+    let mut writes = Vec::new();
+    ioapic::route_redirection_using(12, 1, ioapic::PS2_MOUSE_VECTOR, |reg, val| {
+        regs.borrow_mut()[reg as usize] = val;
+        writes.push((reg, val));
+    });
+    let expected_lo_masked =
+        u32::from(ioapic::PS2_MOUSE_VECTOR) | (1 << 16) | (1 << 15) | (1 << 13);
+    assert_eq!(writes, [(0x26, expected_lo_masked), (0x27, 42u32 << 24)]);
+
+    let mut reads = Vec::new();
+    let pair = ioapic::read_redirection_using(12, 1, |reg| {
+        reads.push(reg);
+        regs.borrow()[reg as usize]
+    });
+    assert_eq!(reads, [0x26, 0x27]);
+    assert_eq!(pair, (expected_lo_masked, 42u32 << 24));
+
+    reads.clear();
+    writes.clear();
+    ioapic::unmask_using(
+        12,
+        1,
+        |reg| {
+            reads.push(reg);
+            regs.borrow()[reg as usize]
+        },
+        |reg, val| {
+            regs.borrow_mut()[reg as usize] = val;
+            writes.push((reg, val));
+        },
+    );
+    let expected_lo_unmasked = expected_lo_masked & !(1 << 16);
+    assert_eq!(reads, [0x26, 0x27]);
+    assert_eq!(writes, [(0x26, expected_lo_unmasked)]);
+    assert_eq!(regs.borrow()[0x26], expected_lo_unmasked);
+    assert_eq!(regs.borrow()[0x27], 42u32 << 24);
+
+    // GSI 1 at `base = 1` maps to pin 0 (0x10/0x11), leaving pin 1 (0x12) untouched.
+    writes.clear();
+    reads.clear();
+    ioapic::route_redirection_using(1, 1, ioapic::IOAPIC_TEST_VECTOR, |reg, val| {
+        regs.borrow_mut()[reg as usize] = val;
+        writes.push((reg, val));
+    });
+    assert_eq!(
+        writes,
+        [
+            (0x10, u32::from(ioapic::IOAPIC_TEST_VECTOR) | (1 << 16)),
+            (0x11, 42u32 << 24),
+        ]
+    );
+    writes.clear();
+    ioapic::unmask_using(
+        1,
+        1,
+        |reg| {
+            reads.push(reg);
+            regs.borrow()[reg as usize]
+        },
+        |reg, val| {
+            regs.borrow_mut()[reg as usize] = val;
+            writes.push((reg, val));
+        },
+    );
+    assert_eq!(reads, [0x10, 0x11]);
+    assert_eq!(writes, [(0x10, u32::from(ioapic::IOAPIC_TEST_VECTOR))]);
+    assert_eq!(regs.borrow()[0x12], 0);
+
+    // 2. Higher non-zero controller base (`base = 8`): GSI 12 -> pin 4 (0x18/0x19),
+    //    GSI 24 -> pin 16 (0x30/0x31), and refused GSI 12 stays masked on unmask.
+    ioapic::apply_overrides(&[]);
+    let regs8 = RefCell::new([0u32; 0x100]);
+    for &(gsi, vector, rel_lo, rel_hi) in &[
+        (12u32, ioapic::PS2_MOUSE_VECTOR, 0x18u32, 0x19u32),
+        (24u32, ioapic::IOAPIC_TEST_VECTOR, 0x30u32, 0x31u32),
+    ] {
+        writes.clear();
+        reads.clear();
+        ioapic::route_redirection_using(gsi, 8, vector, |reg, val| {
+            regs8.borrow_mut()[reg as usize] = val;
+            writes.push((reg, val));
+        });
+        assert_eq!(
+            writes,
+            [(rel_lo, u32::from(vector) | (1 << 16)), (rel_hi, 42u32 << 24)]
+        );
+        writes.clear();
+        ioapic::unmask_using(
+            gsi,
+            8,
+            |reg| {
+                reads.push(reg);
+                regs8.borrow()[reg as usize]
+            },
+            |reg, val| {
+                regs8.borrow_mut()[reg as usize] = val;
+                writes.push((reg, val));
+            },
+        );
+        assert_eq!(reads, [rel_lo, rel_hi]);
+        assert_eq!(writes, [(rel_lo, u32::from(vector))]);
+        assert_eq!(regs8.borrow()[rel_lo as usize], u32::from(vector));
+        assert_eq!(regs8.borrow()[rel_hi as usize], 42u32 << 24);
+    }
+
+    // Refused override at non-zero base `base = 8`: route masks relative pin 0x18
+    // and unmask performs zero reads and zero writes.
+    ioapic::apply_overrides(&[
+        acpi::InterruptOverride { bus: 0, source: 12, global_vector: 12, flags: 0x05 },
+        acpi::InterruptOverride { bus: 0, source: 12, global_vector: 12, flags: 0x0f },
+    ]);
+    assert!(ioapic::is_override_refused(12));
+    writes.clear();
+    reads.clear();
+    ioapic::route_redirection_using(12, 8, ioapic::PS2_MOUSE_VECTOR, |reg, val| {
+        regs8.borrow_mut()[reg as usize] = val;
+        writes.push((reg, val));
+    });
+    assert_eq!(writes, [(0x18, 1 << 16)]);
+    writes.clear();
+    ioapic::unmask_using(
+        12,
+        8,
+        |reg| {
+            reads.push(reg);
+            regs8.borrow()[reg as usize]
+        },
+        |reg, val| {
+            regs8.borrow_mut()[reg as usize] = val;
+            writes.push((reg, val));
+        },
+    );
+    assert!(reads.is_empty());
+    assert!(writes.is_empty());
+    assert_eq!(regs8.borrow()[0x18], 1 << 16);
+}
+
+#[test]
+fn unmask_using_nonzero_base_requires_base_subtraction_and_never_touches_unsubtracted_slot() {
+    let _guard = lock_ioapic_state();
+    ioapic::set_bsp_apic_id(42);
+    ioapic::apply_overrides(&[]);
+
+    // For GSI 12, the un-subtracted (`base = 0`) slot is 0x28/0x29. Pre-seeding it
+    // with a distinct masked sentinel ensures dropping base subtraction in
+    // `redir_lo_reg_for_base` (or reverting to `IOAPIC_GLOBAL_BASE` == 0) immediately
+    // fails both the write-register check and the sentinel-preservation check.
+    let sentinel_lo: u32 = 0x55 | (1 << 16);
+    let sentinel_hi: u32 = 0x77u32 << 24;
+
+    for &(base, rel_lo, rel_hi) in &[(1u32, 0x26u32, 0x27u32), (8u32, 0x18u32, 0x19u32)] {
+        let regs = RefCell::new([0u32; 0x100]);
+        {
+            let mut r = regs.borrow_mut();
+            r[0x28] = sentinel_lo;
+            r[0x29] = sentinel_hi;
+        }
+
+        ioapic::route_redirection_using(12, base, ioapic::PS2_MOUSE_VECTOR, |reg, val| {
+            regs.borrow_mut()[reg as usize] = val;
+        });
+        assert_eq!(regs.borrow()[rel_lo as usize], u32::from(ioapic::PS2_MOUSE_VECTOR) | (1 << 16));
+        assert_eq!(regs.borrow()[0x28], sentinel_lo);
+
+        let mut unmask_reads = Vec::new();
+        let mut unmask_writes = Vec::new();
+        ioapic::unmask_using(
+            12,
+            base,
+            |reg| {
+                unmask_reads.push(reg);
+                regs.borrow()[reg as usize]
+            },
+            |reg, val| {
+                regs.borrow_mut()[reg as usize] = val;
+                unmask_writes.push((reg, val));
+            },
+        );
+
+        assert_eq!(unmask_reads, [rel_lo, rel_hi]);
+        assert_eq!(unmask_writes, [(rel_lo, u32::from(ioapic::PS2_MOUSE_VECTOR))]);
+        assert_eq!(regs.borrow()[rel_lo as usize], u32::from(ioapic::PS2_MOUSE_VECTOR));
+        assert_eq!(regs.borrow()[rel_hi as usize], 42u32 << 24);
+        assert_eq!(regs.borrow()[0x28], sentinel_lo);
+        assert_eq!(regs.borrow()[0x29], sentinel_hi);
+    }
+}
+
+#[test]
+fn out_of_range_gsi_below_base_refuses_route_read_and_unmask_without_touching_pin_zero() {
+    let _guard = lock_ioapic_state();
+    ioapic::set_bsp_apic_id(42);
+    ioapic::apply_overrides(&[]);
+
+    // Pre-seed pin 0 (0x10/0x11) with distinct masked sentinels. Before the fix,
+    // `unmask_using` had no `global_irq < base` guard and `redir_lo_reg_for_base`
+    // saturated to index 0, writing 0x0000_0000 (unmasked vector 0) to 0x10.
+    let pin0_lo: u32 = 0x66 | (1 << 16);
+    let pin0_hi: u32 = 0x88u32 << 24;
+
+    for &(gsi, base) in &[(0u32, 1u32), (12u32, 16u32), (0u32, u32::MAX)] {
+        let regs = RefCell::new([0u32; 0x100]);
+        {
+            let mut r = regs.borrow_mut();
+            r[0x10] = pin0_lo;
+            r[0x11] = pin0_hi;
+        }
+
+        let mut writes = Vec::new();
+        ioapic::route_redirection_using(gsi, base, ioapic::PS2_MOUSE_VECTOR, |reg, val| {
+            regs.borrow_mut()[reg as usize] = val;
+            writes.push((reg, val));
+        });
+        assert!(writes.is_empty());
+
+        ioapic::route_redirection_with(gsi, base, ioapic::PS2_MOUSE_VECTOR, None, 42, |reg, val| {
+            regs.borrow_mut()[reg as usize] = val;
+            writes.push((reg, val));
+        });
+        assert!(writes.is_empty());
+
+        let mut reads = Vec::new();
+        let pair = ioapic::read_redirection_using(gsi, base, |reg| {
+            reads.push(reg);
+            regs.borrow()[reg as usize]
+        });
+        assert!(reads.is_empty());
+        assert_eq!(pair, (0, 0));
+
+        ioapic::unmask_using(
+            gsi,
+            base,
+            |reg| {
+                reads.push(reg);
+                regs.borrow()[reg as usize]
+            },
+            |reg, val| {
+                regs.borrow_mut()[reg as usize] = val;
+                writes.push((reg, val));
+            },
+        );
+        assert!(reads.is_empty());
+        assert!(writes.is_empty());
+        assert_eq!(regs.borrow()[0x10], pin0_lo);
+        assert_eq!(regs.borrow()[0x11], pin0_hi);
+    }
+}
+
+#[test]
+fn out_of_range_pin_index_above_119_refuses_route_read_and_unmask_while_index_119_succeeds() {
+    let _guard = lock_ioapic_state();
+    ioapic::set_bsp_apic_id(42);
+    ioapic::apply_overrides(&[]);
+
+    // 1. Exact upper boundary: index 119 (gsi = 127, base = 8 -> 0xfe/0xff) succeeds.
+    let regs = RefCell::new([0u32; 0x100]);
+    let mut writes = Vec::new();
+    ioapic::route_redirection_using(127, 8, ioapic::IOAPIC_TEST_VECTOR, |reg, val| {
+        regs.borrow_mut()[reg as usize] = val;
+        writes.push((reg, val));
+    });
+    assert_eq!(
+        writes,
+        [
+            (0xfe, u32::from(ioapic::IOAPIC_TEST_VECTOR) | (1 << 16)),
+            (0xff, 42u32 << 24),
+        ]
+    );
+    let mut reads = Vec::new();
+    let pair = ioapic::read_redirection_using(127, 8, |reg| {
+        reads.push(reg);
+        regs.borrow()[reg as usize]
+    });
+    assert_eq!(reads, [0xfe, 0xff]);
+    assert_eq!(pair, (u32::from(ioapic::IOAPIC_TEST_VECTOR) | (1 << 16), 42u32 << 24));
+
+    reads.clear();
+    writes.clear();
+    ioapic::unmask_using(
+        127,
+        8,
+        |reg| {
+            reads.push(reg);
+            regs.borrow()[reg as usize]
+        },
+        |reg, val| {
+            regs.borrow_mut()[reg as usize] = val;
+            writes.push((reg, val));
+        },
+    );
+    assert_eq!(reads, [0xfe, 0xff]);
+    assert_eq!(writes, [(0xfe, u32::from(ioapic::IOAPIC_TEST_VECTOR))]);
+    assert_eq!(regs.borrow()[0xfe], u32::from(ioapic::IOAPIC_TEST_VECTOR));
+    assert_eq!(regs.borrow()[0xff], 42u32 << 24);
+
+    // 2. First out-of-range index 120 (0x100 overflows 8-bit IOREGSEL) and u32::MAX
+    //    must perform zero reads and zero writes across route, read, and unmask.
+    for &(gsi, base) in &[(120u32, 0u32), (128u32, 8u32), (u32::MAX, 8u32)] {
+        reads.clear();
+        writes.clear();
+        ioapic::route_redirection_using(gsi, base, ioapic::PS2_MOUSE_VECTOR, |reg, val| {
+            writes.push((reg, val));
+        });
+        assert!(writes.is_empty());
+
+        ioapic::route_redirection_with(gsi, base, ioapic::PS2_MOUSE_VECTOR, None, 42, |reg, val| {
+            writes.push((reg, val));
+        });
+        assert!(writes.is_empty());
+
+        let oob_pair = ioapic::read_redirection_using(gsi, base, |reg| {
+            reads.push(reg);
+            0x55 | (1 << 16)
+        });
+        assert!(reads.is_empty());
+        assert_eq!(oob_pair, (0, 0));
+
+        ioapic::unmask_using(
+            gsi,
+            base,
+            |reg| {
+                reads.push(reg);
+                0x55 | (1 << 16)
+            },
+            |reg, val| {
+                writes.push((reg, val));
+            },
+        );
+        assert!(reads.is_empty());
+        assert!(writes.is_empty());
+    }
+}
