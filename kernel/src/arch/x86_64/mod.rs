@@ -331,6 +331,27 @@ pub fn bsp_ist2() -> u64 {
     }
 }
 
+/// Pages for the BSP's dedicated early double-fault (`#DF`, IST3) stack.
+/// Sized to 4 pages (16 KiB) for `ExceptionFrame`, `logger::emit_fatal`, and
+/// `graphics::paint_fatal_exception` without resizing `IST1` or `IST2`.
+const BSP_DF_IST_PAGES: u64 = 4;
+
+/// Raw-serial refusal emitted if the BSP `#DF` IST3 stack cannot be installed.
+const BSP_DF_IST_REFUSAL: &[u8] =
+    b"[BOOT] ERROR: BSP double-fault IST3 stack allocation failed; halting\n";
+
+/// IST3 top of the BSP's static boot TSS (early `#DF`), or 0 when absent.
+pub fn bsp_ist3() -> u64 {
+    // SAFETY: `GDT` is a mutable static owned by this module and the BSP is the
+    // only CPU that ever runs before SMP bring-up installs per-CPU GDTs.
+    unsafe {
+        (*core::ptr::addr_of_mut!(GDT))
+            .tss()
+            .map(|t| t.ist3)
+            .unwrap_or(0)
+    }
+}
+
 pub struct X8664;
 
 impl X8664 {
@@ -505,6 +526,22 @@ impl Architecture for X8664 {
                 } else {
                     crate::halt_post_exit(boot_policy::Refusal::BspIst2.message());
                 }
+                // Dedicated IST3 stack for `#DF` (vector 8) on the early boot
+                // IDT so a stack overflow or `#DF` between `arch::init_idt` and
+                // `smp::setup_shared_idt` switches onto a known-good stack
+                // instead of triple-faulting. Allocated before `gdt.load()` and
+                // before `init_idt` installs the `#DF` gate; `IST1`/`IST2` stay
+                // unchanged.
+                if let Some(top) = crate::mm::alloc_frame_range(BSP_DF_IST_PAGES)
+                    .and_then(|bottom| {
+                        bottom.start.checked_add(BSP_DF_IST_PAGES * crate::mm::PAGE_SIZE)
+                    })
+                    .filter(|&top| top != 0)
+                {
+                    tss.ist3 = top;
+                } else {
+                    crate::halt_post_exit(BSP_DF_IST_REFUSAL);
+                }
             } else {
                 crate::halt_post_exit(boot_policy::Refusal::BspTss.message());
             }
@@ -555,6 +592,11 @@ impl Architecture for X8664 {
         let handler = idt::exception_common_addr();
         unsafe {
             core::arch::asm!("cli", options(nomem, nostack));
+            // Refuse to install a `#DF` IST3 gate without a live IST3 stack:
+            // delivering `#DF` through a zero TSS.ist3 would triple-fault.
+            if bsp_ist3() == 0 {
+                crate::halt_post_exit(BSP_DF_IST_REFUSAL);
+            }
             for vector in 0..32u8 {
                 let offset = vector as usize * 16;
                 let stub_addr = core::ptr::addr_of_mut!(idt::STUBS).cast::<u8>().add(offset) as u64;
@@ -571,8 +613,8 @@ impl Architecture for X8664 {
                     core::ptr::addr_of_mut!(idt::STUBS).cast::<u8>().add(offset),
                     16,
                 );
-                (*core::ptr::addr_of_mut!(IDT)).set_trap(
-                    vector as usize,
+                (*core::ptr::addr_of_mut!(IDT)).set_boot_exception(
+                    vector,
                     stub_addr,
                     gdt::KERNEL_CS,
                 );

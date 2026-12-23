@@ -5622,3 +5622,151 @@ fn bsp_drains_latched_ap_halt_reasons_under_console_lock_at_summary_and_pre_desk
         "shell::read_line must keep invoking input::fb_service"
     );
 }
+
+/// A25-498: `#DF` must have a dedicated IST3 stack allocated before the boot
+/// IDT installs vector 8, so a stack overflow or `#DF` between `arch::init_idt`
+/// and `smp::setup_shared_idt` reaches the fatal handler instead of silently
+/// triple-faulting, while leaving post-`setup_shared_idt` and other stacks
+/// unchanged.
+#[test]
+fn boot_early_df_ist_allocates_before_gate_and_routes_to_fatal_path() {
+    let idt = include_str!("../../kernel/src/arch/x86_64/idt.rs");
+    let arch = include_str!("../../kernel/src/arch/x86_64/mod.rs");
+    let smp = include_str!("../../kernel/src/arch/x86_64/smp.rs");
+    let main_src = include_str!("../../kernel/src/main.rs");
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    assert!(
+        idt.contains("pub const DOUBLE_FAULT_VECTOR: u8 = 8;"),
+        "idt.rs must name #DF vector 8"
+    );
+    assert!(
+        idt.contains("pub const DOUBLE_FAULT_IST: u8 = 3;"),
+        "idt.rs must reserve dedicated IST3 for early #DF"
+    );
+    assert_eq!(
+        normalize(&rust_body_without_comments(idt, "set_boot_exception")),
+        normalize(r#"{
+            if vector == DOUBLE_FAULT_VECTOR {
+                self.set_interrupt_ist(vector as usize, handler, selector, DOUBLE_FAULT_IST);
+            } else {
+                self.set_trap(vector as usize, handler, selector);
+            }
+        }"#),
+        "early boot IDT must route only #DF onto DOUBLE_FAULT_IST (interrupt gate) and keep other vectors as trap gates"
+    );
+    assert!(
+        normalize(&rust_body_without_comments(idt, "set_interrupt_ist"))
+            .contains("IdtEntry::interrupt_gate(selector, handler, ist)"),
+        "set_interrupt_ist must build an interrupt gate with the requested IST"
+    );
+    assert!(
+        normalize(&rust_body_without_comments(idt, "interrupt_gate"))
+            .contains("ist, type_attr: 0x8E,"),
+        "interrupt_gate must encode type_attr 0x8E (IF cleared) and preserve IST"
+    );
+    assert!(
+        normalize(&rust_body_without_comments(idt, "set_trap"))
+            .contains("IdtEntry::trap_gate(selector, handler, 0)"),
+        "set_trap must keep non-#DF early gates on IST=0"
+    );
+    assert!(
+        normalize(&rust_body_without_comments(idt, "exception_has_error_code"))
+            .contains("matches!(vector, 8 |"),
+        "#DF (vector 8) pushes a hardware error code and must not push a synthetic one"
+    );
+    assert!(
+        normalize(&rust_body_without_comments(arch, "bsp_ist3")).contains(".map(|t| t.ist3)"),
+        "bsp_ist3 must read the boot TSS ist3 slot"
+    );
+
+    assert!(
+        arch.contains("const BSP_DF_IST_PAGES: u64 = 4;"),
+        "early #DF IST3 stack must be sized to 4 pages (16 KiB)"
+    );
+    let gdt = rust_body_without_comments(arch, "init_gdt");
+    assert!(
+        gdt.contains("const BSP_IST_PAGES: u64 = 2;"),
+        "existing BSP IST1/IST2 stack size must remain unchanged in this patch"
+    );
+    assert!(
+        normalize(&gdt).contains(normalize(r#"
+            if let Some(top) = crate::mm::alloc_frame_range(BSP_DF_IST_PAGES)
+                .and_then(|bottom| {
+                    bottom.start.checked_add(BSP_DF_IST_PAGES * crate::mm::PAGE_SIZE)
+                })
+                .filter(|&top| top != 0)
+            {
+                tss.ist3 = top;
+            } else {
+                crate::halt_post_exit(BSP_DF_IST_REFUSAL);
+            }
+        "#).as_str()),
+        "init_gdt must allocate IST3 through mm::alloc_frame_range with overflow/zero refusal before use"
+    );
+    assert_ordered(
+        &gdt,
+        &[
+            "asm!(\"cli\"",
+            "tss.set_ist1(",
+            "tss.set_ist2(",
+            "crate::mm::alloc_frame_range(BSP_DF_IST_PAGES)",
+            "tss.ist3 = top;",
+            "crate::halt_post_exit(BSP_DF_IST_REFUSAL);",
+            "gdt.load();",
+        ],
+    );
+
+    let init_idt = rust_body_without_comments(arch, "init_idt");
+    assert!(
+        !init_idt.contains(".set_trap("),
+        "init_idt must not hardcode set_trap (IST=0) for all 32 vectors"
+    );
+    assert_ordered(
+        &init_idt,
+        &[
+            "asm!(\"cli\"",
+            "if bsp_ist3() == 0 {",
+            "crate::halt_post_exit(BSP_DF_IST_REFUSAL);",
+            "for vector in 0..32u8",
+            "set_boot_exception(",
+            "Self::load_idt(base, limit);",
+        ],
+    );
+
+    let boot = rust_body_without_comments(main_src, "boot_main");
+    assert_ordered(
+        &boot,
+        &[
+            "arch::init_gdt(stack_top);",
+            "arch::init_idt();",
+            "mm::vmm::load_cr3(ksp)",
+            "relocate_bsp_stack(db)",
+        ],
+    );
+
+    let handler = rust_body_without_comments(idt, "generic_exception_handler");
+    assert_ordered(
+        &handler,
+        &[
+            "let apic_id = if crate::arch::x86_64::apic::is_initialized()",
+            "if vector == 14",
+            "} else {",
+            "crate::logger::emit_fatal(format_args!(",
+            "crate::graphics::paint_fatal_exception(",
+            "loop {",
+        ],
+    );
+
+    let shared_idt = rust_body_without_comments(smp, "setup_shared_idt");
+    assert!(
+        normalize(&shared_idt).contains(
+            "set_interrupt_ist( vector as usize, stub_addr, gdt::KERNEL_CS, 2, )"
+        ),
+        "post-setup_shared_idt exception IST2 routing must remain unchanged"
+    );
+    assert!(
+        !smp.contains("DOUBLE_FAULT_IST") && !smp.contains("ist3"),
+        "smp.rs must stay untouched by the early boot #DF IST3 change"
+    );
+}

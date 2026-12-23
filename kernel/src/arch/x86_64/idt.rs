@@ -737,6 +737,19 @@ impl Idt {
         self.entries[vector] = IdtEntry::trap_gate(selector, handler, 0);
     }
 
+    /// Install an exception gate on the early boot IDT: `#DF` (vector 8) runs
+    /// as an interrupt gate on [`DOUBLE_FAULT_IST`] so a stack overflow or
+    /// `#DF` between `arch::init_idt` and `smp::setup_shared_idt` switches onto
+    /// a dedicated stack instead of triple-faulting; all other vectors remain
+    /// trap gates (`IST = 0`).
+    pub fn set_boot_exception(&mut self, vector: u8, handler: u64, selector: u16) {
+        if vector == DOUBLE_FAULT_VECTOR {
+            self.set_interrupt_ist(vector as usize, handler, selector, DOUBLE_FAULT_IST);
+        } else {
+            self.set_trap(vector as usize, handler, selector);
+        }
+    }
+
     /// Load the IDT via `lidt`.
     pub unsafe fn load(&self) {
         let base = self as *const Idt as u64;
@@ -752,6 +765,12 @@ impl Idt {
 
 /// Number of exception vectors.
 pub const EXCEPTION_VECTORS: usize = 32;
+
+/// Double-fault exception vector (`#DF`, Intel SDM Vol. 3 §6.15).
+pub const DOUBLE_FAULT_VECTOR: u8 = 8;
+
+/// Dedicated TSS IST index (1-based) reserved for `#DF` on the early boot IDT.
+pub const DOUBLE_FAULT_IST: u8 = 3;
 
 /// Exception names for diagnostics.
 pub const EXCEPTION_NAMES: [&str; 32] = [
