@@ -4327,3 +4327,272 @@ fn madt_topology_rejects_one_byte_trailer() {
     let trailing = parse_records_with_reserve(&madt, 0xfee0_0000, interrupt_override, |_| Ok(()));
     assert!(matches!(trailing, Ok(None)));
 }
+
+#[test]
+fn i8042_keyboard_bring_up_failure_branches_report_honest_reason_and_stay_off_aux() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum KbdFault {
+        FloatingStatus,
+        IbfOnDisableKbd,
+        IbfOnEnableKbd,
+        IfaceCode(u8),
+        IfaceObfTimeout,
+        InitialModeObfTimeout,
+        PostWriteModeObfTimeout,
+        NoAckOnEnableScan,
+        NackOnEnableScan(u8),
+    }
+
+    struct FaultKbd {
+        fault: KbdFault,
+        mode: u8,
+        pending: Option<u8>,
+        out: Option<u8>,
+        read_mode_count: u32,
+        writes: u32,
+        disable_kbd_cmds: u32,
+        enable_mouse_cmds: u32,
+        ibf_stuck: bool,
+    }
+
+    impl FaultKbd {
+        fn new(fault: KbdFault) -> Self {
+            Self {
+                fault,
+                mode: aios_ps2kbd::MODE_KBD_INT | aios_ps2kbd::MODE_MOUSE_INT,
+                pending: None,
+                out: None,
+                read_mode_count: 0,
+                writes: 0,
+                disable_kbd_cmds: 0,
+                enable_mouse_cmds: 0,
+                ibf_stuck: fault == KbdFault::IbfOnDisableKbd,
+            }
+        }
+
+        fn read_status(&self) -> u8 {
+            if self.fault == KbdFault::FloatingStatus {
+                return 0xFF;
+            }
+            let mut status = if self.out.is_some() {
+                aios_ps2kbd::STATUS_OBF
+            } else {
+                0
+            };
+            if self.ibf_stuck {
+                status |= aios_ps2kbd::STATUS_IBF;
+            }
+            status
+        }
+
+        fn read_data(&mut self) -> u8 {
+            let byte = self.out.take().expect("data read with OBF clear");
+            if self.fault == KbdFault::IbfOnEnableKbd && self.read_mode_count == 2 {
+                self.ibf_stuck = true;
+            }
+            byte
+        }
+
+        fn write_cmd(&mut self, cmd: u8) {
+            self.writes += 1;
+            self.pending = None;
+            match cmd {
+                aios_ps2kbd::CMD_DISABLE_KBD => {
+                    self.disable_kbd_cmds += 1;
+                    self.mode |= aios_ps2kbd::MODE_DISABLE_KBD;
+                }
+                aios_ps2kbd::CMD_ENABLE_KBD => {
+                    self.mode &= !aios_ps2kbd::MODE_DISABLE_KBD;
+                }
+                aios_ps2kbd::CMD_DISABLE_MOUSE => {
+                    self.mode |= aios_ps2kbd::MODE_DISABLE_MOUSE;
+                }
+                aios_ps2kbd::CMD_ENABLE_MOUSE => {
+                    self.enable_mouse_cmds += 1;
+                    self.mode &= !aios_ps2kbd::MODE_DISABLE_MOUSE;
+                }
+                aios_ps2kbd::CMD_IFACE_TEST => match self.fault {
+                    KbdFault::IfaceCode(code) => self.out = Some(code),
+                    KbdFault::IfaceObfTimeout => {}
+                    _ => self.out = Some(0x00),
+                },
+                aios_ps2kbd::CMD_READ_MODE => {
+                    self.read_mode_count += 1;
+                    let drop_reply = (self.fault == KbdFault::InitialModeObfTimeout
+                        && self.read_mode_count == 1)
+                        || (self.fault == KbdFault::PostWriteModeObfTimeout
+                            && self.read_mode_count == 2);
+                    if !drop_reply {
+                        self.out = Some(self.mode);
+                    }
+                }
+                aios_ps2kbd::CMD_WRITE_MODE | aios_ps2kbd::CMD_WRITE_AUX => {
+                    self.pending = Some(cmd);
+                }
+                other => panic!("unexpected command {other:#04x}"),
+            }
+        }
+
+        fn write_data(&mut self, byte: u8) {
+            self.writes += 1;
+            match self.pending.take() {
+                Some(aios_ps2kbd::CMD_WRITE_MODE) => self.mode = byte,
+                Some(other) => panic!("unexpected aux write {other:#04x} byte {byte:#04x}"),
+                None => {
+                    assert_eq!(byte, aios_ps2kbd::KBD_ENABLE_SCAN);
+                    match self.fault {
+                        KbdFault::NoAckOnEnableScan => {}
+                        KbdFault::NackOnEnableScan(reply) => self.out = Some(reply),
+                        _ => self.out = Some(aios_ps2kbd::PS2_ACK),
+                    }
+                }
+            }
+        }
+    }
+
+    let run = |fault: KbdFault| {
+        let ctrl = std::cell::RefCell::new(FaultKbd::new(fault));
+        let report = aios_ps2kbd::bring_up_i8042(
+            16,
+            || ctrl.borrow().read_status(),
+            || ctrl.borrow_mut().read_data(),
+            |cmd| ctrl.borrow_mut().write_cmd(cmd),
+            |byte| ctrl.borrow_mut().write_data(byte),
+            || 0,
+            |_| {},
+            || panic!("prepare_irq12 must not run after keyboard init failure"),
+            || panic!("unmask_irq12 must not run after keyboard init failure"),
+        );
+        (report, ctrl.into_inner())
+    };
+
+    // 1. Missing controller / floating bus (`status == 0xFF`): zero port writes.
+    let (rep, st) = run(KbdFault::FloatingStatus);
+    assert!(!rep.ready && !rep.mouse_ready);
+    assert_eq!(rep.reason, "status 0xff");
+    assert_eq!(rep.mouse_reason, "not probed");
+    assert_eq!(rep.iface, 0xFF);
+    assert_eq!(st.writes, 0);
+    assert_eq!(st.enable_mouse_cmds, 0);
+
+    // 2. IBF timeout before first command and after mode readback.
+    let (rep, st) = run(KbdFault::IbfOnDisableKbd);
+    assert!(!rep.ready && !rep.mouse_ready);
+    assert_eq!(rep.reason, "ibf timeout");
+    assert_eq!(rep.mouse_reason, "not probed");
+    assert_eq!(st.writes, 0);
+    assert_eq!(st.enable_mouse_cmds, 0);
+
+    let (rep, st) = run(KbdFault::IbfOnEnableKbd);
+    assert!(!rep.ready && !rep.mouse_ready);
+    assert_eq!(rep.reason, "ibf timeout");
+    assert_eq!(rep.mouse_reason, "not probed");
+    assert_eq!(
+        rep.mode_out,
+        aios_ps2kbd::kbd_only_mode(aios_ps2kbd::MODE_KBD_INT | aios_ps2kbd::MODE_MOUSE_INT)
+    );
+    assert_eq!(st.enable_mouse_cmds, 0);
+
+    // 3. Keyboard port / interface test (`0xAB`) non-zero result and OBF timeout.
+    for code in [0x01u8, 0x02, 0x03, 0x04, 0xFF] {
+        let (rep, st) = run(KbdFault::IfaceCode(code));
+        assert!(!rep.ready && !rep.mouse_ready);
+        assert_eq!(rep.reason, "iface test");
+        assert_eq!(rep.iface, code);
+        assert_eq!(rep.mouse_reason, "not probed");
+        assert_ne!(st.mode & aios_ps2kbd::MODE_DISABLE_KBD, 0);
+        assert_ne!(st.mode & aios_ps2kbd::MODE_DISABLE_MOUSE, 0);
+        assert_eq!(st.enable_mouse_cmds, 0);
+    }
+
+    let (rep, st) = run(KbdFault::IfaceObfTimeout);
+    assert!(!rep.ready && !rep.mouse_ready);
+    assert_eq!(rep.reason, "obf timeout");
+    assert_eq!(rep.iface, 0xFF);
+    assert_eq!(rep.mouse_reason, "not probed");
+    assert_eq!(st.enable_mouse_cmds, 0);
+
+    // 4. Command-byte readback OBF timeouts (initial and post-write).
+    let (rep, st) = run(KbdFault::InitialModeObfTimeout);
+    assert!(!rep.ready && !rep.mouse_ready);
+    assert_eq!(rep.reason, "obf timeout");
+    assert_eq!(rep.iface, 0x00);
+    assert_eq!(rep.mode_in, 0x00);
+    assert_eq!(rep.mouse_reason, "not probed");
+    assert_eq!(st.enable_mouse_cmds, 0);
+
+    let (rep, st) = run(KbdFault::PostWriteModeObfTimeout);
+    assert!(!rep.ready && !rep.mouse_ready);
+    assert_eq!(rep.reason, "obf timeout");
+    assert_eq!(rep.mode_out, 0x00);
+    assert_eq!(rep.mouse_reason, "not probed");
+    assert_eq!(st.disable_kbd_cmds, 2);
+    assert_ne!(st.mode & aios_ps2kbd::MODE_DISABLE_KBD, 0);
+    assert_eq!(st.enable_mouse_cmds, 0);
+
+    // 5. Keyboard `0xF4` no ACK (OBF timeout) and NACK (`0xFE` / `0xFC` / `0x00`).
+    let (rep, st) = run(KbdFault::NoAckOnEnableScan);
+    assert!(!rep.ready && !rep.mouse_ready);
+    assert_eq!(rep.reason, "obf timeout");
+    assert_eq!(rep.ack, 0x00);
+    assert_eq!(rep.mouse_reason, "not probed");
+    assert_eq!(st.disable_kbd_cmds, 2);
+    assert_ne!(st.mode & aios_ps2kbd::MODE_DISABLE_KBD, 0);
+    assert_ne!(st.mode & aios_ps2kbd::MODE_DISABLE_MOUSE, 0);
+    assert_eq!(st.enable_mouse_cmds, 0);
+
+    for reply in [0xFEu8, 0xFC, 0x00] {
+        let (rep, st) = run(KbdFault::NackOnEnableScan(reply));
+        assert!(!rep.ready && !rep.mouse_ready);
+        assert_eq!(rep.reason, "enable ack");
+        assert_eq!(rep.ack, reply);
+        assert_eq!(rep.mouse_reason, "not probed");
+        assert_eq!(st.disable_kbd_cmds, 2);
+        assert_ne!(st.mode & aios_ps2kbd::MODE_DISABLE_KBD, 0);
+        assert_eq!(st.enable_mouse_cmds, 0);
+    }
+
+    // 6. Kernel advisory FADT diagnostic & non-fatal serial fallback wiring:
+    //    `i8042::bring_up` must NOT gate or skip port probing on FADT; `i8042::init`
+    //    emits the bounded raw IRQ12 fault and mouse diagnostics first, then consults
+    //    `acpi::fadt_i8042()` immediately before `[KBD] unavailable` + `serial fallback`.
+    let i8042 = include_str!("../../kernel/src/input/i8042.rs");
+    let bring_up_start = i8042
+        .find("fn bring_up(d: &mut Driver) -> Result<(), &'static str> {")
+        .expect("bring_up");
+    let bring_up_rest = &i8042[bring_up_start..];
+    let bring_up_body = &bring_up_rest[..bring_up_rest.find("\n}\n").unwrap_or(bring_up_rest.len())];
+    assert!(!bring_up_body.contains("fadt_i8042"));
+
+    let init_start = i8042.find("pub fn init() {").expect("init");
+    let init_rest = &i8042[init_start..];
+    let init_body = &init_rest[..init_rest.find("\n}\n").unwrap_or(init_rest.len())];
+    let err_pos = init_body.find("Err(reason) =>").expect("Err(reason) arm");
+    let fault_pos = init_body
+        .find("log_irq12_unmask_fault(fault);")
+        .expect("bounded raw IRQ12 fault diagnostic");
+    let post_unmask_pos = init_body
+        .find("post-unmask readback failed ({reason})")
+        .expect("post-unmask mouse diagnostic");
+    let mouse_diag_pos = init_body
+        .find("aux cleanup failed ({reason})")
+        .expect("remask/cleanup mouse diagnostics");
+    let fadt_pos = init_body
+        .find("crate::acpi::fadt_i8042()")
+        .expect("advisory FADT query in init");
+    let note_pos = init_body
+        .find("FadtI8042::Absent => \"; fadt says absent\"")
+        .expect("advisory FADT absent suffix");
+    let log_pos = init_body
+        .find("[KBD] unavailable ({reason}{fadt_note})")
+        .expect("unavailable log line");
+    assert!(
+        err_pos < fault_pos
+            && fault_pos < post_unmask_pos
+            && post_unmask_pos < mouse_diag_pos
+            && mouse_diag_pos < fadt_pos
+            && fadt_pos < note_pos
+            && note_pos < log_pos
+    );
+    assert!(init_body.contains("; serial fallback"));
+}

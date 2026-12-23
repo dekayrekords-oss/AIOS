@@ -1522,3 +1522,94 @@ fn post_exit_acpi_parsers_verify_root_table_checksum_before_walking() {
     let ecam_addr = fn_slice(pci, "fn ecam_addr(");
     assert!(ecam_addr.contains("dev & 0x1F") && ecam_addr.contains("func & 0x07"));
 }
+
+#[test]
+fn parse_fadt_i8042_enforces_checksum_revision_length_and_boot_arch_bit() {
+    let build_fadt = |signature: [u8; 4], revision: u8, total_len: usize, boot_arch: u16| {
+        let mut bytes = vec![0u8; total_len];
+        bytes[0..4].copy_from_slice(&signature);
+        bytes[4..8].copy_from_slice(&u32::try_from(total_len).unwrap().to_le_bytes());
+        bytes[8] = revision;
+        bytes[10..16].copy_from_slice(b"TESTOS");
+        bytes[16..24].copy_from_slice(b"FADTTEST");
+        if total_len >= 111 {
+            bytes[109..111].copy_from_slice(&boot_arch.to_le_bytes());
+        }
+        bytes[9] = 0u8.wrapping_sub(bytes.iter().fold(0u8, |acc, b| acc.wrapping_add(*b)));
+        bytes
+    };
+
+    // ACPI 2.0+ FADT (revision >= 3, length >= 111): bit 1 of IAPC_BOOT_ARCH
+    // decides Present vs Absent; other bits (e.g. LEGACY_DEVICES / VGA_NOT_PRESENT)
+    // must not alias bit 1.
+    for rev in [3u8, 4, 6] {
+        assert_eq!(
+            tables::parse_fadt_i8042_bytes(&build_fadt(*b"FACP", rev, 244, 0x0000)),
+            Some(tables::FadtI8042::Absent)
+        );
+        assert_eq!(
+            tables::parse_fadt_i8042_bytes(&build_fadt(*b"FACP", rev, 244, 0x0005)),
+            Some(tables::FadtI8042::Absent)
+        );
+        assert_eq!(
+            tables::parse_fadt_i8042_bytes(&build_fadt(*b"FACP", rev, 244, 0x0002)),
+            Some(tables::FadtI8042::Present)
+        );
+        assert_eq!(
+            tables::parse_fadt_i8042_bytes(&build_fadt(*b"FACP", rev, 244, 0x0003)),
+            Some(tables::FadtI8042::Present)
+        );
+    }
+
+    // Exact 111-byte boundary includes IAPC_BOOT_ARCH (109..111); 110 bytes does not.
+    assert_eq!(
+        tables::parse_fadt_i8042_bytes(&build_fadt(*b"FACP", 3, 111, 0x0000)),
+        Some(tables::FadtI8042::Absent)
+    );
+    assert_eq!(
+        tables::parse_fadt_i8042_bytes(&build_fadt(*b"FACP", 3, 111, 0x0002)),
+        Some(tables::FadtI8042::Present)
+    );
+    assert_eq!(
+        tables::parse_fadt_i8042_bytes(&build_fadt(*b"FACP", 3, 110, 0x0000)),
+        Some(tables::FadtI8042::Unknown)
+    );
+
+    // ACPI 1.0 (revision 1, e.g. QEMU -machine pc) and revision < 3 do not define
+    // IAPC_BOOT_ARCH and must return Unknown rather than falsely disabling i8042.
+    assert_eq!(
+        tables::parse_fadt_i8042_bytes(&build_fadt(*b"FACP", 1, 116, 0x0000)),
+        Some(tables::FadtI8042::Unknown)
+    );
+    assert_eq!(
+        tables::parse_fadt_i8042_bytes(&build_fadt(*b"FACP", 2, 244, 0x0000)),
+        Some(tables::FadtI8042::Unknown)
+    );
+
+    // Corrupt checksum (header checksum byte or boot_arch byte) and wrong signature
+    // are refused before trusting IAPC_BOOT_ARCH.
+    let valid_absent = build_fadt(*b"FACP", 3, 244, 0x0000);
+    for flip in [9usize, 109] {
+        let mut bad = valid_absent.clone();
+        bad[flip] ^= 0x01;
+        assert_eq!(tables::parse_fadt_i8042_bytes(&bad), None);
+    }
+    assert_eq!(
+        tables::parse_fadt_i8042_bytes(&build_fadt(*b"APIC", 3, 244, 0x0000)),
+        None
+    );
+
+    // Supplementary wiring check: kernel acpi::fadt_i8042 walks the saved XSDT via
+    // parse_checked_xsdt (never raw parse_xsdt) and validates FACP via parse_fadt_i8042_bytes.
+    let acpi_mod = include_str!("../../kernel/src/acpi/mod.rs");
+    let start = acpi_mod
+        .find("pub fn fadt_i8042(")
+        .expect("fadt_i8042 exists");
+    let rest = &acpi_mod[start..];
+    let body = &rest[..rest.find("\n}\n").map(|i| i + 3).unwrap_or(rest.len())];
+    assert!(body.contains("find_xsdt()"));
+    assert!(body.contains("parse_checked_xsdt("));
+    assert!(!body.contains("parse_xsdt("));
+    assert!(body.contains("mapped_named_table(\"FADT\","));
+    assert!(body.contains("tables::parse_fadt_i8042_bytes("));
+}

@@ -92,6 +92,17 @@ pub struct McfgRegion {
     pub end_bus: u8,
 }
 
+/// ACPI FADT (`FACP`) `IAPC_BOOT_ARCH` bit 1 (`8042`) controller presence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FadtI8042 {
+    /// ACPI 2.0+ FADT (`revision >= 3`, `length >= 111`) sets `IAPC_BOOT_ARCH` bit 1.
+    Present,
+    /// ACPI 2.0+ FADT (`revision >= 3`, `length >= 111`) clears `IAPC_BOOT_ARCH` bit 1.
+    Absent,
+    /// FADT is ACPI 1.0 (`revision < 3`), shorter than `IAPC_BOOT_ARCH`, or unavailable.
+    Unknown,
+}
+
 /// A DRHD (DMA Remapping Hardware Unit Definition) entry from the DMAR table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DmarDrhd {
@@ -392,6 +403,33 @@ pub fn ecam_bus_window(
         return None;
     }
     Some(window)
+}
+
+/// Validate a complete FADT (`FACP`) slice (signature, length cap, checksum)
+/// and decode `IAPC_BOOT_ARCH` bit 1 (`8042`, byte offset 109..111).
+///
+/// Per ACPI 2.0–6.5 (FADT major revision `>= 3`), `IAPC_BOOT_ARCH` is only
+/// defined starting at revision 3; ACPI 1.0 FADTs (`revision < 3`, e.g.
+/// QEMU `-machine pc`) or tables shorter than 111 bytes return
+/// [`FadtI8042::Unknown`] so callers fall back to probing ports `0x60`/`0x64`.
+pub fn parse_fadt_i8042_bytes(bytes: &[u8]) -> Option<FadtI8042> {
+    const FADT_IAPC_BOOT_ARCH_OFFSET: usize = 109;
+    const FADT_IAPC_BOOT_ARCH_END: usize = FADT_IAPC_BOOT_ARCH_OFFSET + 2;
+    const FADT_IAPC_BOOT_ARCH_8042: u16 = 1 << 1;
+    let total_len = check_sdt(bytes, b"FACP", "FADT").ok()?;
+    let revision = bytes[8];
+    if revision < 3 || total_len < FADT_IAPC_BOOT_ARCH_END {
+        return Some(FadtI8042::Unknown);
+    }
+    let boot_arch = u16::from_le_bytes([
+        bytes[FADT_IAPC_BOOT_ARCH_OFFSET],
+        bytes[FADT_IAPC_BOOT_ARCH_OFFSET + 1],
+    ]);
+    Some(if boot_arch & FADT_IAPC_BOOT_ARCH_8042 != 0 {
+        FadtI8042::Present
+    } else {
+        FadtI8042::Absent
+    })
 }
 
 /// Validate a complete MCFG table slice (signature, length cap, checksum) and

@@ -217,8 +217,12 @@ pub fn init() {
                     );
                 }
             }
+            let fadt_note = match crate::acpi::fadt_i8042() {
+                crate::acpi::FadtI8042::Absent => "; fadt says absent",
+                crate::acpi::FadtI8042::Present | crate::acpi::FadtI8042::Unknown => "",
+            };
             crate::kprintln!(
-                "[KBD] unavailable ({reason}) mode_in={:#04x} mode_out={:#04x} iface={:#04x} ack={:#04x}; serial fallback",
+                "[KBD] unavailable ({reason}{fadt_note}) mode_in={:#04x} mode_out={:#04x} iface={:#04x} ack={:#04x}; serial fallback",
                 d.mode_in,
                 d.mode_out,
                 d.iface,

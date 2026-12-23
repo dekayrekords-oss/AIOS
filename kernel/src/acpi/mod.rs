@@ -12,7 +12,8 @@ mod topology;
 pub use root::check_rsdp;
 use root::RootSnapshot;
 pub use tables::{
-    check_xsdt, ecam_bus_window, AcpiProof, DmarDrhd, IvrsIvhd, McfgRegion, TableCheckError,
+    check_xsdt, ecam_bus_window, AcpiProof, DmarDrhd, FadtI8042, IvrsIvhd, McfgRegion,
+    TableCheckError,
 };
 use tables::{parse_head, ACPI_HEADER_LEN, MAX_TABLE_BYTES};
 pub use topology::{
@@ -267,6 +268,27 @@ fn parse_checked_xsdt(xsdt_phys: u64) -> Option<Vec<u64>> {
     let full = mapped_firmware_slice(xsdt_phys, head.length)?;
     tables::check_sdt(full, sig, name).ok()?;
     parse_xsdt(xsdt_phys)
+}
+
+/// Query ACPI FADT (`FACP`) `IAPC_BOOT_ARCH` bit 1 (`8042`) from the saved
+/// root snapshot. Returns [`FadtI8042::Unknown`] when no valid ACPI 2.0+
+/// FADT is present so callers fall back to probing ports `0x60`/`0x64`.
+pub fn fadt_i8042() -> FadtI8042 {
+    let Some(root) = find_xsdt() else {
+        return FadtI8042::Unknown;
+    };
+    let Some(entries) = parse_checked_xsdt(root) else {
+        return FadtI8042::Unknown;
+    };
+    for &entry_addr in entries.iter() {
+        let Some(table) =
+            mapped_named_table("FADT", "FADT candidate header", entry_addr, b"FACP")
+        else {
+            continue;
+        };
+        return tables::parse_fadt_i8042_bytes(table).unwrap_or(FadtI8042::Unknown);
+    }
+    FadtI8042::Unknown
 }
 
 fn parse_mcfg_region() -> Option<McfgRegion> {
