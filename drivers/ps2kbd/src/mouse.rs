@@ -189,6 +189,36 @@ pub fn verify_masked_irq12_route(
     MaskedIrq12Outcome::VerifiedMasked { lo: masked_lo }
 }
 
+/// Distinct policy-refusal reason when MADT override conflicts/overflow forbid routing GSI 12.
+pub const IRQ12_OVERRIDE_CONFLICT: &str = "irq12 override conflict";
+
+/// Convert a masked low-word route outcome caused by a MADT override policy
+/// refusal into [`IRQ12_OVERRIDE_CONFLICT`], while keeping any unmasked
+/// readback (`"irq12 mask"`) or gate refusal (`"irq12 gate"`) fail-closed.
+pub fn classify_irq12_override_policy(
+    outcome: MaskedIrq12Outcome,
+    override_refused: bool,
+) -> MaskedIrq12Outcome {
+    if !override_refused {
+        return outcome;
+    }
+    match outcome {
+        MaskedIrq12Outcome::Refused {
+            reason: "irq12 route",
+            lo,
+        }
+        | MaskedIrq12Outcome::VerifiedMasked { lo }
+            if lo & IOAPIC_REDIR_MASKED != 0 =>
+        {
+            MaskedIrq12Outcome::Refused {
+                reason: IRQ12_OVERRIDE_CONFLICT,
+                lo,
+            }
+        }
+        other => other,
+    }
+}
+
 /// Verify the high-word destination only after the masked low word was accepted.
 /// A mismatch leaves the route masked and refuses before controller unmask.
 pub fn verify_masked_irq12_destination(
@@ -712,7 +742,7 @@ pub fn bring_up_i8042(
                 io.disarm_aux(kbd_mode_back, aux_replied, &mut report.mode_out)
             });
             report.controller_isolated = disarm.controller_isolated;
-            if reason == "irq12 destination"
+            if (reason == "irq12 destination" || reason == IRQ12_OVERRIDE_CONFLICT)
                 && lo & IOAPIC_REDIR_MASKED != 0
                 && disarm.controller_isolated
                 && disarm.err.is_none()

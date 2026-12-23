@@ -1,6 +1,6 @@
 //! The same byte validation, polling and calibration used during BSP boot.
 #[path = "../../kernel/src/arch/x86_64/boot_policy.rs"]
-mod boot_policy;
+pub(crate) mod boot_policy;
 
 use boot_policy::{
     calibration_frequencies, interrupt_override, ioapic_covers_fixed_gsis, lapic_address_override,
@@ -1089,7 +1089,7 @@ fn smp_tsc_deadline_preserves_uncalibrated_and_zero_waits() {
 }
 
 #[path = "../../kernel/src/acpi/topology.rs"]
-mod topology;
+pub(crate) mod topology;
 
 #[test]
 fn madt_topology_reservations_refuse_independently_and_success_preserves_records() {

@@ -1693,6 +1693,7 @@ struct FakeIoapicGsi12 {
     unmask_corrupts_mode_bits: u32,
     remask_clears_mask: bool,
     remask_ignores_write: bool,
+    override_refused: bool,
 }
 
 impl FakeIoapicGsi12 {
@@ -1712,6 +1713,7 @@ impl FakeIoapicGsi12 {
             unmask_corrupts_mode_bits: 0,
             remask_clears_mask: false,
             remask_ignores_write: false,
+            override_refused: false,
         }
     }
 
@@ -2077,7 +2079,11 @@ impl FakeI8042 {
         if is_remask && s.ioapic.remask_ignores_write {
             return;
         }
-        let vec_byte = s.ioapic.route_writes_wrong_vector.unwrap_or(vector) as u32;
+        let vec_byte = if s.ioapic.override_refused {
+            0
+        } else {
+            s.ioapic.route_writes_wrong_vector.unwrap_or(vector) as u32
+        };
         let mode_bits = if !is_remask {
             s.ioapic.route_writes_mode_bits
         } else {
@@ -2106,6 +2112,8 @@ impl FakeI8042 {
             |vector| self.apply_route_masked(vector),
             || self.state.borrow().ioapic.lo,
         );
+        let override_refused = self.state.borrow().ioapic.override_refused;
+        let outcome = aios_ps2kbd::classify_irq12_override_policy(outcome, override_refused);
         let expected = self.state.borrow().ioapic.bsp_apic_id;
         let outcome = aios_ps2kbd::verify_masked_irq12_destination(
             outcome, expected, || self.state.borrow().ioapic.hi,
@@ -3909,4 +3917,413 @@ fn irq12_destination_validation_accepts_bsp_zero_and_nonzero() {
     }
     let refused = MaskedIrq12Outcome::Refused { reason: "irq12 route", lo: IOAPIC_REDIR_MASKED };
     assert_eq!(verify_masked_irq12_destination(refused, 0, || panic!("low-word refusal must not read high")), refused);
+}
+
+#[test]
+fn madt_overrides_drop_harmless_repeats_keep_late_entries_and_isolate_conflicts() {
+    use crate::boot_interrupt_tests::boot_policy::{interrupt_override, madt_bytes};
+    use crate::boot_interrupt_tests::topology::{
+        parse_records_with_reserve, InterruptOverride, OverrideTable, RouteOverride, MAX_OVERRIDES,
+        MAX_REFUSED_HIGH,
+    };
+
+    let build_madt = |records: &[u8]| {
+        let mut bytes = vec![0u8; 44];
+        bytes[..4].copy_from_slice(b"APIC");
+        bytes[8] = 1;
+        bytes[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+        // First I/O APIC at 0xfec0_0000, GSI base 0.
+        bytes.extend_from_slice(&[1, 12, 2, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0]);
+        bytes.extend_from_slice(records);
+        let len = bytes.len() as u32;
+        bytes[4..8].copy_from_slice(&len.to_le_bytes());
+        bytes[9] = 0u8.wrapping_sub(bytes.iter().fold(0u8, |s, &b| s.wrapping_add(b)));
+        bytes
+    };
+    let iso = |source: u8, gsi: u32, flags: u16| {
+        let mut rec = [2u8, 10, 0, source, 0, 0, 0, 0, 0, 0];
+        rec[4..8].copy_from_slice(&gsi.to_le_bytes());
+        rec[8..10].copy_from_slice(&flags.to_le_bytes());
+        rec
+    };
+
+    // 1. >16 identical/harmless repeated overrides followed by late relevant
+    // overrides for IRQ1 and IRQ12 must NOT halt boot; duplicates are dropped
+    // and both late overrides are retained and applied.
+    let mut repeated_plus_late = Vec::new();
+    for _ in 0..20 {
+        repeated_plus_late.extend_from_slice(&iso(0, 2, 0));
+    }
+    repeated_plus_late.extend_from_slice(&iso(1, 1, 0x0d));
+    repeated_plus_late.extend_from_slice(&iso(12, 12, 0x0f));
+    let raw = build_madt(&repeated_plus_late);
+    let admitted = madt_bytes(Some(&raw)).expect("harmless repeats must not halt boot");
+    let info = parse_records_with_reserve(admitted, 0xfee0_0000, interrupt_override, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.interrupt_overrides.len(), 3);
+    let table = OverrideTable::from_overrides(&info.interrupt_overrides);
+    assert_eq!(table.lookup(2), RouteOverride::Flags(0));
+    assert_eq!(table.lookup(1), RouteOverride::Flags(0x0d));
+    assert_eq!(table.lookup(12), RouteOverride::Flags(0x0f));
+    assert_eq!(table.lookup(5), RouteOverride::Default);
+
+    // 2. 16 distinct consistent ISA overrides plus repeated 17th/18th entries
+    // stay completely usable (no regression vs B69).
+    let mut sixteen_plus_dups = Vec::new();
+    for src in 0u8..16 {
+        let gsi = if src == 0 { 2 } else { u32::from(src) };
+        let flags = if src == 12 { 0x05 } else { 0 };
+        sixteen_plus_dups.extend_from_slice(&iso(src, gsi, flags));
+    }
+    sixteen_plus_dups.extend_from_slice(&iso(0, 2, 0));
+    sixteen_plus_dups.extend_from_slice(&iso(12, 12, 0x05));
+    let raw_18 = build_madt(&sixteen_plus_dups);
+    let admitted_18 = madt_bytes(Some(&raw_18)).expect("16 distinct + duplicates remain usable");
+    let info_18 =
+        parse_records_with_reserve(admitted_18, 0xfee0_0000, interrupt_override, |_| Ok(()))
+            .unwrap()
+            .unwrap();
+    assert_eq!(info_18.interrupt_overrides.len(), 16);
+    let table_18 = OverrideTable::from_overrides(&info_18.interrupt_overrides);
+    assert_eq!(table_18.lookup(2), RouteOverride::Flags(0));
+    assert_eq!(table_18.lookup(12), RouteOverride::Flags(0x05));
+    assert_eq!(table_18.lookup(15), RouteOverride::Flags(0));
+
+    // 3. Even if OverrideTable::from_overrides receives raw un-deduplicated
+    // duplicates > MAX_OVERRIDES, it never truncates before a late override.
+    let mut raw_slice = Vec::new();
+    for _ in 0..(MAX_OVERRIDES + 4) {
+        raw_slice.push(InterruptOverride { bus: 0, source: 0, global_vector: 2, flags: 0 });
+    }
+    raw_slice.push(InterruptOverride { bus: 0, source: 12, global_vector: 12, flags: 0x0f });
+    let table_raw = OverrideTable::from_overrides(&raw_slice);
+    assert_eq!(table_raw.lookup(2), RouteOverride::Flags(0));
+    assert_eq!(table_raw.lookup(12), RouteOverride::Flags(0x0f));
+
+    // 4. Conflicting overrides isolate ONLY the affected GSI(s) rather than
+    // halting boot: unrelated routes (IRQ1/IRQ2/IRQ12) remain unaffected.
+    let unrouted_conflict = [iso(9, 9, 0x05), iso(9, 9, 0x0f), iso(12, 12, 0x0f)].concat();
+    let raw_uc = build_madt(&unrouted_conflict);
+    let adm_uc = madt_bytes(Some(&raw_uc)).expect("unrelated conflict must not halt boot");
+    let info_uc = parse_records_with_reserve(adm_uc, 0xfee0_0000, interrupt_override, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    let tbl_uc = OverrideTable::from_overrides(&info_uc.interrupt_overrides);
+    assert_eq!(tbl_uc.lookup(9), RouteOverride::Refused);
+    assert_eq!(tbl_uc.lookup(12), RouteOverride::Flags(0x0f));
+    assert_eq!(tbl_uc.lookup(1), RouteOverride::Default);
+
+    // Same ISA source mapped to two different GSIs refuses both target GSIs only.
+    let split_source = [iso(0, 2, 0), iso(0, 3, 0)].concat();
+    let raw_ss = build_madt(&split_source);
+    let info_ss = parse_records_with_reserve(
+        madt_bytes(Some(&raw_ss)).unwrap(),
+        0xfee0_0000,
+        interrupt_override,
+        |_| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    let tbl_ss = OverrideTable::from_overrides(&info_ss.interrupt_overrides);
+    assert_eq!(tbl_ss.lookup(2), RouteOverride::Refused);
+    assert_eq!(tbl_ss.lookup(3), RouteOverride::Refused);
+    assert_eq!(tbl_ss.lookup(12), RouteOverride::Default);
+
+    // Two sources targeting the same GSI with conflicting flags refuse only that GSI,
+    // leaving fixed GSIs 1, 2, and 12 unaffected (including ISA3/ISA4 at GSI 20).
+    let same_gsi_conflict = [iso(0, 2, 0x05), iso(2, 2, 0x0f)].concat();
+    let raw_sg = build_madt(&same_gsi_conflict);
+    let info_sg = parse_records_with_reserve(
+        madt_bytes(Some(&raw_sg)).unwrap(),
+        0xfee0_0000,
+        interrupt_override,
+        |_| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    let tbl_sg = OverrideTable::from_overrides(&info_sg.interrupt_overrides);
+    assert_eq!(tbl_sg.lookup(2), RouteOverride::Refused);
+    assert_eq!(tbl_sg.lookup(1), RouteOverride::Default);
+    assert_eq!(tbl_sg.lookup(12), RouteOverride::Default);
+
+    let unrelated_gsi20 = [iso(3, 20, 0x05), iso(4, 20, 0x0f)].concat();
+    let raw_g20 = build_madt(&unrelated_gsi20);
+    let info_g20 = parse_records_with_reserve(
+        madt_bytes(Some(&raw_g20)).unwrap(),
+        0xfee0_0000,
+        interrupt_override,
+        |_| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    let tbl_g20 = OverrideTable::from_overrides(&info_g20.interrupt_overrides);
+    assert_eq!(tbl_g20.lookup(20), RouteOverride::Refused);
+    assert_eq!(tbl_g20.lookup(1), RouteOverride::Default);
+    assert_eq!(tbl_g20.lookup(2), RouteOverride::Default);
+    assert_eq!(tbl_g20.lookup(12), RouteOverride::Default);
+
+    // 5. Late conflict on GSI 12 past record #16 is detected and isolates GSI 12
+    // without halting boot or disturbing GSI 1 or GSI 2.
+    let mut late_conflict = Vec::new();
+    for _ in 0..18 {
+        late_conflict.extend_from_slice(&iso(0, 2, 0));
+    }
+    late_conflict.extend_from_slice(&iso(12, 12, 0x05));
+    late_conflict.extend_from_slice(&iso(12, 12, 0x0f));
+    let raw_lc = build_madt(&late_conflict);
+    let info_lc = parse_records_with_reserve(
+        madt_bytes(Some(&raw_lc)).unwrap(),
+        0xfee0_0000,
+        interrupt_override,
+        |_| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    let tbl_lc = OverrideTable::from_overrides(&info_lc.interrupt_overrides);
+    assert_eq!(tbl_lc.lookup(12), RouteOverride::Refused);
+    assert_eq!(tbl_lc.lookup(2), RouteOverride::Flags(0));
+    assert_eq!(tbl_lc.lookup(1), RouteOverride::Default);
+
+    // 6. Distinct overrides exceeding MAX_OVERRIDES:
+    // (a) Low GSI overflow sets exact bit without touching unrelated GSIs.
+    let mut over_low: Vec<InterruptOverride> = (20u32..36)
+        .map(|gsi| InterruptOverride { bus: 1, source: 0, global_vector: gsi, flags: 0x05 })
+        .collect();
+    over_low.push(InterruptOverride { bus: 0, source: 12, global_vector: 12, flags: 0x0f });
+    let tbl_ol = OverrideTable::from_overrides(&over_low);
+    assert_eq!(tbl_ol.lookup(12), RouteOverride::Refused);
+    assert_eq!(tbl_ol.lookup(20), RouteOverride::Flags(0x05));
+    assert_eq!(tbl_ol.lookup(35), RouteOverride::Flags(0x05));
+    assert_eq!(tbl_ol.lookup(1), RouteOverride::Default);
+
+    // (b) High-GSI overflow up to MAX_REFUSED_HIGH tracks each overflowed GSI
+    // individually, leaving unrelated unlisted high GSIs (e.g., 99) as Default.
+    let mut over_high_exact: Vec<InterruptOverride> = (32u32..48)
+        .map(|gsi| InterruptOverride { bus: 1, source: 0, global_vector: gsi, flags: 0x05 })
+        .collect();
+    over_high_exact.push(InterruptOverride { bus: 1, source: 0, global_vector: 48, flags: 0x05 });
+    over_high_exact.push(InterruptOverride { bus: 1, source: 0, global_vector: 32, flags: 0x0f });
+    let tbl_he = OverrideTable::from_overrides(&over_high_exact);
+    assert_eq!(tbl_he.lookup(48), RouteOverride::Refused);
+    assert_eq!(tbl_he.lookup(32), RouteOverride::Refused);
+    assert_eq!(tbl_he.lookup(33), RouteOverride::Flags(0x05));
+    assert_eq!(tbl_he.lookup(99), RouteOverride::Default);
+    assert_eq!(tbl_he.lookup(1), RouteOverride::Default);
+    assert_eq!(tbl_he.lookup(12), RouteOverride::Default);
+
+    // (c) Exceeding MAX_REFUSED_HIGH additional overflowed high GSIs engages the
+    // documented fail-closed backstop for unlisted high GSIs >= 32 while keeping
+    // stored slots and unaffected low GSIs (< 32) usable.
+    let mut over_high_cap = over_high_exact;
+    for gsi in 49u32..(48 + MAX_REFUSED_HIGH as u32 + 1) {
+        over_high_cap.push(InterruptOverride { bus: 1, source: 0, global_vector: gsi, flags: 0x05 });
+    }
+    let tbl_hc = OverrideTable::from_overrides(&over_high_cap);
+    assert!(tbl_hc.refused_high_overflow);
+    assert_eq!(tbl_hc.lookup(48), RouteOverride::Refused);
+    assert_eq!(tbl_hc.lookup(99), RouteOverride::Refused);
+    assert_eq!(tbl_hc.lookup(33), RouteOverride::Flags(0x05));
+    assert_eq!(tbl_hc.lookup(1), RouteOverride::Default);
+    assert_eq!(tbl_hc.lookup(12), RouteOverride::Default);
+
+    // 7. Supplementary wiring check: ioapic routes apply_overrides, route_redirection,
+    // unmask, and is_override_refused through OverrideTable without `.take(MAX_OVERRIDES)`.
+    let ioapic_src = include_str!("../../kernel/src/arch/x86_64/ioapic.rs");
+    assert!(ioapic_src.contains("OverrideTable::from_overrides(overrides)"));
+    assert!(!ioapic_src.contains(".take(MAX_OVERRIDES)"));
+    assert!(ioapic_src.contains("RouteOverride::Refused =>"));
+    assert!(ioapic_src.contains("ioapic_write(0x10 + 2 * (global_irq - base), REDIR_MASKED)"));
+    assert!(ioapic_src.contains("pub fn is_override_refused(global_irq: u32) -> bool"));
+    assert!(ioapic_src.contains("snapshot_overrides().lookup(global_irq) == RouteOverride::Refused"));
+}
+
+#[test]
+fn madt_large_distinct_override_walk_is_linear_and_catches_late_conflicts() {
+    use crate::boot_interrupt_tests::boot_policy::{interrupt_override, madt_bytes};
+    use crate::boot_interrupt_tests::topology::{
+        parse_records_with_reserve, OverrideTable, RouteOverride, MAX_REFUSED_HIGH,
+    };
+
+    // Build a 500 KB checksum-valid MADT with 50,000 distinct Type-2 ISO records
+    // for ISA source 0 (GSIs 100..50_100), followed by a late valid IRQ1 override
+    // and two late conflicting IRQ12 overrides. Bounded one-pass parsing must stay
+    // linear (retaining at most O(1) entries) and still catch every late record.
+    let mut records = Vec::with_capacity(50_003 * 10);
+    let push_iso = |buf: &mut Vec<u8>, source: u8, gsi: u32, flags: u16| {
+        let mut rec = [2u8, 10, 0, source, 0, 0, 0, 0, 0, 0];
+        rec[4..8].copy_from_slice(&gsi.to_le_bytes());
+        rec[8..10].copy_from_slice(&flags.to_le_bytes());
+        buf.extend_from_slice(&rec);
+    };
+    for gsi in 100u32..50_100 {
+        push_iso(&mut records, 0, gsi, 0);
+    }
+    push_iso(&mut records, 1, 1, 0x0d);
+    push_iso(&mut records, 12, 12, 0x05);
+    push_iso(&mut records, 12, 12, 0x0f);
+
+    let mut bytes = vec![0u8; 44];
+    bytes[..4].copy_from_slice(b"APIC");
+    bytes[8] = 1;
+    bytes[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+    bytes.extend_from_slice(&[1, 12, 2, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0]);
+    bytes.extend_from_slice(&records);
+    let len = bytes.len() as u32;
+    bytes[4..8].copy_from_slice(&len.to_le_bytes());
+    bytes[9] = 0u8.wrapping_sub(bytes.iter().fold(0u8, |s, &b| s.wrapping_add(b)));
+
+    let admitted = madt_bytes(Some(&bytes)).expect("500 KB MADT admitted");
+    let info = parse_records_with_reserve(admitted, 0xfee0_0000, interrupt_override, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    // 1 initial src0 + MAX_REFUSED_HIGH refused high + 1 overflow trigger + 1 IRQ1 + 2 IRQ12.
+    assert_eq!(info.interrupt_overrides.len(), 5 + MAX_REFUSED_HIGH);
+
+    let table = OverrideTable::from_overrides(&info.interrupt_overrides);
+    assert_eq!(table.lookup(100), RouteOverride::Refused);
+    assert_eq!(table.lookup(101), RouteOverride::Refused);
+    assert_eq!(table.lookup(50_099), RouteOverride::Refused);
+    assert_eq!(table.lookup(1), RouteOverride::Flags(0x0d));
+    assert_eq!(table.lookup(12), RouteOverride::Refused);
+    assert_eq!(table.lookup(5), RouteOverride::Default);
+}
+
+#[test]
+fn conflicting_madt_irq12_override_disarms_mouse_and_preserves_keyboard() {
+    use crate::boot_interrupt_tests::boot_policy::{interrupt_override, madt_bytes};
+    use crate::boot_interrupt_tests::topology::{
+        parse_records_with_reserve, OverrideTable, RouteOverride,
+    };
+
+    // Build a checksum-valid MADT with conflicting GSI 12 overrides and drive
+    // its policy refusal straight into real i8042 bring-up.
+    let mut records = Vec::new();
+    for flags in [0x05u16, 0x0fu16] {
+        let mut rec = [2u8, 10, 0, 12, 0, 0, 0, 0, 0, 0];
+        rec[4..8].copy_from_slice(&12u32.to_le_bytes());
+        rec[8..10].copy_from_slice(&flags.to_le_bytes());
+        records.extend_from_slice(&rec);
+    }
+    let mut madt = vec![0u8; 44];
+    madt[..4].copy_from_slice(b"APIC");
+    madt[8] = 1;
+    madt[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+    madt.extend_from_slice(&[1, 12, 2, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0]);
+    madt.extend_from_slice(&records);
+    let len = madt.len() as u32;
+    madt[4..8].copy_from_slice(&len.to_le_bytes());
+    madt[9] = 0u8.wrapping_sub(madt.iter().fold(0u8, |s, &b| s.wrapping_add(b)));
+
+    let info = parse_records_with_reserve(
+        madt_bytes(Some(&madt)).unwrap(),
+        0xfee0_0000,
+        interrupt_override,
+        |_| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    let table = OverrideTable::from_overrides(&info.interrupt_overrides);
+    assert_eq!(table.lookup(12), RouteOverride::Refused);
+
+    let ctrl = FakeI8042::new(FakeMouseReply::Ack, true);
+    ctrl.state.borrow_mut().ioapic.override_refused =
+        table.lookup(12) == RouteOverride::Refused;
+    let report = ctrl.run_bring_up();
+    assert!(report.ready, "keyboard must stay ready when masked GSI 12 policy refusal and aux disarm succeed");
+    assert!(!report.mouse_ready);
+    assert_eq!(report.reason, "ok");
+    assert_eq!(report.mouse_reason, aios_ps2kbd::IRQ12_OVERRIDE_CONFLICT);
+    assert!(report.controller_isolated);
+    {
+        let s = ctrl.state.borrow();
+        assert_eq!(s.ioapic.unmask_calls, 0);
+        assert_ne!(s.ioapic.lo & aios_ps2kbd::IOAPIC_REDIR_MASKED, 0);
+        assert!(!s.mouse_streaming);
+        assert_eq!(s.mouse_disable_cmds, 1);
+    }
+
+    // Polled keyboard continues decoding scancodes after mouse disarm.
+    ctrl.push_kbd_bytes(&[0x1e]);
+    let mut queue = aios_ps2kbd::InputQueue::new();
+    ctrl.scan_into(report.mouse_ready, &mut queue);
+    let key = only_key(&mut queue);
+    assert_eq!(key.key, aios_ps2kbd::Key::A);
+    assert_eq!(key.action, aios_ps2kbd::Action::Press);
+
+    // If hardware fails to keep GSI 12 masked despite the policy refusal, bring-up
+    // must still fail closed rather than leaving an unmasked line active.
+    let unmasked = FakeI8042::new(FakeMouseReply::Ack, true);
+    {
+        let mut s = unmasked.state.borrow_mut();
+        s.ioapic.override_refused = true;
+        s.ioapic.route_leaves_unmasked = true;
+    }
+    let bad = unmasked.run_bring_up();
+    assert!(!bad.ready);
+    assert!(!bad.mouse_ready);
+    assert_eq!(bad.reason, "irq12 mask");
+    assert_eq!(unmasked.state.borrow().ioapic.unmask_calls, 0);
+
+    // Supplementary wiring check: kernel i8042::prepare_mouse_irq12 passes
+    // ioapic::is_override_refused(MOUSE_GSI) into classify_irq12_override_policy.
+    let i8042 = include_str!("../../kernel/src/input/i8042.rs");
+    let start = i8042.find("fn prepare_mouse_irq12()").expect("prepare_mouse_irq12");
+    let rest = &i8042[start..];
+    let prepare = &rest[..rest.find("\n}\n").unwrap_or(rest.len())];
+    assert!(prepare.contains("classify_irq12_override_policy("));
+    assert!(prepare.contains("is_override_refused(MOUSE_GSI)"));
+}
+
+#[test]
+fn conflicting_madt_irq12_override_with_failed_aux_cleanup_stays_fail_closed() {
+    // Aux F5 disable timeout during policy-refusal cleanup must fail closed.
+    let timeout = FakeI8042::new(FakeMouseReply::Ack, true);
+    {
+        let mut s = timeout.state.borrow_mut();
+        s.ioapic.override_refused = true;
+        s.f5_reply = FakeF5Reply::Timeout;
+    }
+    let report = timeout.run_bring_up();
+    assert!(!report.ready);
+    assert!(!report.mouse_ready);
+    assert!(report.controller_isolated);
+    assert_eq!(report.mouse_reason, aios_ps2kbd::IRQ12_OVERRIDE_CONFLICT);
+    assert_eq!(report.reason, "aux disarm f5 timeout");
+    assert_eq!(timeout.state.borrow().ioapic.unmask_calls, 0);
+
+    // Non-isolated controller during cleanup must also fail closed.
+    let stuck = FakeI8042::new(FakeMouseReply::Ack, true);
+    {
+        let mut s = stuck.state.borrow_mut();
+        s.ioapic.override_refused = true;
+        s.cleanup_fault = CleanupFault::IbfOnEntry;
+    }
+    let stuck_report = stuck.run_bring_up();
+    assert!(!stuck_report.ready);
+    assert!(!stuck_report.mouse_ready);
+    assert!(!stuck_report.controller_isolated);
+    assert_eq!(stuck_report.mouse_reason, aios_ps2kbd::IRQ12_OVERRIDE_CONFLICT);
+    assert_eq!(stuck.state.borrow().ioapic.unmask_calls, 0);
+}
+
+#[test]
+fn madt_topology_rejects_one_byte_trailer() {
+    // Defense-in-depth check on standalone `parse_records_with_reserve`; the live
+    // boot path already refuses truncated tails earlier in `boot_policy::madt_bytes`.
+    use crate::boot_interrupt_tests::boot_policy::interrupt_override;
+    use crate::boot_interrupt_tests::topology::parse_records_with_reserve;
+
+    let mut madt = vec![0u8; 44];
+    madt[..4].copy_from_slice(b"APIC");
+    madt[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+    madt.extend_from_slice(&[1, 12, 2, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0]);
+    let ok_info = parse_records_with_reserve(&madt, 0xfee0_0000, interrupt_override, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ok_info.io_apics.len(), 1);
+
+    madt.push(0x7f); // 1-byte truncated record header trailer
+    let trailing = parse_records_with_reserve(&madt, 0xfee0_0000, interrupt_override, |_| Ok(()));
+    assert!(matches!(trailing, Ok(None)));
 }

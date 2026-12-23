@@ -15,7 +15,10 @@ pub use tables::{
     check_xsdt, ecam_bus_window, AcpiProof, DmarDrhd, IvrsIvhd, McfgRegion, TableCheckError,
 };
 use tables::{parse_head, ACPI_HEADER_LEN, MAX_TABLE_BYTES};
-pub use topology::{InterruptOverride, IoApicEntry, MadtInfo, MadtProcessor};
+pub use topology::{
+    InterruptOverride, IoApicEntry, MadtInfo, MadtProcessor, OverrideSlot, OverrideTable,
+    RouteOverride, MAX_OVERRIDES, MAX_REFUSED_HIGH,
+};
 
 static ROOT: RootSnapshot = RootSnapshot::new();
 

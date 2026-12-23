@@ -1,15 +1,11 @@
 //! Compile the actual driver; only firmware data and logging are host shims.
+extern crate alloc;
+
 #[path = "../../kernel/src/arch/x86_64/ioapic.rs"]
 pub mod ioapic;
 
-pub mod acpi {
-    pub struct InterruptOverride {
-        pub bus: u8,
-        pub source: u8,
-        pub global_vector: u32,
-        pub flags: u16,
-    }
-}
+#[path = "../../kernel/src/acpi/topology.rs"]
+pub mod acpi;
 
 #[macro_export]
 macro_rules! kprintln {

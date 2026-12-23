@@ -31,7 +31,7 @@ static BSP_APIC_ID: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8:
 ///
 /// A fixed table keeps the driver allocation-free: it is filled during
 /// bring-up and read from interrupt context.
-const MAX_OVERRIDES: usize = 16;
+use crate::acpi::{OverrideSlot, OverrideTable, RouteOverride, MAX_OVERRIDES, MAX_REFUSED_HIGH};
 static OVERRIDE_GSI: [core::sync::atomic::AtomicU32; MAX_OVERRIDES] = {
     const A: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
     [A; MAX_OVERRIDES]
@@ -40,6 +40,18 @@ static OVERRIDE_FLAGS: [core::sync::atomic::AtomicU16; MAX_OVERRIDES] = {
     const A: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
     [A; MAX_OVERRIDES]
 };
+static OVERRIDE_REFUSED_SLOTS: core::sync::atomic::AtomicU16 =
+    core::sync::atomic::AtomicU16::new(0);
+static OVERRIDE_REFUSED_LOW: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+static OVERRIDE_REFUSED_HIGH_GSIS: [core::sync::atomic::AtomicU32; MAX_REFUSED_HIGH] = {
+    const A: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+    [A; MAX_REFUSED_HIGH]
+};
+static OVERRIDE_REFUSED_HIGH_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+static OVERRIDE_REFUSED_HIGH_OVERFLOW: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 static OVERRIDE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// MADT interrupt-override flag bits (ACPI 6.5, table 5-62).
@@ -119,41 +131,91 @@ pub fn ioapic_base() -> u64 {
 /// bus is always ISA (0) in practice and the source IRQ is useful only for
 /// diagnostics.
 pub fn apply_overrides(overrides: &[crate::acpi::InterruptOverride]) {
-    let mut n = 0usize;
-    for o in overrides.iter().take(MAX_OVERRIDES) {
-        OVERRIDE_GSI[n].store(o.global_vector, core::sync::atomic::Ordering::SeqCst);
-        OVERRIDE_FLAGS[n].store(o.flags, core::sync::atomic::Ordering::SeqCst);
-        let polarity = match o.flags & POLARITY_MASK {
-            POLARITY_ACTIVE_LOW => "active-low",
-            0b01 => "active-high",
-            _ => "conforms-to-bus",
-        };
-        let trigger = match o.flags & TRIGGER_MASK {
-            TRIGGER_LEVEL => "level",
-            0b0100 => "edge",
-            _ => "conforms-to-bus",
-        };
-        crate::kprintln!(
-            "[APIC] override: bus={} irq={} -> gsi={} {polarity} {trigger}",
-            o.bus,
-            o.source,
-            o.global_vector
-        );
-        n += 1;
-    }
-    OVERRIDE_COUNT.store(n, core::sync::atomic::Ordering::SeqCst);
-    crate::kprintln!("[APIC] {n} interrupt-source override(s) applied");
-}
-
-/// The recorded override flags for `global_irq`, if any.
-fn override_flags(global_irq: u32) -> Option<u16> {
-    let count = OVERRIDE_COUNT.load(core::sync::atomic::Ordering::SeqCst);
-    for i in 0..count {
-        if OVERRIDE_GSI[i].load(core::sync::atomic::Ordering::SeqCst) == global_irq {
-            return Some(OVERRIDE_FLAGS[i].load(core::sync::atomic::Ordering::SeqCst));
+    let table = OverrideTable::from_overrides(overrides);
+    let mut refused_slots = 0u16;
+    for i in 0..table.count {
+        let slot = table.slots[i];
+        OVERRIDE_GSI[i].store(slot.gsi, core::sync::atomic::Ordering::SeqCst);
+        OVERRIDE_FLAGS[i].store(slot.flags, core::sync::atomic::Ordering::SeqCst);
+        if slot.refused {
+            refused_slots |= 1u16 << i;
+            crate::kprintln!(
+                "[APIC] WARNING: refusing conflicting MADT override for gsi={}",
+                slot.gsi
+            );
+        } else {
+            let polarity = match slot.flags & POLARITY_MASK {
+                POLARITY_ACTIVE_LOW => "active-low",
+                0b01 => "active-high",
+                _ => "conforms-to-bus",
+            };
+            let trigger = match slot.flags & TRIGGER_MASK {
+                TRIGGER_LEVEL => "level",
+                0b0100 => "edge",
+                _ => "conforms-to-bus",
+            };
+            crate::kprintln!("[APIC] override: gsi={} {polarity} {trigger}", slot.gsi);
         }
     }
-    None
+    for i in 0..table.refused_high_count {
+        OVERRIDE_REFUSED_HIGH_GSIS[i].store(
+            table.refused_high[i],
+            core::sync::atomic::Ordering::SeqCst,
+        );
+    }
+    OVERRIDE_REFUSED_SLOTS.store(refused_slots, core::sync::atomic::Ordering::SeqCst);
+    OVERRIDE_REFUSED_LOW.store(table.refused_low, core::sync::atomic::Ordering::SeqCst);
+    OVERRIDE_REFUSED_HIGH_COUNT.store(
+        table.refused_high_count,
+        core::sync::atomic::Ordering::SeqCst,
+    );
+    OVERRIDE_REFUSED_HIGH_OVERFLOW.store(
+        table.refused_high_overflow,
+        core::sync::atomic::Ordering::SeqCst,
+    );
+    OVERRIDE_COUNT.store(table.count, core::sync::atomic::Ordering::SeqCst);
+    if table.refused_low != 0 || table.refused_high_count != 0 || table.refused_high_overflow {
+        crate::kprintln!(
+            "[APIC] WARNING: isolated conflicted/overflowed MADT overrides (low_mask=0x{:08x}, high_refused={}, high_overflow={})",
+            table.refused_low,
+            table.refused_high_count,
+            table.refused_high_overflow
+        );
+    }
+    crate::kprintln!("[APIC] {} interrupt-source override(s) applied", table.count);
+}
+
+fn snapshot_overrides() -> OverrideTable {
+    let count = OVERRIDE_COUNT
+        .load(core::sync::atomic::Ordering::SeqCst)
+        .min(MAX_OVERRIDES);
+    let refused_slots = OVERRIDE_REFUSED_SLOTS.load(core::sync::atomic::Ordering::SeqCst);
+    let refused_high_count = OVERRIDE_REFUSED_HIGH_COUNT
+        .load(core::sync::atomic::Ordering::SeqCst)
+        .min(MAX_REFUSED_HIGH);
+    let mut table = OverrideTable::empty();
+    table.count = count;
+    for i in 0..count {
+        table.slots[i] = OverrideSlot {
+            gsi: OVERRIDE_GSI[i].load(core::sync::atomic::Ordering::SeqCst),
+            flags: OVERRIDE_FLAGS[i].load(core::sync::atomic::Ordering::SeqCst),
+            refused: (refused_slots & (1u16 << i)) != 0,
+        };
+    }
+    table.refused_low = OVERRIDE_REFUSED_LOW.load(core::sync::atomic::Ordering::SeqCst);
+    table.refused_high_count = refused_high_count;
+    for i in 0..refused_high_count {
+        table.refused_high[i] =
+            OVERRIDE_REFUSED_HIGH_GSIS[i].load(core::sync::atomic::Ordering::SeqCst);
+    }
+    table.refused_high_overflow =
+        OVERRIDE_REFUSED_HIGH_OVERFLOW.load(core::sync::atomic::Ordering::SeqCst);
+    table
+}
+
+/// Whether MADT override conflicts or capacity overflow refused routing `global_irq`.
+pub fn is_override_refused(global_irq: u32) -> bool {
+    snapshot_overrides().lookup(global_irq) == RouteOverride::Refused
 }
 
 fn ioapic_addr() -> u64 {
@@ -205,7 +267,20 @@ fn max_pin_from_version(version: u32) -> Result<u32, &'static [u8]> {
 pub fn route_redirection(global_irq: u32, vector: u8) {
     let base = IOAPIC_GLOBAL_BASE.load(core::sync::atomic::Ordering::SeqCst);
     let destination = bsp_apic_id();
-    route_redirection_with(global_irq, base, vector, override_flags(global_irq), destination, ioapic_write);
+    let flags = match snapshot_overrides().lookup(global_irq) {
+        RouteOverride::Default => None,
+        RouteOverride::Flags(flags) => Some(flags),
+        RouteOverride::Refused => {
+            if global_irq >= base && global_irq - base <= 119 {
+                ioapic_write(0x10 + 2 * (global_irq - base), REDIR_MASKED);
+            }
+            crate::kprintln!(
+                "[APIC] ERROR: refusing IOAPIC route for GSI {global_irq} (conflicting or overflowed MADT override)"
+            );
+            return;
+        }
+    };
+    route_redirection_with(global_irq, base, vector, flags, destination, ioapic_write);
 }
 
 /// Shared register transaction for the hardware route and host register fixture.
@@ -252,6 +327,12 @@ pub fn read_redirection(global_irq: u32) -> (u32, u32) {
 
 /// Unmask a previously routed line so it can deliver.
 pub fn unmask(global_irq: u32) {
+    if snapshot_overrides().lookup(global_irq) == RouteOverride::Refused {
+        crate::kprintln!(
+            "[APIC] ERROR: refusing IOAPIC unmask for GSI {global_irq} (conflicting or overflowed MADT override)"
+        );
+        return;
+    }
     let (lo, hi) = read_redirection(global_irq);
     let reg_lo = redir_lo_reg(global_irq);
     ioapic_write(reg_lo, lo & !REDIR_MASKED);

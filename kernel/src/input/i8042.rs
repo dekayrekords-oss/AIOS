@@ -20,11 +20,10 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use aios_ps2kbd::{
-    bring_up_i8042, scan_controller, shell_byte, take_aux_irq, unmask_irq12_route,
-    verify_masked_irq12_destination, verify_masked_irq12_route, Classifier, Decoder, InputEvent,
-    InputQueue, MaskedIrq12Outcome,
-    MouseButton, MouseDecoder, MousePacket, PostUnmaskIrq12Fault, UnmaskIrq12Outcome,
-    IOAPIC_REDIR_MASKED, STATUS_AUX, STATUS_OBF,
+    bring_up_i8042, classify_irq12_override_policy, scan_controller, shell_byte, take_aux_irq,
+    unmask_irq12_route, verify_masked_irq12_destination, verify_masked_irq12_route, Classifier,
+    Decoder, InputEvent, InputQueue, MaskedIrq12Outcome, MouseButton, MouseDecoder, MousePacket,
+    PostUnmaskIrq12Fault, UnmaskIrq12Outcome, IOAPIC_REDIR_MASKED, STATUS_AUX, STATUS_OBF,
 };
 
 #[path = "aux_service.rs"]
@@ -465,6 +464,10 @@ fn prepare_mouse_irq12() -> MaskedIrq12Outcome {
         crate::arch::x86_64::smp::idt_gate_present,
         |vector| crate::arch::x86_64::ioapic::route_redirection(MOUSE_GSI, vector),
         || crate::arch::x86_64::ioapic::read_redirection(MOUSE_GSI).0,
+    );
+    let outcome = classify_irq12_override_policy(
+        outcome,
+        crate::arch::x86_64::ioapic::is_override_refused(MOUSE_GSI),
     );
     verify_masked_irq12_destination(
         outcome,
