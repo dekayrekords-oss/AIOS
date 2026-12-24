@@ -6245,3 +6245,220 @@ fn bar_refusal_notice_retries_when_window_damage_is_refused() {
     drop(cleanup);
     drop(lock);
 }
+
+fn assistant_pixels(win: WinId) -> Vec<u32> {
+    wm::with_window_surface(win, |surface| surface.words().to_vec()).expect("assistant surface")
+}
+
+fn assert_assistant_sep_row(win: WinId, reason: Option<&str>) {
+    let cell = layout::compute(1280, 800).expect("1280x800 layout").cell;
+    let client = wm::window_client_rect(win).expect("assistant client");
+    let cols = client.w as usize / cell;
+    let rows = client.h as usize / cell;
+    let sep_row = rows - 2;
+    let stride = cols * cell;
+    let mut expected_pixels = vec![0u32; stride * cell];
+    let mut expected =
+        aios_text_render::Surface::new(&mut expected_pixels, stride, cell, stride, FMT)
+            .expect("expected sep row");
+    for col in 0..cols {
+        let ch = reason.and_then(|r| r.chars().nth(col));
+        aios_text_render::draw_cell(
+            &mut expected,
+            col * cell,
+            0,
+            cell,
+            cell,
+            &aios_text_render::Cell {
+                ch: ch.unwrap_or('-'),
+                fg: if ch.is_some() { 9 } else { 8 },
+                bg: 0,
+                bold: false,
+            },
+        );
+    }
+    wm::with_window_surface(win, |surface| {
+        for y in 0..cell {
+            assert_eq!(
+                &surface.row(sep_row * cell + y).expect("assistant surface row")[..stride],
+                expected.row(y).expect("expected row"),
+                "assistant separator row mismatch for reason={reason:?}"
+            );
+        }
+    })
+    .expect("assistant surface");
+}
+
+#[test]
+fn assistant_damage_refusal_after_render_retries_full_window_damage_on_next_service() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    let assistant = assistant_window::win().expect("assistant window");
+    assert!(wm::focus(assistant));
+    // Park the pointer outside the assistant client area (x=994..1268).
+    wm::set_pointer(0, 0);
+    compositor::present();
+
+    let baseline = assistant_pixels(assistant);
+    assert_eq!(client_back_buffer_pixels(assistant), baseline);
+
+    // Type a character into the assistant, then arm a 1-shot borrow refusal on
+    // `wm::damage_window_rect`. `Assistant::render` paints the client surface
+    // and commits `self.grid`, so the next idle `service()` gets `RenderDamage::NONE`
+    // and must still retry `wm::damage_window(assistant)` via `damage_dirty`.
+    assert_eq!(
+        wm::handle_key(&key(Key::A, Action::Press, false)),
+        Some(assistant)
+    );
+    let refusals_before = wm::reentrancy_refusals();
+    let dmg_refusal = wm::refuse_window_damage_borrow_for_test();
+    session::service();
+    drop(dmg_refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals_before.wrapping_add(1));
+
+    let after_surface = assistant_pixels(assistant);
+    assert_ne!(
+        after_surface, baseline,
+        "Assistant::render painted the echoed key into the client surface"
+    );
+    assert_eq!(
+        client_back_buffer_pixels(assistant),
+        baseline,
+        "refused damage_window_rect leaves composed assistant stale until retried"
+    );
+
+    session::service();
+    assert_eq!(
+        client_back_buffer_pixels(assistant),
+        after_surface,
+        "next idle service must retry damage_window(assistant) and present the echoed key"
+    );
+
+    let transfers_after = compositor::transfer_calls();
+    session::service();
+    assert_eq!(
+        compositor::transfer_calls(),
+        transfers_after,
+        "assistant damage_dirty must clear after recovery"
+    );
+
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn assistant_key_queue_overflow_reports_drop_once_and_resets_on_reopen() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    let assistant = assistant_window::win().expect("assistant window");
+    assert!(wm::focus(assistant));
+    wm::set_pointer(0, 0);
+    compositor::present();
+    let logs = crate::desktop_host::captured_logs::capture();
+
+    // Normal typing within queue capacity logs nothing and leaves sep_row clean.
+    assert_eq!(
+        wm::handle_key(&key(Key::A, Action::Press, false)),
+        Some(assistant)
+    );
+    session::service();
+    assert!(logs.take().is_empty());
+    assert_assistant_sep_row(assistant, None);
+
+    // Overflow the 32-slot assistant EventQueue by 3 (1 release + 34 presses).
+    assert_eq!(
+        wm::handle_key(&key(Key::LShift, Action::Release, false)),
+        Some(assistant)
+    );
+    for _ in 0..(aios_ps2kbd::QUEUE_CAPACITY + 2) {
+        assert_eq!(
+            wm::handle_key(&key(Key::X, Action::Press, false)),
+            Some(assistant)
+        );
+    }
+    assert_eq!(wm::dropped_keys(assistant), 3);
+
+    // First service drains surviving keys, logs overflow once, and paints KEYS_DROPPED.
+    session::service();
+    assert_eq!(
+        logs.take(),
+        vec!["[DESKTOP] assistant key queue overflow dropped=3".to_string()]
+    );
+    assert_assistant_sep_row(assistant, Some(assistant::KEYS_DROPPED));
+
+    // Second service with no new drop is quiet while banner stays visible until edited.
+    session::service();
+    assert!(logs.take().is_empty());
+    assert_assistant_sep_row(assistant, Some(assistant::KEYS_DROPPED));
+
+    // Busy-compositor refusal (wm::dropped_keys returning 0) neither logs nor resets watermark.
+    let bar = session::bar_window();
+    assert!(wm::with_window_surface(bar, |_| {
+        session::service();
+    })
+    .is_some());
+    assert!(logs.take().is_empty());
+    session::service();
+    assert!(logs.take().is_empty());
+
+    // Editing the input clears the refusal banner without re-logging the old drop.
+    assert_eq!(
+        wm::handle_key(&key(Key::Backspace, Action::Press, false)),
+        Some(assistant)
+    );
+    session::service();
+    assert!(logs.take().is_empty());
+    assert_assistant_sep_row(assistant, None);
+
+    // Another overflow burst advances dropped 3 -> 5, logs once, and re-shows KEYS_DROPPED.
+    for _ in 0..(aios_ps2kbd::QUEUE_CAPACITY + 2) {
+        assert_eq!(
+            wm::handle_key(&key(Key::Y, Action::Press, false)),
+            Some(assistant)
+        );
+    }
+    assert_eq!(wm::dropped_keys(assistant), 5);
+    session::service();
+    assert_eq!(
+        logs.take(),
+        vec!["[DESKTOP] assistant key queue overflow dropped=5".to_string()]
+    );
+    assert_assistant_sep_row(assistant, Some(assistant::KEYS_DROPPED));
+
+    // Closing and reopening the assistant resets the drop watermark for the new window.
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'2'), None);
+    assert!(assistant_window::win().is_none());
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'2'), None);
+    let reopened = assistant_window::win().expect("reopened assistant");
+    assert_ne!(reopened, assistant);
+    assert_eq!(wm::focused(), Some(reopened));
+    let toggle_logs = logs.take();
+    assert!(
+        toggle_logs.iter().any(|line| line.contains("assistant closed"))
+            && toggle_logs.iter().any(|line| line.contains("assistant opened"))
+    );
+
+    for _ in 0..=aios_ps2kbd::QUEUE_CAPACITY {
+        assert_eq!(
+            wm::handle_key(&key(Key::Z, Action::Press, false)),
+            Some(reopened)
+        );
+    }
+    assert_eq!(wm::dropped_keys(reopened), 1);
+    session::service();
+    assert_eq!(
+        logs.take(),
+        vec!["[DESKTOP] assistant key queue overflow dropped=1".to_string()]
+    );
+    assert_assistant_sep_row(reopened, Some(assistant::KEYS_DROPPED));
+
+    drop(logs);
+    drop(cleanup);
+    drop(lock);
+}

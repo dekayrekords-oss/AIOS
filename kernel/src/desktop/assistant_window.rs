@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use super::assistant::{Assistant, LlmEvent, RenderDamage, Role};
+use super::assistant::{Assistant, LlmEvent, Role};
 use super::wm::{self, Rect, WinId};
 
 /// The cell size the panel falls back to when no session layout fits the
@@ -97,6 +97,66 @@ static STATE: StateCell = StateCell(UnsafeCell::new(None));
 /// exactly like `STATE`: the session reads it immediately after the call it
 /// made, in the same thread.
 static CREATED_BY_LAST_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Per-window damage retry and key-drop tracking kept outside `State` so the
+/// rollback fixture's extracted `open_without_transport` keeps its exact layout.
+struct WindowSync {
+    win: WinId,
+    damage_dirty: bool,
+    dropped_keys: u32,
+}
+
+impl WindowSync {
+    const EMPTY: Self = Self {
+        win: WinId::INVALID,
+        damage_dirty: false,
+        dropped_keys: 0,
+    };
+}
+
+struct SyncCell(UnsafeCell<WindowSync>);
+
+// SAFETY: single-owner global on the desktop thread, like `STATE`.
+unsafe impl Sync for SyncCell {}
+
+static SYNC: SyncCell = SyncCell(UnsafeCell::new(WindowSync::EMPTY));
+
+fn sync_for(win: WinId) -> &'static mut WindowSync {
+    // SAFETY: see SyncCell; single desktop thread, never held across callbacks.
+    let track = unsafe { &mut *SYNC.0.get() };
+    if track.win != win {
+        *track = WindowSync {
+            win,
+            damage_dirty: false,
+            dropped_keys: 0,
+        };
+    }
+    track
+}
+
+fn reset_sync() {
+    // SAFETY: see SyncCell; single desktop thread, called only when `STATE` is cleared.
+    unsafe {
+        *SYNC.0.get() = WindowSync::EMPTY;
+    }
+}
+
+fn note_dropped_keys(s: &mut State, win: WinId) {
+    let dropped = wm::dropped_keys(win);
+    let advanced = {
+        let track = sync_for(win);
+        if dropped > track.dropped_keys {
+            track.dropped_keys = dropped;
+            true
+        } else {
+            false
+        }
+    };
+    if advanced {
+        crate::kprintln!("[DESKTOP] assistant key queue overflow dropped={dropped}");
+        s.panel.refuse(super::assistant::KEYS_DROPPED);
+    }
+}
 
 /// Bytes the panel itself needs for a `cols` x `rows` grid: two cell grids at
 /// eight bytes a cell, plus room for the transcript.
@@ -230,19 +290,25 @@ fn render(s: &mut State, win: WinId) {
         return;
     };
     let cell = s.cell;
-    let mut damage = RenderDamage::NONE;
-    wm::with_window_surface(win, |surface| {
-        damage = s.panel.render(surface, cell, cell);
-    });
-    if damage.full {
-        wm::damage_window(win);
+    let Some(damage) = wm::with_window_surface(win, |surface| {
+        s.panel.render(surface, cell, cell)
+    }) else {
+        return;
+    };
+    let dirty = sync_for(win).damage_dirty;
+    if dirty || damage.full {
+        let damaged = wm::damage_window(win);
+        sync_for(win).damage_dirty = !damaged;
         return;
     }
     for &row in damage.rows() {
-        wm::damage_window_rect(
+        if !wm::damage_window_rect(
             win,
             Rect::new(0, row as i32 * cell as i32, client.w, cell as u32),
-        );
+        ) {
+            sync_for(win).damage_dirty = true;
+            return;
+        }
     }
 }
 
@@ -410,6 +476,7 @@ pub fn close() -> bool {
     unsafe {
         *STATE.0.get() = None;
     }
+    reset_sync();
     true
 }
 
@@ -431,6 +498,7 @@ mod tests {
         unsafe {
             *super::STATE.0.get() = None;
         }
+        super::reset_sync();
         let _ = wm::dispose_owned();
         llm_bridge_glue::reset();
     }
