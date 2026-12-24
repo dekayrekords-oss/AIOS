@@ -1,5 +1,5 @@
 name: AIOS public host checks
-run-name: Input and console warning cleanup with framebuffer ring test and UEFI link
+run-name: boot-b92 A25-522 top-bar and sysinfo refresh retry
 'on':
   workflow_dispatch:
 permissions:
@@ -10,7 +10,7 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/warn-misc-2a791f5e'
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/boot-b92-20261224'
     name: desktop-boot / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -18,18 +18,18 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        check: [host-tests, bridge-worker-kernel]
+        check: [host-tests, bridge-worker-kernel, physical-ranges, reservations]
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: '81b184192c5a46ddb1e5b26a06469029bf561317'
+      SOURCE_SHA: '26562c04643cad14f7196f74ff6ed6371a4ea6cc'
       REVISION: desktop-boot
     steps:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '81b184192c5a46ddb1e5b26a06469029bf561317'
+          ref: '26562c04643cad14f7196f74ff6ed6371a4ea6cc'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -51,28 +51,1794 @@ jobs:
           rustc --edition=2021 --test .github/host/output_mirror.rs -o "$RUNNER_TEMP/mirror"
           "$RUNNER_TEMP/mirror" | tee "$RUNNER_TEMP/mirror.log"
           grep -Fx 'test framebuffer_output_keeps_order_across_overflow_and_wrap ... ok' "$RUNNER_TEMP/mirror.log" >> "$GITHUB_STEP_SUMMARY"
-      - name: Build and embed the bridge and worker, then link the UEFI kernel
+      - name: Check the three framebuffer console begin refusals on the fixed source
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -C
+          export AIOS_FB_BEGIN_PATH="$RUNNER_TEMP/fb-begin-refusals.rs"
+          sed -n '/^const COLS: usize = 80;$/p; /^const ROWS: usize = 24;$/p; /^#\[derive(Clone, Copy, Debug, Default, PartialEq, Eq)\]$/,/^}$/p; /^struct Cons {$/,/^}$/p; /^struct ConsCell(UnsafeCell<Cons>);$/p; /^unsafe impl Sync for ConsCell {}$/p; /^static CONS: ConsCell = ConsCell(UnsafeCell::new(Cons {$/,/^}));$/p; /^fn cons()/,/^}$/p; /^pub fn presentation_stats()/,/^}$/p; /^fn offscreen_buffer(/,/^}$/p; /^pub fn begin() {$/,/^}$/p; /^pub fn stop() {$/,/^}$/p' kernel/src/input/fb.rs > "$AIOS_FB_BEGIN_PATH"
+          grep -Fx 'const COLS: usize = 80;' "$AIOS_FB_BEGIN_PATH"
+          grep -Fx 'const ROWS: usize = 24;' "$AIOS_FB_BEGIN_PATH"
+          grep -Fx 'fn offscreen_buffer(words: usize) -> Option<alloc::vec::Vec<u32>> {' "$AIOS_FB_BEGIN_PATH"
+          grep -Fx '    buffer.try_reserve_exact(words).ok()?;' "$AIOS_FB_BEGIN_PATH"
+          grep -Fx 'pub fn begin() {' "$AIOS_FB_BEGIN_PATH"
+          grep -Fx 'pub fn stop() {' "$AIOS_FB_BEGIN_PATH"
+          grep -F 'crate::graphics::descriptor()' "$AIOS_FB_BEGIN_PATH"
+          grep -F 'Viewport::compute(' "$AIOS_FB_BEGIN_PATH"
+          grep -F 'vp.required_buffer_words()' "$AIOS_FB_BEGIN_PATH"
+          rustc --edition=2021 --test .github/host/fb_begin.rs -o "$RUNNER_TEMP/fb_begin_refusals"
+          "$RUNNER_TEMP/fb_begin_refusals" fb:: --test-threads=1 | tee "$RUNNER_TEMP/fb_begin_refusals.log"
+          for expected in \
+            a_machine_with_no_framebuffer_leaves_the_console_off \
+            a_screen_the_console_cannot_hold_is_refused_and_named \
+            a_buffer_size_that_overflows_leaves_the_console_off_silently \
+            a_screen_the_console_fits_starts_it_once; do
+            grep -Fx "test fb::$expected ... ok" "$RUNNER_TEMP/fb_begin_refusals.log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          grep -F 'test result: ok. 4 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/fb_begin_refusals.log" >> "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/fb_begin_refusals" viewport:: --test-threads=1 | tee "$RUNNER_TEMP/viewport.log"
+          grep -Fx 'test viewport::tests::test_damage_full_mark_all_and_reset_on_both_console_layouts ... ok' "$RUNNER_TEMP/viewport.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test result: ok. 6 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/viewport.log" >> "$GITHUB_STEP_SUMMARY"
+          git diff --exit-code HEAD
+      - name: Test desktop input routing and PS/2 queue recovery
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -C
+          export AIOS_DESKTOP_POLL_PATH="$RUNNER_TEMP/desktop-poll.rs"
+          export AIOS_FOCUS_CHORD_PATH="$RUNNER_TEMP/focus-chord.rs"
+          export AIOS_LAUNCHER_DRAIN_PATH="$RUNNER_TEMP/launcher-drain.rs"
+          export AIOS_MOUSE_PACKET_PATH="$RUNNER_TEMP/mouse-packet.rs"
+          export AIOS_AUX_RING_PATH="$RUNNER_TEMP/aux-ring.rs"
+          sed -n '/^pub fn poll_shell_byte(/,/^}/p' kernel/src/input/mod.rs > "$AIOS_DESKTOP_POLL_PATH"
+          sed -n '/^pub fn is_focus_chord(/,/^}/p' kernel/src/desktop/wm.rs > "$AIOS_FOCUS_CHORD_PATH"
+          sed -n '/^pub fn drain_consumed</,/^}/p' kernel/src/desktop/launcher.rs > "$AIOS_LAUNCHER_DRAIN_PATH"
+          sed -n '/^fn push_mouse_packet(/,/^}/p' kernel/src/input/i8042.rs > "$AIOS_MOUSE_PACKET_PATH"
+          {
+            sed -n '/^const AUX_QUEUE_CAPACITY:/,/^static AUX_DROPPED:/p' kernel/src/input/i8042.rs
+            sed -n '/^fn aux_push(/,/^}/p; /^fn aux_pop(/,/^}/p; /^fn aux_clear(/,/^}/p' kernel/src/input/i8042.rs
+          } > "$AIOS_AUX_RING_PATH"
+          grep -F 'i8042::drain_input_events' "$AIOS_DESKTOP_POLL_PATH"
+          grep -F 'launcher::drain_consumed' "$AIOS_DESKTOP_POLL_PATH"
+          grep -F 'matches!(' "$AIOS_FOCUS_CHORD_PATH"
+          grep -F 'let byte = next()?;' "$AIOS_LAUNCHER_DRAIN_PATH"
+          grep -F 'd.queue.push(InputEvent::PointerMove' "$AIOS_MOUSE_PACKET_PATH"
+          grep -F 'AUX_RESYNC[write].store(true' "$AIOS_AUX_RING_PATH"
+          grep -F 'Some((byte, resync))' "$AIOS_AUX_RING_PATH"
+          cat .github/host/desktop_input.rs > xtask/tests/desktop_input.rs
+          trap 'rm -f xtask/tests/desktop_input.rs' EXIT
+          cargo test --locked --release -p xtask --test desktop_input -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/desktop-input.log"
+          for expected in \
+            desktop_motion_and_buttons_reach_the_wm_in_order \
+            desktop_keys_preserve_focus_chords_releases_and_launcher_ownership \
+            no_focus_fallback_drains_consumed_bytes_and_preserves_session_priority \
+            mouse_packets_emit_motion_before_edges_and_only_changed_buttons \
+            aux_ring_marks_the_first_byte_after_a_drop_for_resync \
+            aux_clear_discards_published_bytes_without_rewinding_the_producer; do
+            grep -Fx "test $expected ... ok" "$RUNNER_TEMP/desktop-input.log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          grep -F 'test result: ok. 6 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/desktop-input.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check desktop startup and refused cleanup on the fixed source
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -C
+          export AIOS_BOOT_PATH="$RUNNER_TEMP/session-transaction.rs"
+          export AIOS_ARM_PATH="$RUNNER_TEMP/arm-shell.rs"
+          export AIOS_FB_STATE_PATH="$RUNNER_TEMP/fb-state.rs"
+          export AIOS_LAUNCH_PATH="$RUNNER_TEMP/launch-tail.rs"
+          export AIOS_SHELL_LINE_PATH="$RUNNER_TEMP/shell-line.rs"
+          export AIOS_SHELL_RUN_PATH="$RUNNER_TEMP/shell-run-prefix.rs"
+          export AIOS_FB_BEGIN_PATH="$RUNNER_TEMP/fb-begin.rs"
+          # Keep the actual boot summary and unconditional serial handoff.
+          printf 'pub fn launch(db: &crate::memory::MemoryDb) -> ! {\n' > "$AIOS_LAUNCH_PATH"
+          sed -n '/^    if !desktop::session::boot()/,$p' kernel/src/main.rs >> "$AIOS_LAUNCH_PATH"
+          # Run the real shell through its first completed serial line. Replace
+          # only command dispatch with a host sentinel; do not copy its ordering.
+          sed -n '/^pub fn run(/,/^        let n = read_line(&mut line);/p' kernel/src/shell.rs > "$AIOS_SHELL_RUN_PATH"
+          printf '        crate::shell_reached(db, &line[..n]);\n    }\n}\n' >> "$AIOS_SHELL_RUN_PATH"
+          sed -n '/^const PROMPT:/p; /^pub(crate) const LINE_MAX:/p; /^fn read_line(/,/^}/p' kernel/src/shell.rs > "$AIOS_SHELL_LINE_PATH"
+          sed -n '/^fn offscreen_buffer(/,/^}/p; /^pub fn begin(/,/^}/p' kernel/src/input/fb.rs > "$AIOS_FB_BEGIN_PATH"
+          grep -Fx '    shell::run(db)' "$AIOS_LAUNCH_PATH"
+          grep -Fx '    crate::input::arm_shell();' "$AIOS_SHELL_RUN_PATH"
+          grep -Fx '        let n = read_line(&mut line);' "$AIOS_SHELL_RUN_PATH"
+          grep -F 'arch::serial_read_byte()' "$AIOS_SHELL_LINE_PATH"
+          grep -F 'buffer.try_reserve_exact(words).ok()?;' "$AIOS_FB_BEGIN_PATH"
+          sed -n '/^pub fn arm_shell(/,/^}/p' kernel/src/input/mod.rs > "$AIOS_ARM_PATH"
+          sed -n '/^pub fn is_running(/,/^}/p; /^pub fn fb_takeover_allowed(/,/^}/p; /^pub fn display_available(/,/^}/p' kernel/src/desktop/session.rs > "$AIOS_FB_STATE_PATH"
+          grep -F 'fb::begin();' "$AIOS_ARM_PATH"
+          grep -F 'pub fn fb_takeover_allowed(' "$AIOS_FB_STATE_PATH"
+          grep -F 'wm::compositor_installed()' "$AIOS_FB_STATE_PATH"
+          export AIOS_DIAG_PATH="$RUNNER_TEMP/diag-gate.rs"
+          sed -n '/^fn gated_display_command(/,/^}/p; /^fn reconcile_display_after_selftest(/,/^}/p' kernel/src/shell.rs > "$AIOS_DIAG_PATH"
+          grep -F 'session::display_available()' "$AIOS_DIAG_PATH"
+          grep -F 'stop_console();' "$AIOS_DIAG_PATH"
+          export AIOS_DISPOSE_PATH="$RUNNER_TEMP/dispose-window.rs"
+          export AIOS_BATTERY_PATH="$RUNNER_TEMP/battery.rs"
+          sed -n '/^pub const READY_MARKER:/p; /^pub const FIRST_PRESENT_ATTEMPTS:/p; /^struct Attempt {/,/^}/p; /^fn rollback(/,/^}/p; /^fn incomplete(/,/^}/p; /^pub fn boot(/,/^}/p' kernel/src/desktop/session.rs > "$AIOS_BOOT_PATH"
+          sed -n '/const CELL:/p; /const MIN_COLS:/p; /const MIN_ROWS:/p; /const SLACK:/p; /const TITLE:/p; /^fn panel_bytes(/,/^}/p; /^fn session_cell(/,/^}/p; /^static CREATED_BY_LAST_OPEN/p; /^fn open_without_transport(/,/^}/p; /^pub fn open_deferred(/,/^}/p; /^pub fn created_by_last_open(/,/^}/p; /^pub fn start_transport(/,/^}/p; /^pub fn dispose_window(/,/^}/p' kernel/src/desktop/assistant_window.rs > "$AIOS_DISPOSE_PATH"
+          sed -n '/^const CHECKS:/,/^\];/p; /^pub fn run(/,/^}/p; /^fn release(/,/^}/p' kernel/src/desktop/guest_test.rs > "$AIOS_BATTERY_PATH"
+          grep -F 's.rollback_incomplete' "$AIOS_BOOT_PATH"
+          grep -F 'wm::destroy_window(' "$AIOS_DISPOSE_PATH"
+          grep -F 'fn open_without_transport(' "$AIOS_DISPOSE_PATH"
+          grep -F 'const MIN_COLS: usize' "$AIOS_DISPOSE_PATH"
+          grep -F 'pub fn run(' "$AIOS_BATTERY_PATH"
+          grep -F 'fn release() -> Result' "$AIOS_BATTERY_PATH"
+          grep -F 'fn incomplete(' "$AIOS_BOOT_PATH"
+          # Use the production compositor and its existing xtask dependencies.
+          test ! -e xtask/tests/desktop_rollback.rs
+          test ! -L xtask/tests/desktop_rollback.rs
+          cat .github/host/rollback.rs > xtask/tests/desktop_rollback.rs
+          trap 'rm -f xtask/tests/desktop_rollback.rs' EXIT
+          cargo test --locked -p xtask --test desktop_rollback -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/rollback.log"
+          for expected in \
+            pre_ownership_refusals_leave_no_trace \
+            post_install_construction_refusals_release_and_allow_retry \
+            first_present_retry_and_exhaustion_commit_or_roll_back \
+            assistant_and_bridge_start_refusals_do_not_block_desktop \
+            battery_releases_its_own_compositor_before_first_frame \
+            rollback_keeps_compositor_after_refused_assistant_destroy \
+            foreign_compositor_is_never_touched_by_the_battery \
+            first_frame_ownership_and_rollback_faults \
+            a_foreign_compositor_keeps_the_fallback_on_serial \
+            an_incomplete_rollback_keeps_the_fallback_on_serial \
+            a_clean_release_allows_the_framebuffer_fallback \
+            the_display_gate_refuses_every_owner_and_allows_a_free_screen \
+            a_refused_battery_release_stops_the_console_and_keeps_the_gate_shut \
+            launch_refusals_reach_the_real_serial_line_reader \
+            incomplete_launch_rollback_keeps_serial_input_and_the_owner \
+            transport_start_refusal_preserves_desktop_and_serial_input \
+            display_gate_refusal_leaves_the_serial_reader_usable \
+            framebuffer_startup_refusals_keep_shell_arming_and_serial_input \
+            the_assistant_window_refuses_a_client_too_small_for_a_panel \
+            the_assistant_window_refuses_when_the_heap_cannot_hold_the_panel \
+            the_assistant_window_records_whether_it_created_the_window \
+            a_screen_with_no_room_for_the_assistant_keeps_three_windows \
+            short_first_blits_retry_before_ready_or_roll_back \
+            a_partial_first_frame_commits_without_a_second_try; do
+            grep -Fx "test $expected ... ok" "$RUNNER_TEMP/rollback.log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          grep -Fx 'test kernel_shell_route_follows_display_ownership ... ok' "$RUNNER_TEMP/rollback.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test result: ok. 25 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/rollback.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Test the kernel transfer path on an in-memory display
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -C
+          export AIOS_TRANSFER_SOURCE="$RUNNER_TEMP/transfer.rs"
+          sed -n '/^pub fn init_from_graphics(/,/^}/p; /^pub fn present(/,/^}/p' kernel/src/desktop/compositor.rs > "$AIOS_TRANSFER_SOURCE"
+          grep -F 'wm::init_with_ownership(' "$AIOS_TRANSFER_SOURCE"
+          grep -F 'hw.blit_subrect(' "$AIOS_TRANSFER_SOURCE"
+          cat .github/host/first_present.rs > xtask/tests/first_present.rs
+          cargo test --locked --release -p xtask --test first_present -- --exact \
+            padded_first_frame_retry_and_client_damage \
+            the_compositor_refusal_names_the_real_cause \
+            present_transfers_zero_bytes_and_rows_after_no_compositor_or_busy_init_refusals \
+            --test-threads=1 | tee "$RUNNER_TEMP/first.log"
+          grep -Fx 'test padded_first_frame_retry_and_client_damage ... ok' "$RUNNER_TEMP/first.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test the_compositor_refusal_names_the_real_cause ... ok' "$RUNNER_TEMP/first.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test present_transfers_zero_bytes_and_rows_after_no_compositor_or_busy_init_refusals ... ok' "$RUNNER_TEMP/first.log" >> "$GITHUB_STEP_SUMMARY"
+          git diff --exit-code HEAD
+      - name: Test scheduling, decoding, desktop replies and bridge queues
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p aios-gguf --lib -- --test-threads=2 | tee "$RUNNER_TEMP/gguf.log"
+          cargo test --locked --release -p xtask --test boot_frame -- --test-threads=1 | tee "$RUNNER_TEMP/frame.log"
+          cargo test --locked --release -p xtask --test ioapic -- --test-threads=1 | tee "$RUNNER_TEMP/ioapic.log"
+          cargo test --locked --release -p xtask --test acpi_root -- --test-threads=1 | tee "$RUNNER_TEMP/acpi-root.log"
+          cargo test --locked --release -p xtask --bin xtask -- assistant_tests:: llm_bridge_tests:: llm_start_gate_tests:: desktop_tests:: sync_diag_tests:: bootcfg_tests:: graphics_tests:: fpu_model_tests:: boot_interrupt_tests:: source_guards::boot_interrupt_failures_refuse_before_timer_start source_guards::kernel_fatal_exceptions_use_terminal_console_admission_before_the_optional_raster source_guards::interrupt_stack_allocation_refuses_before_descriptor_setup pci_config_tests:: boot_storage_probe_tests:: source_guards::storage_probe_reserves_mount_before_exfat_open_and_publishes_without_readmission source_guards::xdata_admission_precedes_both_writable_opens_and_transfer_never_readmits source_guards::ap_targets_pin_the_bsp_before_the_firmware_order_and_capacity_limit source_guards::unavailable_ap_trampoline_pages_allow_bsp_boot_without_low_memory_access source_guards::a_failed_ap_launch_stops_patch_reuse_and_keeps_all_ap_storage_alive source_guards::bsp_acceptance_requires_patch_progress_and_a_successful_fpu_probe source_guards::ap_counters_and_parking_cannot_bypass_the_bsp_launch_decision source_guards::ap_fpu_init_failure_emits_distinct_reason_before_halt source_guards::ap_launch_wait_rejection_emits_distinct_reason_before_halt source_guards::ap_claim_online_failure_emits_distinct_reason_before_halt source_guards::ap_mark_parked_failure_emits_distinct_reason_before_halt source_guards::ap_halt_reason_uses_per_cpu_latch_and_non_waiting_console_try_lock source_guards::bsp_drains_latched_ap_halt_reasons_under_console_lock_at_summary_and_pre_desktop source_guards::bsp_stack_setup_and_apic_mapping_refuse_before_use source_guards::smp_waits_use_wrapping_elapsed_tsc_with_existing_fallbacks source_guards::block_request_storage_is_reserved_before_frames_and_transport_publication adapter_flow_tests::session_storage_refusal_precedes_dma_ownership_and_first_request_id adapter_flow_tests::completion_stash_reserves_for_unreaped_resets_and_never_grows_while_draining dma_state_tests::dma_metadata_refusal_precedes_any_pinned_frame_allocation dma_state_tests::dma_frame_allocator_refusal_never_publishes_a_partial_pool source_guards::raw_body_extraction_survives_quoted_comment_markers source_guards::rust_comment_filter_preserves_literals_and_separates_asm_hash_comments source_guards::acpi_root_capture_precedes_exit_and_post_exit_lookups_use_only_snapshot source_guards::entry_switch_precedes_rust_boot_body source_guards::entry_firmware_return_is_forbidden_after_ebs source_guards::entry_stack_nx_and_guard_are_checked_after_enforcement source_guards::bsp_handoff_uses_guarded_kernel_stack nx_policy_tests:: source_guards::bsp_nxe_is_verified_before_nx_mappings_and_cr3 shm_tests:: shm_alloc_tests:: source_guards::shm_admission_map_and_frame_return_keep_the_owner_charge gpu_tests::pinned_quota_model gpu_tests::dmem_quota_model gpu_tests::nv_step4_block_quota_and_ledger_close_at_the_cap source_guards::boot_battery_ source_guards::m2_2_fpu_ source_guards::boot_retries_a_failed_first_present_without_sleeping source_guards::boot_r1_acpi_reclaim_never_enters_the_frame_pool source_guards::memory_db_lives_in_a_kernel_static_not_on_the_boot_stack source_guards::ebs_c1_pre_exit_capacity_and_reservations source_guards::the_body_matcher_survives_braces_inside_literals source_guards::ebs_c2_bitmap_allocated_before_exit_only source_guards::ebs_c4_cutover_copies_the_final_map_and_installs_once source_guards::the_battery_releases_its_compositor_on_every_path source_guards::the_framebuffer_fallback_respects_compositor_ownership source_guards::the_shell_display_gate_asks_current_ownership file_stream_tests::read_cap_is_page_aligned_and_matches_the_user_copy_ceiling file_stream_tests::bounce_loop_covers_a_large_request_without_a_large_kernel_stack_buffer file_stream_tests::seek_decode_preserves_start_and_signed_relative_displacements exfat_fixture::tests::marker_is_on_lba0_main_and_backup_and_survives_mount gpu_tests::nv_os_error_log_decodes_the_fixed_err_string gpu_tests::nv_rpcchain_full_alloc_and_reverse_free_through_msgq gpu_tests::nv_rpcchain_error_replies_use_the_real_status_words desktop_tests::sysinfo_and_bar_refresh_retries_refused_paint_and_damage gpu_tests::nv_identify_classify_never_confuses_a_non_nvidia_device gpu_tests::nv_identify_accepts_the_measured_meow_layout gpu_tests::nv_identify_refuses_everything_that_is_not_the_measured_layout gpu_tests::nv_identify_bar1_map_guard_stops_the_va_window_blowing_up gpu_tests::nv_identify_gsp_register_offsets gpu_tests::nv_regwin_window_constants_match_pci_rs gpu_tests::nv_regwin_guard_gives_the_exact_byte_limit gpu_tests::nv_regwin_bar_subrange_guard gpu_tests::nv_wpr_meta_offsets_close_at_256_bytes gpu_tests::nv_wpr_heap_size_matches_the_baremetal_formula gpu_tests::nv_wpr_layout_follows_the_header_diagram gpu_tests::nv_wpr_layout_rejects_bad_inputs gpu_tests::nv_wpr_meta_round_trips gpu_tests::nv_wpr_meta_rejects_malformed_and_truncated_input gpu_tests::nv_page_table_entry_count_covers_the_whole_block gpu_tests::nv_page_table_builds_and_verifies gpu_tests::nv_page_table_rejects_malformed_and_truncated_input audit_tests:: ipc_lifetime_tests:: source_guards::the_ipc_registry_is_guarded_by_the_scheduler_lock source_guards::no_dangling_doc_links_to_deleted_ipc_helpers source_guards::a_wake_and_its_queue_access_share_one_critical_section source_guards::handle_install_and_release_move_the_port_reference_count source_guards::reclamation_requires_no_handles_no_waiters_and_no_in_flight_operations source_guards::every_waiter_reference_is_released source_guards::bus_sys_clock_ns_uses_userlib_clock_ns_and_kernel_u128_monotonic_floor source_guards::tsc_to_ns_u128_scaling_and_monotonic_floor_resist_overflow_and_skew source_guards::boot_early_df_ist_allocates_before_gate_and_routes_to_fatal_path source_guards::bar_unmap_validates_with_identity_covers_and_serializes_walks source_guards::bar_unmap_quarantines_the_whole_range_before_free_list_reuse source_guards::bar_unmap_quarantine_refusal_is_named_and_reported_once --test-threads=1 | tee "$RUNNER_TEMP/desktop.log"
+          cargo test --locked --release -p aios-storage-block --lib -- session::tests::request_storage_refuses_each_reservation_before_publication session::tests::reserved_request_storage_never_grows_during_cancel_reset_and_reap session::tests::reserved_request_storage_preserves_failed_reset_ownership_without_growth --test-threads=1 | tee "$RUNNER_TEMP/storage-block.log"
+          cargo test --locked --release -p aios-ps2kbd --lib -- events::tests::pointer_motion_overflow_never_evicts_queued_keys_or_buttons --exact --test-threads=1 | tee "$RUNNER_TEMP/ps2kbd-events.log"
+          cd "$RUNNER_TEMP"
+          for required in valid_current_mode_avoids_set largest_fitting_mode_uses_first_tie_and_new_buffer failed_set_rechecks_what_firmware_left_current invalid_stride_and_tiny_layout_are_rejected invalid_post_set_buffer_is_never_published owned_compositor_releases_back_and_client_buffers_once failed_set_with_unusable_current_is_refused post_set_bad_read_rechecks_current_once \
+            a_missing_gop_device_is_reported_not_invented \
+            a_refused_protocol_open_is_reported_not_invented \
+            zero_size_names_that_check \
+            above_desktop_cap_names_that_check \
+            stride_smaller_than_width_names_that_check \
+            mode_byte_size_overflow_names_that_check \
+            layout_none_names_that_check \
+            framebuffer_byte_size_names_that_check \
+            framebuffer_null_base_names_that_check \
+            framebuffer_address_overflow_names_that_check \
+            framebuffer_map_failure_remains_hidden_and_is_named \
+            equivalent_bitmask_current_modes_keep_native_layout_without_set \
+            equivalent_bitmask_offers_keep_area_and_first_tie_preference \
+            non_equivalent_bitmasks_keep_named_refusal_before_buffer_access \
+            non_equivalent_bitmask_offers_do_not_displace_fitting_modes \
+            equivalent_bitmasks_still_obey_geometry_and_buffer_refusals \
+            bitmask_post_set_validation_uses_live_masks_including_recheck; do
+            grep -Fx "test $required ... ok" frame.log
+          done
+          for log in gguf.log desktop.log frame.log ioapic.log acpi-root.log; do
+            grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          for test_name in mask_all_includes_the_final_pin_and_preserves_other_bits refused_override_route_and_unmask_transaction_masks_vector_zero_and_keeps_unrelated_bsp_route irq12_admission_fixture_driven_by_real_ioapic_override_refusal_and_unmask_guard redirection_targets_running_bsp_and_preserves_mask_and_overrides smp_records_admitted_bsp_before_ioapic_routes all_ones_version_refuses_before_redirection_access unaddressable_pin_index_refuses_before_redirection_access xapic_handoff_accepts_disabled_and_enabled_legacy_modes x2apic_handoff_is_refused_even_without_global_enable xapic_handoff_distinguishes_bit_ten_from_every_other_bit x2apic_refusal_precedes_lapic_mmio_and_mode_writes xapic_enable_value_preserves_bsp_and_complete_base_address xapic_enable_value_changes_only_bit_eleven_and_is_idempotent timer_arm_snapshot_guards_raw_apic_base_read acceptance_banner_refuses_x2apic_before_pass nonzero_base_route_read_and_unmask_address_relative_redirection_registers unmask_using_nonzero_base_requires_base_subtraction_and_never_touches_unsubtracted_slot out_of_range_gsi_below_base_refuses_route_read_and_unmask_without_touching_pin_zero out_of_range_pin_index_above_119_refuses_route_read_and_unmask_while_index_119_succeeds bar_retire::absent_entries_end_the_walk_without_quarantine bar_retire::live_pages_keep_valid_table_steps_and_a_present_leaf bar_retire::huge_leaves_are_live_and_pml4_huge_is_invalid bar_retire::zero_table_addresses_are_invalid_at_every_intermediate_level bar_retire::out_of_ram_and_unaligned_table_addresses_are_invalid bar_retire::below_mem_top_hole_is_invalid_and_never_dereferenced_by_walk bar_retire::full_walk_accepts_absent_leaf_and_huge_paths_across_split_ram; do
+            grep -Fx "test $test_name ... ok" ioapic.log >> "$GITHUB_STEP_SUMMARY"
+          done
+          for test_name in \
+            root_checksums_are_validated_before_publication \
+            parse_fadt_i8042_enforces_checksum_revision_length_and_boot_arch_bit \
+            parse_mcfg_rejects_unaligned_wrapping_noncanonical_and_ram_overlapping_windows \
+            parse_dmar_and_ivrs_reject_null_misaligned_wrapping_and_noncanonical_bases \
+            post_exit_acpi_parsers_verify_root_table_checksum_before_walking \
+            missing_truncated_or_unsupported_roots_are_refused \
+            root_snapshot_is_owned_and_immutable_after_capture \
+            extended_root_checksum_covers_its_declared_length \
+            root_reads_require_complete_checked_ram_coverage \
+            xsdt_header_address_overflow_is_refused \
+            staged_no_admitted_ranges_refuses_without_reading \
+            staged_boundary_matrix_stops_at_the_first_failed_stage \
+            staged_each_read_stage_can_cross_abutting_ranges_in_either_order \
+            staged_a_gap_at_each_stage_refuses_despite_a_later_range \
+            staged_address_overflow_at_each_stage_prevents_the_next_read \
+            staged_short_reader_stops_before_any_later_stage \
+            staged_maximum_declared_length_requires_its_last_byte \
+            root_descriptor_filter_admits_each_of_the_five_firmware_types \
+            root_descriptor_filter_refuses_every_other_type \
+            root_descriptor_filter_respects_abutting_and_boundary_descriptors \
+            root_descriptor_filter_admits_exactly_the_literal_five_values; do
+            grep -Fx "test $test_name ... ok" acpi-root.log >> "$GITHUB_STEP_SUMMARY"
+          done
+          grep -F 'four_requests_run_and_the_fifth_waits ... ok' gguf.log
+          grep -F 'a_long_prefill_does_not_starve_a_decoder ... ok' gguf.log
+          grep -Fx 'test fpu_model_tests::nonzero_hardware_mask_restricts_mxcsr ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          for test_name in nx_policy_tests::nx_absent_refuses_even_if_firmware_nxe_is_set nx_policy_tests::nx_supported_with_nxe_clear_enables_only_nxe nx_policy_tests::nx_supported_with_nxe_set_preserves_efer source_guards::bsp_nxe_is_verified_before_nx_mappings_and_cr3; do
+            grep -Fx "test $test_name ... ok" desktop.log >> "$GITHUB_STEP_SUMMARY"
+          done
+          for test_name in \
+            boot_interrupt_tests::no_madt_is_an_explicit_boot_refusal \
+            boot_interrupt_tests::malformed_madt_never_admits_a_valid_prefix \
+            boot_interrupt_tests::valid_madt_and_ten_byte_override_preserve_irq_flags \
+            boot_interrupt_tests::unsupported_or_invalid_controller_addresses_are_refused \
+            boot_interrupt_tests::pit_calibration_failure_is_bounded_and_propagated \
+            boot_interrupt_tests::pit_reading_zero_refuses_without_a_zero_clock \
+            boot_interrupt_tests::pit_floating_bus_is_not_a_terminal_count \
+            boot_interrupt_tests::pit_waits_for_loaded_terminal_count_then_calibrates \
+            boot_interrupt_tests::completed_pit_with_unusable_counters_is_refused \
+            boot_interrupt_tests::ioapic_gsi_window_overflow_is_refused_before_routing \
+            boot_interrupt_tests::reserved_iso_flags_are_refused_before_routing \
+            boot_interrupt_tests::fixed_legacy_irq_remaps_are_explicitly_refused \
+            boot_interrupt_tests::first_ioapic_must_own_the_fixed_gsi_lower_bound \
+            boot_interrupt_tests::first_ioapic_hardware_window_must_cover_all_fixed_routes \
+            boot_interrupt_tests::bad_header_with_valid_lapic_override_is_accepted \
+            boot_interrupt_tests::misaligned_header_with_valid_lapic_override_is_accepted \
+            boot_interrupt_tests::bad_header_with_no_lapic_override_is_refused \
+            boot_interrupt_tests::bad_header_with_invalid_lapic_override_is_refused \
+            source_guards::boot_interrupt_failures_refuse_before_timer_start source_guards::raw_body_extraction_survives_quoted_comment_markers source_guards::acpi_root_capture_precedes_exit_and_post_exit_lookups_use_only_snapshot source_guards::entry_switch_precedes_rust_boot_body source_guards::entry_firmware_return_is_forbidden_after_ebs source_guards::entry_stack_nx_and_guard_are_checked_after_enforcement source_guards::bsp_handoff_uses_guarded_kernel_stack; do
+            grep -Fx "test $test_name ... ok" desktop.log >> "$GITHUB_STEP_SUMMARY"
+          done
+          grep -F 'interleaved_streams_land_in_their_own_message ... ok' desktop.log
+          grep -F 'unknown_late_and_out_of_order_events_are_counted_not_applied ... ok' desktop.log
+          grep -F 'many_requests_in_flight_interleave_by_id ... ok' desktop.log
+          grep -F 'failed_or_partial_present_retries_full_damage ... ok' desktop.log
+          grep -F 'lock_order_table_matches_published_hierarchy ... ok' desktop.log
+          grep -F 'a_transport_that_never_starts_fails_every_pending_prompt ... ok' desktop.log
+          grep -F 'the_third_consecutive_failure_gives_up_on_that_attempt ... ok' desktop.log
+          grep -F 'refused_menu_open_does_not_consume_shell_input_and_can_retry ... ok' desktop.log
+          grep -F 'desktop_tests::serial_rx_floating_bus_returns_none_without_reading_data_port ... ok' desktop.log
+          grep -F 'desktop_tests::serial_rx_drains_line_errors_and_preserves_valid_bytes_including_0xff ... ok' desktop.log
+          grep -F 'desktop_tests::serial_read_byte_routes_through_shared_rx_policy ... ok' desktop.log
+          grep -F 'desktop_tests::stuck_aux_byte_is_reclaimed_so_the_keyboard_behind_it_is_read ... ok' desktop.log
+          grep -F 'desktop_tests::input_queue_mouse_motion_burst_preserves_queued_keyboard_bytes ... ok' desktop.log
+          grep -F 'desktop_tests::desktop_terminal_key_queue_overflow_logs_once_per_drop_and_resets_on_reopen ... ok' desktop.log
+          grep -F 'desktop_tests::terminal_output_recovers_after_busy_compositor_and_transient_surface_refusal ... ok' desktop.log
+          grep -F 'desktop_tests::terminal_damage_refusal_after_surface_paint_retries_on_next_service ... ok' desktop.log
+          grep -F 'desktop_tests::terminal_reopen_recovers_after_refused_paint ... ok' desktop.log
+          grep -F 'desktop_tests::terminal_cursor_only_moves_repaint_and_present_without_unrelated_event ... ok' desktop.log
+          grep -F 'desktop_tests::launcher_menu_paints_atomically_before_publication_even_if_surface_borrow_is_armed ... ok' desktop.log
+          grep -F 'desktop_tests::dismissed_launcher_menu_whose_destroy_refuses_passes_keys_rejects_zombie_reopen_and_cleans_up ... ok' desktop.log
+          grep -F 'desktop_tests::bar_refusal_notice_retries_when_window_damage_is_refused ... ok' desktop.log
+          grep -F 'desktop_tests::irq_between_polls_leaves_the_keyboard_byte_for_the_shell ... ok' desktop.log
+          grep -F 'desktop_tests::stale_aux_sample_does_not_publish_the_keyboard_byte ... ok' desktop.log
+          grep -F 'desktop_tests::i8042_service_delegates_reclaim_to_the_shared_port_owner ... ok' desktop.log
+          grep -F 'desktop_tests::clicking_a_window_dismisses_launcher_menu_and_delivers_keys_to_focused_window ... ok' desktop.log
+          grep -F 'desktop_tests::focus_chord_dismisses_launcher_menu_so_newly_focused_window_receives_keys ... ok' desktop.log
+          grep -F 'desktop_tests::outside_click_on_bar_or_desktop_dismisses_launcher_menu_while_hover_and_inside_click_keep_it ... ok' desktop.log
+          grep -F 'desktop_tests::assistant::construction_tests::fallible_grids_refuse_overflow_and_capacity_without_a_panel ... ok' desktop.log
+          grep -F 'assistant_tests::assistant::construction_tests::fallible_grids_refuse_overflow_and_capacity_without_a_panel ... ok' desktop.log
+          grep -F 'desktop_tests::assistant::construction_tests::empty_first_paint_reuses_both_grids_and_draws_the_prompt ... ok' desktop.log
+          grep -F 'assistant_tests::assistant::construction_tests::empty_first_paint_reuses_both_grids_and_draws_the_prompt ... ok' desktop.log
+          grep -F 'desktop_tests::assistant_window::tests::assistant_surface_refusal_preserves_focus_state_and_retry ... ok' desktop.log
+          grep -F 'desktop_tests::assistant_window::tests::panel_capacity_refusal_returns_unpublished_surface_and_keeps_id ... ok' desktop.log
+          grep -F 'desktop_tests::assistant_window::tests::actual_client_refusal_needs_no_destroy_and_first_paint_is_complete ... ok' desktop.log
+          grep -F 'desktop_tests::session::tests::menu_reconciliation_defers_while_compositor_is_borrowed_and_recovers ... ok' desktop.log
+          grep -F 'desktop_tests::failed_mouse_enable_timeout_or_0xfc_disarms_aux_and_keeps_keyboard_live ... ok' desktop.log
+          grep -F 'desktop_tests::failed_irq12_route_stops_streaming_mouse_and_disarms_controller_irq12 ... ok' desktop.log
+          grep -F 'desktop_tests::aux_mode_rejection_and_keyboard_init_failure_never_leave_aux_armed ... ok' desktop.log
+          grep -F 'desktop_tests::aux_cleanup_timeout_or_command_failure_fails_closed_without_fake_safe_mode ... ok' desktop.log
+          grep -F 'desktop_tests::aux_disable_f5_timeout_or_non_ack_isolates_controller_and_fails_closed ... ok' desktop.log
+          grep -F 'desktop_tests::unsafe_cleanup_or_initial_mode_readback_is_rejected_and_fails_closed ... ok' desktop.log
+          grep -F 'desktop_tests::irq12_route_admission_verifies_initial_mask_and_reports_failed_remask ... ok' desktop.log
+          grep -F 'desktop_tests::port_transactions_hold_shared_owner_with_irqs_masked_and_never_run_after_unmask ... ok' desktop.log
+          grep -F 'desktop_tests::i8042_bring_up_wires_transactional_aux_init_and_verified_irq12_unmask ... ok' desktop.log
+          grep -F 'desktop_tests::startup_grant_reservation_refuses_before_taking_references ... ok' desktop.log
+          grep -F 'desktop_tests::startup_grant_reservation_fits_every_memory_reference ... ok' desktop.log
+          grep -F 'llm_bridge_tests::window_service::helper_readiness_wait_ignores_idle_time_and_accepts_slow_healthy_start ... ok' desktop.log
+          grep -F 'llm_bridge_tests::window_service::helper_readiness_timeout_drains_success_and_fails_full_backlog_once ... ok' desktop.log
+          grep -F 'llm_bridge_tests::window_service::late_helper_readiness_recovers_without_reopen_or_duplicate_completion ... ok' desktop.log
+          grep -F 'llm_bridge_tests::window_service::helper_exit_before_first_heartbeat_wins_over_readiness_deadline ... ok' desktop.log
+          grep -F 'assistant_tests::elf_region_records::tests::reservation_failure_returns_error ... ok' desktop.log
+          grep -F 'assistant_tests::elf_region_records::tests::reservation_covers_all_region_records ... ok' desktop.log
+          grep -F 'desktop_tests::i8042_parity_and_timeout_status_errors_drop_corrupt_bytes_and_resync_prefixes ... ok' desktop.log
+          grep -F 'desktop_tests::runtime_stray_protocol_bytes_and_hot_reset_0xaa_never_emit_phantom_keys_or_stick_modifiers ... ok' desktop.log
+          grep -F 'desktop_tests::unmatched_sibling_break_does_not_release_held_control ... ok' desktop.log
+          grep -F 'desktop_tests::stray_f0_does_not_consume_the_next_valid_key ... ok' desktop.log
+          grep -F 'desktop_tests::command_reply_waits_take_precedence_over_idle_protocol_filter ... ok' desktop.log
+          grep -F 'desktop_tests::nonscan_overrun_during_pause_counts_once_and_keeps_held_shift ... ok' desktop.log
+          grep -F 'desktop_tests::input_budget_tests::continuous_keyboard_and_serial_input_step_desktop_on_a_bounded_budget ... ok' desktop.log
+          grep -F 'desktop_tests::input_budget_tests::idle_and_line_editing_keep_the_original_byte_order ... ok' desktop.log
+          grep -F 'assistant_tests::elf_plan_tests::elf_plan::tests::page_and_region_reservation_failures_refuse_the_real_plan ... ok' desktop.log
+          grep -F 'assistant_tests::elf_plan_tests::elf_plan::tests::real_plan_preserves_overlapping_permissions_and_coalescing ... ok' desktop.log
+          grep -F 'assistant_tests::elf_sections_tests::elf_sections::tests::section_allocation_refusal_prevents_parsing_and_returns_error ... ok' desktop.log
+          grep -F 'assistant_tests::elf_sections_tests::elf_sections::tests::section_parser_preserves_symtab_link_and_bounds_checks ... ok' desktop.log
+          grep -F 'assistant_tests::startup_grant_buffers_refuse_each_reservation ... ok' desktop.log
+          grep -F 'assistant_tests::startup_grant_buffers_hold_each_grant_without_growth ... ok' desktop.log
+          grep -F 'boot_interrupt_tests::pre_exit_refusals_preserve_serial_bytes_and_emit_console_text ... ok' desktop.log
+          grep -F 'boot_interrupt_tests::pre_exit_console_failure_or_expired_services_never_changes_serial ... ok' desktop.log
+          grep -F 'boot_interrupt_tests::pre_exit_console_chunks_and_panic_format_keep_the_complete_reason ... ok' desktop.log
+          grep -F 'boot_interrupt_tests::pre_exit_memory_status_keeps_full_width_lowercase_hex ... ok' desktop.log
+          grep -F 'boot_interrupt_tests::post_exit_refusal_raster_preserves_rgb_bgr_stride_and_bounds ... ok' desktop.log
+          grep -F 'boot_interrupt_tests::post_exit_refusal_text_wraps_and_truncates_without_allocation ... ok' desktop.log
+          grep -F 'boot_interrupt_tests::post_exit_refusal_admission_rejects_unknown_mapping_and_owner ... ok' desktop.log
+          grep -F 'boot_interrupt_tests::post_exit_refusal_busy_lock_and_recursion_return_without_waiting ... ok' desktop.log
+          grep -F 'boot_interrupt_tests::post_exit_refusal_keeps_serial_and_multipart_reason ... ok' desktop.log
+          grep -F 'assistant_tests::reserved_input_keeps_capacity_across_printable_tab_and_enter ... ok' desktop.log
+          grep -F 'assistant_tests::error_local_failure_and_abort_reuse_reserved_reply_storage ... ok' desktop.log
+          grep -F 'assistant_tests::failure_render_and_scroll_keep_model_and_reply_capacities ... ok' desktop.log
+          grep -F 'assistant_tests::borrowed_wrapper_preserves_spaces_newlines_and_unicode_rows ... ok' desktop.log
+          grep -F 'assistant_tests::startup_argument_buffers_refuse_every_reservation ... ok' desktop.log
+          grep -F 'assistant_tests::startup_arguments_preserve_substitution_without_buffer_growth ... ok' desktop.log
+          grep -F 'assistant_tests::startup_arguments_with_no_grants_keep_placeholders_literal ... ok' desktop.log
+          grep -F 'assistant_tests::reap_tests::reap_handle_snapshot_keeps_all_entries_including_duplicates ... ok' desktop.log
+          grep -F 'assistant_tests::reap_tests::reap_run_storage_refuses_before_building_any_record ... ok' desktop.log
+          grep -F 'assistant_tests::reap_tests::reap_run_storage_keeps_image_then_usable_stack_without_growth ... ok' desktop.log
+          grep -F 'assistant_tests::reap_tests::refused_reap_restores_identical_storage_and_success_consumes_it_once ... ok' desktop.log
+          grep -F 'assistant_tests::reap_tests::helper_clean_stop_unmaps_the_bridge_handle_before_returning ... ok' desktop.log
+          grep -F 'assistant_tests::reap_tests::helper_stop_reports_unmap_refusal_and_returns_failure ... ok' desktop.log
+          grep -F 'assistant_tests::reap_tests::file_close_route_uses_minting_filesystem_without_path_or_stat ... ok' desktop.log
+          grep -F 'assistant_tests::reap_tests::stale_file_close_route_never_targets_a_replacement_mount_or_table ... ok' desktop.log
+          grep -F 'assistant_tests::submission_refuses_each_allocation_without_publishing_or_consuming_ids ... ok' desktop.log
+          grep -F 'assistant_tests::typed_submission_refusals_keep_the_input_buffer_and_allow_retry ... ok' desktop.log
+          grep -F 'assistant_tests::successful_submission_reserves_both_slots_and_keeps_utf8_and_event_rules ... ok' desktop.log
+          grep -F 'assistant_tests::resize_refusals_keep_both_grids_and_messages_then_retry_atomically ... ok' desktop.log
+          grep -F 'assistant_tests::queued_prompt_preparation_refuses_before_copy_or_backlog_eviction ... ok' desktop.log
+          grep -F 'assistant_tests::queued_prompt_preparation_preserves_full_wire_text_and_reserved_slot ... ok' desktop.log
+          grep -F 'desktop_tests::focus_cycle_skips_panels_and_handles_absent_focus ... ok' desktop.log
+          grep -F 'desktop_tests::focus_cycle_preserves_full_table_and_key_queues ... ok' desktop.log
+          grep -F 'desktop_tests::terminal_reopen_refusal_is_visible_in_bar_and_preserves_ownership ... ok' desktop.log
+          grep -F 'desktop_tests::terminal_reopen_notice_retries_a_busy_bar_and_clears_after_success ... ok' desktop.log
+          grep -F 'desktop_tests::shell_launch_tests::run_and_spawn_borrow_arguments_in_order ... ok' desktop.log
+          grep -F 'desktop_tests::shell_launch_tests::launch_argument_limit_accepts_empty_and_six_arguments ... ok' desktop.log
+          grep -F 'desktop_tests::shell_launch_tests::launch_argument_overflow_refuses_before_dispatch ... ok' desktop.log
+          grep -F 'desktop_tests::shell_launch_tests::launch_missing_program_is_refused_before_dispatch ... ok' desktop.log
+          grep -F 'desktop_tests::filecmd_cat_tests::cat_reservation_refusal_closes_once_and_names_the_error ... ok' desktop.log
+          grep -F 'desktop_tests::filecmd_cat_tests::cat_preserves_empty_exact_cap_and_truncation_results ... ok' desktop.log
+          grep -F 'desktop_tests::filecmd_cat_tests::cat_mount_open_and_read_failures_preserve_cleanup ... ok' desktop.log
+          grep -F 'desktop_tests::filecmd_ls_tests::ls_reservation_refusal_names_each_stage_and_returns_no_partial_listing ... ok' desktop.log
+          grep -F 'desktop_tests::filecmd_ls_tests::ls_preserves_order_cap_total_and_directory_slashes ... ok' desktop.log
+          grep -F 'desktop_tests::filecmd_ls_tests::ls_mount_and_directory_failures_keep_existing_error_mapping ... ok' desktop.log
+          grep -F 'desktop_tests::shell_caps_tests::caps_names_keep_console_labels_in_write_then_read_order ... ok' desktop.log
+          grep -F 'desktop_tests::shell_caps_tests::caps_names_ignore_unlisted_bits_and_keep_empty_names ... ok' desktop.log
+          grep -F 'desktop_tests::vfs_path_tests::tier_path::tier_parent_checks_refuse_storage_errors_without_reparenting_entries ... ok' desktop.log
+          grep -F 'desktop_tests::vfs_path_tests::tier_path::tier_lookup_keys_borrow_the_normalized_path_storage ... ok' desktop.log
+          grep -F 'desktop_tests::vfs_path_tests::path_parse_preserves_normalization_and_reserved_output_capacity ... ok' desktop.log
+          grep -F 'desktop_tests::vfs_path_tests::path_parse_refuses_each_component_and_final_text_before_publication ... ok' desktop.log
+          grep -F 'desktop_tests::vfs_path_tests::path_parse_empty_and_invalid_inputs_never_allocate_join_output ... ok' desktop.log
+          grep -F 'desktop_tests::vfs_path_tests::root_fallback_keeps_invalid_paths_but_propagates_reservation_refusal ... ok' desktop.log
+          grep -F 'desktop_tests::vfs_path_tests::resolver::resolve_propagates_candidate_and_subpath_reservation_refusal_instead_of_root ... ok' desktop.log
+          grep -F 'desktop_tests::filecmd_cat_tests::cat_path_allocation_refusal_keeps_its_name_and_closes_only_live_handles ... ok' desktop.log
+          grep -F 'desktop_tests::filecmd_ls_tests::ls_path_allocation_refusal_precedes_name_reservations_and_is_visible ... ok' desktop.log
+          grep -F 'desktop_tests::filecmd_cat_tests::path_allocation_errors_remain_distinct_from_bad_paths_and_disk_errors ... ok' desktop.log
+          grep -F 'desktop_tests::vfs_path_tests::resolver::candidate_storage_refusal_precedes_probes_and_preserves_retry ... ok' desktop.log
+          grep -F 'desktop_tests::vfs_path_tests::resolver::candidate_indices_keep_stable_depth_order_without_growth_after_reserve ... ok' desktop.log
+          grep -F 'desktop_tests::vfs_path_tests::resolver::resolve_keeps_probe_fallback_order_and_deepest_create_route ... ok' desktop.log
+          grep -F 'desktop_tests::vfs_path_tests::resolver::root_subpath_storage_refusal_is_fallible_before_stat_and_can_retry ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::truncating_open_skips_slurp_and_preserves_atomic_replace ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::slurp_reservation_refusal_falls_back_to_disk_passthrough ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::write_reservation_refusal_preserves_data_cursor_and_handle ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::writeback_borrows_in_place_preserves_dirty_on_error_and_recovers ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::writeback_cut_sweep_after_truncating_open_leaves_old_or_new ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::writeback_overlong_temp_name_fails_cleanly_without_losing_ram_image ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_buffer_tests::fatvol_sector_and_cluster_reads_keep_bytes_lengths_and_device_order ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_buffer_tests::fatvol_read_errors_still_refuse_invalid_clusters_and_partial_device_reads ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_buffer_tests::read_buffer_reservation_refusal_prevents_io_and_capacity_overflow_returns_error ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_buffer_tests::read_buffer_zeroes_without_growth_and_discards_device_failure ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_dev_range_tests::unaligned_read_and_write_cross_sector_boundary_on_512_and_4096_sectors ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_dev_range_tests::filesystem_save_and_rm_unaligned_mutations_on_512_and_4096_sectors ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_dev_range_tests::dev_range_propagates_read_and_write_errors_without_corrupting_neighbors ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_save_tests::save_chunks_publish_each_size_and_truncate_reopen_clears_it ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_save_tests::size_walk_preserves_depth_first_choice_cycles_and_missing_target_error ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_save_tests::save_walk_refuses_each_growth_and_keeps_lifo_and_visited_rules ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_save_tests::directory_growth_preserves_entries_and_zeroes_dirty_new_space ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_save_tests::directory_buffer_refusal_writes_nothing_and_can_retry ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_save_tests::directory_io_refusals_keep_unlink_before_free_rollback ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_chain_tests::long_sparse_chain_counts_and_last_slot_match_the_public_list ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_chain_tests::directory_lookup_slot_append_and_listing_keep_geometry_and_order ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_chain_tests::corrupt_chains_refuse_before_early_matches_free_slots_or_directory_reads ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_chain_tests::valid_chain_out_of_range_slots_keep_read_not_found_and_write_io ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_chain_tests::file_growth_uses_chain_counts_without_changing_payload_or_zero_gap ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_path_tests::short_names_keep_ascii_padding_alias_and_sanitization_rules ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_path_tests::short_names_keep_unicode_expansion_and_utf8_byte_boundaries ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_path_tests::nested_probes_resolve_normalized_components_case_and_unicode_aliases ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_path_tests::nested_probe_errors_keep_root_missing_and_wrong_type_answers ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_listing_tests::directory_names_order_filters_and_metadata_cross_sectors_and_clusters ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_listing_tests::short_name_ownership_reserves_exact_utf8_bytes_without_growth ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_listing_tests::listing_entry_reservation_refuses_before_name_or_partial_result ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_listing_tests::listing_name_reservation_refuses_without_publishing_previous_entries ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_cache_tests::fatvol_cache_misses_hits_writes_and_raw_invalidation_stay_coherent ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_cache_tests::fatvol_copy0_and_mirror_refusals_keep_cache_commits_and_flush_debt ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_cache_tests::full_fatvol_cache_skips_admission_and_still_reads_and_writes_the_device ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_cache_tests::optional_cache_admission_refuses_index_growth_without_cloning_or_losing_hits ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_cache_tests::cached_cell_commit_keeps_capacity_and_restores_every_byte_on_write_refusal ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_cluster_buffer_tests::exfat_read_cluster_paths_preserve_bytes_and_propagate_device_errors ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_cluster_buffer_tests::dir_grow_appends_zeroed_cluster_and_refuses_no_fat_chain_or_full_volume ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_cluster_buffer_tests::cluster_buffer_read_refusal_and_overflow_prevent_io_and_zero_without_growth ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_cluster_buffer_tests::dir_grow_buffer_refusal_leaves_exfat_bitmap_and_fat_unchanged ... ok' desktop.log
+          grep -F 'test source_guards::interrupt_stack_allocation_refuses_before_descriptor_setup ... ok' desktop.log
+          grep -F 'test source_guards::bsp_stack_setup_and_apic_mapping_refuse_before_use ... ok' desktop.log
+          grep -F 'test source_guards::smp_waits_use_wrapping_elapsed_tsc_with_existing_fallbacks ... ok' desktop.log
+          grep -F 'test source_guards::block_request_storage_is_reserved_before_frames_and_transport_publication ... ok' desktop.log
+          grep -F 'test adapter_flow_tests::session_storage_refusal_precedes_dma_ownership_and_first_request_id ... ok' desktop.log
+          grep -F 'test adapter_flow_tests::completion_stash_reserves_for_unreaped_resets_and_never_grows_while_draining ... ok' desktop.log
+          grep -F 'test dma_state_tests::dma_metadata_refusal_precedes_any_pinned_frame_allocation ... ok' desktop.log
+          grep -F 'test dma_state_tests::dma_frame_allocator_refusal_never_publishes_a_partial_pool ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::bsp_interrupt_stack_readiness_requires_both_ist_tops ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::bsp_resource_refusals_name_the_failed_boot_dependency ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::smp_tsc_deadline_expires_across_counter_wrap ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::smp_tsc_deadline_preserves_uncalibrated_and_zero_waits ... ok' desktop.log
+          grep -F 'test fpu_model_tests::invalid_xsave_layout_downgrades_to_fxsave_and_strips_avx_features ... ok' desktop.log
+          grep -F 'test fpu_model_tests::downgraded_fxsave_policy_preserves_bsp_ap_parity_and_save_area_invariants ... ok' desktop.log
+          grep -F 'test fpu_model_tests::apply_xsave_layout_policy_is_noop_when_already_fxsave ... ok' desktop.log
+          grep -F 'test pci_config_tests::command_word_write_0x04_zeroes_status_half_and_preserves_rw1c_status ... ok' desktop.log
+          grep -F 'test pci_config_tests::fixture_rw1c_negative_control_unmasked_write_clears_status ... ok' desktop.log
+          grep -F 'test pci_config_tests::status_word_write_0x06_preserves_command_and_writes_caller_value ... ok' desktop.log
+          grep -F 'test pci_config_tests::non_command_status_offsets_preserve_normal_16bit_rmw ... ok' desktop.log
+          grep -F 'test pci_config_tests::odd_offsets_follow_aligned_halfword_selection ... ok' desktop.log
+          grep -F 'test pci_config_tests::bar_sizing_command_masks_disable_restore_and_preserve_rw1c_status ... ok' desktop.log
+          grep -F 'test pci_config_tests::enable_memory_bus_master_and_virtio_bar_masks_zero_status_half ... ok' desktop.log
+          grep -F 'test pci_config_tests::upper_status_patterns_never_leak_across_command_helpers ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_repair_walk_tests::repair_walk_refusal_at_every_reservation_site_leaves_media_unchanged_and_retry_converges ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_repair_walk_tests::repair_walk_multi_cluster_directory_and_storage8_straddle_refusals_and_convergence ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_repair_walk_tests::repair_walk_mid_write_failure_preserves_prefix_skips_leak_sweep_and_converges_on_remount ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_repair_walk_tests::repair_walk_corrupt_chain_fails_with_io_and_without_writes ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_repair_walk_tests::repair_walk_cycle_repeated_dir_and_undecodable_file_refuse_writes_and_honor_refusals ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_repair_walk_tests::repair_walk_unpaired_surrogate_and_supplementary_name_matching_matches_utf16_decode ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_repair_walk_tests::repair_walk_4k_sector_and_no_fat_chain_dir_and_file_refusals_and_convergence ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_repair_walk_tests::repair_walk_multi_cluster_no_fat_chain_dir_second_cluster_duplicate_refusals_and_convergence ... ok' desktop.log
+          grep -F 'test boot_storage_probe_tests::discovery_preserves_bus_order_and_resolves_only_after_admission ... ok' desktop.log
+          grep -F 'test boot_storage_probe_tests::discovery_refusal_returns_no_partial_or_reindexed_list ... ok' desktop.log
+          grep -F 'test boot_storage_probe_tests::discovery_refusal_at_nth_reservation_resolves_no_devices ... ok' desktop.log
+          grep -F 'test boot_storage_probe_tests::discovery_under_reservation_cannot_reach_resolve_or_push ... ok' desktop.log
+          grep -F 'test boot_storage_probe_tests::discovery_without_matches_does_not_allocate_or_resolve ... ok' desktop.log
+          grep -F 'test boot_storage_probe_tests::handoff_refusal_precedes_scratch_io_and_retry_preserves_roles ... ok' desktop.log
+          grep -F 'test boot_storage_probe_tests::scratch_only_handoff_needs_no_fixture_reservation ... ok' desktop.log
+          grep -F 'test boot_storage_probe_tests::box_refusal_returns_ownership_then_retry_drops_exactly_once ... ok' desktop.log
+          grep -F 'test boot_storage_probe_tests::boxed_values_keep_alignment_and_trait_object_ownership ... ok' desktop.log
+          grep -F 'test boot_storage_probe_tests::zero_sized_box_keeps_alignment_and_runs_its_destructor ... ok' desktop.log
+          grep -F 'test boot_storage_probe_tests::constructor_refusal_happens_before_open_and_success_retains_value ... ok' desktop.log
+          grep -F 'test boot_storage_probe_tests::slurp_reservation_refusal_closes_the_real_open_handle ... ok' desktop.log
+          grep -F 'test boot_storage_probe_tests::discovery_snapshot_never_rescans_candidates_after_resolution_changes_bus ... ok' desktop.log
+          grep -F 'vfs_path_tests::resolver::mount_admission_refusals_preserve_previous_filesystem_and_close_route ... ok' desktop.log
+          grep -F 'vfs_path_tests::resolver::mount_admission_checks_actual_key_and_slot_capacity_before_publication ... ok' desktop.log
+          grep -F 'vfs_path_tests::resolver::close_route_counter_exhaustion_never_wraps_or_reuses_a_cloned_identity ... ok' desktop.log
+          grep -F 'vfs_path_tests::resolver::close_routes_differ_across_replacement_unmount_and_fresh_tables ... ok' desktop.log
+          grep -F '::madt_topology_reservations_refuse_independently_and_success_preserves_records ... ok' desktop.log
+          grep -F 'exfat_lookup_entryset_tests::name_entry_flag_refusals_cover_raw_cached_and_repair_paths ... ok' desktop.log
+          grep -F 'exfat_lookup_entryset_tests::both_valid_filename_layouts_choose_spec_for_reads_repair_and_rewrite ... ok' desktop.log
+          grep -Fx 'test xsdt_oversized_header_refuses_before_reading_or_reserving_body ... ok' acpi-root.log
+          grep -Fx 'test root_walker_decodes_nonempty_xsdt_and_rsdt_at_every_alignment ... ok' acpi-root.log
+          grep -Fx 'test root_walker_reservation_refusal_returns_no_entries_and_retry_never_grows ... ok' acpi-root.log
+          grep -Fx 'test firmware_copy_bounds_and_reservation_refusal_never_regrows ... ok' acpi-root.log
+          grep -Fx 'test check_sdt_and_check_xsdt_enforce_bounds_checksum_and_fallible_reserve ... ok' acpi-root.log
+          grep -Fx 'test check_tables_walk_validates_xsdt_rsdt_madt_and_refuses_oversized_or_unmapped ... ok' acpi-root.log
+          grep -Fx 'test table_check_error_display_formats_every_variant_without_heap ... ok' acpi-root.log
+          grep -Fx 'test parse_mcfg_enforces_bounds_checksum_and_segment_zero_bus_range ... ok' acpi-root.log
+          grep -Fx 'test parse_dmar_enforces_bounds_checksum_record_integrity_and_reservations ... ok' acpi-root.log
+          grep -Fx 'test parse_ivrs_uses_spec_header_dedups_units_and_rejects_malformed_or_overflow ... ok' acpi-root.log
+          grep -Fx 'test session::tests::request_storage_refuses_each_reservation_before_publication ... ok' storage-block.log
+          grep -Fx 'test session::tests::reserved_request_storage_never_grows_during_cancel_reset_and_reap ... ok' storage-block.log
+          grep -Fx 'test session::tests::reserved_request_storage_preserves_failed_reset_ownership_without_growth ... ok' storage-block.log
+          grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored;' storage-block.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test events::tests::pointer_motion_overflow_never_evicts_queued_keys_or_buttons ... ok' ps2kbd-events.log
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' ps2kbd-events.log >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test desktop_tests::virtio_block::pci::tests::device_cap_is_optional ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::pci::tests::garbage_cap_pointer_is_rejected ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::pci::tests::identify_matches_modern_blk ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::pci::tests::missing_common_cap_is_an_error ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::pci::tests::parses_all_caps_and_multiplier ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_completed_flush_returns_its_descriptors ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_completion_on_the_last_permitted_poll_succeeds_and_one_poll_later_times_out ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_device_that_never_acknowledges_reset_keeps_its_buffers ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_device_that_refuses_the_feature_set_fails_bring_up ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_device_that_refuses_the_flush_request_maps_to_unsupported ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_device_without_flush_still_brings_up_but_refuses_to_flush ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_failed_reset_does_not_advance_the_generation ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_failed_reset_keeps_a_quarantined_flush_chain_device_owned ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_flush_io_error_is_a_device_error_not_a_silent_success ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_flush_orders_against_mixed_read_and_write_traffic ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_flush_refused_before_the_wait_records_no_polls_not_the_previous_wait ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_flush_the_device_answers_immediately_records_one_poll ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_full_read_completion_is_still_ok ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_late_completion_after_a_failed_reset_releases_nothing ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_late_flush_completion_after_an_acknowledged_reset_reclaims_nothing_twice ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_late_flush_completion_is_reaped_and_reports_nothing ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_recovered_reset_releases_the_quarantined_buffer_exactly_once ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_session_refusal_reports_no_wait_rather_than_the_last_flush_s_wait ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_short_read_completion_is_an_io_error ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_stale_entry_can_falsely_complete_a_chain_that_reused_its_head ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_status_only_flush_completion_is_not_success ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_status_only_read_completion_is_an_io_error ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_timed_out_flush_quarantines_its_chain_instead_of_reclaiming_it ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_timed_out_flush_records_the_whole_budget ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_wedged_transport_does_not_report_a_stale_completion_to_its_caller ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::a_write_completion_reports_only_its_status_byte ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::an_acknowledged_reset_reclaims_a_quarantined_flush_chain ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::an_acknowledged_reset_reclaims_each_buffer_exactly_once ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::an_ordering_refusal_and_an_exhausted_ring_are_distinguishable ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::an_overlong_read_completion_is_an_io_error ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::bad_blk_size_refuses_bring_up ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::bounded_tracking_preserves_duplicate_cookie_replacement_behavior ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::bring_up_negotiates_and_programs_queue ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::bring_up_refusal_precedes_all_feature_selector_feature_and_status_writes ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::bring_up_refuses_all_five_reservations_before_queue_setup ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::descriptor_exhaustion_refuses_new_work_cleanly_then_recovers ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::device_posting_unknown_head_is_ignored ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::exhaust_and_recover_repeatedly_leaves_the_flush_ring_exact ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::flush_chain_accounting_stays_consistent_across_timeout_late_completion_and_reset ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::flush_encodes_type_4_with_a_two_descriptor_chain_and_no_payload ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::flush_is_negotiated_when_the_device_offers_it ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::flush_is_refused_while_the_transport_still_owns_chains ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::flush_refusal_timeout_late_completion_and_reset_keep_capacity ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::flush_under_capacity_quarantine_refuses_before_chain_or_notify ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::full_ring_parks_the_third_request ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::header_translates_lba_to_virtio_512_sectors ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::ioerr_status_maps_to_device_error ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::many_requests_exhaust_and_recover_descriptors ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::missing_version_1_refuses_bring_up ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::read_end_to_end_reports_ok_and_reclaims ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::read_only_negotiates_and_session_rejects_writes ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::repeated_flush_timeouts_are_bounded_and_fail_loudly ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::repeated_recovery_attempts_keep_failing_closed ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::request_recovery_keeps_device_ownership_until_acknowledged_reset ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::reset_fails_all_requests_and_returns_chains ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::reset_reclaims_every_descriptor_and_advances_the_generation ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::stale_completions_from_an_old_generation_never_deliver_an_old_cookie ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::stale_used_entry_after_reset_is_dropped ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::submit_reservation_refusal_has_no_device_or_ownership_effect ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::submit_under_capacity_tracking_refuses_before_chain_or_notify ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::the_recorded_wait_describes_the_last_call_and_keeps_the_worst ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::virtqueue::tests::actual_reserve_overflow_is_reported_without_growth ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::virtqueue::tests::avail_idx_free_runs_and_wraps ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::virtqueue::tests::chain_refusal_preserves_ownership_index_and_descriptor_order ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::virtqueue::tests::construction_refuses_each_reservation_then_retries ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::virtqueue::tests::double_reclaim_is_rejected ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::virtqueue::tests::exhaustion_then_full_recovery_restores_the_pool ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::virtqueue::tests::full_queue_refuses_the_chain ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::virtqueue::tests::new_rejects_bad_sizes ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::virtqueue::tests::push_and_reclaim_roundtrip_restores_free_count ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::virtqueue::tests::reset_all_returns_every_chain ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::virtqueue::tests::reset_preserves_ascending_head_reclaim_order_and_capacity ... ok' desktop.log
+          grep -F 'test desktop_tests::vfs_path_tests::resolver::preadmission::reservation_refusals_and_under_reservation_never_open_or_write_exfat ... ok' desktop.log
+          grep -F 'test desktop_tests::vfs_path_tests::resolver::preadmission::public_reservation_admits_before_real_exfat_repair_and_publishes_once ... ok' desktop.log
+          grep -F 'test desktop_tests::vfs_path_tests::resolver::preadmission::unused_reservation_drop_keeps_mount_and_close_route_and_retry_replaces_once ... ok' desktop.log
+          grep -F 'test desktop_tests::vfs_path_tests::resolver::preadmission::filesystem_box_refusal_or_open_error_cancels_reservation_without_replacement ... ok' desktop.log
+          grep -F 'test source_guards::storage_probe_reserves_mount_before_exfat_open_and_publishes_without_readmission ... ok' desktop.log
+          grep -F 'test desktop_tests::vfs_path_tests::resolver::preadmission::persistent_transfer::every_persistent_transfer_refusal_prevents_open_and_writes_and_restores_primary ... ok' desktop.log
+          grep -F 'test desktop_tests::vfs_path_tests::resolver::preadmission::persistent_transfer::admitted_transfer_keeps_fs_unlocked_through_two_real_opens_and_publishes_once ... ok' desktop.log
+          grep -F 'test desktop_tests::vfs_path_tests::resolver::preadmission::persistent_transfer::constructor_refusal_open_error_and_post_repair_builder_error_restore_original_mounts ... ok' desktop.log
+          grep -F 'test desktop_tests::vfs_path_tests::resolver::preadmission::persistent_transfer::legacy_add_mount_preserves_active_handles_while_boot_builder_refuses_them ... ok' desktop.log
+          grep -F 'test source_guards::xdata_admission_precedes_both_writable_opens_and_transfer_never_readmits ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::apic_topology_pins_the_running_bsp_before_firmware_order_and_capacity ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::apic_topology_rejects_duplicate_broadcast_and_unaddressable_targets ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::disabled_and_extended_madt_records_never_become_ap_launch_targets ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::apic_topology_refuses_zero_slots_and_an_unaddressable_bsp ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::trampoline_pages_require_full_free_descriptors_without_reserved_overlap ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::trampoline_page_admission_refuses_bad_addresses_and_descriptor_overflow ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::production_ap_trampoline_keeps_the_uefi_call_frame_inside_each_ap_stack ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::an_unreserved_shadow_area_is_rejected_even_with_correct_entry_arguments ... ok' desktop.log
+          grep -F 'test source_guards::ap_targets_pin_the_bsp_before_the_firmware_order_and_capacity_limit ... ok' desktop.log
+          grep -F 'test source_guards::unavailable_ap_trampoline_pages_allow_bsp_boot_without_low_memory_access ... ok' desktop.log
+          grep -F 'test source_guards::a_failed_ap_launch_stops_patch_reuse_and_keeps_all_ap_storage_alive ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::a_timed_out_ap_cannot_restart_or_reach_any_online_state ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::a_completed_fpu_probe_without_bsp_acceptance_cannot_publish_a_late_ap ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::bsp_acceptance_is_not_revoked_by_a_stale_cancellation ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::accepted_bsp_and_ap_publish_once_and_preserve_park_and_scheduler_states ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::timeout_and_acceptance_share_one_atomic_launch_decision ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::a_late_entry_racing_timeout_keeps_online_and_barrier_counts_zero ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::a_stale_cancellation_never_silently_removes_an_already_online_cpu ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::failing_the_unlaunched_suffix_preserves_the_admitted_cpu_prefix ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::acceptance_after_the_timeout_sample_keeps_the_counted_ap_online ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::timeout_before_acceptance_excludes_the_failed_ap_from_the_bsp_target ... ok' desktop.log
+          grep -F 'test source_guards::bsp_acceptance_requires_patch_progress_and_a_successful_fpu_probe ... ok' desktop.log
+          grep -F 'test source_guards::ap_counters_and_parking_cannot_bypass_the_bsp_launch_decision ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::terminal_takeover_survives_a_refused_framebuffer_raster ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::ordinary_console_timeout_preserves_a_competing_owner ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::fatal_console_timeout_keeps_panic_takeover_bounded ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::ordinary_waiter_cannot_steal_a_live_fatal_owner_or_inherit_admission ... ok' desktop.log
+          grep -F 'test source_guards::kernel_fatal_exceptions_use_terminal_console_admission_before_the_optional_raster ... ok' desktop.log
+          grep -F 'test source_guards::boot_interrupt_failures_refuse_before_timer_start ... ok' desktop.log
+          grep -F 'test source_guards::ebs_c4_cutover_copies_the_final_map_and_installs_once ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::poll_stops_after_one_queue_of_stale_entries_and_keeps_the_request_owned ... ok' desktop.log
+          grep -F 'test desktop_tests::virtio_block::transport::tests::poll_counts_quarantined_flushes_toward_the_same_entry_budget ... ok' desktop.log
+          grep -F 'test desktop_tests::first_initial_paint_begin_borrow_refusal_rolls_back_before_ready_and_allows_retry ... ok' desktop.log
+          grep -F 'test desktop_tests::first_focus_borrow_refusal_rolls_back_before_ready_and_allows_retry ... ok' desktop.log
+          grep -F 'test desktop_tests::first_cursor_visible_borrow_refusal_rolls_back_before_ready_and_allows_retry ... ok' desktop.log
+          grep -F 'test desktop_tests::initial_paint_status_does_not_change_runtime_focus_and_cursor_refusal_policy ... ok' desktop.log
+          grep -F 'test desktop_tests::initial_focus_and_cursor_reporters_run_once_outside_borrow ... ok' desktop.log
+          grep -F 'test desktop_tests::aux_bring_up_timeout_and_parity_status_errors_keep_keyboard_live_and_never_accept_corrupt_ack ... ok' desktop.log
+          grep -F 'test desktop_tests::aux_wire_parity_and_timeout_errors_drop_corrupt_bytes_resync_packets_and_preserve_keys ... ok' desktop.log
+          grep -F 'test desktop_tests::pmm_pixels_alloc_converts_words_to_pages_refuses_overflow_and_oom ... ok' desktop.log
+          grep -F 'test desktop_tests::pmm_pixels_free_refusal_logs_once_per_surface_outside_pmm_lock_and_completes_rollback ... ok' desktop.log
+          grep -F 'test source_guards::bar_unmap_validates_with_identity_covers_and_serializes_walks ... ok' desktop.log
+          grep -F 'test source_guards::bar_unmap_quarantines_the_whole_range_before_free_list_reuse ... ok' desktop.log
+          grep -F 'test source_guards::bar_unmap_quarantine_refusal_is_named_and_reported_once ... ok' desktop.log
+          grep -F 'test desktop_tests::boot_drop_summary_exact_and_repeatable ... ok' desktop.log
+          grep -F 'test desktop_tests::boot_drop_snapshot_preserves_consumer_signal ... ok' desktop.log
+          grep -F 'test desktop_tests::boot_drop_source_guards ... ok' desktop.log
+          grep -F 'test desktop_tests::serial_probe_detects_present_16550_scratch_roundtrip ... ok' desktop.log
+          grep -F 'test desktop_tests::serial_probe_rejects_floating_bus_all_ff ... ok' desktop.log
+          grep -F 'test desktop_tests::serial_probe_rejects_scratch_mismatch_and_restores ... ok' desktop.log
+          grep -F 'test desktop_tests::serial_probe_rejects_scratch_stuck_ff_after_non_ff_lsr ... ok' desktop.log
+          grep -F 'test desktop_tests::serial_probe_state_machine_preserves_preprobe_and_counts_absent_loss ... ok' desktop.log
+          grep -F 'test source_guards::boot_early_df_ist_allocates_before_gate_and_routes_to_fatal_path ... ok' desktop.log
+          grep -F 'test desktop_tests::first_window_paint_borrow_refusals_roll_back_before_ready_and_allow_retry ... ok' desktop.log
+          grep -F 'test desktop_tests::first_damage_borrow_refusal_rolls_back_before_ready_and_allows_retry ... ok' desktop.log
+          grep -F 'test desktop_tests::initial_paint_status_does_not_change_runtime_damage_refusal_policy ... ok' desktop.log
+          grep -F 'test desktop_tests::initial_damage_reporter_runs_once_after_window_manager_borrow_is_released ... ok' desktop.log
+          grep -F 'test source_guards::ap_fpu_init_failure_emits_distinct_reason_before_halt ... ok' desktop.log
+          grep -F 'test source_guards::ap_launch_wait_rejection_emits_distinct_reason_before_halt ... ok' desktop.log
+          grep -F 'test source_guards::ap_claim_online_failure_emits_distinct_reason_before_halt ... ok' desktop.log
+          grep -F 'test source_guards::ap_mark_parked_failure_emits_distinct_reason_before_halt ... ok' desktop.log
+          grep -F 'test source_guards::ap_halt_reason_uses_per_cpu_latch_and_non_waiting_console_try_lock ... ok' desktop.log
+          grep -F 'test source_guards::bsp_drains_latched_ap_halt_reasons_under_console_lock_at_summary_and_pre_desktop ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::ap_halt_reasons_format_distinct_bounded_lines_with_cpu_id ... ok' desktop.log
+          grep -F 'test boot_interrupt_tests::ap_halt_latch_try_lock_and_bsp_drain_emit_exactly_once ... ok' desktop.log
+          grep -F 'test desktop_tests::i8042_keyboard_bring_up_failure_branches_report_honest_reason_and_stay_off_aux ... ok' desktop.log
+          grep -F 'test desktop_tests::madt_overrides_drop_harmless_repeats_keep_late_entries_and_isolate_conflicts ... ok' desktop.log
+          grep -F 'test desktop_tests::madt_large_distinct_override_walk_is_linear_and_catches_late_conflicts ... ok' desktop.log
+          grep -F 'test desktop_tests::conflicting_madt_irq12_override_disarms_mouse_and_preserves_keyboard ... ok' desktop.log
+          grep -F 'test desktop_tests::conflicting_madt_irq12_override_with_failed_aux_cleanup_stays_fail_closed ... ok' desktop.log
+          grep -F 'test desktop_tests::madt_topology_rejects_one_byte_trailer ... ok' desktop.log
+          grep -F 'test desktop_tests::wrong_irq12_destination_is_refused_before_unmask_and_disarms_mouse ... ok' desktop.log
+          grep -F 'test desktop_tests::irq12_destination_validation_accepts_bsp_zero_and_nonzero ... ok' desktop.log
+          grep -F 'test desktop_tests::wrong_irq12_destination_with_failed_aux_cleanup_stays_fail_closed ... ok' desktop.log
+          grep -F 'test desktop_tests::unavailable_mouse_discards_aux_bytes_within_budget_and_preserves_keys ... ok' desktop.log
+          grep -F 'test desktop_tests::ready_mouse_decodes_packet_after_resync ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_cow_overwrite_tests::cow_contiguous_buffer_refusal_mutates_no_disk_and_validates_first ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_cow_overwrite_tests::cow_contiguous_mid_allocation_and_io_failures_rollback_all_new_clusters ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_cow_overwrite_tests::cow_chained_buffer_refusal_and_corrupt_chain_precede_allocation ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_cow_overwrite_tests::cow_chained_mid_failures_rollback_without_touching_live_successor ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_cow_overwrite_tests::cow_write_rolls_back_growth_and_unpublished_entry_switch_failures ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_cow_overwrite_tests::cow_two_fat_mirror_fault_at_switch_keeps_published_chain_intact ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_cow_overwrite_tests::cow_partial_multisector_dir_append_fault_keeps_published_chain_intact ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_fat_update_tests::cold_cache_load_refusals_precede_directory_append_and_leave_cache_absent ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_fat_update_tests::cached_append_reservation_refusals_keep_disk_write_and_drop_cache ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_fat_update_tests::mount_buffer_refusals_leave_media_unchanged_and_retry_preserves_upcase ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_fat_update_tests::backup_mount_buffer_refusals_preserve_retry_and_upcase_checksum_order ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_lookup_entryset_tests::upcase_helpers_match_table_and_propagate_refusal ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_lookup_entryset_tests::build_file_set_validates_before_reserve_and_preserves_layout ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_lookup_entryset_tests::lookup_cached_and_uncached_refusal_keeps_disk_and_cache_unchanged ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_lookup_entryset_tests::dir_find_set_refusal_precedes_device_read_and_preserves_cache ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_lookup_entryset_tests::dir_remove_and_update_stream_refusal_mutates_neither_disk_nor_cache ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_lookup_entryset_tests::raw_lookup_and_find_preserve_ordering_and_malformed_entry_rules ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_lookup_entryset_tests::spec_filename_entry_boundaries_match_writer_and_cached_and_raw_readers ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_lookup_entryset_tests::legacy_long_names_survive_mount_repair_and_remain_readable ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_lookup_entryset_tests::repair_refuses_all_writes_when_a_checksum_valid_stream_has_no_decodable_name ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_lookup_entryset_tests::repair_does_not_free_a_duplicate_chain_still_owned_by_another_name ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_lookup_entryset_tests::repair_preflight_repeated_directory_and_late_read_error_never_write ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_lookup_entryset_tests::duplicate_directory_preflight_follows_the_last_same_name_entry ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_lookup_entryset_tests::raw_append_skips_legacy_internal_end_and_remove_preserves_later_entry ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_lookup_entryset_tests::repair_retiring_legacy_duplicate_preserves_survivor_and_later_file ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_path_tests::handle_slot_refusal_preserves_existing_and_uncreated_files ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_save_tests::handle_slot_refusal_precedes_create_and_truncate ... ok' desktop.log
+          grep -F 'desktop_tests::fatfs_save_tests::mkdir_buffer_refusal_precedes_cluster_allocation_and_retry_succeeds ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::open_table_refusals_preserve_create_truncate_and_cold_cache ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::warm_handle_table_refusal_keeps_cached_bytes_and_live_cursors ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::passthrough_handle_table_refusal_precedes_backing_open ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::cache_table_refusal_precedes_dirty_eviction_and_sorted_rename_reuses_slot ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_dir_chain_tests::chained_directory_reads_multi_cluster_entries_and_rejects_corrupt_links ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_dir_chain_tests::no_fat_chain_directory_reads_contiguous_span_and_validates_bounds ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_dir_chain_tests::dir_reads_enforce_max_dir_bytes_cap_for_chained_and_no_fat_chain ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_dir_chain_tests::chain_extend_and_no_fat_chain_refusals_discard_partial_state ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_fat_update_tests::fat_cache_reuses_sector_across_boundaries_and_invalidates_on_failed_write_or_read ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_fat_update_tests::set_fat_entry_keeps_both_fat_mirrors_equal_and_invalidates_on_mirror_failure ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_fat_update_tests::refused_cached_append_tail_leaves_directory_bitmap_and_fat_unchanged ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_fat_update_tests::refused_raw_append_tail_and_growth_leave_directory_bitmap_and_fat_unchanged ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_fat_update_tests::refused_append_tail_on_uncached_cacheable_dir_keeps_dir_cache_absent ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_fat_update_tests::list_refusal_never_publishes_an_uncached_directory ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_fat_update_tests::interpreter_refusal_after_append_invalidates_cache_and_keeps_the_write ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_fat_update_tests::raw_directory_refuses_each_set_name_and_output_reservation ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_path_tests::normalized_nested_resolution_keeps_root_final_type_and_parent_error_precedence ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_path_tests::open_name_refusal_prevents_truncate_create_and_handle_publication ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_path_tests::directory_output_reserves_once_and_preserves_order_names_types_and_capacity ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_path_tests::directory_output_refusal_returns_no_partial_listing_or_device_mutation ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_path_tests::rename_borrowed_subtree_comparison_preserves_length_case_and_error_order ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_path_tests::nested_directory_growth_publishes_lengths_through_borrowed_parents ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_path_tests::directory_cluster_reserve_refusal_keeps_bitmap_fat_entries_and_handle_ids ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_path_tests::directory_cluster_preflight_keeps_error_order_and_publishes_zeroed_cluster ... ok' desktop.log
+          grep -F 'desktop_tests::exfat_path_tests::overwrite_refusal_keeps_file_and_handle_then_retries_straddling_commit ... ok' desktop.log
+          grep -F 'desktop_tests::pci_scan_tests::pci_scan_multifunction_enumerates_functions_1_to_7 ... ok' desktop.log
+          grep -F 'desktop_tests::pci_scan_tests::pci_scan_single_function_does_not_probe_functions_1_to_7 ... ok' desktop.log
+          grep -F 'desktop_tests::pci_scan_tests::pci_scan_descends_bridge_on_nonzero_function ... ok' desktop.log
+          grep -F 'desktop_tests::pci_scan_tests::pci_scan_self_ancestor_cyclic_and_zero_secondary_do_not_rescan ... ok' desktop.log
+          grep -F 'desktop_tests::pci_scan_tests::pci_scan_depth_limit_stops_descent ... ok' desktop.log
+          grep -F 'desktop_tests::pci_scan_tests::pci_scan_visit_order_is_deterministic ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::dirty_eviction_path_refusal_keeps_selected_image_handle_and_disk_untouched ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::later_dirty_path_refusal_keeps_prior_evictions_and_preserves_unfinished_victim ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::rename_with_spare_handle_capacity_only_reserves_the_new_cache_key ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::borrowed_key_lookups_preserve_normalized_paths_and_handle_cursors ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::open_key_refusals_precede_eviction_truncation_and_handle_publication ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::keyless_eviction_keeps_clean_first_lru_and_commits_dirty_before_removal ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::rename_key_refusals_precede_dirty_writeback_and_every_handle_retarget ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::ram_only_rename_key_refusals_preserve_dirty_file_and_publish_only_new_name ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::rename_writeback_refusal_retains_old_key_dirty_data_and_open_handle ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::merged_listing_key_refusals_preserve_order_duplicates_and_all_ram_images ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::in_place_ram_handles_survive_missing_entries_and_rebind_at_the_old_cursor ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::in_place_ram_seek_and_growth_refusals_leave_cursor_bytes_and_accounting_unchanged ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::in_place_write_advances_before_failed_eviction_and_keeps_both_handles ... ok' desktop.log
+          grep -F 'desktop_tests::tier_fallible_tests::in_place_disk_handles_survive_read_write_seek_and_read_only_errors ... ok' desktop.log
+          grep -F 'boot_interrupt_tests::post_exit_refusal_fallback_handoff_waits_for_successful_presentation ... ok' desktop.log
+          grep -F 'boot_interrupt_tests::post_exit_refusal_fallback_early_context_does_not_consume_notice ... ok' desktop.log
+          grep -F 'boot_interrupt_tests::post_exit_refusal_fallback_border_waits_for_a_complete_first_frame ... ok' desktop.log
+          recovery_cases=(
+            llm_bridge_tests::helper_exit_before_first_heartbeat_fails_all_outstanding
+            llm_bridge_tests::helper_exit_after_heartbeat_fails_queued_and_published_requests
+            llm_bridge_tests::helper_running_without_heartbeat_does_not_fail_requests
+            llm_bridge_tests::helper_exit_is_latched_and_request_errors_are_not_repeated
+            llm_bridge_tests::glue_helper_recovery_precedes_heartbeat_gate_and_preserves_cleanup
+            llm_bridge_tests::projector_deadline_uses_elapsed_time_with_slow_healthy_startup
+            llm_bridge_tests::projector_deadline_arms_only_for_outstanding_requests
+            llm_bridge_tests::projector_timeout_recovers_after_late_completion_without_reopen
+            llm_bridge_tests::simultaneous_helper_death_and_projector_deadline_fail_each_request_once
+            llm_bridge_tests::buffered_completion_precedes_projector_deadline_and_disarms_empty_backlog
+            llm_bridge_tests::projector_timeout_close_reopen_uses_production_cleanup_and_resets_deadline
+            llm_bridge_tests::stale_terminal_after_projector_timeout_does_not_suppress_worker_replacement
+            llm_bridge_tests::uncalibrated_clock_refuses_transport_before_allocating
+            llm_bridge_tests::unavailable_clock_fails_accepted_requests_even_with_projector_done
+            llm_bridge_tests::window_service::buffered_success_survives_clock_loss_before_window_service
+            assistant_tests::a_prompt_the_window_drops_fails_instead_of_streaming_for_ever
+            assistant_tests::the_typed_entry_point_fails_the_prompt_the_full_backlog_drops
+            assistant_tests::the_programmatic_entry_point_fails_the_prompt_the_full_backlog_drops
+            assistant_tests::a_full_tracker_holds_prompts_and_the_backlog_still_fails_its_drop
+            assistant_tests::the_window_backlog_fails_every_drop_at_both_entry_points
+            assistant_tests::the_desktop_launch_refusal_logs_the_real_reason
+          )
+          for required in "${recovery_cases[@]}"; do
+            grep -Fx "test $required ... ok" desktop.log >> "$GITHUB_STEP_SUMMARY"
+          done
+          grep -F 'bootcfg_tests::' desktop.log
+          grep -Fx 'test shm_alloc_tests::only_read_and_read_write_protection_words_parse ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test shm_alloc_tests::every_rights_word_matches_the_capability_mask ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test shm_alloc_tests::pinned_creates_accumulate_and_refusal_preserves_both_charges ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test shm_alloc_tests::every_create_limit_and_counter_overflow_refuses_without_mutation ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test shm_alloc_tests::returned_frames_credit_their_own_kind_and_failed_create_can_retry ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test source_guards::shm_admission_map_and_frame_return_keep_the_owner_charge ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test shm_tests::file_and_handle_limits_fail_independently ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test shm_tests::region_admission_checks_each_limit_and_page_overflow ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test shm_tests::huge_region_keeps_the_kernel_page_reserve ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_wpr_meta_offsets_close_at_256_bytes ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_wpr_heap_size_matches_the_baremetal_formula ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_wpr_layout_follows_the_header_diagram ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_wpr_layout_rejects_bad_inputs ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_wpr_meta_round_trips ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_wpr_meta_rejects_malformed_and_truncated_input ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_page_table_entry_count_covers_the_whole_block ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_page_table_builds_and_verifies ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_page_table_rejects_malformed_and_truncated_input ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test desktop_tests::assistant_damage_refusal_after_render_retries_full_window_damage_on_next_service ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test assistant_tests::long_input_line_scrolls_horizontally_and_keeps_echoing_to_max_input_bytes ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test desktop_tests::assistant_key_queue_overflow_reports_drop_once_and_resets_on_reopen ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test assistant_tests::refusal_banner_clears_when_user_edits_or_clears_input_line ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test assistant_tests::error_replacing_truncated_stream_clears_truncated_marker ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_identify_classify_never_confuses_a_non_nvidia_device ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_identify_accepts_the_measured_meow_layout ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_identify_refuses_everything_that_is_not_the_measured_layout ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_identify_bar1_map_guard_stops_the_va_window_blowing_up ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_identify_gsp_register_offsets ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_regwin_window_constants_match_pci_rs ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_regwin_guard_gives_the_exact_byte_limit ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gpu_tests::nv_regwin_bar_subrange_guard ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test desktop_tests::sysinfo_and_bar_refresh_retries_refused_paint_and_damage ... ok' desktop.log >> "$GITHUB_STEP_SUMMARY"
+          for required in source_guards::rust_comment_filter_preserves_literals_and_separates_asm_hash_comments source_guards::boot_retries_a_failed_first_present_without_sleeping source_guards::boot_r1_acpi_reclaim_never_enters_the_frame_pool source_guards::memory_db_lives_in_a_kernel_static_not_on_the_boot_stack source_guards::ebs_c1_pre_exit_capacity_and_reservations source_guards::the_body_matcher_survives_braces_inside_literals source_guards::ebs_c2_bitmap_allocated_before_exit_only source_guards::ebs_c4_cutover_copies_the_final_map_and_installs_once source_guards::the_battery_releases_its_compositor_on_every_path source_guards::the_framebuffer_fallback_respects_compositor_ownership source_guards::the_shell_display_gate_asks_current_ownership file_stream_tests::read_cap_is_page_aligned_and_matches_the_user_copy_ceiling file_stream_tests::bounce_loop_covers_a_large_request_without_a_large_kernel_stack_buffer file_stream_tests::seek_decode_preserves_start_and_signed_relative_displacements exfat_fixture::tests::marker_is_on_lba0_main_and_backup_and_survives_mount gpu_tests::nv_os_error_log_decodes_the_fixed_err_string gpu_tests::nv_rpcchain_full_alloc_and_reverse_free_through_msgq gpu_tests::nv_rpcchain_error_replies_use_the_real_status_words desktop_tests::sysinfo_and_bar_refresh_retries_refused_paint_and_damage gpu_tests::nv_identify_classify_never_confuses_a_non_nvidia_device gpu_tests::nv_identify_accepts_the_measured_meow_layout gpu_tests::nv_identify_refuses_everything_that_is_not_the_measured_layout gpu_tests::nv_identify_bar1_map_guard_stops_the_va_window_blowing_up gpu_tests::nv_identify_gsp_register_offsets gpu_tests::nv_regwin_window_constants_match_pci_rs gpu_tests::nv_regwin_guard_gives_the_exact_byte_limit gpu_tests::nv_regwin_bar_subrange_guard desktop_tests::assistant_damage_refusal_after_render_retries_full_window_damage_on_next_service assistant_tests::long_input_line_scrolls_horizontally_and_keeps_echoing_to_max_input_bytes desktop_tests::assistant_key_queue_overflow_reports_drop_once_and_resets_on_reopen assistant_tests::refusal_banner_clears_when_user_edits_or_clears_input_line assistant_tests::error_replacing_truncated_stream_clears_truncated_marker gpu_tests::nv_wpr_meta_offsets_close_at_256_bytes gpu_tests::nv_wpr_heap_size_matches_the_baremetal_formula gpu_tests::nv_wpr_layout_follows_the_header_diagram gpu_tests::nv_wpr_layout_rejects_bad_inputs gpu_tests::nv_wpr_meta_round_trips gpu_tests::nv_wpr_meta_rejects_malformed_and_truncated_input gpu_tests::nv_page_table_entry_count_covers_the_whole_block gpu_tests::nv_page_table_builds_and_verifies gpu_tests::nv_page_table_rejects_malformed_and_truncated_input graphics_tests::test_partial_presentation_vs_full_redraw_oracle graphics_tests::test_complete_damage_transitions_matrix fpu_model_tests::save_area_sanitization_prevents_gpf_and_cross_thread_leaks shm_tests::hint_validation_enforces_alignment_bounds_and_overflow gpu_tests::pinned_quota_model gpu_tests::dmem_quota_model gpu_tests::nv_step4_block_quota_and_ledger_close_at_the_cap source_guards::boot_battery_returns_to_the_console source_guards::m2_2_fpu_context_isolation_and_parity_guards source_guards::the_ipc_registry_is_guarded_by_the_scheduler_lock source_guards::no_dangling_doc_links_to_deleted_ipc_helpers source_guards::a_wake_and_its_queue_access_share_one_critical_section source_guards::handle_install_and_release_move_the_port_reference_count source_guards::reclamation_requires_no_handles_no_waiters_and_no_in_flight_operations source_guards::every_waiter_reference_is_released source_guards::bus_sys_clock_ns_uses_userlib_clock_ns_and_kernel_u128_monotonic_floor source_guards::tsc_to_ns_u128_scaling_and_monotonic_floor_resist_overflow_and_skew audit_tests::a_leaf_mixing_a_device_window_and_firmware_ram_reports_both audit_tests::a_leaf_that_starts_in_firmware_ram_and_ends_above_it_is_split audit_tests::a_leaf_that_starts_in_user_ram_and_ends_in_firmware_ram_is_split audit_tests::a_one_gib_leaf_is_split_at_its_boundaries audit_tests::a_run_whose_virtual_and_physical_addresses_differ_is_split_in_both_spaces audit_tests::a_run_with_no_boundary_inside_it_is_one_piece audit_tests::a_user_accessible_firmware_page_is_reported_as_kernel_memory audit_tests::a_user_rodata_stack_or_heap_page_over_firmware_ram_keeps_its_rule audit_tests::a_writable_executable_firmware_page_is_still_reported audit_tests::an_unaligned_mem_top_takes_effect_at_the_next_page audit_tests::an_unaligned_region_end_takes_effect_at_the_next_page audit_tests::firmware_ram_above_mem_top_is_kernel_memory_not_a_device_window audit_tests::many_irrelevant_firmware_boundaries_give_one_piece audit_tests::the_firmware_class_does_not_suppress_text_rodata_or_stack_findings; do
+            grep -F "$required ... ok" desktop.log
+          done
+          if [[ "$REVISION" == desktop-boot ]]; then
+            grep -F 'chunks_are_numbered_by_published_text_not_by_token_position ... ok' gguf.log
+            grep -F 'a_special_token_decoded_to_nothing_keeps_chunk_indexes_contiguous ... ok' gguf.log
+            grep -F 'a_token_that_decodes_to_nothing_leaves_no_chunk_gap ... ok' desktop.log
+          fi
+          git -C "$GITHUB_WORKSPACE" diff --exit-code --stat HEAD
+      - name: Check the actual entry-stack layout, protection and return epilogue
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export AIOS_ENTRY_VMM_PATH="$RUNNER_TEMP/entry_vmm.rs"
+          export AIOS_ENTRY_ENFORCE_PATH="$RUNNER_TEMP/entry_enforce_ok.rs"
+          rustc --edition=2021 .github/host/entry_stack_extract.rs -o "$RUNNER_TEMP/entry_stack_extract"
+          "$RUNNER_TEMP/entry_stack_extract" . "$AIOS_ENTRY_VMM_PATH" "$AIOS_ENTRY_ENFORCE_PATH"
+          rustc --edition=2021 --test .github/host/entry_stack.rs -o "$RUNNER_TEMP/entry_stack"
+          "$RUNNER_TEMP/entry_stack" | tee "$RUNNER_TEMP/entry_stack.log"
+          for name in entry_stack_layout_is_aligned_and_guarded entry_trampoline_stack_math_matches_uefi_abi entry_stack_canary_detects_every_witness_overwrite entry_stack_pass_makes_only_body_nx_and_leaves_guard_absent entry_stack_admission_rejects_nxe_missing_or_code_overlap entry_stack_verification_rejects_every_bad_body_page entry_stack_protection_refuses_missing_or_huge_body_leaf entry_stack_requires_split_and_readonly_enforcement_success entry_return_epilogue_refuses_every_post_ebs_return; do
+            grep -Fx "test $name ... ok" "$RUNNER_TEMP/entry_stack.log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          grep -F 'test result: ok. 9 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/entry_stack.log" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Test kernel SMP scheduling and TLB shootdown
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sched=xtask/src/sched_model_tests.rs
+          shoot=xtask/src/shootdown_tests.rs
+          grep -Fx 'mod sched_model_tests;' xtask/src/main.rs
+          grep -Fx 'mod shootdown_tests;' xtask/src/main.rs
+          grep -Fx '#[path = "../../kernel/src/sched_model.rs"]' "$sched"
+          grep -Fx '#[path = "../../kernel/src/mm/shootdown.rs"]' "$shoot"
+          if grep -nE '#\[ignore|should_panic' "$sched" "$shoot"; then
+            echo "an ignored or panic-expecting case would hide coverage" >&2
+            exit 1
+          fi
+          if grep -nE '^[[:space:]]+#\[test\]' "$sched" "$shoot"; then
+            echo "nested test cases are not counted by this gate" >&2
+            exit 1
+          fi
+          sched_declared=$(grep -c '^#\[test\]$' "$sched")
+          shoot_declared=$(grep -c '^#\[test\]$' "$shoot")
+          test "$sched_declared" -ge 46
+          test "$shoot_declared" -ge 30
+          log="$RUNNER_TEMP/smp-shootdown.log"
+          cargo test --locked --release -p xtask --bin xtask -- sched_model_tests:: shootdown_tests:: --test-threads=1 | tee "$log"
+          if grep -E '^test .* \.\.\. (FAILED|ignored)' "$log"; then
+            echo "a scheduling or shootdown case failed or was ignored" >&2
+            exit 1
+          fi
+          sched_ok=$(grep -c '^test sched_model_tests::[a-z0-9_]* \.\.\. ok$' "$log" || true)
+          shoot_ok=$(grep -c '^test shootdown_tests::[a-z0-9_]* \.\.\. ok$' "$log" || true)
+          test "$sched_ok" -eq "$sched_declared"
+          test "$shoot_ok" -eq "$shoot_declared"
+          total=$((sched_ok + shoot_ok))
+          grep -E "^test result: ok\. ${total} passed; 0 failed; 0 ignored;" "$log" >> "$GITHUB_STEP_SUMMARY"
+          echo "sched_model_tests passed: ${sched_ok} of ${sched_declared}" >> "$GITHUB_STEP_SUMMARY"
+          echo "shootdown_tests passed: ${shoot_ok} of ${shoot_declared}" >> "$GITHUB_STEP_SUMMARY"
+          required=(
+            sched_model_tests::sched_class_ordering_and_rt_core_admission
+            sched_model_tests::higher_class_overrides_slice_left_without_bypassing_guards
+            sched_model_tests::a_thread_that_already_left_the_cpu_is_not_switched
+            sched_model_tests::deferred_switch_needs_a_pending_request_and_a_resident_thread
+            sched_model_tests::round_robin_gives_every_task_a_turn_before_any_gets_a_second
+            sched_model_tests::no_starvation_over_a_long_run
+            sched_model_tests::the_model_agrees_with_the_kernel_constants
+            shootdown_tests::two_remote_targets_must_all_ack_before_reuse
+            shootdown_tests::reuse_a_physical_frame_after_acknowledged_invalidation
+            shootdown_tests::ipi_targets_are_resident_online_and_not_the_initiator
+            shootdown_tests::generations_are_monotonic_and_unknown_acks_are_ignored
+            shootdown_tests::controlled_missing_ack_failure_names_missing_cpus_and_generation
+            shootdown_tests::timeout_with_no_acks_names_every_target
+            shootdown_tests::cpu_leaving_during_shootdown_discharges_its_ack
+            shootdown_tests::cpu_entering_during_shootdown_flushes_itself_and_is_not_waited_on
+            shootdown_tests::global_flush_waiter_cannot_steal_or_misattribute_a_ticket
+            shootdown_tests::destroy_then_register_does_not_alias_generations
+          )
+          for name in "${required[@]}"; do
+            grep -Fx "test $name ... ok" "$log" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Check AMD identification fixtures and IPC lifetime coverage after warning cleanup
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ipc="$RUNNER_TEMP/desktop.log"
+          test "$(grep -c '^test ipc_lifetime_tests::.* \.\.\. ok$' "$ipc")" -ge 25
+          for test_name in a_reclaimed_id_is_reused_with_a_different_stamp a_waiter_keeps_a_handleless_port_alive mixed_cross_cpu_traffic_preserves_the_lifetime_invariant; do
+            grep -Fx "test ipc_lifetime_tests::$test_name ... ok" "$ipc" >> "$GITHUB_STEP_SUMMARY"
+          done
+          cases=(
+            gpu_tests::amd_classify_never_confuses_a_non_amd_device
+            gpu_tests::amd_identify_accepts_the_measured_meow_layout
+            gpu_tests::amd_identify_refuses_everything_that_is_not_the_measured_layout
+            gpu_tests::amd_gc_version_encoding_matches_kfd
+            gpu_tests::amd_gc_version_register_decode
+          )
+          log="$RUNNER_TEMP/amd-identification.log"
+          cargo test --locked --release -p xtask --bin xtask -- --exact "${cases[@]}" --test-threads=1 | tee "$log"
+          grep -F 'test result: ok. 5 passed; 0 failed; 0 ignored;' "$log" >> "$GITHUB_STEP_SUMMARY"
+          for name in "${cases[@]}"; do
+            grep -Fx "test $name ... ok" "$log" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Check device constants and queue layout against the stand-in source
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cases=(
+            gpu_tests::nv_nvidia::contract_tests::define_value_rejects_tokens_after_block_comment
+            gpu_tests::nv_nvidia::contract_tests::standin_identity_and_limits_match_device_definitions
+            gpu_tests::nv_nvidia::contract_tests::standin_event_selectors_and_success_match_device_dispatch
+            gpu_tests::nv_nvidia::contract_tests::standin_queue_geometry_matches_wire_protocol
+            gpu_tests::nv_nvidia::standin::tests::queue_registers_are_two_pairs_four_bytes_apart
+            gpu_tests::nv_nvidia::standin::tests::control_window_offsets_do_not_collide_with_the_msix_table
+            gpu_tests::nv_nvidia::standin::tests::status_bits_are_distinct
+          )
+          log="$RUNNER_TEMP/standin-contracts.log"
+          cargo test --locked --release -p xtask --bin xtask -- --exact "${cases[@]}" --test-threads=1 | tee "$log"
+          grep -F 'test result: ok. 7 passed; 0 failed; 0 ignored;' "$log" >> "$GITHUB_STEP_SUMMARY"
+          for name in "${cases[@]}"; do
+            mark=""
+            if [[ "$name" == *::define_value_rejects_tokens_after_block_comment ]]; then
+              mark=" - should panic"
+            fi
+            grep -Fx "test ${name}${mark} ... ok" "$log" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Replay simulated controller records on a baseline x86-64 host
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_file=xtask/examples/edge_replay.rs
+          exe="$RUNNER_TEMP/edge-replay"
+          dir="$RUNNER_TEMP/edge-results"
+          mkdir "$dir"
+          rustc --edition=2021 -D warnings --crate-type lib --target x86_64-unknown-none \
+            "$source_file" -o "$dir/analysis.rlib"
+          rustc --edition=2021 -D warnings --test "$source_file" -o "$dir/checks"
+          "$dir/checks" host::tests::edge_ --test-threads=1 | tee "$dir/tests.txt"
+          grep -F 'test result: ok. 8 passed; 0 failed; 0 ignored;' "$dir/tests.txt" >> "$GITHUB_STEP_SUMMARY"
+          for check in wire_round_trip_and_short_writes ten_second_overload_and_recovery \
+              scripted_ring_keeps_waits_and_skips_distinct truncation_corruption_and_trailing_data \
+              bounded_records_and_header_validation rejects_bad_sequence_clock_and_flags \
+              exact_deadline_overrun_and_open_incident static_report_has_context_and_no_active_content; do
+            grep -Fx "test host::tests::edge_$check ... ok" "$dir/tests.txt" >> "$GITHUB_STEP_SUMMARY"
+          done
+          rustc --edition=2021 -D warnings -O -C target-cpu=x86-64 -C strip=symbols \
+            "$source_file" -o "$exe"
+          cd "$dir"
+          "$exe" --demo > short.edge1
+          "$exe" --demo-long > long.edge1
+          sha256sum short.edge1 long.edge1 > inputs.sha256
+          test "$(wc -l < short.edge1)" -eq 9997
+          test "$(wc -l < long.edge1)" -eq 599702
+          "$exe" < short.edge1 > short.txt
+          grep -Fx 'Synthetic replay | slots=10000 outputs=9995 skipped=3 waits=2 late=1 incidents=3' short.txt
+          grep -F 'Regular output resumed at #7202.' short.txt
+          "$exe" --html < short.edge1 > report.html
+          grep -Fq '10,000 scheduled periods' report.html
+          if grep -Eq '@[A-Z]+@|<script|href=|src=' report.html; then exit 1; fi
+          if test -x /usr/bin/time; then
+            /usr/bin/time -f 'EDGE_HOST_RSS_KIB=%M EDGE_HOST_SECONDS=%e' "$exe" < long.edge1 > long.txt
+          else
+            "$exe" < long.edge1 > long.txt
+          fi
+          grep -Fx 'Synthetic replay | slots=600000 outputs=599700 skipped=180 waits=120 late=60 incidents=180' long.txt
+          "$exe" < long.edge1 > reopened.txt
+          cmp long.txt reopened.txt
+          "$exe" --recent < long.edge1 > tail.csv
+          test "$(wc -l < tail.csv)" -eq 17
+          grep -E '^599699,600000000000,' tail.csv
+          head -n -1 short.edge1 > partial.edge1
+          sed 's/^edge1 tick 0 /edge1 tick 1 /' short.edge1 > wrong.edge1
+          for bad in partial.edge1 wrong.edge1; do
+            rc=0
+            "$exe" --html < "$bad" > refuse.html 2> refuse.txt || rc=$?
+            test "$rc" -eq 2 && test ! -s refuse.html && test -s refuse.txt || exit 1
+            echo "EDGE_REJECT $bad $rc $(cat refuse.txt)"
+          done
+          rc=0
+          "$exe" --recent --html < short.edge1 > refuse.html 2> refuse.txt || rc=$?
+          test "$rc" -eq 2 && test ! -s refuse.html && grep -q 'usage:' refuse.txt || exit 1
+          sha256sum -c inputs.sha256
+          echo "EDGE_BINARY_BYTES=$(wc -c < "$exe") EDGE_LONG_BYTES=$(wc -c < long.edge1)"
+          cat short.txt long.txt
+          sha256sum "$exe" analysis.rlib short.edge1 long.edge1 tail.csv report.html
+          echo EDGE_HTML_BEGIN
+          cat report.html
+          echo EDGE_HTML_END
+
+      - name: Store a verified capture in AIOS exFAT and recover it from memory sectors
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/edge-results"
+          test -s "$dir/short.edge1"
+          cargo build --locked --release --target x86_64-unknown-none -p aios-vfs --lib
+          rustc --edition=2021 -D warnings --target x86_64-unknown-none --crate-type lib \
+            --extern aios_vfs=target/x86_64-unknown-none/release/libaios_vfs.rlib \
+            xtask/examples/edge_archive.rs -o "$dir/archive.rlib"
+          cargo test --locked --release -p xtask --example edge_archive -- tests::archive_ --test-threads=1 | tee "$dir/archive.log"
+          grep -F 'test result: ok. 9 passed; 0 failed; 0 ignored;' "$dir/archive.log" >> "$GITHUB_STEP_SUMMARY"
+          for check in reopens_actual_exfat_sectors_and_recent_rows preserves_interrupted_stage_and_never_reuses_it \
+              rejects_damaged_or_misplaced_published_data invalid_input_and_small_buffers_create_nothing \
+              full_refusal_preserves_every_record handles_short_reads_and_writes \
+              stage_errors_retire_handles_once_without_publication uncertain_publication_is_resolved_by_reopen \
+              actual_exfat_exhaustion_preserves_last_commit; do
+            grep -Fx "test tests::archive_$check ... ok" "$dir/archive.log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          cargo build --locked --release -p xtask --example edge_archive
+          exe=target/release/examples/edge_archive
+          "$exe" < "$dir/short.edge1" > "$dir/recovered.edge1" 2> "$dir/recovered.log"
+          grep -E '^EDGE_VFS_RECOVERED slot=0 outputs=9995 bytes=[0-9]+ checksum=350abd040234cce9$' "$dir/recovered.log"
+          cmp "$dir/short.edge1" "$dir/recovered.edge1"
+          "$RUNNER_TEMP/edge-replay" --html < "$dir/recovered.edge1" > "$dir/recovered.html"
+          cmp "$dir/report.html" "$dir/recovered.html"
+          for bad in partial.edge1 wrong.edge1 long.edge1; do
+            rc=0
+            "$exe" < "$dir/$bad" > "$dir/rejected.edge1" 2> "$dir/rejected.log" || rc=$?
+            test "$rc" -eq 2 && test ! -s "$dir/rejected.edge1" && test -s "$dir/rejected.log" || exit 1
+            echo "EDGE_VFS_REJECTED $bad $rc $(cat "$dir/rejected.log")"
+          done
+          sha256sum "$dir/recovered.edge1" "$dir/recovered.html"
+          git diff --exit-code HEAD
+
+      - name: Round trip a ten-minute simulated trace through the compact store
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/edge-results"
+          cargo test --locked --release -p xtask --example edge_archive -- compact_tests:: --test-threads=1 | tee "$dir/compact.log"
+          grep -F 'test result: ok. 10 passed; 0 failed; 0 ignored;' "$dir/compact.log" >> "$GITHUB_STEP_SUMMARY"
+          for check in boundaries_and_known_record_layout scripted_and_mixed_terminators_are_lossless \
+              waits_skips_overruns_and_recovery varied_stream_reconstructs_the_original_grid \
+              length_checksum_and_trailing_errors_are_atomic rejects_resealed_noncanonical_and_overflow_data \
+              input_and_buffer_limits_never_truncate output_failure_reaches_the_caller \
+              independent_names_and_damage_on_real_memory_exfat full_store_never_seals_a_prefix; do
+            grep -Fx "test compact_tests::compact_$check ... ok" "$dir/compact.log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exe="$PWD/target/release/examples/edge_archive"
+          cd "$dir"
+          "$exe" --compact < short.edge1 > short.restored
+          cmp short.edge1 short.restored
+          if test -x /usr/bin/time; then
+            /usr/bin/time -f 'EDGE_PACK_RSS_KIB=%M EDGE_PACK_SECONDS=%e' "$exe" --pack < long.edge1 > long.pack
+            /usr/bin/time -f 'EDGE_RESTORE_RSS_KIB=%M EDGE_RESTORE_SECONDS=%e' "$exe" --unpack < long.pack > long.restored
+          else
+            "$exe" --pack < long.edge1 > long.pack
+            "$exe" --unpack < long.pack > long.restored
+          fi
+          test "$(wc -c < long.pack)" -eq 3603081
+          cmp long.edge1 long.restored
+          "$RUNNER_TEMP/edge-replay" < long.restored > restored.txt
+          cmp long.txt restored.txt
+          "$RUNNER_TEMP/edge-replay" --recent < long.restored > restored.csv
+          cmp tail.csv restored.csv
+          sha256sum --check inputs.sha256
+          sha256sum long.edge1 long.restored long.pack
+          echo "EDGE_CAPTURE original=$(wc -c < long.edge1) packed=$(wc -c < long.pack) outputs=599700"
+          reject() {
+            rc=0
+            "$exe" "$2" < "$1" > refused.out 2> refused.err || rc=$?
+            test "$rc" -eq 2 && test ! -s refused.out && test -s refused.err || exit 1
+            echo "EDGE_COMPACT_REJECT $1 $rc $(cat refused.err)"
+          }
+          head -c -1 long.pack > short.pack
+          { cat long.pack; printf x; } > excess.pack
+          { printf X; tail -c +2 long.pack; } > damaged.pack
+          reject partial.edge1 --pack
+          reject wrong.edge1 --compact
+          reject short.pack --unpack
+          reject excess.pack --unpack
+          reject damaged.pack --unpack
+          reject short.edge1 --unpack
+          git -C "$GITHUB_WORKSPACE" diff --exit-code HEAD
+
+      - name: Verify recorder progress before releasing or replacing the AI process
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/edge-results"
+          log="$dir/isolation.log"
+          timeout 120s cargo test --locked --release -p xtask --example edge_archive -- \
+            resilience::proof:: --test-threads=1 --show-output | tee "$log"
+          grep -F 'test result: ok. 6 passed; 0 failed; 0 ignored;' "$log" >> "$GITHUB_STEP_SUMMARY"
+          for case_name in healthy_control stalled_between_tokens panic_mid_inference abrupt_partial_reply \
+              stale_wrong_request_and_old_generation_are_rejected missing_or_repeated_telemetry_is_not_continuity; do
+            grep -Fx "test resilience::proof::$case_name ... ok" "$log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          test "$(grep -c '^EDGE_ISOLATION ' "$log")" = 4
+          test "$(grep -c '^EDGE_PROGRESS ' "$log")" = 18
+          for mode in hold panic torn; do
+            for ((n=1024; n<=6144; n+=1024)); do
+              grep -Eq "^EDGE_PROGRESS mode=$mode records=$n fallback=$((n - 64)) checksum=[0-9a-f]{16}$" "$log"
+            done
+          done
+          for pair in 'ok 0 0 1 0 0' 'hold 0 6080 1 6078 0' 'panic 101 6080 2 0 6079' 'torn 86 6080 2 0 6079'; do
+            read -r mode status fallback gen full offline <<< "$pair"
+            grep -E "^EDGE_ISOLATION mode=$mode status=$status records=7168 recovered=7168 fallback=$fallback files=7 generation=$gen full=$full offline=$offline stall_ms=[0-9]+ after=1024$" "$log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          git diff --exit-code HEAD
+      - name: Measure the real controller publication limit when advice stops
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -C
+          dir="$RUNNER_TEMP/edge-controller"
+          mkdir "$dir"
+          export EDGE_LOOP_SOURCE="$dir/production.rs"
+          sed -n '/^const PLANT_DT_MS:/p; /^const STALL_HOLD_CYCLES_PER_TICK:/p; /^const MAX_WAIT_CYCLES_PER_TICK:/p; /^struct LoopStats {/,/^}/p; /^fn summarize_jitter(/,/^}/p; /^fn publish_plant(/,/^}/p; /^fn publish_cmd(/,/^}/p; /^fn publish_telemetry(/,/^}/p; /^fn run_rt_loop<F>(/,/^}/p' user/m1_rt_ctrl/src/main.rs > "$EDGE_LOOP_SOURCE"
+          test "$(wc -l < "$EDGE_LOOP_SOURCE")" -eq 232
+          echo "eb77a2f94addc549b0ea0a7ad0ac4665a904e1d234d141360f90d084603b7291  $EDGE_LOOP_SOURCE" | sha256sum -c -
+          rustc --edition=2021 -O --crate-type lib --crate-name aios_bus sdk/bus/src/lib.rs -o "$dir/libaios_bus.rlib"
+          rustc --edition=2021 -O --crate-type lib --crate-name m1_infer sdk/m1_infer/src/lib.rs -o "$dir/libm1_infer.rlib"
+          rustc --edition=2021 -O -D warnings --test .github/host/edge_controller.rs \
+            --extern aios_bus="$dir/libaios_bus.rlib" --extern m1_infer="$dir/libm1_infer.rlib" -o "$dir/controller"
+          timeout 30s "$dir/controller" boundary:: --test-threads=1 --show-output | tee "$dir/log"
+          grep -F 'test result: ok. 7 passed; 0 failed; 0 ignored;' "$dir/log" >> "$GITHUB_STEP_SUMMARY"
+          test "$(grep -c '^EDGE_CONTROLLER ' "$dir/log")" = 7
+          grep -F 'EDGE_CONTROLLER tick=2 absent=4000 published=16 waits=4112 complete=yes' "$dir/log"
+          grep -F 'EDGE_CONTROLLER tick=2 published=2 stopped_at=2 unanswered=4001 error=7 complete=no' "$dir/log"
+          grep '^EDGE_CONTROLLER ' "$dir/log" >> "$GITHUB_STEP_SUMMARY"
+          sed -n '/^EDGE_COMPLETE_BEGIN$/,/^EDGE_COMPLETE_END$/{ /^edge1 /p; }' "$dir/log" > "$dir/full.edge1"
+          sed -n '/^EDGE_PREFIX_BEGIN$/,/^EDGE_PREFIX_END$/{ /^edge1 /p; }' "$dir/log" > "$dir/partial.edge1"
+          test "$(wc -l < "$dir/full.edge1")" -eq 18
+          test "$(wc -l < "$dir/partial.edge1")" -eq 3
+          exe=target/release/examples/edge_archive
+          "$exe" --pack < "$dir/full.edge1" > "$dir/full.pack"
+          "$exe" --unpack < "$dir/full.pack" > "$dir/decoded.edge1"
+          cmp "$dir/full.edge1" "$dir/decoded.edge1"
+          sha256sum "$dir/full.edge1" "$dir/decoded.edge1"
+          rc=0
+          "$exe" --pack < "$dir/partial.edge1" > "$dir/partial.pack" 2> "$dir/reason" || rc=$?
+          test "$rc" -eq 2 && test ! -s "$dir/partial.pack" || exit 1
+          grep -Fx 'edge-archive: missing line terminator' "$dir/reason"
+          echo 'EDGE_SOURCE complete_restored=16 incomplete_rejected=2 partial_bytes=0'
+          git diff --exit-code HEAD
+      - name: Record continuously while the AI process stalls and then dies without advance notice
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/edge-results/continuous.log"
+          timeout 90s cargo test --locked --release -p xtask --example edge_archive -- \
+            --exact resilience::continuous::independent_source_survives_unannounced_failures \
+            --test-threads=1 --show-output | tee "$log"
+          grep -Fx 'test resilience::continuous::independent_source_survives_unannounced_failures ... ok' "$log" >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log" >> "$GITHUB_STEP_SUMMARY"
+          test "$(grep -c '^EDGE_STREAM_FILE ' "$log")" = 10
+          for ((n=1024; n<=10240; n+=1024)); do
+            grep -Eq "^EDGE_STREAM_FILE through=$n stale=[0-9]+ checksum=[0-9a-f]{16}$" "$log"
+          done
+          grep -E '^EDGE_STREAM sent=10240 restored=10240 files=10 stalled=[0-9]+ dead=[0-9]+ child_status=101 replacement_status=0 old_rejected=1$' "$log" >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^EDGE_STREAM_AI full=[1-9][0-9]* expired=[1-9][0-9]* accepted_before=[1-9][0-9]* accepted_after=[1-9][0-9]*$' "$log" >> "$GITHUB_STEP_SUMMARY"
+          grep '^EDGE_WINDOWS ' "$log" >> "$GITHUB_STEP_SUMMARY"
+          grep '^EDGE_HOST_GAPS ' "$log" >> "$GITHUB_STEP_SUMMARY"
+          git diff --exit-code HEAD
+      - name: Measure independent recorder activity after actual controller timeouts
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/edge-controller"
+          timeout 90s cargo test --locked --release -p xtask --example edge_archive -- \
+            observer_tests:: --test-threads=1 | tee "$dir/observer-unit.log"
+          grep -F 'test result: ok. 6 passed; 0 failed; 0 ignored;' "$dir/observer-unit.log" >> "$GITHUB_STEP_SUMMARY"
+          timeout 60s "$dir/controller" observations:: --test-threads=1 --show-output | tee "$dir/observer.log"
+          grep -F 'test result: ok. 7 passed; 0 failed; 0 ignored;' "$dir/observer.log" >> "$GITHUB_STEP_SUMMARY"
+          test "$(grep -c '^EDGE_WATCH ' "$dir/observer.log")" = 7
+          test "$(grep -c '^EDGE_TAP ' "$dir/observer.log")" = 4
+          for pair in '0 0' '2 2' '8 12'; do
+            read -r tick n <<< "$pair"
+            grep -Fx "EDGE_TAP tick=$tick prefix_before_return=$n timeout=true" "$dir/observer.log"
+            grep -E "^EDGE_WATCH status=timeout published=$n samples=2048 files=8 after=[1-9][0-9]{3} later_files=[4-7] " "$dir/observer.log"
+          done
+          grep -Fx "EDGE_TAP tick=2 prefix_before_return=16 timeout=false" "$dir/observer.log"
+          for pair in 'open 16' 'open 0' 'closed 0' 'invalid 1'; do
+            read -r status n <<< "$pair"
+            grep -F "EDGE_WATCH status=$status published=$n samples=2048 files=8 after=0 later_files=0 " "$dir/observer.log"
+          done
+          grep -E '^EDGE_(TAP|WATCH) ' "$dir/observer.log" >> "$GITHUB_STEP_SUMMARY"
+          git diff --exit-code HEAD
+      - name: Keep recording across 4001 host-paced unanswered controller waits
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/edge-controller"
+          timeout 90s cargo test --locked --release -p xtask --example edge_archive -- \
+            observer_host::rotation:: --test-threads=1 | tee "$dir/volume.log"
+          grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored;' "$dir/volume.log" >> "$GITHUB_STEP_SUMMARY"
+          timeout 35s "$dir/controller" --exact independent_observer_spans_four_seconds \
+            --test-threads=1 --show-output | tee "$dir/paced.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$dir/paced.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^EDGE_PACED waits=4001 error=7 elapsed_ms=[0-9]+ prefix=2 verified_during=[1-9][0-9]* before=[0-9]+ after=[0-9]+ post_span_ns=[0-9]+ total=8192 audited=32$' "$dir/paced.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^EDGE_WATCH status=timeout published=2 samples=8192 files=32 after=[0-9]+ later_files=[1-9][0-9]* ' "$dir/paced.log" >> "$GITHUB_STEP_SUMMARY"
+          exe=target/release/examples/edge_archive
+          for flag in --observe --check-observations; do
+            for bad in 0 301 01 -1; do
+              rc=0
+              timeout 5s "$exe" "$flag" "$bad" < /dev/null > "$dir/unexpected" 2> "$dir/why" || rc=$?
+              test "$rc" -eq 2 && test ! -s "$dir/unexpected" && test -s "$dir/why" || exit 1
+            done
+          done
+          echo "EDGE_WINDOW_REFUSALS count=8 exit=2 stdout=empty"
+          git diff --exit-code HEAD
+      - name: Test absolute releases and the M1 evidence checks on the host
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --edition=2021 --test user/m1_rt_ctrl/src/timing.rs -o "$RUNNER_TEMP/timing"
+          "$RUNNER_TEMP/timing" --test-threads=1 | tee "$RUNNER_TEMP/timing.log"
+          for required in late_wakeup_remains_visible_after_fast_work fixed_phase_survives_ten_thousand_nonuniform_wakes waiting_skips_and_late_publications_are_not_double_counted clock_reversal_and_overflow_reject_without_wrapping_or_mutation; do
+            grep -Fx "test tests::$required ... ok" "$RUNNER_TEMP/timing.log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          cargo test --locked --release -p xtask --bin xtask -- m1_timing_ parses_m1_rt_ctrl_and_ai_worker_stats parses_combined_m1_summary_and_enforces_hw_limits m1_gate_parser_accepts_passing_stats_and_rejects_violations source_guards::m1_rt_ctrl_is_no_std_zero_alloc_zero_ipc_with_cbf_and_telemetry source_guards::m1_gate_and_parser_guards --test-threads=1 | tee "$RUNNER_TEMP/m1.log"
+          for required in m1_timing_requires_full_coverage_in_both_record_formats m1_timing_rejects_incomplete_and_ambiguous_summaries m1_timing_damaged_or_duplicate_evidence_cannot_be_overwritten parses_m1_rt_ctrl_and_ai_worker_stats parses_combined_m1_summary_and_enforces_hw_limits m1_gate_parser_accepts_passing_stats_and_rejects_violations m1_rt_ctrl_is_no_std_zero_alloc_zero_ipc_with_cbf_and_telemetry m1_gate_and_parser_guards; do
+            grep -E "^test ([a-zA-Z0-9_]+::)+$required \.\.\. ok$" "$RUNNER_TEMP/m1.log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          git diff --exit-code HEAD
+      - name: Check the existing embedded program freshness rules
+        if: matrix.check == 'host-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          checks=(
+            embedded_matching_fresh_build_passes_the_gate
+            a_source_change_without_refresh_fails_the_gate
+            a_fresh_copy_passes_again_after_a_source_change
+            a_freshly_built_program_without_a_committed_blob_fails_the_gate
+            missing_fresh_output_is_unverified_and_fails_the_gate
+            freshness_build_covers_every_embedded_program
+            sse2_blob_is_not_a_default_target_package
+            sse2_blob_that_differs_from_the_recorded_hash_is_refused
+            missing_sse2_blob_is_refused_when_the_target_spec_exists
+            checked_in_sse2_blob_matches_the_recorded_hash
+            an_empty_embedded_tree_refuses_the_freshness_build
+          )
+          filters=()
+          for check in "${checks[@]}"; do filters+=("provenance::tests::$check"); done
+          log="$RUNNER_TEMP/freshness.log"
+          cargo test --locked --release -p xtask --bin xtask -- --exact "${filters[@]}" --test-threads=1 | tee "$log"
+          grep -F 'test result: ok. 11 passed; 0 failed; 0 ignored;' "$log" >> "$GITHUB_STEP_SUMMARY"
+          for test_name in "${filters[@]}"; do
+            grep -Fx "test $test_name ... ok" "$log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          git diff --exit-code HEAD
+      - name: Rebuild 33 programs, verify the SSE2 pin and check all 34 in the linked UEFI kernel
         if: matrix.check == 'bridge-worker-kernel'
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git ls-files 'kernel/embedded/*' | wc -l)" -eq 34
+          export LC_ALL=C
+          helper=.github/host/embedded_inventory.rs
+          out="$RUNNER_TEMP/embedded-check"
+          mkdir "$out"
+          rustc --edition=2021 -O -D warnings --test "$helper" -o "$out/checks"
+          "$out/checks" --test-threads=1 | tee "$out/tests.log"
+          grep -F 'test result: ok. 8 passed; 0 failed; 0 ignored;' "$out/tests.log" >> "$GITHUB_STEP_SUMMARY"
+          for test_name in entry_resolves_the_first_interior_and_last_code_bytes entry_rejects_headers_gaps_padding_and_zero_fill entry_requires_retained_code_and_an_unambiguous_mapping; do
+            grep -Fx "test tests::$test_name ... ok" "$out/tests.log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          grep -Fx 'test tests::embedded_image_rejects_duplicate_programs_in_loaded_data ... ok' "$out/tests.log" >> "$GITHUB_STEP_SUMMARY"
+          rustc --edition=2021 -O -D warnings "$helper" -o "$out/before"
+          "$out/before" --inventory > "$out/names"
+          test "$(wc -l < "$out/names")" -eq 34
+          sed 's|^|kernel/embedded/|' "$out/names" > "$out/paths"
+          git ls-files -- kernel/embedded | sort > "$out/tracked"
+          cmp "$out/tracked" "$out/paths"
+          pin=73ffaa6c4dd7bdfb27a00236b7b9e710fe588ecb54aeafcb604356dcaab43385
+          printf '%s  kernel/embedded/imgfilter_sse2\n' "$pin" > "$out/pin"
+          sha256sum -c "$out/pin"
+          grep -vx imgfilter_sse2 "$out/names" > "$out/ordinary"
+          test "$(wc -l < "$out/ordinary")" -eq 33
+          pkgs=()
+          while read -r name; do
+            pkgs+=(-p "$name")
+          done < "$out/ordinary"
+          git diff --exit-code HEAD
           CARGO_BUILD_RUSTFLAGS="-C panic=abort -C relocation-model=static -C opt-level=3 --remap-path-prefix=$PWD=/aios" \
-            cargo build --locked --release --target x86_64-unknown-none -p m2_llm_worker -p llm_bridge
-          worker=target/x86_64-unknown-none/release/m2_llm_worker
-          embed=kernel/embedded/m2_llm_worker
-          bridge=target/x86_64-unknown-none/release/llm_bridge
-          test -s "$bridge"
-          cp "$bridge" kernel/embedded/llm_bridge
-          test -s "$worker"
-          cp "$worker" "$embed"
-          cmp "$worker" "$embed"
-          cmp "$bridge" kernel/embedded/llm_bridge
-          git diff --exit-code HEAD -- . ':(exclude)kernel/embedded/llm_bridge' ':(exclude)kernel/embedded/m2_llm_worker'
-          cargo build --locked --release --target x86_64-unknown-uefi -p aios-kernel
+            cargo build --locked --release --target x86_64-unknown-none "${pkgs[@]}"
+          base=target/x86_64-unknown-none/release
+          "$out/before" --inventory | cmp - "$out/names"
+          git diff --exit-code HEAD
+          python3 -I - "$base" "$out/ordinary" <<'PY'
+          from pathlib import Path
+          from struct import unpack_from
+          import sys
+
+          def require(ok, label):
+              if not ok:
+                  raise ValueError(label)
+
+          # Preserve the raw comparison. The loader also consults section metadata.
+          def relocation_inputs(data, sections):
+              tables = [s for s in sections if s[1] == 2]
+              if not tables:
+                  return None
+              symbols = tables[-1]
+              require(symbols[6] < len(sections) and symbols[9] == 24, "symbol table")
+              strings = sections[symbols[6]]
+              require(strings[1] == 3 and strings[4] + strings[5] <= len(data), "string table")
+              require(symbols[4] + symbols[5] <= len(data), "symbol data")
+              def resolve(index):
+                  if not index:
+                      return ("value", 0)
+                  require(index * 24 + 24 <= symbols[5], "symbol index")
+                  name, _, _, section, value, _ = unpack_from("<IBBHQQ", data, symbols[4] + index * 24)
+                  if section:
+                      return ("value", value)
+                  end = data.find(b"\0", strings[4] + name, strings[4] + strings[5])
+                  require(end >= 0, "symbol name")
+                  return ("external", data[strings[4] + name:end])
+              entries = []
+              for s in sections:
+                  if s[1] != 4 or not s[5]:
+                      continue
+                  require(s[9] == 24 and s[5] % 24 == 0 and s[4] + s[5] <= len(data), "RELA")
+                  for pos in range(s[4], s[4] + s[5], 24):
+                      dest, info, addend = unpack_from("<QQq", data, pos)
+                      entries.append((dest, info & 0xffffffff, addend, resolve(info >> 32)))
+              return entries
+
+          def load_delta(left, right, lo, ro):
+              if lo != ro or len(left) != len(right) or len(lo) != len(left):
+                  return "layout"
+              changed = set()
+              for start, x, y in zip(lo, left, right):
+                  if x[:4] != y[:4] or len(x[4]) != len(y[4]):
+                      return "layout"
+                  if x[4] == y[4]:
+                      continue
+                  for i, (a, b) in enumerate(zip(x[4], y[4])):
+                      if a != b:
+                          offset = start + i
+                          if not (40 <= offset < 48 or 58 <= offset < 64):
+                              return "other_bytes"
+                          changed.add(offset)
+              return ("header_" + "_".join(map(str, sorted(changed)))) if changed else "same"
+
+          def sample(value):
+              return [(4, 4096, 4096, 4096, bytes([value]))]
+
+          require(load_delta(sample(1), sample(1), [40], [40]) == "same", "equal load")
+          require(load_delta(sample(1), sample(2), [40], [40]) == "header_40", "header byte")
+          require(load_delta(sample(1), sample(2), [48], [48]) == "other_bytes", "nonheader byte")
+          require(load_delta(sample(1), sample(1), [40], [41]) == "layout", "moved load")
+
+          def extract(data):
+              require(data[:7] == b"\x7fELF\x02\x01\x01" and len(data) >= 64, "ELF header")
+              require(unpack_from("<HH", data, 16) == (2, 62), "ELF type")
+              entry, phoff, shoff = unpack_from("<QQQ", data, 24)
+              phsize, phnum, shsize, shnum = unpack_from("<HHHH", data, 54)
+              require(phsize == 56 and phnum and phoff + phsize * phnum <= len(data), "program table")
+              require(shsize == 64 and shnum and shoff + shsize * shnum <= len(data), "section table")
+              loads, code, allocated = [], [], []
+              offsets = []
+              relocs = False
+              for i in range(phnum):
+                  kind, flags, start, va, _, size, memory, align = unpack_from("<IIQQQQQQ", data, phoff + phsize * i)
+                  if kind != 1:
+                      continue
+                  require(size <= memory and start + size <= len(data), "load segment")
+                  payload = data[start:start + size]
+                  loads.append((flags, va, memory, align, payload))
+                  offsets.append(start)
+                  if flags & 1 and size:
+                      code.append(payload)
+              for i in range(shnum):
+                  _, kind, flags, va, start, size = unpack_from("<IIQQQQ", data, shoff + shsize * i)
+                  if kind in (4, 9) and size:
+                      relocs = True
+                  if not flags & 2:
+                      continue
+                  require(kind == 8 or start + size <= len(data), "allocated section")
+                  allocated.append((kind, flags, va, size, b"" if kind == 8 else data[start:start + size]))
+              require(loads and code and allocated, "empty ELF data")
+              sections = [unpack_from("<IIQQQQIIQQ", data, shoff + i * shsize) for i in range(shnum)]
+              return (entry, loads, code, allocated), relocs, offsets, relocation_inputs(data, sections)
+
+          base, names = map(Path, sys.argv[1:])
+          checks = ("entry", "load", "executable", "allocated")
+          counts = [0] * len(checks)
+          files = names.read_text().splitlines()
+          require(len(files) == len(set(files)) == 33, "program set")
+          for name in files:
+              saved, a, lo, ra = extract((Path("kernel/embedded") / name).read_bytes())
+              fresh, b, ro, rb = extract((base / name).read_bytes())
+              delta = load_delta(saved[1], fresh[1], lo, ro)
+              result = "no_symtab" if ra is None or rb is None else ("same" if ra == rb else "different")
+              print("ELF_DETAIL", name, "mapped=" + delta, "rela=" + result,
+                    "old=" + str(len(ra) if ra is not None else -1),
+                    "new=" + str(len(rb) if rb is not None else -1))
+              differences = [int(x != y) for x, y in zip(saved, fresh)]
+              counts = [x + y for x, y in zip(counts, differences)]
+              print("ELF_DIFF", name, *(f"{k}={n}" for k, n in zip(checks, differences)),
+                    f"relocations_present={int(a or b)}")
+          print("ELF_DIFF_TOTAL", *(f"{k}={n}" for k, n in zip(checks, counts)))
+          PY
+          changed=0
+          while read -r name; do
+            fresh="$base/$name"
+            old="kernel/embedded/$name"
+            test -f "$fresh" && test ! -L "$fresh" && test -s "$fresh" || exit 1
+            state=same
+            if ! cmp -s "$old" "$fresh"; then
+              state=different
+              changed=$((changed+1))
+            fi
+            echo "EMBED_COMPARE $name $state $(sha256sum "$old" | cut -d' ' -f1) $(sha256sum "$fresh" | cut -d' ' -f1)"
+            sha256sum "$fresh" >> "$out/built.sha256"
+          done < "$out/ordinary"
+          echo "EMBED_ORIGINAL_DIFFERENCES=$changed rebuilt=33 pinned=1" | tee -a "$GITHUB_STEP_SUMMARY"
+          sha256sum -c "$out/built.sha256"
+          while read -r name; do
+            cp "$base/$name" "kernel/embedded/$name"
+          done < "$out/ordinary"
+          verify_inputs() {
+            sha256sum -c "$out/pin"
+            sha256sum -c --quiet "$out/built.sha256"
+            while read -r name; do
+              cmp "$base/$name" "kernel/embedded/$name"
+            done < "$out/ordinary"
+            git diff --exit-code HEAD -- . ':(exclude)kernel/embedded/*'
+          }
+          verify_inputs
+          rustc --edition=2021 -O -D warnings "$helper" -o "$out/after"
+          "$out/after" --inventory | cmp - "$out/names"
+          cargo rustc --locked --release --target x86_64-unknown-uefi -p aios-kernel -- -C "link-arg=/MAP:$out/entry-stack.map"
           image=target/x86_64-unknown-uefi/release/aios-kernel.efi
           test -s "$image"
-          cmp "$worker" "$embed"
-          cmp "$bridge" kernel/embedded/llm_bridge
-          git diff --exit-code HEAD -- . ':(exclude)kernel/embedded/llm_bridge' ':(exclude)kernel/embedded/m2_llm_worker'
-          sha256sum "$bridge" "$worker" "$image" | tee -a "$GITHUB_STEP_SUMMARY"
+          test -s "$out/entry-stack.map"
+          rustc --edition=2021 .github/host/entry_stack_pe.rs -o "$out/entry_stack_pe"
+          "$out/entry_stack_pe" "$image" "$out/entry-stack.map" | tee "$out/entry-stack-pe.log"
+          grep -E '^ENTRY_STACK_PE_OK .*virtual_zero_fill=true$' "$out/entry-stack-pe.log" >> "$GITHUB_STEP_SUMMARY"
+          verify_inputs
+          "$out/after" --inventory | cmp - "$out/names"
+          "$out/after" --image "$image" | tee "$out/linked.log"
+          grep -Ex 'EFI_ENTRY rva=[1-9][0-9]* file_offset=[1-9][0-9]*' "$out/linked.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^EMBED_VERIFIED programs=34 image_bytes=[0-9]+$' "$out/linked.log" >> "$GITHUB_STEP_SUMMARY"
+          awk '/^EMBED_PRESENT / {print $2}' "$out/linked.log" | sort | cmp - "$out/names"
+          sha256sum kernel/embedded/* > "$out/inputs.sha256"
+          cat "$out/inputs.sha256"
+          sha256sum "$base/m1_rt_ctrl" "$base/llm_bridge" "$base/m2_llm_worker" "$image" "$out/inputs.sha256" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Report UEFI PE section layout (informational only; not validation)
+        if: matrix.check == 'bridge-worker-kernel'
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=target/x86_64-unknown-uefi/release/aios-kernel.efi
+          test -s "$image"
+          python3 - "$image" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          import struct
+          import sys
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(f"PE_LAYOUT_ERROR {message}")
+
+          def warn(message):
+              print(f"PE_LAYOUT_WARN {message}")
+
+          def power_of_two(value):
+              return value != 0 and value & (value - 1) == 0
+
+          def align_up(value, alignment):
+              if alignment == 0:
+                  return value
+              return (value + alignment - 1) // alignment * alignment
+
+          path = Path(sys.argv[1])
+          data = path.read_bytes()
+          file_size = len(data)
+          require(file_size >= 0x40, "file is too small for an MZ header")
+          require(data[:2] == b"MZ", "missing MZ signature")
+          pe = struct.unpack_from("<I", data, 0x3C)[0]
+          require(pe + 24 <= file_size, "PE/COFF header is outside the file")
+          require(data[pe:pe + 4] == b"PE\0\0", "missing PE signature")
+          (machine, section_count, _timestamp, _symtab, _symbols,
+           optional_size, _coff_characteristics) = struct.unpack_from("<HHIIIHH", data, pe + 4)
+          require(machine == 0x8664, f"Machine 0x{machine:04x} is not x86_64")
+          optional = pe + 24
+          optional_end = optional + optional_size
+          require(optional_end <= file_size, "optional header is outside the file")
+          require(optional_size >= 112, "PE32+ optional header is too small to parse")
+          magic = struct.unpack_from("<H", data, optional)[0]
+          require(magic == 0x20B, f"optional-header magic 0x{magic:x} is not PE32+")
+          section_alignment, file_alignment = struct.unpack_from("<II", data, optional + 32)
+          size_of_image = struct.unpack_from("<I", data, optional + 56)[0]
+          size_of_headers = struct.unpack_from("<I", data, optional + 60)[0]
+          directory_count = struct.unpack_from("<I", data, optional + 108)[0]
+          required_optional = 112 + directory_count * 8
+          section_table_end = optional_end + section_count * 40
+          require(section_table_end <= file_size, "section table is outside the file")
+          print("PE_LAYOUT_NOTICE report_only=true image_validation=not_performed")
+
+          if optional_size < required_optional:
+              warn(f"optional header {optional_size} omits data directories; expected {required_optional}")
+          if section_count == 0:
+              warn("image has no sections")
+          if not (512 <= file_alignment <= 65536 and power_of_two(file_alignment)):
+              warn(f"FileAlignment {file_alignment} is not a power of two in 512..65536")
+          if not power_of_two(section_alignment) or section_alignment < file_alignment:
+              warn(f"SectionAlignment {section_alignment} is not a power of two >= FileAlignment")
+          if section_alignment < 4096 and file_alignment != section_alignment:
+              warn("SectionAlignment is below 4096 and differs from FileAlignment")
+          if file_alignment and size_of_headers % file_alignment:
+              warn("SizeOfHeaders is not FileAlignment-aligned")
+          if size_of_headers < section_table_end:
+              warn("SizeOfHeaders does not cover the section table")
+          if size_of_headers > file_size:
+              warn("SizeOfHeaders exceeds the file size")
+          if size_of_image == 0:
+              warn("SizeOfImage is zero")
+          if section_alignment and size_of_image % section_alignment:
+              warn("SizeOfImage is not SectionAlignment-aligned")
+
+          sections = []
+          raw_ranges = []
+          previous_virtual_address = None
+          previous_virtual_end = 0
+          previous_raw_address = None
+          for index in range(section_count):
+              at = optional_end + index * 40
+              name = repr(bytes(data[at:at + 8]))
+              (virtual_size, virtual_address, raw_size, raw_pointer,
+               _relocations, _linenumbers, _relocation_count, _linenumber_count,
+               characteristics) = struct.unpack_from("<IIIIIIHHI", data, at + 8)
+              if section_alignment and virtual_address % section_alignment:
+                  warn(f"{name} VirtualAddress is not SectionAlignment-aligned")
+              if previous_virtual_address is not None and virtual_address <= previous_virtual_address:
+                  warn(f"{name} VirtualAddress is not ascending")
+              virtual_span = max(align_up(virtual_size, section_alignment),
+                                 align_up(raw_size, section_alignment))
+              aligned_virtual_end = virtual_address + virtual_span
+              if previous_virtual_address is not None and virtual_address < previous_virtual_end:
+                  warn(f"{name} virtual/raw span overlaps the preceding section")
+              previous_virtual_address = virtual_address
+              previous_virtual_end = aligned_virtual_end
+              if file_alignment:
+                  if raw_pointer % file_alignment:
+                      warn(f"{name} PointerToRawData is not FileAlignment-aligned")
+                  if raw_size % file_alignment:
+                      warn(f"{name} SizeOfRawData is not FileAlignment-aligned")
+              if raw_size:
+                  if raw_pointer == 0:
+                      warn(f"{name} has raw data at file offset zero")
+                  if raw_pointer > file_size or raw_size > file_size - raw_pointer:
+                      warn(f"{name} raw extent is outside the file")
+                  if previous_raw_address is not None and raw_pointer < previous_raw_address:
+                      warn(f"{name} PointerToRawData is not ascending")
+                  previous_raw_address = raw_pointer
+                  raw_ranges.append((raw_pointer, raw_pointer + raw_size, name))
+              sections.append((name, virtual_size, virtual_address, raw_size,
+                               raw_pointer, characteristics, aligned_virtual_end))
+
+          ordered_raw = sorted(raw_ranges)
+          previous_raw_end = 0
+          previous_raw_name = "headers"
+          for raw_start, raw_end, name in ordered_raw:
+              if raw_start < previous_raw_end:
+                  warn(f"{name} raw range overlaps {previous_raw_name}")
+              previous_raw_end = raw_end
+              previous_raw_name = name
+          if ordered_raw and ordered_raw[0][0] < size_of_headers:
+              warn("first raw section starts before SizeOfHeaders")
+          last_virtual_end = max((section[6] for section in sections), default=0)
+          if size_of_image < last_virtual_end:
+              warn("SizeOfImage does not cover every aligned virtual/raw range")
+          last_raw_end = max((end for _start, end, _name in raw_ranges), default=0)
+          total_raw = sum(section[3] for section in sections)
+          total_virtual = sum(section[1] for section in sections)
+          trailing = file_size - max(size_of_headers, last_raw_end)
+
+          print(f"PE_LAYOUT file={path.name} file_bytes={file_size} sections={section_count} "
+                f"Machine=0x{machine:04x} FileAlignment={file_alignment} "
+                f"SectionAlignment={section_alignment} SizeOfImage={size_of_image}")
+          for name, virtual_size, virtual_address, raw_size, raw_pointer, characteristics, _end in sections:
+              print(f"PE_SECTION name={name} VirtualSize={virtual_size} "
+                    f"VirtualAddress=0x{virtual_address:x} SizeOfRawData={raw_size} "
+                    f"PointerToRawData=0x{raw_pointer:x} Characteristics=0x{characteristics:08x}")
+          print(f"PE_TOTALS DeclaredSizeOfRawDataSum={total_raw} "
+                f"DeclaredVirtualSizeSum={total_virtual} SizeOfHeaders={size_of_headers} "
+                f"LastRawEnd={last_raw_end} TrailingBytesAfterMaxOfHeadersAndLastRaw={trailing}")
+          PY
+
+      - name: Exercise unaligned firmware tables and truncated lengths in owned memory
+        if: matrix.check == 'physical-ranges'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -C
+          export AIOS_XSDT_PATH="$RUNNER_TEMP/xsdt_parser.rs"
+          awk '/^#\[repr\(C, packed\)\]/ && !header { header=1; emit=1 } /^fn parse_xsdt\(/ {emit=1} emit {print} /^}/ {emit=0}' kernel/src/acpi/mod.rs > "$AIOS_XSDT_PATH"
+          grep -F 'pub struct AcpiHeader {' "$AIOS_XSDT_PATH"
+          rustc --edition=2021 --test .github/host/xsdt.rs -o "$RUNNER_TEMP/xsdt"
+          "$RUNNER_TEMP/xsdt" | tee "$RUNNER_TEMP/xsdt.log"
+          grep -Fx 'test xsdt_rejects_short_headers_and_reads_only_complete_entries ... ok' "$RUNNER_TEMP/xsdt.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test xsdt_refuses_uncovered_header ... ok' "$RUNNER_TEMP/xsdt.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test xsdt_refuses_uncovered_body ... ok' "$RUNNER_TEMP/xsdt.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test xsdt_refuses_address_overflow ... ok' "$RUNNER_TEMP/xsdt.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test result: ok. 4 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/xsdt.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Exercise the kernel extent calculation at and past the extent limit
+        if: matrix.check == 'physical-ranges'
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=kernel/src/mm/pmm.rs
+          test "$(git rev-parse HEAD:$file)" = 4268de59b83a6386a4eb949bfd81e60c2a10535b
+          fixture="$RUNNER_TEMP/fixture.rs"
+          sed -n '/^pub const MAX_DESCRIPTORS:/p; /^pub fn descriptor_end(/,/^}/p' kernel/src/memory.rs > "$RUNNER_TEMP/descriptor_limit.rs"
+          cat .github/host/physical_ranges.rs > "$fixture"
+          echo 'impl MemoryDb {' >> "$fixture"
+          sed -n '/^    pub fn top_address(/,/^    }$/p' kernel/src/memory.rs >> "$fixture"
+          echo '}' >> "$fixture"
+          sed -n '/^pub const MAX_PHYS_RANGES:/,/^impl PhysRange {/p' kernel/src/mm/mod.rs >> "$fixture"
+          sed -n '/^impl PhysRange {/,/^}/p' kernel/src/mm/mod.rs | tail -n +2 >> "$fixture"
+          sed -n '/^fn insert_coalesced(/,/^}/p; /^fn capture_phys_ranges(/,/^}/p' "$file" >> "$fixture"
+          rustc --edition=2021 --test "$fixture" -o "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check" | tee "$RUNNER_TEMP/new.log"
+          grep -Fx 'test firmware_starts_at_usable_top ... ok' "$RUNNER_TEMP/new.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test firmware_starts_above_usable_top ... ok' "$RUNNER_TEMP/new.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test high_firmware_overflow_refuses_publication ... ok' "$RUNNER_TEMP/new.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test high_firmware_preserves_a_reserved_gap ... ok' "$RUNNER_TEMP/new.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test adjacent_ram_and_firmware_coalesce ... ok' "$RUNNER_TEMP/new.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test high_firmware_all_input_permutations_match ... ok' "$RUNNER_TEMP/new.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test result: ok. 15 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/new.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Exercise the published identity map coverage check
+        if: matrix.check == 'physical-ranges'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -C
+          file=kernel/src/mm/mod.rs
+          export AIOS_IDENTITY_COVERS_PATH="$RUNNER_TEMP/identity_covers_kernel.rs"
+          sed -n '/^pub const MAX_PHYS_RANGES:/,/^}/p' "$file" > "$AIOS_IDENTITY_COVERS_PATH"
+          sed -n '/^struct PhysRangeCell {/,/^}/p; /^unsafe impl Sync for PhysRangeCell {}/p; /^struct PhysRangeTable {/,/^}/p; /^static PHYS_RANGES:/,/^};/p; /^static PHYS_RANGES_STATE:/p; /^pub fn set_phys_ranges(/,/^}/p; /^pub fn identity_covers(/,/^}/p' "$file" >> "$AIOS_IDENTITY_COVERS_PATH"
+          grep -F 'pub fn identity_covers(addr: u64, len: u64) -> bool {' "$AIOS_IDENTITY_COVERS_PATH"
+          rustc --edition=2021 --test .github/host/identity_covers.rs -o "$RUNNER_TEMP/identity_covers"
+          "$RUNNER_TEMP/identity_covers" --test-threads=1 | tee "$RUNNER_TEMP/identity_covers.log"
+          grep -Fx 'test unpublished::nothing_published_is_refused ... ok' "$RUNNER_TEMP/identity_covers.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test inside::one_range_interior_is_covered ... ok' "$RUNNER_TEMP/identity_covers.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test exact_end::exact_range_end_is_covered ... ok' "$RUNNER_TEMP/identity_covers.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test past_end::one_byte_past_range_end_is_refused ... ok' "$RUNNER_TEMP/identity_covers.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test gap::spanning_two_ranges_with_gap_is_refused ... ok' "$RUNNER_TEMP/identity_covers.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test overflow::address_plus_length_overflow_is_refused ... ok' "$RUNNER_TEMP/identity_covers.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test result: ok. 6 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/identity_covers.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check real descriptor snapshot capacity from memory.rs
+        if: matrix.check == 'physical-ranges'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -C
+          file=kernel/src/memory.rs
+          gen="$RUNNER_TEMP/bf_memory_db.rs"
+          : > "$gen"
+          sed -n '/^pub const MAX_DESCRIPTORS:/p' "$file" >> "$gen"
+          sed -n '/^pub enum CaptureError {/,/^}/p' "$file" >> "$gen"
+          sed -n '/^pub struct MemoryDb {/,/^}/p' "$file" >> "$gen"
+          echo 'impl MemoryDb {' >> "$gen"
+          sed -n '/^    pub fn capture(/,/^    }$/p; /^    pub fn from_final_map(/,/^    }$/p; /^    pub fn len(/,/^    }$/p; /^    pub fn entries(/,/^    }$/p' "$file" >> "$gen"
+          echo '}' >> "$gen"
+          grep -F 'if len >= MAX_DESCRIPTORS {' "$gen"
+          grep -F 'MAX_DESCRIPTORS: usize = 512' "$gen"
+          cat .github/host/boot_fragmap_descriptors.rs > "$RUNNER_TEMP/bf_descriptors_fixture.rs"
+          rustc --edition=2021 --test "$RUNNER_TEMP/bf_descriptors_fixture.rs" -o "$RUNNER_TEMP/bf_descriptors"
+          "$RUNNER_TEMP/bf_descriptors" | tee "$RUNNER_TEMP/bf_descriptors.log"
+          grep -Fx 'test descriptor_snapshot_accepts_512_entries ... ok' "$RUNNER_TEMP/bf_descriptors.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test descriptor_snapshot_refuses_513_entries_without_prefix ... ok' "$RUNNER_TEMP/bf_descriptors.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test result: ok. 2 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/bf_descriptors.log" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check real extent capacity and publication from pmm.rs
+        if: matrix.check == 'physical-ranges'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -C
+          file=kernel/src/mm/pmm.rs
+          sed -n '/^pub const MAX_DESCRIPTORS:/p; /^pub fn descriptor_end(/,/^}/p' kernel/src/memory.rs > "$RUNNER_TEMP/bf_descriptor_limit.rs"
+          fixture="$RUNNER_TEMP/bf_extents_fixture.rs"
+          cat .github/host/boot_fragmap_extents.rs > "$fixture"
+          echo 'impl MemoryDb {' >> "$fixture"
+          sed -n '/^    pub fn top_address(/,/^    }$/p' kernel/src/memory.rs >> "$fixture"
+          echo '}' >> "$fixture"
+          sed -n '/^pub const MAX_PHYS_RANGES:/,/^impl PhysRange {/p' kernel/src/mm/mod.rs >> "$fixture"
+          sed -n '/^impl PhysRange {/,/^}/p' kernel/src/mm/mod.rs | tail -n +2 >> "$fixture"
+          sed -n '/^fn insert_coalesced(/,/^}/p; /^fn capture_phys_ranges(/,/^}/p' "$file" >> "$fixture"
+          grep -F 'pub const MAX_PHYS_RANGES: usize = 128' "$fixture"
+          grep -F 'if !insert_coalesced(&mut out, &mut n, start, end) {' "$fixture"
+          rustc --edition=2021 --test "$fixture" -o "$RUNNER_TEMP/bf_extents"
+          "$RUNNER_TEMP/bf_extents" | tee "$RUNNER_TEMP/bf_extents.log"
+          grep -Fx 'test fragmented_extent_map_accepts_127_islands_after_low_window ... ok' "$RUNNER_TEMP/bf_extents.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test fragmented_extent_map_refuses_129_islands_without_publication ... ok' "$RUNNER_TEMP/bf_extents.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test result: ok. 2 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/bf_extents.log" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check real halt gates from main.rs (pre-exit and the post-exit cutover)
+        if: matrix.check == 'physical-ranges'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -C
+          main=kernel/src/main.rs
+          mem=kernel/src/memory.rs
+          vmm=kernel/src/mm/vmm.rs
+          pmm=kernel/src/mm/pmm.rs
+
+          sed -n '/^const PAGE_SIZE: u64 = 4096;/p; /^pub const MAX_DESCRIPTORS:/p; /^pub enum CaptureError {/,/^}/p; /^pub fn is_usable(/,/^}/p; /^pub fn is_acpi_reclaim(/,/^}/p; /^pub fn descriptor_end(/,/^}/p; /^pub struct MemoryDb {/,/^}/p' "$mem" > "$RUNNER_TEMP/bf_pre_ebs_memory.rs"
+          echo 'impl MemoryDb {' >> "$RUNNER_TEMP/bf_pre_ebs_memory.rs"
+          sed -n '/^    pub fn capture(/,/^    }$/p; /^    pub fn empty(/,/^    }$/p; /^    pub fn from_final_map(/,/^    }$/p; /^    pub fn len(/,/^    }$/p; /^    pub fn entries(/,/^    }$/p' "$mem" >> "$RUNNER_TEMP/bf_pre_ebs_memory.rs"
+          echo '}' >> "$RUNNER_TEMP/bf_pre_ebs_memory.rs"
+          sed -n '/^struct MemoryDbSlot/p; /^unsafe impl Sync for MemoryDbSlot/p; /^static MEMORY_DB:/p; /^static MEMORY_DB_READY:/p; /^pub fn install(/,/^}$/p; /^pub fn installed(/,/^}$/p' "$mem" >> "$RUNNER_TEMP/bf_pre_ebs_memory.rs"
+
+          sed -n '/^static IMAGE_BASE:/p; /^static IMAGE_SIZE:/p; /^pub fn kernel_image(/,/^}$/p; /^pub(crate) fn capture_kernel_image(/,/^}$/p' "$vmm" > "$RUNNER_TEMP/bf_pre_ebs_vmm.rs"
+
+          sed -n '/^pub const PAGE_SIZE: u64 = 4096;/p; /^const MIB:/p; /^fn is_pool_owned(/,/^}$/p; /^fn build_regions(/,/^}$/p; /^fn bitmap_words(/,/^}$/p; /^pub fn alloc_bitmap(/,/^}$/p' "$pmm" > "$RUNNER_TEMP/bf_pre_ebs_pmm.rs"
+
+          {
+            echo 'fn loaded_image_gate() {'
+            sed -n '/^    if !mm::vmm::capture_kernel_image() {/,/^    }$/p' "$main"
+            echo '}'
+          } > "$RUNNER_TEMP/bf_gate_loaded_image.rs"
+          {
+            echo 'fn pre_exit_capture() -> memory::MemoryDb {'
+            sed -n '/^    let captured = match memory::MemoryDb::capture(/,/^    };$/p' "$main"
+            echo '    captured'
+            echo '}'
+          } > "$RUNNER_TEMP/bf_gate_capture.rs"
+          {
+            echo 'fn bitmap_gate(captured: &memory::MemoryDb) {'
+            sed -n '/^    let Some(bitmap) = mm::pmm::alloc_bitmap(/,/^    mm::pmm::install_bitmap(bitmap);$/p' "$main"
+            echo '}'
+          } > "$RUNNER_TEMP/bf_gate_bitmap.rs"
+          {
+            echo 'fn final_map_gate(final_map: &MemoryMapOwned) {'
+            sed -n '/^    let Some(final_db) = memory::MemoryDb::from_final_map(&final_map) else {$/,/^    memory::install(final_db);$/p' "$main"
+            echo '}'
+          } > "$RUNNER_TEMP/bf_gate_final_map.rs"
+
+          grep -F 'if len >= MAX_DESCRIPTORS {' "$RUNNER_TEMP/bf_pre_ebs_memory.rs"
+          grep -F 'let base = base as u64;' "$RUNNER_TEMP/bf_pre_ebs_vmm.rs"
+          grep -F 'fn bitmap_words(' "$RUNNER_TEMP/bf_pre_ebs_pmm.rs"
+          grep -F 'fn loaded_image_gate() {' "$RUNNER_TEMP/bf_gate_loaded_image.rs"
+          grep -F 'fn pre_exit_capture() -> memory::MemoryDb {' "$RUNNER_TEMP/bf_gate_capture.rs"
+          grep -F '    captured' "$RUNNER_TEMP/bf_gate_capture.rs"
+          grep -F 'fn bitmap_gate(captured: &memory::MemoryDb) {' "$RUNNER_TEMP/bf_gate_bitmap.rs"
+          grep -F 'fn final_map_gate(final_map: &MemoryMapOwned) {' "$RUNNER_TEMP/bf_gate_final_map.rs"
+          grep -F 'Memory: ERROR final map exceeds the kernel buffer; halting' "$RUNNER_TEMP/bf_gate_final_map.rs"
+          grep -F '"MemoryDb installed twice"' "$RUNNER_TEMP/bf_pre_ebs_memory.rs"
+          grep -F 'MEMORY_DB_READY.store(true, Ordering::Release);' "$RUNNER_TEMP/bf_pre_ebs_memory.rs"
+
+          fixture="$RUNNER_TEMP/pre_ebs_refusals_fixture.rs"
+          cat .github/host/pre_ebs_refusals.rs > "$fixture"
+          rustc --edition=2021 --test "$fixture" -o "$RUNNER_TEMP/pre_ebs_refusals"
+          "$RUNNER_TEMP/pre_ebs_refusals" | tee "$RUNNER_TEMP/pre_ebs_refusals.log"
+          grep -Fx 'test loaded_image_gate_halts_on_open_refusal_and_zero_extent_then_publishes_a_valid_one ... ok' "$RUNNER_TEMP/pre_ebs_refusals.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test memory_map_gate_halts_on_capacity_dumps_firmware_hex_and_falls_back_to_empty_db ... ok' "$RUNNER_TEMP/pre_ebs_refusals.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test bitmap_gate_halts_on_empty_regions_malformed_end_and_pool_failure ... ok' "$RUNNER_TEMP/pre_ebs_refusals.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test final_map_gate_halts_when_the_post_exit_map_exceeds_the_buffer_then_installs_at_capacity ... ok' "$RUNNER_TEMP/pre_ebs_refusals.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test result: ok. 4 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/pre_ebs_refusals.log" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Test actual pool accounting on synthetic memory
+        if: matrix.check == 'reservations'
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=kernel/src/mm/pmm.rs
+          fixture="$RUNNER_TEMP/reservations.rs"
+          {
+            cat .github/host/reservations.rs
+            sed -n '/^pub const USER_LINK_BASE_LOW:/p; /^pub const USER_IMAGE_BASE:/p; /^pub const USER_IMAGE_LIMIT:/p; /^pub const fn overlaps_user_window(/,/^}/p' kernel/src/mm/mod.rs
+            sed -n '/^\/\/\/ A physical 4 KiB frame/,/^fn rounded_reserve(/p' "$file"
+            sed -n '/^fn rounded_reserve(/,/^}/p' "$file" | tail -n +2
+            echo 'impl FrameAlloc {'
+            sed -n '/^    pub fn reserve_range(/,/^    }$/p; /^    fn page_of(/,/^    }$/p; /^    fn overlaps_reserved(/,/^    }$/p; /^    fn spans_regions(/,/^    }$/p; /^    fn mark_free(/,/^    }$/p; /^    fn is_free_range(/,/^    }$/p; /^    fn assert_not_reserved(/,/^    }$/p; /^    pub fn free_pages(/,/^    }$/p' "$file"
+            echo '}'
+            sed -n '/^impl FrameAllocator for FrameAlloc {/,/^}/p; /^\/\/\/ Why a reserving allocation was refused/,/^}/p; /^fn allocate_reserving(/,/^}/p' "$file"
+          } > "$fixture"
+          cat .github/host/entry_stack_reservations.rs >> "$fixture"
+          rustc --edition=2021 --test "$fixture" -o "$RUNNER_TEMP/reservations"
+          "$RUNNER_TEMP/reservations" | tee "$RUNNER_TEMP/alloc.log"
+          grep -Fx 'test bitmap_reservation_is_charged_once_and_skipped ... ok' "$RUNNER_TEMP/alloc.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'test entry_image_reservation_covers_guard_and_body ... ok' "$RUNNER_TEMP/alloc.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test result: ok. 5 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/alloc.log" >> "$GITHUB_STEP_SUMMARY"
