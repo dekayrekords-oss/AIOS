@@ -2097,6 +2097,8 @@ static CURSOR_VISIBLE_REFUSAL: AtomicBool = AtomicBool::new(false);
 static DAMAGE_REFUSAL: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static WINDOW_DAMAGE_REFUSAL: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static DESTROY_REFUSAL: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 pub struct BorrowRefusal;
@@ -2110,6 +2112,7 @@ impl Drop for BorrowRefusal {
         CURSOR_VISIBLE_REFUSAL.store(false, Ordering::Relaxed);
         DAMAGE_REFUSAL.store(false, Ordering::Relaxed);
         WINDOW_DAMAGE_REFUSAL.store(false, Ordering::Relaxed);
+        DESTROY_REFUSAL.store(false, Ordering::Relaxed);
     }
 }
 
@@ -2122,6 +2125,7 @@ pub fn refuse_initial_paint_begin_borrow_for_test() -> BorrowRefusal {
     assert!(!CURSOR_VISIBLE_REFUSAL.load(Ordering::Relaxed));
     assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
     assert!(!WINDOW_DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!DESTROY_REFUSAL.load(Ordering::Relaxed));
     BorrowRefusal
 }
 
@@ -2135,6 +2139,7 @@ pub fn refuse_surface_borrow_for_test(n: usize) -> BorrowRefusal {
     assert!(!CURSOR_VISIBLE_REFUSAL.load(Ordering::Relaxed));
     assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
     assert!(!WINDOW_DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!DESTROY_REFUSAL.load(Ordering::Relaxed));
     BorrowRefusal
 }
 
@@ -2147,6 +2152,7 @@ pub fn refuse_focus_borrow_for_test() -> BorrowRefusal {
     assert!(!CURSOR_VISIBLE_REFUSAL.load(Ordering::Relaxed));
     assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
     assert!(!WINDOW_DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!DESTROY_REFUSAL.load(Ordering::Relaxed));
     BorrowRefusal
 }
 
@@ -2159,6 +2165,7 @@ pub fn refuse_cursor_visible_borrow_for_test() -> BorrowRefusal {
     assert!(!CURSOR_VISIBLE_REFUSAL.swap(true, Ordering::Relaxed));
     assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
     assert!(!WINDOW_DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!DESTROY_REFUSAL.load(Ordering::Relaxed));
     BorrowRefusal
 }
 
@@ -2171,6 +2178,7 @@ pub fn refuse_damage_borrow_for_test() -> BorrowRefusal {
     assert!(!CURSOR_VISIBLE_REFUSAL.load(Ordering::Relaxed));
     assert!(!DAMAGE_REFUSAL.swap(true, Ordering::Relaxed));
     assert!(!WINDOW_DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!DESTROY_REFUSAL.load(Ordering::Relaxed));
     BorrowRefusal
 }
 
@@ -2183,6 +2191,20 @@ pub fn refuse_window_damage_borrow_for_test() -> BorrowRefusal {
     assert!(!CURSOR_VISIBLE_REFUSAL.load(Ordering::Relaxed));
     assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
     assert!(!WINDOW_DAMAGE_REFUSAL.swap(true, Ordering::Relaxed));
+    assert!(!DESTROY_REFUSAL.load(Ordering::Relaxed));
+    BorrowRefusal
+}
+
+/// Refuse the next global window-destroy borrow once, then recover.
+#[cfg(test)]
+pub fn refuse_destroy_borrow_for_test() -> BorrowRefusal {
+    assert!(!BEGIN_INITIAL_PAINT_REFUSAL.load(Ordering::Relaxed));
+    assert_eq!(SURFACE_REFUSAL_AFTER.load(Ordering::Relaxed), 0);
+    assert!(!FOCUS_REFUSAL.load(Ordering::Relaxed));
+    assert!(!CURSOR_VISIBLE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!WINDOW_DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!DESTROY_REFUSAL.swap(true, Ordering::Relaxed));
     BorrowRefusal
 }
 
@@ -2327,7 +2349,18 @@ pub fn create_window_initialized<T>(
     rect: Rect,
     initialize: impl FnOnce(&mut Surface<'_>) -> Result<T, WmError>,
 ) -> Result<(WinId, T), WmError> {
-    with(|c| c.create_window_initialized(title, rect, WindowKind::Frame, initialize))
+    create_window_with_initialized(title, rect, WindowKind::Frame, initialize)
+}
+
+/// A window of explicit [`WindowKind`] whose initializer succeeds before
+/// publication. See [`Compositor::create_window_initialized`].
+pub fn create_window_with_initialized<T>(
+    title: &str,
+    rect: Rect,
+    kind: WindowKind,
+    initialize: impl FnOnce(&mut Surface<'_>) -> Result<T, WmError>,
+) -> Result<(WinId, T), WmError> {
+    with(|c| c.create_window_initialized(title, rect, kind, initialize))
         .unwrap_or(Err(WmError::NotInitialised))
 }
 
@@ -2342,6 +2375,10 @@ pub fn create_window_with(title: &str, rect: Rect, kind: WindowKind) -> Result<W
 
 /// See [`Compositor::destroy_window`].
 pub fn destroy_window(win: WinId) -> bool {
+    #[cfg(test)]
+    if DESTROY_REFUSAL.swap(false, Ordering::Relaxed) {
+        return refused_borrow_for_test::<bool>().unwrap_or(false);
+    }
     with(|c| c.destroy_window(win)).unwrap_or(false)
 }
 

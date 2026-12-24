@@ -284,7 +284,7 @@ fn repaint_bar_notice(s: &mut Session) {
         s.bar_notice_dirty = !wm::raise(s.menu);
     }
     if !s.bar_notice_dirty {
-        wm::damage_window(s.bar);
+        s.bar_notice_dirty = !wm::damage_window(s.bar);
     }
 }
 
@@ -941,12 +941,6 @@ fn menu_states(s: &Session) -> [bool; 4] {
     ]
 }
 
-fn paint_menu(s: &Session) {
-    let look = s.look;
-    let open = menu_states(s);
-    wm::with_window_surface(s.menu, |surface| launcher::paint(surface, &open, &look));
-}
-
 fn open_menu(s: &mut Session) {
     if s.menu.is_valid() {
         return;
@@ -954,11 +948,19 @@ fn open_menu(s: &mut Session) {
     let Some(rect) = menu_rect() else {
         return;
     };
-    match wm::create_window_with(launcher::TITLE, rect, WindowKind::Panel) {
-        Ok(id) => {
+    let look = s.look;
+    let open = menu_states(s);
+    match wm::create_window_with_initialized(
+        launcher::TITLE,
+        rect,
+        WindowKind::Panel,
+        |surface| {
+            launcher::paint(surface, &open, &look);
+            Ok(())
+        },
+    ) {
+        Ok((id, ())) => {
             s.menu = id;
-            paint_menu(s);
-            wm::damage_window(id);
         }
         Err(_) => crate::kprintln!("[DESKTOP] launcher: the window manager refused the menu"),
     }
@@ -989,10 +991,11 @@ fn reconcile_menu(s: &mut Session) {
         return;
     }
     if wm::popup_active(s.menu) == Some(false) {
+        // Dismissal is already observed; close the launcher model even if
+        // destroying the window is transiently refused, so keys reach the
+        // focused window while the next service or route_key retries close_menu.
+        s.launcher = launcher::Launcher::new();
         close_menu(s);
-        if !s.menu.is_valid() {
-            s.launcher = launcher::Launcher::new();
-        }
     }
 }
 
@@ -1074,6 +1077,7 @@ pub fn route_key(byte: u8) -> Option<u8> {
         reconcile_menu(s);
         !s.menu.is_valid()
     };
+    let was_open = s.launcher.is_open();
     let action = s.launcher.key(byte);
     if action == Action::Pass {
         if closed_stale_menu {
@@ -1091,6 +1095,10 @@ pub fn route_key(byte: u8) -> Option<u8> {
             // Without a visible menu, ordinary keys must reach the shell.
             s.launcher = launcher::Launcher::new();
         }
+    } else if !was_open && want && s.menu.is_valid() {
+        // A previously closed menu window refused destruction; do not treat
+        // that stale/occluded window as a freshly opened active menu.
+        s.launcher = launcher::Launcher::new();
     } else if !want && s.menu.is_valid() {
         close_menu(s);
     }

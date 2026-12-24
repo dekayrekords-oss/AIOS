@@ -6065,3 +6065,183 @@ fn terminal_cursor_only_moves_repaint_and_present_without_unrelated_event() {
     drop(cleanup);
     drop(lock);
 }
+
+fn client_back_buffer_pixels(win: WinId) -> Vec<u32> {
+    let client = wm::window_client_rect(win).expect("window client");
+    let (x0, y0) = (client.x as usize, client.y as usize);
+    let (w, h) = (client.w as usize, client.h as usize);
+    let mut out = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            out.push(wm::back_buffer_pixel(x0 + x, y0 + y).expect("window client on screen"));
+        }
+    }
+    out
+}
+
+#[test]
+fn launcher_menu_paints_atomically_before_publication_even_if_surface_borrow_is_armed() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    wm::set_pointer(1200, 700);
+    compositor::present();
+    assert!(session::terminal_window().is_valid());
+    assert!(assistant_window::win().is_some());
+
+    let refusals_before = wm::reentrancy_refusals();
+    let refusal = wm::refuse_surface_borrow_for_test(1);
+    assert_eq!(session::route_key(b'\t'), None);
+    drop(refusal);
+
+    let menu = session::menu_window();
+    assert!(menu.is_valid(), "atomic panel creation opens the menu");
+    assert_eq!(
+        wm::reentrancy_refusals(),
+        refusals_before,
+        "open_menu must paint inside create_window_with_initialized without a separate surface borrow"
+    );
+
+    let client = wm::window_client_rect(menu).expect("menu client");
+    let (w, h) = (client.w as usize, client.h as usize);
+    let mut expected = vec![0u32; w * h];
+    let mut surface = aios_text_render::Surface::new(&mut expected, w, h, w, FMT)
+        .expect("expected menu surface");
+    launcher::paint(&mut surface, &[true, true, false, false], &look::Look::DEFAULT);
+    drop(surface);
+
+    let actual = wm::with_window_surface(menu, |s| s.words().to_vec()).expect("menu surface");
+    assert_eq!(actual, expected, "published menu must carry painted entries");
+    assert_eq!(
+        client_back_buffer_pixels(menu),
+        expected,
+        "painted menu must reach the composed frame without a separate damage call"
+    );
+
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn dismissed_launcher_menu_whose_destroy_refuses_passes_keys_rejects_zombie_reopen_and_cleans_up() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    let term = session::terminal_window();
+    assert_eq!(session::route_key(b'\t'), None);
+    let menu = session::menu_window();
+    assert!(menu.is_valid());
+
+    // Dismiss the menu by clicking the exposed terminal window.
+    left_click_at(600, 200);
+    assert_eq!(wm::focused(), Some(term));
+    assert_eq!(wm::popup_active(menu), Some(false));
+
+    // Refuse the immediate destroy inside `reconcile_menu`; the launcher model
+    // must still close so digit '1' reaches the terminal instead of closing it,
+    // while `s.menu` keeps the live id for retry.
+    let refusals_before = wm::reentrancy_refusals();
+    let refusal = wm::refuse_destroy_borrow_for_test();
+    assert_eq!(
+        session::route_key(b'1'),
+        Some(b'1'),
+        "a dismissed menu whose destroy refuses must not swallow keys or toggle windows"
+    );
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals_before.wrapping_add(1));
+    assert_eq!(session::terminal_window(), term);
+    assert_eq!(wm::focused(), Some(term));
+    assert_eq!(session::menu_window(), menu);
+    assert!(wm::window_rect(menu).is_some());
+
+    // Pressing Tab while the zombie menu's destroy still refuses must not mark
+    // the occluded zombie menu active again.
+    let refusal = wm::refuse_destroy_borrow_for_test();
+    assert_eq!(session::route_key(b'\t'), None);
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals_before.wrapping_add(2));
+    assert_eq!(session::menu_window(), menu);
+
+    // Once destroy succeeds, the next key cleans up the zombie menu and passes through.
+    assert_eq!(session::route_key(b'x'), Some(b'x'));
+    assert!(!session::menu_window().is_valid());
+    assert!(wm::window_rect(menu).is_none());
+
+    // A subsequent Tab opens a fresh active menu.
+    assert_eq!(session::route_key(b'\t'), None);
+    let fresh = session::menu_window();
+    assert!(fresh.is_valid() && fresh != menu);
+    assert_eq!(wm::popup_active(fresh), Some(true));
+    assert_eq!(session::route_key(b'x'), None);
+
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn bar_refusal_notice_retries_when_window_damage_is_refused() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    wm::set_pointer(1200, 700);
+    compositor::present();
+    let bar = session::bar_window();
+    let baseline = bar_pixels(bar);
+
+    // Close the terminal and bring the bar to the top so `wm::raise(bar)` in
+    // `repaint_bar_notice` is a no-op and `wm::damage_window(bar)` is the sole
+    // damage call for the bar.
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'1'), None);
+    assert!(!session::terminal_window().is_valid());
+    assert!(wm::raise(bar));
+    compositor::present();
+    assert_eq!(client_back_buffer_pixels(bar), baseline);
+
+    assert_eq!(session::route_key(b'\t'), None);
+    assert!(session::menu_window().is_valid());
+
+    let refusals_before = wm::reentrancy_refusals();
+    let oom = compositor::refuse_allocations();
+    let dmg_refusal = wm::refuse_window_damage_borrow_for_test();
+    assert_eq!(session::route_key(b'1'), None);
+    drop(dmg_refusal);
+    drop(oom);
+    assert_eq!(wm::reentrancy_refusals(), refusals_before.wrapping_add(1));
+    assert!(!session::terminal_window().is_valid());
+    assert_terminal_refusal_pixels(bar, "Terminal refused: out of memory; Tab, 1 retries");
+
+    let notice = bar_pixels(bar);
+    assert_eq!(
+        client_back_buffer_pixels(bar),
+        baseline,
+        "refused damage_window(bar) leaves composed bar stale until retried"
+    );
+
+    session::service();
+    assert_eq!(
+        client_back_buffer_pixels(bar),
+        notice,
+        "next idle service must retry damage_window(bar) and present the refusal notice"
+    );
+    let transfers_after = compositor::transfer_calls();
+    session::service();
+    assert_eq!(
+        compositor::transfer_calls(),
+        transfers_after,
+        "bar_notice_dirty must clear after recovery"
+    );
+
+    // Reopening the terminal restores the normal bar in both surface and frame.
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'1'), None);
+    assert!(session::terminal_window().is_valid());
+    assert_eq!(bar_pixels(bar), baseline);
+    assert_eq!(client_back_buffer_pixels(bar), baseline);
+
+    drop(cleanup);
+    drop(lock);
+}
