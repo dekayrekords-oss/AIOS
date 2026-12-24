@@ -50,6 +50,7 @@ pub const SUBMIT_REFUSED: &str = "err> prompt memory refused";
 #[cfg(test)]
 pub const RESIZE_REFUSED: &str = "err> resize memory refused";
 pub const QUEUE_REFUSED: &str = "err> prompt queue memory refused";
+pub const KEYS_DROPPED: &str = "err> assistant keys dropped";
 
 /// Bytes of transcript text kept. The oldest messages are evicted once the
 /// text they hold exceeds this, so a long session keeps far more than a
@@ -428,6 +429,7 @@ impl Assistant {
                 }
                 self.messages[idx].role = Role::Error;
                 self.messages[idx].streaming = false;
+                self.messages[idx].truncated = reason.len() > MAX_MESSAGE_BYTES;
                 replace_failure(&mut self.messages[idx].text, reason);
                 true
             }
@@ -469,6 +471,7 @@ impl Assistant {
         }
         self.messages[idx].role = Role::Error;
         self.messages[idx].streaming = false;
+        self.messages[idx].truncated = reason.len() > MAX_MESSAGE_BYTES;
         replace_failure(&mut self.messages[idx].text, reason);
         true
     }
@@ -505,18 +508,22 @@ impl Assistant {
                 Some(prompt)
             }
             0x08 | 0x7F => {
-                self.input.pop();
+                if self.input.pop().is_some() {
+                    self.refusal = None;
+                }
                 None
             }
             b'\t' => {
                 if self.input.len() < MAX_INPUT_BYTES {
                     self.input.push(' ');
+                    self.refusal = None;
                 }
                 None
             }
             0x20..=0x7E => {
                 if self.input.len() < MAX_INPUT_BYTES {
                     self.input.push(byte as char);
+                    self.refusal = None;
                 }
                 None
             }
@@ -694,9 +701,13 @@ impl Assistant {
             put_chars(&mut next, cols, sep_row, reason.chars(), 9, 0);
         }
         let input_row = rows.saturating_sub(1);
-        let input = "> ".chars().chain(self.input().chars());
+        let input_len = self.input().chars().count();
+        let visible_input = cols.saturating_sub(3);
+        let skip = input_len.saturating_sub(visible_input);
+        let prefix = if skip > 0 { "< " } else { "> " };
+        let input = prefix.chars().chain(self.input().chars().skip(skip));
         put_chars(&mut next, cols, input_row, input, 15, 0);
-        let cursor_col = (2 + self.input().chars().count()).min(cols.saturating_sub(1));
+        let cursor_col = (2 + (input_len - skip)).min(cols.saturating_sub(1));
         if cursor_col < cols {
             next[input_row * cols + cursor_col] = Cell {
                 ch: '_',

@@ -850,6 +850,7 @@ mod window_service {
         pub fn poll_key(_win: u16) -> Option<aios_ps2kbd::KeyEvent> { None }
     }
     fn render(_s: &mut State, _win: u16) {}
+    fn note_dropped_keys(_s: &mut State, _win: u16) {}
     fn drop_oldest(_s: &mut State) {
         panic!("this fixture supplies no keys; backlog eviction has its own coverage");
     }

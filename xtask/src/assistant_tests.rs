@@ -1520,3 +1520,236 @@ fn queued_prompt_preparation_preserves_full_wire_text_and_reserved_slot() {
     assert_eq!(queue[0].capacity(), text_capacity);
     assert_eq!(queue[0], prompt);
 }
+
+fn assert_input_row_pixels(
+    pixels: &[u32],
+    cols: usize,
+    rows: usize,
+    prefix: &str,
+    shown: &str,
+    cursor_col: usize,
+) {
+    let stride = cols * CW;
+    let y0 = (rows - 1) * CH;
+    let mut expected_pixels = vec![0u32; stride * CH];
+    let mut expected = Surface::new(&mut expected_pixels, stride, CH, stride, PixelFormat::GOP_BGR)
+        .unwrap();
+    let mut cells = vec![aios_text_render::Cell::default(); cols];
+    for (col, ch) in prefix.chars().chain(shown.chars()).enumerate() {
+        if col >= cols {
+            break;
+        }
+        cells[col] = aios_text_render::Cell {
+            ch,
+            fg: 15,
+            bg: 0,
+            bold: false,
+        };
+    }
+    cells[cursor_col] = aios_text_render::Cell {
+        ch: '_',
+        fg: 11,
+        bg: 0,
+        bold: true,
+    };
+    for (col, cell) in cells.iter().enumerate() {
+        aios_text_render::draw_cell(&mut expected, col * CW, 0, CW, CH, cell);
+    }
+    for y in 0..CH {
+        assert_eq!(
+            &pixels[(y0 + y) * stride..(y0 + y + 1) * stride],
+            expected.row(y),
+            "input row pixels must echo prefix={prefix:?} shown={shown:?} cursor={cursor_col}"
+        );
+    }
+}
+
+#[test]
+fn long_input_line_scrolls_horizontally_and_keeps_echoing_to_max_input_bytes() {
+    const NARROW_COLS: usize = 17;
+    const NARROW_ROWS: usize = 8;
+    let input_row = (NARROW_ROWS - 1) as u16;
+    let mut a = Assistant::try_new(NARROW_COLS, NARROW_ROWS).expect("narrow panel");
+    let mut pixels = vec![0u32; NARROW_COLS * CW * NARROW_ROWS * CH];
+    let render_narrow = |panel: &mut Assistant, buf: &mut [u32]| -> RenderDamage {
+        let mut s = Surface::new(
+            buf,
+            NARROW_COLS * CW,
+            NARROW_ROWS * CH,
+            NARROW_COLS * CW,
+            PixelFormat::GOP_BGR,
+        )
+        .unwrap();
+        panel.render(&mut s, CW, CH)
+    };
+
+    assert!(render_narrow(&mut a, &mut pixels).full);
+    let capacities = a.storage_capacities();
+
+    // 14 chars fit cleanly on a 17-column panel (`cols - 3 == 14`).
+    for &b in b"abcdefghijklmn" {
+        assert!(a.input_byte(b).is_none());
+    }
+    let dmg14 = render_narrow(&mut a, &mut pixels);
+    assert_eq!(dmg14.rows(), &[input_row]);
+    assert_input_row_pixels(&pixels, NARROW_COLS, NARROW_ROWS, "> ", "abcdefghijklmn", 16);
+
+    // 15th char must slide the viewport left rather than hiding under `_`.
+    assert!(a.input_byte(b'o').is_none());
+    let dmg15 = render_narrow(&mut a, &mut pixels);
+    assert_eq!(dmg15.rows(), &[input_row]);
+    assert_input_row_pixels(&pixels, NARROW_COLS, NARROW_ROWS, "< ", "bcdefghijklmno", 16);
+
+    // Characters 16..=22 each echo and report input-row damage.
+    for &b in b"pqrstuv" {
+        assert!(a.input_byte(b).is_none());
+        let dmg = render_narrow(&mut a, &mut pixels);
+        assert_eq!(dmg.rows(), &[input_row]);
+    }
+    assert_input_row_pixels(&pixels, NARROW_COLS, NARROW_ROWS, "< ", "ijklmnopqrstuv", 16);
+
+    // Every remaining character up to MAX_INPUT_BYTES echoes with alternating bytes.
+    for i in 22..MAX_INPUT_BYTES {
+        let ch = b'a' + (i % 26) as u8;
+        assert!(a.input_byte(ch).is_none());
+        let dmg = render_narrow(&mut a, &mut pixels);
+        assert_eq!(dmg.rows(), &[input_row]);
+    }
+    assert_eq!(a.input().len(), MAX_INPUT_BYTES);
+    let tail_at_cap = &a.input()[MAX_INPUT_BYTES - 14..];
+    assert_input_row_pixels(&pixels, NARROW_COLS, NARROW_ROWS, "< ", tail_at_cap, 16);
+
+    // Past MAX_INPUT_BYTES the input is capped and produces no damage.
+    assert!(a.input_byte(b'!').is_none());
+    assert!(render_narrow(&mut a, &mut pixels).is_empty());
+
+    // Backspace echoes every deletion back down to the unscrolled 14-char boundary.
+    for remaining in (14..MAX_INPUT_BYTES).rev() {
+        assert!(a.input_byte(0x08).is_none());
+        assert_eq!(a.input().len(), remaining);
+        let dmg = render_narrow(&mut a, &mut pixels);
+        assert_eq!(dmg.rows(), &[input_row]);
+    }
+    assert_input_row_pixels(&pixels, NARROW_COLS, NARROW_ROWS, "> ", "abcdefghijklmn", 16);
+    assert_eq!(a.storage_capacities(), capacities, "scrolling allocates nothing");
+}
+
+#[test]
+fn refusal_banner_clears_when_user_edits_or_clears_input_line() {
+    let mut a = panel();
+    for &b in b"abc" {
+        assert!(a.input_byte(b).is_none());
+    }
+    let mut reserve = RefuseReservation::at(1);
+    assert!(a.input_byte_with(b'\n', &mut reserve).is_none());
+    assert_eq!(a.refusal_reason(), Some(assistant::SUBMIT_REFUSED));
+    assert_panel_refusal_pixels(&mut a, assistant::SUBMIT_REFUSED);
+
+    // Ignored control byte leaves the refusal banner in place.
+    assert!(a.input_byte(0x00).is_none());
+    assert_eq!(a.refusal_reason(), Some(assistant::SUBMIT_REFUSED));
+
+    // Printable edit clears the refusal banner and restores the separator row.
+    assert!(a.input_byte(b'd').is_none());
+    assert_eq!(a.input(), "abcd");
+    assert_eq!(a.refusal_reason(), None);
+    assert_panel_refusal_pixels(&mut a, "");
+
+    // Backspace clears QUEUE_REFUSED; backspacing an empty line does not clear KEYS_DROPPED.
+    a.refuse(assistant::QUEUE_REFUSED);
+    assert_panel_refusal_pixels(&mut a, assistant::QUEUE_REFUSED);
+    assert!(a.input_byte(0x08).is_none());
+    assert_eq!(a.input(), "abc");
+    assert_eq!(a.refusal_reason(), None);
+    assert_panel_refusal_pixels(&mut a, "");
+
+    for _ in 0..3 {
+        assert!(a.input_byte(0x7F).is_none());
+    }
+    assert!(a.input().is_empty());
+    a.refuse(assistant::KEYS_DROPPED);
+    assert_panel_refusal_pixels(&mut a, assistant::KEYS_DROPPED);
+    assert!(a.input_byte(0x08).is_none());
+    assert_eq!(a.refusal_reason(), Some(assistant::KEYS_DROPPED));
+    assert!(a.input_byte(b'\t').is_none());
+    assert_eq!(a.input(), " ");
+    assert_eq!(a.refusal_reason(), None);
+    assert_panel_refusal_pixels(&mut a, "");
+
+    // At MAX_INPUT_BYTES an ignored overflow byte keeps the refusal; DEL clears it.
+    for _ in 1..MAX_INPUT_BYTES {
+        assert!(a.input_byte(b'x').is_none());
+    }
+    assert_eq!(a.input().len(), MAX_INPUT_BYTES);
+    a.refuse(assistant::SUBMIT_REFUSED);
+    assert_panel_refusal_pixels(&mut a, assistant::SUBMIT_REFUSED);
+    assert!(a.input_byte(b'z').is_none());
+    assert_eq!(a.refusal_reason(), Some(assistant::SUBMIT_REFUSED));
+    assert!(a.input_byte(0x7F).is_none());
+    assert_eq!(a.input().len(), MAX_INPUT_BYTES - 1);
+    assert_eq!(a.refusal_reason(), None);
+    assert_panel_refusal_pixels(&mut a, "");
+}
+
+#[test]
+fn error_replacing_truncated_stream_clears_truncated_marker() {
+    let mut a = panel();
+    let mut b_a = buffer();
+    render(&mut a, &mut b_a);
+
+    // LlmEvent::Error replacing a >MAX_MESSAGE_BYTES partial stream clears `truncated`.
+    let r1 = a.submit("long one");
+    let big = "a".repeat(128);
+    for i in 0..10u32 {
+        assert!(a.on_event(chunk(r1, i, &big)));
+    }
+    assert!(reply(&a, r1).truncated);
+    render(&mut a, &mut b_a);
+    assert!(a.on_event(LlmEvent::Error {
+        req_id: r1,
+        reason: "worker failed",
+    }));
+    let m1 = reply(&a, r1);
+    assert_eq!(m1.role, Role::Error);
+    assert!(!m1.streaming);
+    assert_eq!(m1.text, "worker failed");
+    assert!(!m1.truncated, "short error must clear prior stream truncation");
+    render(&mut a, &mut b_a);
+
+    let mut clean = panel();
+    let mut b_clean = buffer();
+    let rc = clean.submit("long one");
+    assert!(clean.on_event(LlmEvent::Error {
+        req_id: rc,
+        reason: "worker failed",
+    }));
+    render(&mut clean, &mut b_clean);
+    assert_eq!(
+        b_a, b_clean,
+        "no stale (truncated) line may remain after error replaces a truncated stream"
+    );
+
+    // fail_request also clears `truncated` when replacing a truncated partial stream.
+    let r2 = a.submit("long two");
+    for i in 0..10u32 {
+        assert!(a.on_event(chunk(r2, i, &big)));
+    }
+    assert!(reply(&a, r2).truncated);
+    assert!(a.fail_request(r2, "local failure"));
+    let m2 = reply(&a, r2);
+    assert_eq!(m2.role, Role::Error);
+    assert!(!m2.streaming);
+    assert_eq!(m2.text, "local failure");
+    assert!(!m2.truncated);
+
+    // An overlong error reason that itself exceeds MAX_MESSAGE_BYTES stays marked truncated.
+    let r3 = a.submit("overlong error");
+    let huge_err = "e".repeat(MAX_MESSAGE_BYTES + 16);
+    assert!(a.on_event(LlmEvent::Error {
+        req_id: r3,
+        reason: &huge_err,
+    }));
+    let m3 = reply(&a, r3);
+    assert_eq!(m3.text.len(), MAX_MESSAGE_BYTES);
+    assert!(m3.truncated);
+}

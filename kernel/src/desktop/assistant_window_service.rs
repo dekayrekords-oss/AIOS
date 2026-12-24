@@ -54,6 +54,7 @@ pub fn service() {
             }
         }
     }
+    note_dropped_keys(s, win);
 
     // Transport out: what the bridge accepted is gone from the queue.
     let mut i = 0;
