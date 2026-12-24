@@ -121,6 +121,7 @@ pub const CTL_CHANNEL_COMPLETIONS: u64 = 0x68;
 pub const CTL_CHANNEL_CLEAR: u64 = 0x6c;
 
 /// The largest push buffer the device will fetch.
+#[cfg(test)]
 pub const PUSH_MAX_BYTES: u32 = 64 * 1024;
 
 /// Both queues are programmed and both headers validated.
@@ -133,6 +134,7 @@ pub const STATUS_BAD_MESSAGE: u32 = 1 << 2;
 pub const STATUS_DMA_ERROR: u32 = 1 << 3;
 /// An RPC was refused (order, parent, class, duplicate handle, double free,
 /// live child, second handshake).
+#[cfg(test)]
 pub const STATUS_RPC_REFUSED: u32 = 1 << 4;
 /// A function or GMCAPI command the stand-in does not implement.
 pub const STATUS_UNSUPPORTED_FUNCTION: u32 = 1 << 5;
@@ -143,7 +145,7 @@ pub const STATUS_RX_FULL: u32 = 1 << 6;
 /// runs past the end of the buffer, a data count other than 1 on a modelled
 /// method, a `SET_OBJECT` naming another class, a notify type the header does
 /// not publish, or a size that is zero, not a multiple of 4, or over
-/// [`PUSH_MAX_BYTES`].
+/// `PUSH_MAX_BYTES`.
 pub const STATUS_BAD_PUSH: u32 = 1 << 7;
 /// A method the stand-in does not model.
 pub const STATUS_UNSUPPORTED_METHOD: u32 = 1 << 8;
@@ -166,6 +168,7 @@ pub const EVENT_DOORBELL_OS_ERROR_LOG: u32 = 3;
 pub const GMCAPI_UNION_OK: u32 = 0;
 
 /// The MSI-X table and PBA live at the top of BAR1; there is exactly one vector.
+#[cfg(test)]
 pub const MSIX_TABLE_OFFSET: u64 = BAR1_BYTES - 32;
 pub const MSIX_PBA_OFFSET: u64 = BAR1_BYTES - 16;
 

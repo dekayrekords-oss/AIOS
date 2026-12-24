@@ -11,7 +11,9 @@
 //! pin `a4b95f6a2db0bba10ccaccef79190a3c18dcf14a`. Nothing is derived from a
 //! firmware blob, which `LICENCE.nvidia` forbids (`GPU_LICENCES.md` §7.1).
 
-use super::identify::{BarLayout, FB_WINDOW_BYTES, REG_WINDOW_BYTES};
+use super::identify::BarLayout;
+#[cfg(test)]
+use super::identify::{FB_WINDOW_BYTES, REG_WINDOW_BYTES};
 
 // ── The kernel's MMIO VA window ─────────────────────────────────────────────
 //
@@ -23,6 +25,7 @@ pub const MMIO_VA_BASE: u64 = 0xFFFF_D000_0000_0000;
 pub const MMIO_VA_LIMIT: u64 = 0xFFFF_D000_4000_0000;
 /// The whole window: `MMIO_VA_LIMIT - MMIO_VA_BASE` = 1 GiB. This is the
 /// *total*, not what a new mapping may take — see [`remaining_window_bytes`].
+#[cfg(test)]
 pub const MMIO_VA_WINDOW_BYTES: u64 = MMIO_VA_LIMIT - MMIO_VA_BASE;
 /// `crate::mm::PAGE_SIZE`, the granularity `map_bar` rounds to (`pci.rs:429`).
 pub const PAGE_SIZE: u64 = 4096;
@@ -31,6 +34,7 @@ pub const PAGE_SIZE: u64 = 4096;
 pub const PAGE_ROUND_MASK: u64 = 0xFFF;
 /// `MMIO_FREE_SLOTS` — how many freed windows the reuse list holds
 /// (`pci.rs:337`).
+#[cfg(test)]
 pub const MMIO_FREE_SLOTS: usize = 8;
 
 /// Why a BAR mapping was refused.
@@ -234,6 +238,7 @@ pub const fn check_bar_subrange(
 /// `map_bar(phys, size, wc=false)` maps it with PAT index 3 (UC,
 /// `pci.rs:410-415`), which is what every GSP register access in
 /// `identify::regs` needs: MMIO must not be cached or reordered.
+#[cfg(test)]
 pub const fn reg_window_request() -> u64 {
     REG_WINDOW_BYTES
 }
@@ -242,6 +247,7 @@ pub const fn reg_window_request() -> u64 {
 /// window: the whole window if the framebuffer were smaller, otherwise capped
 /// at the window. On a 32 GiB BAR1 against a 1 GiB window this is 1 GiB, which
 /// is why the driver maps the WPR2 sub-range rather than the framebuffer.
+#[cfg(test)]
 pub const fn max_fb_subrange_bytes(va_next: u64) -> u64 {
     let remaining = remaining_window_bytes(va_next);
     if remaining > FB_WINDOW_BYTES {
@@ -254,12 +260,14 @@ pub const fn max_fb_subrange_bytes(va_next: u64) -> u64 {
 /// A `BarLayout`'s BAR0 map is always inside the VA window: 16 MiB against 1 GiB.
 /// This is the assertion the guest test makes, so a future BAR0 size change that
 /// would not fit is caught rather than silently failing at map time.
+#[cfg(test)]
 pub const fn reg_window_fits_fresh(layout: &BarLayout) -> bool {
     check_window(layout.regs_bytes, MMIO_VA_BASE).allowed
 }
 
 /// True when a full-framebuffer map is refused, which is the regression the
 /// guard exists to prevent.
+#[cfg(test)]
 pub const fn full_fb_map_refused(layout: &BarLayout) -> bool {
     !check_window(layout.fb_bytes, MMIO_VA_BASE).allowed
 }

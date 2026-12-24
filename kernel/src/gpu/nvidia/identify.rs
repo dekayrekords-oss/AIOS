@@ -26,6 +26,7 @@ pub const GA102_3090TI_DEVICE: u16 = 0x2203;
 
 /// Revision byte meow reports for both GA102 parts
 /// (`/sys/bus/pci/devices/0000:01:00.0/revision` = `0xa1`).
+#[cfg(test)]
 pub const GA102_REV_A1: u8 = 0xa1;
 
 /// PCI base class / sub-class of both GA102 parts: `0300` VGA compatible
@@ -123,7 +124,7 @@ pub struct BarLayout {
     /// BAR1 physical base — the framebuffer, where WPR2 lives.
     pub fb_phys: u64,
     /// Total framebuffer bytes (measured 32 GiB). **Not** a map size: see
-    /// [`BarLayout::fb_map_bytes`] and [`fb_map_is_safe`].
+    /// `BarLayout::fb_map_bytes` and [`fb_map_is_safe`].
     pub fb_bytes: u64,
     /// BAR3 physical base. Present and size-checked, but not mapped: its role
     /// is unverified (`SECOND_MMIO_WINDOW_BYTES`).
@@ -132,6 +133,7 @@ pub struct BarLayout {
     pub second_mmio_bytes: u64,
 }
 
+#[cfg(test)]
 impl BarLayout {
     /// The bytes of BAR1 the driver may map for one window: the WPR2 region and
     /// the pages the message queues need, never the whole 32 GiB.
@@ -240,8 +242,10 @@ const fn bar_is(facts: &PciFacts, index: usize, bytes: u64) -> bool {
 /// gap is the plan's §2/§9 unverified row.
 pub mod regs {
     /// `NV_PGSP` base, the start of the GSP block (`dev_gsp.h:26`).
+    #[cfg(test)]
     pub const PGSP_BASE: u64 = 0x11_0000;
     /// `NV_PGSP` end, inclusive (`dev_gsp.h:26`).
+    #[cfg(test)]
     pub const PGSP_END: u64 = 0x11_3fff;
     /// `NV_PGSP_FALCON_MAILBOX0` (`dev_gsp.h:27`). The CPU writes
     /// `FLCN_ERR_BINARY_NOT_STARTED` here before starting a binary, so a
@@ -258,8 +262,10 @@ pub mod regs {
     /// `NV_PFALCON_FBIF_TRANSCFG(0)` before a falcon DMA.
     pub const FBIF_BASE: u64 = 0x11_0600;
     /// `NV_PGSP_MAILBOX(i)` = `0x110804 + i*4` (`dev_gsp.h:35`).
+    #[cfg(test)]
     pub const MAILBOX_BASE: u64 = 0x11_0804;
     /// `NV_PGSP_MAILBOX__SIZE_1` — the per-index stride (`dev_gsp.h:36`).
+    #[cfg(test)]
     pub const MAILBOX_STRIDE: u64 = 4;
     /// `NV_PGSP_QUEUE_HEAD(i)` = `0x110c00 + i*8` (`dev_gsp.h:38`); the
     /// `ADDRESS` field is bits 31:0 (`dev_gsp.h:40`).
@@ -268,6 +274,7 @@ pub mod regs {
     pub const QUEUE_HEAD_STRIDE: u64 = 8;
 
     /// `NV_PGSP_MAILBOX(i)`.
+    #[cfg(test)]
     pub const fn mailbox(index: u64) -> u64 {
         MAILBOX_BASE + index * MAILBOX_STRIDE
     }
@@ -278,6 +285,7 @@ pub mod regs {
     }
 
     /// True when `offset` is inside the GSP block.
+    #[cfg(test)]
     pub const fn in_pgsp(offset: u64) -> bool {
         offset >= PGSP_BASE && offset <= PGSP_END
     }
