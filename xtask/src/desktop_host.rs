@@ -54,6 +54,10 @@ pub mod captured_logs {
     }
 
     pub fn record(args: core::fmt::Arguments<'_>) {
+        assert!(
+            !super::mm::pmm::is_lock_held(),
+            "kprintln! must not run while pmm.frames lock is held"
+        );
         LINES.with(|lines| {
             if let Some(lines) = lines.borrow_mut().as_mut() {
                 lines.push(format!("{args}"));
@@ -112,6 +116,157 @@ pub mod mm {
 
         pub fn peak_used_bytes() -> usize {
             0
+        }
+    }
+
+    /// Host stand-in for `kernel/src/mm/pmm.rs` used by included `pmm_pixels.rs`
+    /// tests: backs page runs with pinned heap slices, enforces an optional page
+    /// budget, allows scripted `fa.free` refusals, and tracks lock-hold state so
+    /// `captured_logs::record` verifies lock-ordering rule 3 (no `kprintln!`
+    /// while `pmm.frames` is held).
+    pub mod pmm {
+        use std::cell::{Cell, RefCell};
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct PhysFrame {
+            pub start: u64,
+        }
+
+        struct Run {
+            addr: u64,
+            pages: u64,
+            _storage: Box<[u32]>,
+        }
+
+        #[derive(Default)]
+        pub struct FrameAlloc {
+            page_budget: Option<u64>,
+            live_pages: u64,
+            live: Vec<Run>,
+            leaked: Vec<Run>,
+            refuse_free_addrs: Vec<u64>,
+            refuse_all_frees: bool,
+            alloc_requests: Vec<u64>,
+            free_calls: Vec<(u64, u64, bool)>,
+        }
+
+        impl FrameAlloc {
+            pub fn free(&mut self, addr: u64, pages: u64) -> bool {
+                if pages == 0 {
+                    self.free_calls.push((addr, pages, true));
+                    return true;
+                }
+                let Some(pos) = self
+                    .live
+                    .iter()
+                    .position(|run| run.addr == addr && run.pages == pages)
+                else {
+                    self.free_calls.push((addr, pages, false));
+                    return false;
+                };
+                if self.refuse_all_frees || self.refuse_free_addrs.contains(&addr) {
+                    let run = self.live.remove(pos);
+                    self.leaked.push(run);
+                    self.free_calls.push((addr, pages, false));
+                    return false;
+                }
+                self.live.remove(pos);
+                self.live_pages = self.live_pages.saturating_sub(pages);
+                self.free_calls.push((addr, pages, true));
+                true
+            }
+        }
+
+        std::thread_local! {
+            static STATE: RefCell<FrameAlloc> = RefCell::new(FrameAlloc::default());
+            static LOCK_HELD: Cell<bool> = const { Cell::new(false) };
+        }
+
+        struct LockGuard;
+        impl Drop for LockGuard {
+            fn drop(&mut self) {
+                LOCK_HELD.with(|held| held.set(false));
+            }
+        }
+
+        pub struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                STATE.with(|s| *s.borrow_mut() = FrameAlloc::default());
+                LOCK_HELD.with(|held| held.set(false));
+            }
+        }
+
+        pub fn reset(page_budget: Option<u64>) -> ResetGuard {
+            STATE.with(|s| {
+                *s.borrow_mut() = FrameAlloc {
+                    page_budget,
+                    ..FrameAlloc::default()
+                };
+            });
+            LOCK_HELD.with(|held| held.set(false));
+            ResetGuard
+        }
+
+        pub fn refuse_free_for(addr: u64) {
+            STATE.with(|s| s.borrow_mut().refuse_free_addrs.push(addr));
+        }
+
+        pub fn set_refuse_all_frees(refuse: bool) {
+            STATE.with(|s| s.borrow_mut().refuse_all_frees = refuse);
+        }
+
+        pub fn alloc_requests() -> Vec<u64> {
+            STATE.with(|s| s.borrow().alloc_requests.clone())
+        }
+
+        pub fn free_calls() -> Vec<(u64, u64, bool)> {
+            STATE.with(|s| s.borrow().free_calls.clone())
+        }
+
+        pub fn live_pages() -> u64 {
+            STATE.with(|s| s.borrow().live_pages)
+        }
+
+        pub fn live_runs() -> Vec<(u64, u64)> {
+            STATE.with(|s| s.borrow().live.iter().map(|r| (r.addr, r.pages)).collect())
+        }
+
+        pub fn is_lock_held() -> bool {
+            LOCK_HELD.with(Cell::get)
+        }
+
+        pub fn with<R>(f: impl FnOnce(&mut FrameAlloc) -> R) -> R {
+            LOCK_HELD.with(|held| {
+                assert!(!held.replace(true), "recursive pmm::with acquisition");
+            });
+            let _guard = LockGuard;
+            STATE.with(|s| f(&mut s.borrow_mut()))
+        }
+
+        pub fn alloc_frame_range(pages: u64) -> Option<PhysFrame> {
+            with(|fa| {
+                fa.alloc_requests.push(pages);
+                if pages == 0 {
+                    return None;
+                }
+                if let Some(budget) = fa.page_budget {
+                    match fa.live_pages.checked_add(pages) {
+                        Some(next) if next <= budget => {}
+                        _ => return None,
+                    }
+                }
+                let words = usize::try_from(pages).ok()?.checked_mul(1024)?;
+                let mut storage = vec![0u32; words].into_boxed_slice();
+                let addr = storage.as_mut_ptr() as u64;
+                fa.live_pages += pages;
+                fa.live.push(Run {
+                    addr,
+                    pages,
+                    _storage: storage,
+                });
+                Some(PhysFrame { start: addr })
+            })
         }
     }
 }

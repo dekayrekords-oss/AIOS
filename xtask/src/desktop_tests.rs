@@ -5345,3 +5345,215 @@ fn aux_wire_parity_and_timeout_errors_drop_corrupt_bytes_resync_packets_and_pres
         .0;
     assert!(irq.contains("aux_drop_corrupt"));
 }
+
+mod pmm_pixels {
+    use super::wm::{PixelAllocator, PixelBuf};
+    include!("../../kernel/src/desktop/pmm_pixels.rs");
+}
+
+#[test]
+fn pmm_pixels_alloc_converts_words_to_pages_refuses_overflow_and_oom() {
+    use crate::desktop_host::mm::pmm;
+    use wm::PixelAllocator;
+
+    let _lock = host_lock();
+    {
+        let _pmm = pmm::reset(None);
+        let logs = crate::desktop_host::captured_logs::capture();
+
+        // Exact words -> bytes -> 4 KiB page rounding and matching free.
+        for (words, expected_pages) in [
+            (1usize, 1u64),
+            (1024, 1),
+            (1025, 2),
+            (wm::MAX_SCREEN_W * wm::MAX_SCREEN_H, 1000),
+        ] {
+            let buf = pmm_pixels::PMM_PIXELS
+                .alloc(words)
+                .expect("unbounded PMM serves valid surface size");
+            assert_eq!(buf.words(), words);
+            assert_eq!(pmm::alloc_requests().last().copied(), Some(expected_pages));
+            assert_eq!(pmm::live_pages(), expected_pages);
+            // SAFETY: `buf` was just returned by `PMM_PIXELS.alloc` and is unused.
+            unsafe {
+                pmm_pixels::PMM_PIXELS.free(buf);
+            }
+            assert_eq!(pmm::live_pages(), 0);
+        }
+
+        // Zero-word request rounds to 0 pages and is refused by PMM.
+        assert!(pmm_pixels::PMM_PIXELS.alloc(0).is_none());
+        assert_eq!(pmm::alloc_requests().last().copied(), Some(0));
+
+        // Byte-count multiplication overflow refuses before touching PMM.
+        let calls_before_overflow = pmm::alloc_requests().len();
+        assert!(pmm_pixels::PMM_PIXELS.alloc(usize::MAX / 4 + 1).is_none());
+        assert!(pmm_pixels::PMM_PIXELS.alloc(usize::MAX).is_none());
+        assert_eq!(
+            pmm::alloc_requests().len(),
+            calls_before_overflow,
+            "checked_mul overflow must refuse before calling alloc_frame_range"
+        );
+        assert!(logs.take().is_empty());
+    }
+
+    // Back-buffer OOM (1 page short of 1280x800's 1000 pages) refuses cleanly.
+    {
+        let _pmm = pmm::reset(Some(999));
+        let _cleanup = SessionCleanup;
+        session::reset_for_test();
+        let logs = crate::desktop_host::captured_logs::capture();
+        assert_eq!(
+            wm::init_with_ownership(
+                screen(wm::MAX_SCREEN_W, wm::MAX_SCREEN_H),
+                &pmm_pixels::PMM_PIXELS,
+            ),
+            Err(WmError::OutOfMemory)
+        );
+        assert!(!wm::compositor_installed());
+        assert_eq!(pmm::alloc_requests(), vec![1000]);
+        assert_eq!(pmm::live_pages(), 0);
+        assert!(logs.take().is_empty());
+    }
+
+    // Back buffer (1000 pages) + small window (64x64 frame -> 62x42 client = 3 pages)
+    // succeed, while a second 200x150 window (198x128 client = 25 pages) refuses
+    // with OutOfMemory and dispose_owned returns all allocated frames.
+    {
+        let _pmm = pmm::reset(Some(1003));
+        let _cleanup = SessionCleanup;
+        session::reset_for_test();
+        let logs = crate::desktop_host::captured_logs::capture();
+        assert_eq!(
+            wm::init_with_ownership(
+                screen(wm::MAX_SCREEN_W, wm::MAX_SCREEN_H),
+                &pmm_pixels::PMM_PIXELS,
+            ),
+            Ok(wm::Startup::New)
+        );
+        assert_eq!(pmm::live_pages(), 1000);
+        let small = wm::create_window("small", Rect::new(0, 0, 64, 64))
+            .expect("3-page client fits within 1003-page PMM budget");
+        assert!(small.is_valid());
+        assert_eq!(pmm::live_pages(), 1003);
+        assert_eq!(
+            wm::create_window("too-large", Rect::new(10, 10, 200, 150)),
+            Err(WmError::OutOfMemory)
+        );
+        assert_eq!(wm::window_count(), 1);
+        assert_eq!(pmm::alloc_requests(), vec![1000, 3, 25]);
+        assert_eq!(wm::dispose_owned(), Ok(()));
+        assert!(!wm::compositor_installed());
+        assert_eq!(pmm::live_pages(), 0);
+        assert!(logs.take().is_empty());
+    }
+}
+
+#[test]
+fn pmm_pixels_free_refusal_logs_once_per_surface_outside_pmm_lock_and_completes_rollback() {
+    use crate::desktop_host::mm::pmm;
+
+    let _lock = host_lock();
+    // Phase 1: window destroy + compositor dispose rollback when PMM refuses
+    // returning two of three surfaces (one client + back buffer).
+    {
+        let _pmm = pmm::reset(None);
+        let _cleanup = SessionCleanup;
+        session::reset_for_test();
+        let logs = crate::desktop_host::captured_logs::capture();
+
+        assert_eq!(
+            wm::init_with_ownership(screen(320, 200), &pmm_pixels::PMM_PIXELS),
+            Ok(wm::Startup::New)
+        );
+        let w1 = wm::create_window("w1", Rect::new(0, 0, 100, 80)).expect("w1");
+        let w2 = wm::create_window("w2", Rect::new(10, 10, 120, 90)).expect("w2");
+        let runs = pmm::live_runs();
+        assert_eq!(runs.len(), 3);
+        let (back_addr, back_pages) = runs[0];
+        let (w1_addr, w1_pages) = runs[1];
+        let (w2_addr, w2_pages) = runs[2];
+        assert_eq!((back_pages, w1_pages, w2_pages), (63, 6, 8));
+
+        pmm::refuse_free_for(w1_addr);
+        pmm::refuse_free_for(back_addr);
+
+        assert!(wm::destroy_window(w1));
+        assert!(!wm::destroy_window(w1), "second destroy must not retry free");
+        assert_eq!(pmm::free_calls(), vec![(w1_addr, w1_pages, false)]);
+        let w1_expected = format!(
+            "[DESKTOP] compositor: {} pages at {:#x} were not returned to the frame allocator",
+            w1_pages, w1_addr
+        );
+        assert_eq!(logs.take(), vec![w1_expected]);
+
+        assert_eq!(wm::dispose_owned(), Ok(()));
+        assert!(!wm::compositor_installed());
+        assert_eq!(
+            wm::dispose_owned(),
+            Err(WmError::NotInitialised),
+            "second dispose must not retry free"
+        );
+        assert_eq!(
+            pmm::free_calls(),
+            vec![
+                (w1_addr, w1_pages, false),
+                (w2_addr, w2_pages, true),
+                (back_addr, back_pages, false),
+            ]
+        );
+        let back_expected = format!(
+            "[DESKTOP] compositor: {} pages at {:#x} were not returned to the frame allocator",
+            back_pages, back_addr
+        );
+        assert_eq!(logs.take(), vec![back_expected]);
+        assert_eq!(
+            pmm::live_pages(),
+            back_pages + w1_pages,
+            "only the two refused surfaces remain unreturned; w2 was reclaimed"
+        );
+    }
+
+    // Phase 2: create_window_initialized error cleanup frees the unpublished
+    // surface once, logs the refusal once, and dispose_owned frees only back.
+    {
+        let _pmm = pmm::reset(None);
+        let _cleanup = SessionCleanup;
+        session::reset_for_test();
+        let logs = crate::desktop_host::captured_logs::capture();
+
+        assert_eq!(
+            wm::init_with_ownership(screen(320, 200), &pmm_pixels::PMM_PIXELS),
+            Ok(wm::Startup::New)
+        );
+        let (back_addr, back_pages) = pmm::live_runs()[0];
+        assert_eq!(back_pages, 63);
+
+        pmm::set_refuse_all_frees(true);
+        let err = wm::create_window_initialized::<()>(
+            "fail",
+            Rect::new(0, 0, 100, 80),
+            |_| Err(WmError::InvalidRect),
+        );
+        assert_eq!(err, Err(WmError::InvalidRect));
+        assert_eq!(wm::window_count(), 0);
+        let calls = pmm::free_calls();
+        assert_eq!(calls.len(), 1);
+        let (fail_addr, fail_pages, fail_ok) = calls[0];
+        assert_eq!((fail_pages, fail_ok), (6, false));
+        let fail_expected = format!(
+            "[DESKTOP] compositor: {} pages at {:#x} were not returned to the frame allocator",
+            fail_pages, fail_addr
+        );
+        assert_eq!(logs.take(), vec![fail_expected]);
+
+        pmm::set_refuse_all_frees(false);
+        assert_eq!(wm::dispose_owned(), Ok(()));
+        assert_eq!(
+            pmm::free_calls(),
+            vec![(fail_addr, 6, false), (back_addr, 63, true)]
+        );
+        assert!(logs.take().is_empty());
+        assert_eq!(pmm::live_pages(), 6);
+    }
+}
