@@ -195,7 +195,7 @@ fn heap_need() -> usize {
 const HEAP_SLACK: usize = 256 * 1024;
 
 fn paint_bar(s: &Session, data: &BarData) -> bool {
-    if !s.running && !wm::begin_initial_paint(report_initial_damage_refusal) {
+    if !s.running && !wm::begin_initial_paint(report_initial_refusal) {
         check_initial_paint(s, false, layout::BAR_TITLE);
         return false;
     }
@@ -241,13 +241,29 @@ fn check_initial_paint(s: &Session, painted: bool, title: &str) {
 }
 
 /// Registered with the window manager outside the fixture-extracted boot body.
-/// The window manager calls this once, with its borrow released, when a refused
-/// initial damage call blocks presentation. No session borrow is needed here.
-fn report_initial_damage_refusal() {
-    crate::kprintln!(
-        "[DESKTOP] first-frame damage for {} / {} / {} was refused; rolling back",
-        layout::BAR_TITLE, layout::TERM_TITLE, layout::INFO_TITLE
-    );
+/// The window manager calls this once per refused initial step, with its borrow
+/// released, when a refused initial focus, cursor-visibility, or damage call
+/// blocks presentation. No session borrow is needed here.
+fn report_initial_refusal(kind: wm::InitialRefusal) {
+    match kind {
+        wm::InitialRefusal::Focus => {
+            crate::kprintln!(
+                "[DESKTOP] the {} window focus was refused; rolling back",
+                layout::TERM_TITLE
+            );
+        }
+        wm::InitialRefusal::Cursor => {
+            crate::kprintln!(
+                "[DESKTOP] first-frame cursor visibility was refused; rolling back"
+            );
+        }
+        wm::InitialRefusal::Damage => {
+            crate::kprintln!(
+                "[DESKTOP] first-frame damage for {} / {} / {} was refused; rolling back",
+                layout::BAR_TITLE, layout::TERM_TITLE, layout::INFO_TITLE
+            );
+        }
+    }
 }
 
 fn repaint_bar_notice(s: &mut Session) {

@@ -933,7 +933,7 @@ impl<'a> Canvas<'a> {
 pub struct Compositor {
     screen: ScreenInfo,
     // Registered by the desktop session, copied out before calling it.
-    initial_damage_reporter: Option<fn()>,
+    initial_refusal_reporter: Option<fn(InitialRefusal)>,
     /// Where this compositor's surfaces come from.
     alloc: &'static dyn PixelAllocator,
     back: PixelBuf,
@@ -994,7 +994,7 @@ impl Compositor {
         damage.mark_all();
         Ok(Self {
             screen,
-            initial_damage_reporter: None,
+            initial_refusal_reporter: None,
             alloc,
             back,
             wallpaper: Wallpaper::VerticalGradient {
@@ -2028,30 +2028,48 @@ static REENTRANCY_REFUSALS: AtomicU32 = AtomicU32::new(0);
 /// leaves the global, so a live borrow cannot hide an installed one.
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-// Initial session painting is checked outside boot's extracted fixture body.
-// The desktop owner arms this before its first bar paint. A refusal blocks all
-// transfers until rollback; an unrefused presentation attempt ends this phase.
+/// Which initial-boot compositor step was refused while [`INITIAL_PAINT_ACTIVE`]
+/// was armed. Reported once with the compositor borrow released so the boot
+/// path logs the exact cause before rolling back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitialRefusal {
+    /// First-frame `damage_all` borrow was refused.
+    Damage,
+    /// First-frame terminal `focus` was refused.
+    Focus,
+    /// First-frame `set_cursor_visible` borrow was refused.
+    Cursor,
+}
+
+// Initial session painting and boot-critical setup (`focus`,
+// `set_cursor_visible`, `damage_all`) are checked outside boot's extracted
+// fixture body. The desktop owner arms this before its first bar paint. A
+// refusal blocks all transfers until rollback; an unrefused presentation
+// attempt ends this phase.
 const INITIAL_PAINT_ACTIVE: u8 = 1;
 const INITIAL_PAINT_REFUSED: u8 = 2;
 const INITIAL_DAMAGE_LOG: u8 = 4;
+const INITIAL_FOCUS_LOG: u8 = 8;
+const INITIAL_CURSOR_LOG: u8 = 16;
+const INITIAL_LOG_MASK: u8 = INITIAL_DAMAGE_LOG | INITIAL_FOCUS_LOG | INITIAL_CURSOR_LOG;
 static INITIAL_PAINT: AtomicU8 = AtomicU8::new(0);
 
-pub fn begin_initial_paint(report_damage: fn()) -> bool {
+pub fn begin_initial_paint(report_refusal: fn(InitialRefusal)) -> bool {
     INITIAL_PAINT.store(INITIAL_PAINT_ACTIVE, Ordering::Relaxed);
     #[cfg(test)]
     if BEGIN_INITIAL_PAINT_REFUSAL.swap(false, Ordering::Relaxed) {
         return refused_borrow_for_test::<()>().is_some();
     }
-    with(|c| c.initial_damage_reporter = Some(report_damage)).is_some()
+    with(|c| c.initial_refusal_reporter = Some(report_refusal)).is_some()
 }
 
 pub fn refuse_initial_paint() {
     INITIAL_PAINT.fetch_or(INITIAL_PAINT_REFUSED, Ordering::Relaxed);
 }
 
-/// Take only the diagnostic debt; the refusal remains sticky until rollback.
-fn take_initial_damage_refusal() -> bool {
-    INITIAL_PAINT.fetch_and(!INITIAL_DAMAGE_LOG, Ordering::Relaxed) & INITIAL_DAMAGE_LOG != 0
+/// Take one pending diagnostic bit; the refusal remains sticky until rollback.
+fn take_initial_log_flag(flag: u8) -> bool {
+    INITIAL_PAINT.fetch_and(!flag, Ordering::Relaxed) & flag != 0
 }
 
 
@@ -2072,6 +2090,10 @@ static BEGIN_INITIAL_PAINT_REFUSAL: AtomicBool = AtomicBool::new(false);
 static SURFACE_REFUSAL_AFTER: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
+static FOCUS_REFUSAL: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static CURSOR_VISIBLE_REFUSAL: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
 static DAMAGE_REFUSAL: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
@@ -2082,6 +2104,8 @@ impl Drop for BorrowRefusal {
     fn drop(&mut self) {
         BEGIN_INITIAL_PAINT_REFUSAL.store(false, Ordering::Relaxed);
         SURFACE_REFUSAL_AFTER.store(0, Ordering::Relaxed);
+        FOCUS_REFUSAL.store(false, Ordering::Relaxed);
+        CURSOR_VISIBLE_REFUSAL.store(false, Ordering::Relaxed);
         DAMAGE_REFUSAL.store(false, Ordering::Relaxed);
     }
 }
@@ -2091,6 +2115,8 @@ impl Drop for BorrowRefusal {
 pub fn refuse_initial_paint_begin_borrow_for_test() -> BorrowRefusal {
     assert!(!BEGIN_INITIAL_PAINT_REFUSAL.swap(true, Ordering::Relaxed));
     assert_eq!(SURFACE_REFUSAL_AFTER.load(Ordering::Relaxed), 0);
+    assert!(!FOCUS_REFUSAL.load(Ordering::Relaxed));
+    assert!(!CURSOR_VISIBLE_REFUSAL.load(Ordering::Relaxed));
     assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
     BorrowRefusal
 }
@@ -2101,6 +2127,30 @@ pub fn refuse_surface_borrow_for_test(n: usize) -> BorrowRefusal {
     assert!(n != 0);
     assert!(!BEGIN_INITIAL_PAINT_REFUSAL.load(Ordering::Relaxed));
     assert_eq!(SURFACE_REFUSAL_AFTER.swap(n, Ordering::Relaxed), 0);
+    assert!(!FOCUS_REFUSAL.load(Ordering::Relaxed));
+    assert!(!CURSOR_VISIBLE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    BorrowRefusal
+}
+
+/// Refuse the next global focus borrow once, then recover.
+#[cfg(test)]
+pub fn refuse_focus_borrow_for_test() -> BorrowRefusal {
+    assert!(!BEGIN_INITIAL_PAINT_REFUSAL.load(Ordering::Relaxed));
+    assert_eq!(SURFACE_REFUSAL_AFTER.load(Ordering::Relaxed), 0);
+    assert!(!FOCUS_REFUSAL.swap(true, Ordering::Relaxed));
+    assert!(!CURSOR_VISIBLE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    BorrowRefusal
+}
+
+/// Refuse the next global cursor-visibility borrow once, then recover.
+#[cfg(test)]
+pub fn refuse_cursor_visible_borrow_for_test() -> BorrowRefusal {
+    assert!(!BEGIN_INITIAL_PAINT_REFUSAL.load(Ordering::Relaxed));
+    assert_eq!(SURFACE_REFUSAL_AFTER.load(Ordering::Relaxed), 0);
+    assert!(!FOCUS_REFUSAL.load(Ordering::Relaxed));
+    assert!(!CURSOR_VISIBLE_REFUSAL.swap(true, Ordering::Relaxed));
     assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
     BorrowRefusal
 }
@@ -2109,8 +2159,10 @@ pub fn refuse_surface_borrow_for_test(n: usize) -> BorrowRefusal {
 #[cfg(test)]
 pub fn refuse_damage_borrow_for_test() -> BorrowRefusal {
     assert!(!BEGIN_INITIAL_PAINT_REFUSAL.load(Ordering::Relaxed));
-    assert!(!DAMAGE_REFUSAL.swap(true, Ordering::Relaxed));
     assert_eq!(SURFACE_REFUSAL_AFTER.load(Ordering::Relaxed), 0);
+    assert!(!FOCUS_REFUSAL.load(Ordering::Relaxed));
+    assert!(!CURSOR_VISIBLE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!DAMAGE_REFUSAL.swap(true, Ordering::Relaxed));
     BorrowRefusal
 }
 
@@ -2306,6 +2358,18 @@ pub fn raise(win: WinId) -> bool {
 
 /// See [`Compositor::focus`].
 pub fn focus(win: WinId) -> bool {
+    let focused = focus_admitted(win);
+    if !focused && INITIAL_PAINT.load(Ordering::Relaxed) & INITIAL_PAINT_ACTIVE != 0 {
+        INITIAL_PAINT.fetch_or(INITIAL_PAINT_REFUSED | INITIAL_FOCUS_LOG, Ordering::Relaxed);
+    }
+    focused
+}
+
+fn focus_admitted(win: WinId) -> bool {
+    #[cfg(test)]
+    if FOCUS_REFUSAL.swap(false, Ordering::Relaxed) {
+        return refused_borrow_for_test::<bool>().unwrap_or(false);
+    }
     with(|c| c.focus(win)).unwrap_or(false)
 }
 
@@ -2371,12 +2435,18 @@ pub fn compose_and_present(
     present: impl FnOnce(&ComposeReport, &[u32], ScreenInfo) -> usize,
 ) -> usize {
     if INITIAL_PAINT.load(Ordering::Relaxed) & INITIAL_PAINT_REFUSED != 0 {
-        if INITIAL_PAINT.load(Ordering::Relaxed) & INITIAL_DAMAGE_LOG != 0 {
+        if INITIAL_PAINT.load(Ordering::Relaxed) & INITIAL_LOG_MASK != 0 {
             // Copy the function pointer while borrowed, then release the borrow
             // before logging. Failed acquisition leaves the diagnostic pending.
-            if let Some(report_damage) = with(|c| c.initial_damage_reporter).flatten() {
-                if take_initial_damage_refusal() {
-                    report_damage();
+            if let Some(report_refusal) = with(|c| c.initial_refusal_reporter).flatten() {
+                if take_initial_log_flag(INITIAL_FOCUS_LOG) {
+                    report_refusal(InitialRefusal::Focus);
+                }
+                if take_initial_log_flag(INITIAL_CURSOR_LOG) {
+                    report_refusal(InitialRefusal::Cursor);
+                }
+                if take_initial_log_flag(INITIAL_DAMAGE_LOG) {
+                    report_refusal(InitialRefusal::Damage);
                 }
             }
         }
@@ -2421,7 +2491,25 @@ pub fn pointer_state() -> PointerState {
 
 /// See [`Compositor::set_cursor_visible`].
 pub fn set_cursor_visible(visible: bool) {
-    with(|c| c.set_cursor_visible(visible));
+    if !set_cursor_visible_admitted(visible)
+        && INITIAL_PAINT.load(Ordering::Relaxed) & INITIAL_PAINT_ACTIVE != 0
+    {
+        INITIAL_PAINT.fetch_or(INITIAL_PAINT_REFUSED | INITIAL_CURSOR_LOG, Ordering::Relaxed);
+    }
+}
+
+fn set_cursor_visible_admitted(visible: bool) -> bool {
+    #[cfg(test)]
+    if CURSOR_VISIBLE_REFUSAL.swap(false, Ordering::Relaxed) {
+        return refused_borrow_for_test::<()>().is_some();
+    }
+    with(|c| c.set_cursor_visible(visible)).is_some()
+}
+
+/// See [`Compositor::cursor_visible`].
+#[cfg(test)]
+pub fn cursor_visible() -> bool {
+    with(|c| c.cursor_visible()).unwrap_or(false)
 }
 
 

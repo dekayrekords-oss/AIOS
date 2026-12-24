@@ -3283,7 +3283,7 @@ fn first_initial_paint_begin_borrow_refusal_rolls_back_before_ready_and_allows_r
     // Also verify `begin_initial_paint` returns false directly when no
     // compositor is installed, then that a clean retry boots normally and a
     // real live compositor borrow refuses `begin_initial_paint`.
-    fn noop_damage_reporter() {}
+    fn noop_damage_reporter(_: wm::InitialRefusal) {}
     assert!(!wm::begin_initial_paint(noop_damage_reporter));
 
     assert!(session::boot(), "a clean attempt after complete rollback can retry");
@@ -3352,7 +3352,8 @@ fn initial_damage_reporter_runs_once_after_window_manager_borrow_is_released() {
     let _cleanup = SessionCleanup;
     boot_test_session();
     static REPORTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-    fn report_damage() {
+    fn report_damage(kind: wm::InitialRefusal) {
+        assert_eq!(kind, wm::InitialRefusal::Damage);
         assert!(wm::is_ready(), "the reporter must run outside the compositor borrow");
         REPORTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
@@ -3370,6 +3371,166 @@ fn initial_damage_reporter_runs_once_after_window_manager_borrow_is_released() {
     assert_eq!(REPORTS.load(core::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(wm::reentrancy_refusals(), refusals.wrapping_add(1), "reporting must not re-enter a live borrow");
     assert_eq!(compositor::transfer_calls(), before, "consuming log debt must not reopen transfer");
+}
+
+#[test]
+fn first_focus_borrow_refusal_rolls_back_before_ready_and_allows_retry() {
+    let _lock = host_lock();
+    let _cleanup = SessionCleanup;
+    assert_first_borrow_refusal_rolls_back(
+        wm::refuse_focus_borrow_for_test,
+        "[DESKTOP] the Terminal window focus was refused; rolling back",
+    );
+    let term = session::terminal_window();
+    assert_eq!(
+        wm::focused(),
+        Some(term),
+        "clean retry must leave keyboard focus on Terminal"
+    );
+    let live_refusals = wm::reentrancy_refusals();
+    let nested = wm::with_back_buffer(|_, _| wm::focus(term));
+    assert_eq!(nested, Some(false), "live compositor borrow must refuse focus");
+    assert_eq!(wm::reentrancy_refusals(), live_refusals.wrapping_add(1));
+}
+
+#[test]
+fn first_cursor_visible_borrow_refusal_rolls_back_before_ready_and_allows_retry() {
+    let _lock = host_lock();
+    let _cleanup = SessionCleanup;
+    assert_first_borrow_refusal_rolls_back(
+        wm::refuse_cursor_visible_borrow_for_test,
+        "[DESKTOP] first-frame cursor visibility was refused; rolling back",
+    );
+    assert!(wm::cursor_visible(), "clean retry must leave the cursor visible");
+    wm::set_cursor_visible(false);
+    assert!(!wm::cursor_visible());
+    let live_refusals = wm::reentrancy_refusals();
+    let nested = wm::with_back_buffer(|_, _| wm::set_cursor_visible(true));
+    assert_eq!(nested, Some(()));
+    assert!(
+        !wm::cursor_visible(),
+        "live compositor borrow must refuse set_cursor_visible"
+    );
+    assert_eq!(wm::reentrancy_refusals(), live_refusals.wrapping_add(1));
+}
+
+#[test]
+fn initial_paint_status_does_not_change_runtime_focus_and_cursor_refusal_policy() {
+    let _lock = host_lock();
+    let _cleanup = SessionCleanup;
+    boot_test_session();
+    let logs = crate::desktop_host::captured_logs::capture();
+    let before = compositor::transfer_calls();
+    let refusals = wm::reentrancy_refusals();
+
+    assert!(!wm::focus(session::bar_window()), "panels are never focusable");
+    assert_eq!(wm::reentrancy_refusals(), refusals);
+    wm::damage_all();
+    assert!(compositor::present() > 0, "runtime panel focus refusal must not poison presentation");
+    assert_eq!(compositor::transfer_calls(), before + 1);
+
+    let refusal = wm::refuse_focus_borrow_for_test();
+    assert!(!wm::focus(session::terminal_window()));
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals.wrapping_add(1));
+    wm::damage_all();
+    assert!(compositor::present() > 0, "runtime focus borrow refusal must not poison presentation");
+    assert_eq!(compositor::transfer_calls(), before + 2);
+
+    let refusal = wm::refuse_cursor_visible_borrow_for_test();
+    wm::set_cursor_visible(false);
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals.wrapping_add(2));
+    assert!(wm::cursor_visible(), "refused runtime hide must keep the cursor visible");
+    wm::damage_all();
+    assert!(compositor::present() > 0, "runtime cursor borrow refusal must not poison presentation");
+    assert_eq!(compositor::transfer_calls(), before + 3);
+    assert!(session::is_running());
+    assert!(logs.take().is_empty(), "only initial painting owes a first-frame diagnostic");
+}
+
+#[test]
+fn initial_focus_and_cursor_reporters_run_once_outside_borrow() {
+    let _lock = host_lock();
+    let _cleanup = SessionCleanup;
+    boot_test_session();
+    static FOCUS_REPORTS: AtomicUsize = AtomicUsize::new(0);
+    static CURSOR_REPORTS: AtomicUsize = AtomicUsize::new(0);
+    fn report_setup(kind: wm::InitialRefusal) {
+        assert!(wm::is_ready(), "the reporter must run outside the compositor borrow");
+        match kind {
+            wm::InitialRefusal::Focus => {
+                FOCUS_REPORTS.fetch_add(1, Ordering::Relaxed);
+            }
+            wm::InitialRefusal::Cursor => {
+                CURSOR_REPORTS.fetch_add(1, Ordering::Relaxed);
+            }
+            wm::InitialRefusal::Damage => panic!("unexpected damage report"),
+        }
+    }
+    FOCUS_REPORTS.store(0, Ordering::Relaxed);
+    CURSOR_REPORTS.store(0, Ordering::Relaxed);
+
+    assert!(wm::begin_initial_paint(report_setup));
+    let before = compositor::transfer_calls();
+    let refusals = wm::reentrancy_refusals();
+    assert!(
+        !wm::focus(session::bar_window()),
+        "panel focus must refuse during initial paint"
+    );
+    assert_eq!(
+        wm::reentrancy_refusals(),
+        refusals,
+        "non-borrow focus refusal must not count as reentrancy"
+    );
+    assert_eq!(
+        wm::with_back_buffer(|_, _| wm::compose_and_present(|_, _, _| 1)),
+        Some(0),
+        "contended compose_and_present must still block transfer"
+    );
+    assert_eq!(
+        FOCUS_REPORTS.load(Ordering::Relaxed),
+        0,
+        "contended borrow must leave the focus diagnostic pending"
+    );
+    assert_eq!(wm::reentrancy_refusals(), refusals.wrapping_add(1));
+    for _ in 0..3 {
+        assert_eq!(compositor::present(), 0);
+    }
+    assert_eq!(FOCUS_REPORTS.load(Ordering::Relaxed), 1);
+    assert_eq!(CURSOR_REPORTS.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        wm::reentrancy_refusals(),
+        refusals.wrapping_add(1),
+        "reporting must not re-enter a live borrow"
+    );
+    assert_eq!(
+        compositor::transfer_calls(),
+        before,
+        "consuming log debt must not reopen transfer"
+    );
+
+    assert!(wm::begin_initial_paint(report_setup));
+    let refusals_cursor = wm::reentrancy_refusals();
+    let refusal = wm::refuse_cursor_visible_borrow_for_test();
+    wm::set_cursor_visible(true);
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals_cursor.wrapping_add(1));
+    for _ in 0..3 {
+        assert_eq!(compositor::present(), 0);
+    }
+    assert_eq!(CURSOR_REPORTS.load(Ordering::Relaxed), 1);
+    assert_eq!(FOCUS_REPORTS.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        wm::reentrancy_refusals(),
+        refusals_cursor.wrapping_add(1),
+        "reporting must not re-enter a live borrow"
+    );
+    assert_eq!(
+        compositor::transfer_calls(),
+        before,
+        "consuming log debt must not reopen transfer"
+    );
 }
 
 fn bar_pixels(bar: WinId) -> Vec<u32> {
