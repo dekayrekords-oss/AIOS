@@ -5467,7 +5467,7 @@ fn pmm_pixels_free_refusal_logs_once_per_surface_outside_pmm_lock_and_completes_
             Ok(wm::Startup::New)
         );
         let w1 = wm::create_window("w1", Rect::new(0, 0, 100, 80)).expect("w1");
-        let w2 = wm::create_window("w2", Rect::new(10, 10, 120, 90)).expect("w2");
+        wm::create_window("w2", Rect::new(10, 10, 120, 90)).expect("w2");
         let runs = pmm::live_runs();
         assert_eq!(runs.len(), 3);
         let (back_addr, back_pages) = runs[0];
