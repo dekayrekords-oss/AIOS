@@ -2095,6 +2095,8 @@ static FOCUS_REFUSAL: AtomicBool = AtomicBool::new(false);
 static CURSOR_VISIBLE_REFUSAL: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static DAMAGE_REFUSAL: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static WINDOW_DAMAGE_REFUSAL: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 pub struct BorrowRefusal;
@@ -2107,6 +2109,7 @@ impl Drop for BorrowRefusal {
         FOCUS_REFUSAL.store(false, Ordering::Relaxed);
         CURSOR_VISIBLE_REFUSAL.store(false, Ordering::Relaxed);
         DAMAGE_REFUSAL.store(false, Ordering::Relaxed);
+        WINDOW_DAMAGE_REFUSAL.store(false, Ordering::Relaxed);
     }
 }
 
@@ -2118,6 +2121,7 @@ pub fn refuse_initial_paint_begin_borrow_for_test() -> BorrowRefusal {
     assert!(!FOCUS_REFUSAL.load(Ordering::Relaxed));
     assert!(!CURSOR_VISIBLE_REFUSAL.load(Ordering::Relaxed));
     assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!WINDOW_DAMAGE_REFUSAL.load(Ordering::Relaxed));
     BorrowRefusal
 }
 
@@ -2130,6 +2134,7 @@ pub fn refuse_surface_borrow_for_test(n: usize) -> BorrowRefusal {
     assert!(!FOCUS_REFUSAL.load(Ordering::Relaxed));
     assert!(!CURSOR_VISIBLE_REFUSAL.load(Ordering::Relaxed));
     assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!WINDOW_DAMAGE_REFUSAL.load(Ordering::Relaxed));
     BorrowRefusal
 }
 
@@ -2141,6 +2146,7 @@ pub fn refuse_focus_borrow_for_test() -> BorrowRefusal {
     assert!(!FOCUS_REFUSAL.swap(true, Ordering::Relaxed));
     assert!(!CURSOR_VISIBLE_REFUSAL.load(Ordering::Relaxed));
     assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!WINDOW_DAMAGE_REFUSAL.load(Ordering::Relaxed));
     BorrowRefusal
 }
 
@@ -2152,6 +2158,7 @@ pub fn refuse_cursor_visible_borrow_for_test() -> BorrowRefusal {
     assert!(!FOCUS_REFUSAL.load(Ordering::Relaxed));
     assert!(!CURSOR_VISIBLE_REFUSAL.swap(true, Ordering::Relaxed));
     assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!WINDOW_DAMAGE_REFUSAL.load(Ordering::Relaxed));
     BorrowRefusal
 }
 
@@ -2163,6 +2170,19 @@ pub fn refuse_damage_borrow_for_test() -> BorrowRefusal {
     assert!(!FOCUS_REFUSAL.load(Ordering::Relaxed));
     assert!(!CURSOR_VISIBLE_REFUSAL.load(Ordering::Relaxed));
     assert!(!DAMAGE_REFUSAL.swap(true, Ordering::Relaxed));
+    assert!(!WINDOW_DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    BorrowRefusal
+}
+
+/// Refuse the next global window-damage borrow once, then recover.
+#[cfg(test)]
+pub fn refuse_window_damage_borrow_for_test() -> BorrowRefusal {
+    assert!(!BEGIN_INITIAL_PAINT_REFUSAL.load(Ordering::Relaxed));
+    assert_eq!(SURFACE_REFUSAL_AFTER.load(Ordering::Relaxed), 0);
+    assert!(!FOCUS_REFUSAL.load(Ordering::Relaxed));
+    assert!(!CURSOR_VISIBLE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!DAMAGE_REFUSAL.load(Ordering::Relaxed));
+    assert!(!WINDOW_DAMAGE_REFUSAL.swap(true, Ordering::Relaxed));
     BorrowRefusal
 }
 
@@ -2399,11 +2419,19 @@ pub fn with_window_surface<R>(win: WinId, f: impl FnOnce(&mut Surface<'_>) -> R)
 
 /// See [`Compositor::damage_window`].
 pub fn damage_window(win: WinId) -> bool {
+    #[cfg(test)]
+    if WINDOW_DAMAGE_REFUSAL.swap(false, Ordering::Relaxed) {
+        return refused_borrow_for_test::<bool>().unwrap_or(false);
+    }
     with(|c| c.damage_window(win)).unwrap_or(false)
 }
 
 /// See [`Compositor::damage_window_rect`].
 pub fn damage_window_rect(win: WinId, rect: Rect) -> bool {
+    #[cfg(test)]
+    if WINDOW_DAMAGE_REFUSAL.swap(false, Ordering::Relaxed) {
+        return refused_borrow_for_test::<bool>().unwrap_or(false);
+    }
     with(|c| c.damage_window_rect(win, rect)).unwrap_or(false)
 }
 

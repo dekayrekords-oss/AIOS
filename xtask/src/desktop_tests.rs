@@ -5738,3 +5738,330 @@ fn desktop_terminal_key_queue_overflow_logs_once_per_drop_and_resets_on_reopen()
     drop(cleanup);
     drop(lock);
 }
+
+fn term_pixels(term: WinId) -> Vec<u32> {
+    wm::with_window_surface(term, |surface| surface.words().to_vec()).expect("term surface")
+}
+
+fn term_back_buffer_pixels(term: WinId) -> Vec<u32> {
+    let client = wm::window_client_rect(term).expect("term client");
+    let (x0, y0) = (client.x as usize, client.y as usize);
+    let (w, h) = (client.w as usize, client.h as usize);
+    let mut out = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            out.push(wm::back_buffer_pixel(x0 + x, y0 + y).expect("term client on screen"));
+        }
+    }
+    out
+}
+
+fn render_expected_term(term: WinId, grid: &layout::TermGrid) -> Vec<u32> {
+    let client = wm::window_client_rect(term).expect("term client");
+    let (w, h) = (client.w as usize, client.h as usize);
+    let look = look::Look::DEFAULT;
+    let mut buf = vec![0u32; w * h];
+    let mut surface = aios_text_render::Surface::new(&mut buf, w, h, w, FMT)
+        .expect("expected term surface");
+    grid.render(&mut surface, &look);
+    buf
+}
+
+#[test]
+fn terminal_output_recovers_after_busy_compositor_and_transient_surface_refusal() {
+    use crate::desktop_host::input::mirror;
+
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    let mirror_reset = mirror::arm_for_test();
+    boot_test_session();
+
+    // Park the pointer outside the terminal client area so back-buffer checks
+    // compare exact terminal pixels without the cursor sprite overlapping.
+    wm::set_pointer(1200, 700);
+    compositor::present();
+
+    let term = session::terminal_window();
+    let bar = session::bar_window();
+    assert!(assistant_window::win().is_some());
+
+    let mut expected_grid = layout::TermGrid::new();
+    expected_grid.reset();
+    let baseline = render_expected_term(term, &expected_grid);
+    assert_eq!(term_pixels(term), baseline);
+    assert_eq!(term_back_buffer_pixels(term), baseline);
+
+    // Subcase A: real held compositor borrow during `session::service()` refuses
+    // both `with_window_surface(term)` and `damage_window*` after the mirror is
+    // drained. The next idle `service()` must repaint and present all drained
+    // output and the truncation marker without any unrelated event.
+    mirror::push_bytes_for_test(b"line one\nline two\n");
+    mirror::set_truncated_for_test();
+    expected_grid.write_output_run(b"line one\nline two\n", true);
+    assert!(wm::with_window_surface(bar, |_| {
+        session::service();
+    }).is_some());
+    assert_eq!(term_pixels(term), baseline, "refused borrow must leave surface untouched");
+    assert_eq!(mirror::pop(), None, "mirror was already drained into the session grid");
+    assert!(!mirror::take_truncated());
+
+    session::service();
+    let expected_a = render_expected_term(term, &expected_grid);
+    assert_eq!(term_pixels(term), expected_a, "idle service must repaint missed mirror output");
+    assert_eq!(
+        term_back_buffer_pixels(term),
+        expected_a,
+        "recovered terminal output must reach the composed frame"
+    );
+    let transfers_after_a = compositor::transfer_calls();
+    session::service();
+    assert_eq!(
+        compositor::transfer_calls(),
+        transfers_after_a,
+        "term_dirty must clear after recovery"
+    );
+
+    // Subcase B: transient single-call surface refusal on `damage_term` (call #2
+    // in `service()` after `assistant_window::render`). Must NOT damage stale
+    // pixels, and a subsequent single-char edit on a lower row must trigger a
+    // full grid repaint so the missed row above is not left permanently blank.
+    let before_b = term_pixels(term);
+    let transfers_before_b = compositor::transfer_calls();
+    let refusals_before_b = wm::reentrancy_refusals();
+    mirror::push_bytes_for_test(b"missed row\n");
+    expected_grid.write_output_run(b"missed row\n", false);
+    let refusal = wm::refuse_surface_borrow_for_test(2);
+    session::service();
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals_before_b.wrapping_add(1));
+    assert_eq!(term_pixels(term), before_b);
+    assert_eq!(
+        compositor::transfer_calls(),
+        transfers_before_b,
+        "refused surface borrow must not damage stale client pixels"
+    );
+
+    session::insert(b'z');
+    expected_grid.insert(b'z');
+    let expected_b = render_expected_term(term, &expected_grid);
+    assert_eq!(
+        term_pixels(term),
+        expected_b,
+        "subsequent edit while term_dirty must repaint earlier missed rows too"
+    );
+    assert_eq!(term_back_buffer_pixels(term), expected_b);
+
+    let transfers_after_b = compositor::transfer_calls();
+    session::service();
+    assert_eq!(compositor::transfer_calls(), transfers_after_b);
+
+    drop(mirror_reset);
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn terminal_damage_refusal_after_surface_paint_retries_on_next_service() {
+    use crate::desktop_host::input::mirror;
+
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    let mirror_reset = mirror::arm_for_test();
+    boot_test_session();
+
+    wm::set_pointer(1200, 700);
+    compositor::present();
+
+    let term = session::terminal_window();
+    let mut expected_grid = layout::TermGrid::new();
+    expected_grid.reset();
+    session::prompt();
+    expected_grid.prompt();
+
+    let back_before = term_back_buffer_pixels(term);
+    mirror::push_bytes_for_test(b"painted but undamaged\n");
+    expected_grid.write_output_run(b"painted but undamaged\n", false);
+
+    let refusals_before = wm::reentrancy_refusals();
+    let refusal = wm::refuse_window_damage_borrow_for_test();
+    session::service();
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals_before.wrapping_add(1));
+
+    let expected = render_expected_term(term, &expected_grid);
+    assert_eq!(term_pixels(term), expected, "surface borrow succeeded before damage refusal");
+    assert_eq!(
+        term_back_buffer_pixels(term),
+        back_before,
+        "refused damage_window_rect leaves the composed frame stale until retried"
+    );
+
+    session::service();
+    assert_eq!(
+        term_back_buffer_pixels(term),
+        expected,
+        "next idle service must retry damage and present the new terminal pixels"
+    );
+    let transfers_after = compositor::transfer_calls();
+    session::service();
+    assert_eq!(compositor::transfer_calls(), transfers_after);
+
+    drop(mirror_reset);
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn terminal_reopen_recovers_after_refused_paint() {
+    use crate::desktop_host::input::mirror;
+
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    let mirror_reset = mirror::arm_for_test();
+    boot_test_session();
+
+    wm::set_pointer(1200, 700);
+    compositor::present();
+
+    let mut expected_grid = layout::TermGrid::new();
+    expected_grid.reset();
+    session::prompt();
+    expected_grid.prompt();
+    session::insert(b'o');
+    expected_grid.insert(b'o');
+    session::insert(b'k');
+    expected_grid.insert(b'k');
+    mirror::push_bytes_for_test(b"\nscrollback kept\n");
+    expected_grid.write_output_run(b"\nscrollback kept\n", false);
+    session::service();
+
+    // Close the terminal via the launcher, then reopen while `paint_term`'s
+    // `with_window_surface` refuses.
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'1'), None);
+    assert!(!session::terminal_window().is_valid());
+
+    assert_eq!(session::route_key(b'\t'), None);
+    let refusals_before = wm::reentrancy_refusals();
+    let refusal = wm::refuse_surface_borrow_for_test(1);
+    assert_eq!(session::route_key(b'1'), None);
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals_before.wrapping_add(1));
+
+    let reopened = session::terminal_window();
+    assert!(reopened.is_valid());
+    let expected = render_expected_term(reopened, &expected_grid);
+    assert_ne!(
+        term_pixels(reopened),
+        expected,
+        "refused reopen paint left the new window surface blank"
+    );
+
+    session::service();
+    assert_eq!(
+        term_pixels(reopened),
+        expected,
+        "idle service must repaint the reopened terminal's full scrollback"
+    );
+    assert_eq!(term_back_buffer_pixels(reopened), expected);
+
+    let transfers_after = compositor::transfer_calls();
+    session::service();
+    assert_eq!(compositor::transfer_calls(), transfers_after);
+
+    drop(mirror_reset);
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn terminal_cursor_only_moves_repaint_and_present_without_unrelated_event() {
+    use crate::desktop_host::input::mirror;
+
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    let mirror_reset = mirror::arm_for_test();
+    boot_test_session();
+
+    wm::set_pointer(1200, 700);
+    compositor::present();
+
+    let term = session::terminal_window();
+    let client = wm::window_client_rect(term).expect("term client");
+    let cell = layout::compute(1280, 800).expect("layout").cell;
+    let cursor_px = look::Look::DEFAULT.prompt_fg.to_pixel(FMT);
+    let cursor_underline_at = |buf: &[u32], col: usize, row: usize| -> u32 {
+        let x = termwin::PAD + col * cell;
+        let y = termwin::PAD + row * cell + cell - 1;
+        buf[y * client.w as usize + x]
+    };
+
+    let mut expected_grid = layout::TermGrid::new();
+    expected_grid.reset();
+    session::prompt();
+    expected_grid.prompt();
+    session::insert(b'h');
+    expected_grid.insert(b'h');
+    session::insert(b'i');
+    expected_grid.insert(b'i');
+    assert_eq!(expected_grid.cursor(), (8, 1));
+    assert_eq!(cursor_underline_at(&term_pixels(term), 8, 1), cursor_px);
+
+    // 1. Non-scrolling Enter (`session::newline`): `LineEdit::break_line` returns
+    //    `Damage::none()`, but the visible underline must move from (8, 1) to (0, 2).
+    session::newline();
+    expected_grid.newline();
+    assert_eq!(expected_grid.cursor(), (0, 2));
+    let expected = render_expected_term(term, &expected_grid);
+    let surface = term_pixels(term);
+    let back = term_back_buffer_pixels(term);
+    assert_eq!(surface, expected);
+    assert_eq!(back, expected);
+    assert_ne!(cursor_underline_at(&back, 8, 1), cursor_px, "old underline must be erased");
+    assert_eq!(cursor_underline_at(&back, 0, 2), cursor_px, "new underline must be visible");
+
+    // 2. Non-scrolling blank-line mirror output (`b"\n"`): moves cursor (0, 2) -> (0, 3).
+    mirror::push_bytes_for_test(b"\n");
+    expected_grid.write_output(b'\n');
+    session::service();
+    assert_eq!(expected_grid.cursor(), (0, 3));
+    let expected = render_expected_term(term, &expected_grid);
+    assert_eq!(term_pixels(term), expected);
+    assert_eq!(term_back_buffer_pixels(term), expected);
+
+    // 3. Serial Tab (`session::insert(b'\t')`) and Tab Backspace (`session::backspace()`).
+    session::prompt();
+    expected_grid.prompt();
+    assert_eq!(expected_grid.cursor(), (6, 3));
+    session::insert(b'\t');
+    expected_grid.insert(b'\t');
+    assert_eq!(expected_grid.cursor(), (8, 3));
+    let expected = render_expected_term(term, &expected_grid);
+    assert_eq!(term_pixels(term), expected);
+    assert_eq!(term_back_buffer_pixels(term), expected);
+
+    session::backspace();
+    expected_grid.backspace();
+    assert_eq!(expected_grid.cursor(), (6, 3));
+    let expected = render_expected_term(term, &expected_grid);
+    assert_eq!(term_pixels(term), expected);
+    assert_eq!(term_back_buffer_pixels(term), expected);
+
+    // 4. Deferred-wrap column (`cx == TERM_COLS`) followed by non-scrolling Enter:
+    //    moves cursor from off-grid (60, 3) to on-grid (0, 4).
+    for _ in 0..(layout::TERM_COLS - 6) {
+        session::insert(b'a');
+        expected_grid.insert(b'a');
+    }
+    assert_eq!(expected_grid.cursor(), (layout::TERM_COLS, 3));
+    session::newline();
+    expected_grid.newline();
+    assert_eq!(expected_grid.cursor(), (0, 4));
+    let expected = render_expected_term(term, &expected_grid);
+    assert_eq!(term_pixels(term), expected);
+    assert_eq!(term_back_buffer_pixels(term), expected);
+
+    drop(mirror_reset);
+    drop(cleanup);
+    drop(lock);
+}

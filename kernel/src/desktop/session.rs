@@ -93,6 +93,8 @@ struct Session {
     terminal_notice: Option<wm::WmError>,
     /// Retry a refused bar borrow from service without spinning or allocating.
     bar_notice_dirty: bool,
+    /// Retry a refused terminal surface borrow or damage call from service.
+    term_dirty: bool,
     /// Where the terminal's cursor was before the last edit, so its old cell
     /// is repainted along with the new one.
     last_cursor: (usize, usize),
@@ -130,6 +132,7 @@ static SESSION: SessionCell = SessionCell(UnsafeCell::new(Session {
     last_data: BarData::UNAVAILABLE,
     terminal_notice: None,
     bar_notice_dirty: false,
+    term_dirty: false,
     last_cursor: (0, 0),
     term_dropped_keys: 0,
     rollback_incomplete: false,
@@ -287,6 +290,7 @@ fn repaint_bar_notice(s: &mut Session) {
 
 fn paint_term(s: &mut Session) {
     if !s.term.is_valid() {
+        s.term_dirty = false;
         return;
     }
     let look = s.look;
@@ -294,13 +298,37 @@ fn paint_term(s: &mut Session) {
         s.win.render(surface, &look);
     }).is_some();
     check_initial_paint(s, painted, layout::TERM_TITLE);
-    s.last_cursor = s.win.cursor();
+    if painted {
+        s.last_cursor = s.win.cursor();
+        s.term_dirty = false;
+    } else if s.running {
+        s.term_dirty = true;
+    }
 }
 
 fn paint_info(s: &Session, data: &BarData) {
     let look = s.look;
     let painted = wm::with_window_surface(s.info, |surface| sysinfo::paint(surface, data, &look)).is_some();
     check_initial_paint(s, painted, layout::INFO_TITLE);
+}
+
+fn repaint_term(s: &mut Session) {
+    if !s.term.is_valid() {
+        s.term_dirty = false;
+        return;
+    }
+    paint_term(s);
+    if !s.term_dirty && !wm::damage_window(s.term) {
+        s.term_dirty = true;
+    }
+}
+
+fn cursor_cell_damage(pos: (usize, usize)) -> Damage {
+    if pos.0 < layout::TERM_COLS && pos.1 < layout::TERM_ROWS {
+        Damage::cell(pos.0, pos.1)
+    } else {
+        Damage::none()
+    }
 }
 
 /// Repaint what an edit changed into the terminal window's client surface and
@@ -310,25 +338,51 @@ fn paint_info(s: &Session, data: &BarData) {
 /// client buffer, so damage without new pixels in that buffer would show the
 /// frame from before the edit. A damage the grid cannot express as a rectangle
 /// (a client too small for a grid) damages the whole window rather than
-/// nothing.
+/// nothing. Cursor-only moves (such as a non-scrolling newline or tab) still
+/// move the visible underline, and any refused surface borrow or damage call
+/// latches `term_dirty` so the next service or edit repaints the whole grid.
 fn damage_term(s: &mut Session, dmg: Damage) {
-    if dmg.is_empty() || !s.term.is_valid() {
+    if !s.term.is_valid() {
+        s.term_dirty = false;
         return;
     }
-    let look = s.look;
+    if s.term_dirty {
+        repaint_term(s);
+        return;
+    }
+    let cursor = s.win.cursor();
     let last_cursor = s.last_cursor;
+    let dmg = if dmg.is_empty() {
+        if cursor == last_cursor {
+            return;
+        }
+        let moved = cursor_cell_damage(last_cursor).union(cursor_cell_damage(cursor));
+        if moved.is_empty() {
+            s.last_cursor = cursor;
+            return;
+        }
+        moved
+    } else {
+        dmg
+    };
+    let look = s.look;
     let mut rect = None;
-    wm::with_window_surface(s.term, |surface| {
+    let painted = wm::with_window_surface(s.term, |surface| {
         rect = s.win.repaint_damage(surface, &look, dmg, last_cursor);
-    });
-    s.last_cursor = s.win.cursor();
-    match rect {
+    }).is_some();
+    if !painted {
+        s.term_dirty = true;
+        return;
+    }
+    s.last_cursor = cursor;
+    let damaged = match rect {
         Some((x, y, w, h)) => {
-            wm::damage_window_rect(s.term, Rect::new(x as i32, y as i32, w as u32, h as u32));
+            wm::damage_window_rect(s.term, Rect::new(x as i32, y as i32, w as u32, h as u32))
         }
-        None => {
-            wm::damage_window(s.term);
-        }
+        None => wm::damage_window(s.term),
+    };
+    if !damaged {
+        s.term_dirty = true;
     }
 }
 
@@ -745,7 +799,7 @@ pub fn service() {
         drained = true;
         dmg = dmg.union(s.win.write_output_run(&[], true));
     }
-    if drained {
+    if drained || s.term_dirty {
         damage_term(s, dmg);
     }
 
@@ -954,6 +1008,7 @@ fn toggle_terminal(s: &mut Session) {
             return;
         }
         s.term = WinId::INVALID;
+        s.term_dirty = false;
         s.term_dropped_keys = 0;
         crate::kprintln!("[DESKTOP] launcher: terminal closed");
         return;
@@ -965,8 +1020,7 @@ fn toggle_terminal(s: &mut Session) {
         Ok(id) => {
             s.term = id;
             s.term_dropped_keys = 0;
-            paint_term(s);
-            wm::damage_window(id);
+            repaint_term(s);
             wm::focus(id);
             crate::kprintln!("[DESKTOP] launcher: terminal opened");
             if s.terminal_notice.take().is_some() {
@@ -1071,6 +1125,7 @@ pub(super) fn reset_for_test() {
     s.last_data = BarData::UNAVAILABLE;
     s.terminal_notice = None;
     s.bar_notice_dirty = false;
+    s.term_dirty = false;
     s.last_cursor = (0, 0);
     s.term_dropped_keys = 0;
     s.rollback_incomplete = false;
@@ -1116,6 +1171,7 @@ mod tests {
         s.launcher = super::launcher::Launcher::new();
         s.terminal_notice = None;
         s.bar_notice_dirty = false;
+        s.term_dirty = false;
         s.term_dropped_keys = 0;
     }
 

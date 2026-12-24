@@ -301,12 +301,53 @@ pub mod input {
     }
 
     pub mod mirror {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        #[derive(Default)]
+        struct Queue {
+            bytes: VecDeque<u8>,
+            truncated: bool,
+        }
+
+        thread_local! {
+            static QUEUE: RefCell<Queue> = RefCell::new(Queue::default());
+        }
+
+        pub struct Reset;
+
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                QUEUE.with(|q| *q.borrow_mut() = Queue::default());
+            }
+        }
+
+        pub fn arm_for_test() -> Reset {
+            QUEUE.with(|q| *q.borrow_mut() = Queue::default());
+            Reset
+        }
+
+        pub fn push_bytes_for_test(bytes: &[u8]) {
+            QUEUE.with(|q| {
+                let mut q = q.borrow_mut();
+                for &byte in bytes {
+                    if byte != b'\r' {
+                        q.bytes.push_back(byte);
+                    }
+                }
+            });
+        }
+
+        pub fn set_truncated_for_test() {
+            QUEUE.with(|q| q.borrow_mut().truncated = true);
+        }
+
         pub fn pop() -> Option<u8> {
-            None
+            QUEUE.with(|q| q.borrow_mut().bytes.pop_front())
         }
 
         pub fn take_truncated() -> bool {
-            false
+            QUEUE.with(|q| std::mem::replace(&mut q.borrow_mut().truncated, false))
         }
     }
 }
