@@ -93,6 +93,10 @@ struct Session {
     terminal_notice: Option<wm::WmError>,
     /// Retry a refused bar borrow from service without spinning or allocating.
     bar_notice_dirty: bool,
+    /// Retry a refused top-bar refresh paint or damage call from service.
+    bar_refresh_dirty: bool,
+    /// Retry a refused sysinfo refresh paint or damage call from service.
+    info_refresh_dirty: bool,
     /// Retry a refused terminal surface borrow or damage call from service.
     term_dirty: bool,
     /// Where the terminal's cursor was before the last edit, so its old cell
@@ -132,6 +136,8 @@ static SESSION: SessionCell = SessionCell(UnsafeCell::new(Session {
     last_data: BarData::UNAVAILABLE,
     terminal_notice: None,
     bar_notice_dirty: false,
+    bar_refresh_dirty: false,
+    info_refresh_dirty: false,
     term_dirty: false,
     last_cursor: (0, 0),
     term_dropped_keys: 0,
@@ -286,6 +292,9 @@ fn repaint_bar_notice(s: &mut Session) {
     if !s.bar_notice_dirty {
         s.bar_notice_dirty = !wm::damage_window(s.bar);
     }
+    if !s.bar_notice_dirty {
+        s.bar_refresh_dirty = false;
+    }
 }
 
 fn paint_term(s: &mut Session) {
@@ -306,10 +315,28 @@ fn paint_term(s: &mut Session) {
     }
 }
 
-fn paint_info(s: &Session, data: &BarData) {
+fn paint_info(s: &Session, data: &BarData) -> bool {
     let look = s.look;
     let painted = wm::with_window_surface(s.info, |surface| sysinfo::paint(surface, data, &look)).is_some();
     check_initial_paint(s, painted, layout::INFO_TITLE);
+    painted
+}
+
+fn repaint_refresh(s: &mut Session) {
+    if s.bar_refresh_dirty && !s.bar_notice_dirty {
+        if !s.bar.is_valid() {
+            s.bar_refresh_dirty = false;
+        } else {
+            s.bar_refresh_dirty = !(paint_bar(s, &s.last_data) && wm::damage_window(s.bar));
+        }
+    }
+    if s.info_refresh_dirty {
+        if !s.info.is_valid() {
+            s.info_refresh_dirty = false;
+        } else {
+            s.info_refresh_dirty = !(paint_info(s, &s.last_data) && wm::damage_window(s.info));
+        }
+    }
 }
 
 fn repaint_term(s: &mut Session) {
@@ -812,15 +839,16 @@ pub fn service() {
         let data = bar_data(&info::read());
         if data != s.last_data {
             s.last_data = data;
-            paint_bar(s, &data);
-            paint_info(s, &data);
-            wm::damage_window(s.bar);
-            wm::damage_window(s.info);
+            s.bar_refresh_dirty = true;
+            s.info_refresh_dirty = true;
         }
     }
 
     if s.bar_notice_dirty {
         repaint_bar_notice(s);
+    }
+    if s.bar_refresh_dirty || s.info_refresh_dirty {
+        repaint_refresh(s);
     }
     compositor::present();
 }
@@ -1133,6 +1161,8 @@ pub(super) fn reset_for_test() {
     s.last_data = BarData::UNAVAILABLE;
     s.terminal_notice = None;
     s.bar_notice_dirty = false;
+    s.bar_refresh_dirty = false;
+    s.info_refresh_dirty = false;
     s.term_dirty = false;
     s.last_cursor = (0, 0);
     s.term_dropped_keys = 0;
@@ -1153,6 +1183,11 @@ pub(super) fn terminal_window() -> WinId {
 #[cfg(test)]
 pub(super) fn bar_window() -> WinId {
     session().bar
+}
+
+#[cfg(test)]
+pub(super) fn info_window() -> WinId {
+    session().info
 }
 
 #[cfg(test)]
@@ -1179,6 +1214,8 @@ mod tests {
         s.launcher = super::launcher::Launcher::new();
         s.terminal_notice = None;
         s.bar_notice_dirty = false;
+        s.bar_refresh_dirty = false;
+        s.info_refresh_dirty = false;
         s.term_dirty = false;
         s.term_dropped_keys = 0;
     }

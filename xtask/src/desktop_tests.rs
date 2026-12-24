@@ -4200,8 +4200,10 @@ mod compositor {
     }
 }
 
-/// The numbers `session` formats into the bar. The close tests do not read them.
+/// The numbers `session` formats into the bar and sysinfo window.
 mod info {
+    use std::cell::Cell;
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct WallClock {
         pub hour: u8,
@@ -4209,6 +4211,7 @@ mod info {
         pub second: u8,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct SystemInfo {
         pub uptime_secs: u64,
         pub cpu_online: u32,
@@ -4218,15 +4221,38 @@ mod info {
         pub clock: Option<WallClock>,
     }
 
-    pub fn read() -> SystemInfo {
-        SystemInfo {
-            uptime_secs: 0,
-            cpu_online: 0,
-            cpu_total: 0,
-            mem_total_kb: 0,
-            mem_used_kb: 0,
-            clock: None,
+    const EMPTY: SystemInfo = SystemInfo {
+        uptime_secs: 0,
+        cpu_online: 0,
+        cpu_total: 0,
+        mem_total_kb: 0,
+        mem_used_kb: 0,
+        clock: None,
+    };
+
+    thread_local! {
+        static CURRENT: Cell<SystemInfo> = const { Cell::new(EMPTY) };
+    }
+
+    pub struct SnapshotGuard;
+
+    impl Drop for SnapshotGuard {
+        fn drop(&mut self) {
+            CURRENT.with(|c| c.set(EMPTY));
         }
+    }
+
+    pub fn arm_for_test(snapshot: SystemInfo) -> SnapshotGuard {
+        CURRENT.with(|c| c.set(snapshot));
+        SnapshotGuard
+    }
+
+    pub fn set_for_test(snapshot: SystemInfo) {
+        CURRENT.with(|c| c.set(snapshot));
+    }
+
+    pub fn read() -> SystemInfo {
+        CURRENT.with(Cell::get)
     }
 }
 
@@ -6459,6 +6485,225 @@ fn assistant_key_queue_overflow_reports_drop_once_and_resets_on_reopen() {
     assert_assistant_sep_row(reopened, Some(assistant::KEYS_DROPPED));
 
     drop(logs);
+    drop(cleanup);
+    drop(lock);
+}
+
+fn info_pixels(info_win: WinId) -> Vec<u32> {
+    wm::with_window_surface(info_win, |surface| surface.words().to_vec()).expect("info surface")
+}
+
+fn bar_data_of(snapshot: info::SystemInfo) -> topbar::BarData {
+    topbar::BarData {
+        clock: snapshot.clock.map(|c| (c.hour, c.minute, c.second)),
+        uptime_secs: snapshot.uptime_secs,
+        cpu_online: snapshot.cpu_online,
+        cpu_total: snapshot.cpu_total,
+        mem_used_kb: snapshot.mem_used_kb,
+        mem_total_kb: snapshot.mem_total_kb,
+    }
+}
+
+fn render_expected_bar(bar: WinId, data: &topbar::BarData) -> Vec<u32> {
+    let client = wm::window_client_rect(bar).expect("bar client");
+    let (w, h) = (client.w as usize, client.h as usize);
+    let mut expected = vec![0u32; w * h];
+    let mut surface = aios_text_render::Surface::new(&mut expected, w, h, w, FMT)
+        .expect("expected bar surface");
+    topbar::paint(&mut surface, data, &look::Look::DEFAULT);
+    drop(surface);
+    expected
+}
+
+fn render_expected_info(info_win: WinId, data: &topbar::BarData) -> Vec<u32> {
+    let client = wm::window_client_rect(info_win).expect("info client");
+    let (w, h) = (client.w as usize, client.h as usize);
+    let mut expected = vec![0u32; w * h];
+    let mut surface = aios_text_render::Surface::new(&mut expected, w, h, w, FMT)
+        .expect("expected info surface");
+    sysinfo::paint(&mut surface, data, &look::Look::DEFAULT);
+    drop(surface);
+    expected
+}
+
+#[test]
+fn sysinfo_and_bar_refresh_retries_refused_paint_and_damage() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    let clock_guard = crate::arch::x86_64::apic::arm_clock_for_test(1_000, 10_000);
+    let snap0 = info::SystemInfo {
+        uptime_secs: 10,
+        cpu_online: 2,
+        cpu_total: 4,
+        mem_total_kb: 2048 * 1024,
+        mem_used_kb: 256 * 1024,
+        clock: Some(info::WallClock {
+            hour: 1,
+            minute: 2,
+            second: 3,
+        }),
+    };
+    let info_guard = info::arm_for_test(snap0);
+    boot_test_session();
+
+    // Park the pointer inside the assistant frame, clear of both bar and info.
+    wm::set_pointer(1200, 700);
+    compositor::present();
+    let bar = session::bar_window();
+    let info_win = session::info_window();
+
+    let bar0 = render_expected_bar(bar, &bar_data_of(snap0));
+    let info0 = render_expected_info(info_win, &bar_data_of(snap0));
+    assert_eq!(bar_pixels(bar), bar0);
+    assert_eq!(client_back_buffer_pixels(bar), bar0);
+    assert_eq!(info_pixels(info_win), info0);
+    assert_eq!(client_back_buffer_pixels(info_win), info0);
+
+    // An idle tick before the 1 s interval must not transfer anything.
+    let idle_transfers = compositor::transfer_calls();
+    session::service();
+    assert_eq!(compositor::transfer_calls(), idle_transfers);
+
+    // 1) Refused paint_bar (2nd surface borrow after assistant_window::render):
+    //    info updates immediately; bar retries on the next service pass without
+    //    waiting for another timer tick or data change.
+    let snap1 = info::SystemInfo {
+        uptime_secs: 11,
+        mem_used_kb: 512 * 1024,
+        clock: Some(info::WallClock {
+            hour: 1,
+            minute: 2,
+            second: 4,
+        }),
+        ..snap0
+    };
+    let bar1 = render_expected_bar(bar, &bar_data_of(snap1));
+    let info1 = render_expected_info(info_win, &bar_data_of(snap1));
+    assert_ne!(bar1, bar0);
+    assert_ne!(info1, info0);
+
+    info::set_for_test(snap1);
+    crate::arch::x86_64::apic::advance_tsc_for_test(1_000);
+    let refusals_before = wm::reentrancy_refusals();
+    let refusal = wm::refuse_surface_borrow_for_test(2);
+    session::service();
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals_before.wrapping_add(1));
+    assert_eq!(bar_pixels(bar), bar0, "refused paint_bar leaves bar surface stale");
+    assert_eq!(client_back_buffer_pixels(bar), bar0);
+    assert_eq!(info_pixels(info_win), info1, "info still refreshes when only bar paint refuses");
+    assert_eq!(client_back_buffer_pixels(info_win), info1);
+
+    session::service();
+    assert_eq!(bar_pixels(bar), bar1, "next service retries refused bar paint");
+    assert_eq!(client_back_buffer_pixels(bar), bar1);
+    let transfers_after = compositor::transfer_calls();
+    session::service();
+    assert_eq!(
+        compositor::transfer_calls(),
+        transfers_after,
+        "bar_refresh_dirty must clear after recovery"
+    );
+
+    // 2) Refused wm::damage_window(bar): paint_bar writes bar2 to the surface
+    //    while composed pixels stay bar1; next service retries bar damage.
+    let snap2 = info::SystemInfo {
+        uptime_secs: 12,
+        mem_used_kb: 768 * 1024,
+        clock: Some(info::WallClock {
+            hour: 1,
+            minute: 2,
+            second: 5,
+        }),
+        ..snap0
+    };
+    let bar2 = render_expected_bar(bar, &bar_data_of(snap2));
+    let info2 = render_expected_info(info_win, &bar_data_of(snap2));
+    assert_ne!(bar2, bar1);
+    assert_ne!(info2, info1);
+
+    info::set_for_test(snap2);
+    crate::arch::x86_64::apic::advance_tsc_for_test(1_000);
+    let refusals_before = wm::reentrancy_refusals();
+    let refusal = wm::refuse_window_damage_borrow_for_test();
+    session::service();
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals_before.wrapping_add(1));
+    assert_eq!(bar_pixels(bar), bar2, "paint_bar updated the bar surface");
+    assert_eq!(
+        client_back_buffer_pixels(bar),
+        bar1,
+        "refused damage_window(bar) leaves composed bar stale until retried"
+    );
+    assert_eq!(client_back_buffer_pixels(info_win), info2);
+
+    session::service();
+    assert_eq!(
+        client_back_buffer_pixels(bar),
+        bar2,
+        "next service retries refused bar damage without another data change"
+    );
+    let transfers_after = compositor::transfer_calls();
+    session::service();
+    assert_eq!(compositor::transfer_calls(), transfers_after);
+
+    // 3) Refused paint_info (3rd surface borrow: assistant, bar, info), then
+    // 4) Refused wm::damage_window(info) on the retry pass (bar_refresh_dirty
+    //    is already false, so damage_window(info) is the sole damage call).
+    let snap3 = info::SystemInfo {
+        uptime_secs: 13,
+        mem_used_kb: 1024 * 1024,
+        clock: Some(info::WallClock {
+            hour: 1,
+            minute: 2,
+            second: 6,
+        }),
+        ..snap0
+    };
+    let bar3 = render_expected_bar(bar, &bar_data_of(snap3));
+    let info3 = render_expected_info(info_win, &bar_data_of(snap3));
+    assert_ne!(bar3, bar2);
+    assert_ne!(info3, info2);
+
+    info::set_for_test(snap3);
+    crate::arch::x86_64::apic::advance_tsc_for_test(1_000);
+    let refusals_before = wm::reentrancy_refusals();
+    let refusal = wm::refuse_surface_borrow_for_test(3);
+    session::service();
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals_before.wrapping_add(1));
+    assert_eq!(client_back_buffer_pixels(bar), bar3);
+    assert_eq!(info_pixels(info_win), info2, "refused paint_info leaves info surface stale");
+    assert_eq!(client_back_buffer_pixels(info_win), info2);
+
+    let refusals_before = wm::reentrancy_refusals();
+    let refusal = wm::refuse_window_damage_borrow_for_test();
+    session::service();
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals_before.wrapping_add(1));
+    assert_eq!(info_pixels(info_win), info3, "retry paint_info wrote new sysinfo pixels");
+    assert_eq!(
+        client_back_buffer_pixels(info_win),
+        info2,
+        "refused damage_window(info) leaves composed sysinfo stale until retried"
+    );
+
+    session::service();
+    assert_eq!(
+        client_back_buffer_pixels(info_win),
+        info3,
+        "next service retries refused info damage without another data change"
+    );
+    let transfers_after = compositor::transfer_calls();
+    session::service();
+    assert_eq!(
+        compositor::transfer_calls(),
+        transfers_after,
+        "info_refresh_dirty must clear after recovery"
+    );
+
+    drop(info_guard);
+    drop(clock_guard);
     drop(cleanup);
     drop(lock);
 }

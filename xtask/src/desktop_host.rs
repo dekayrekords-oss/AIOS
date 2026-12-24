@@ -79,12 +79,38 @@ pub mod arch {
 
     pub mod x86_64 {
         pub mod apic {
+            use std::cell::Cell;
+
+            thread_local! {
+                static TSC: Cell<u64> = const { Cell::new(0) };
+                static TSC_HZ: Cell<u64> = const { Cell::new(0) };
+            }
+
+            pub struct ClockGuard;
+
+            impl Drop for ClockGuard {
+                fn drop(&mut self) {
+                    TSC.with(|c| c.set(0));
+                    TSC_HZ.with(|c| c.set(0));
+                }
+            }
+
+            pub fn arm_clock_for_test(hz: u64, now: u64) -> ClockGuard {
+                TSC_HZ.with(|c| c.set(hz));
+                TSC.with(|c| c.set(now));
+                ClockGuard
+            }
+
+            pub fn advance_tsc_for_test(ticks: u64) {
+                TSC.with(|c| c.set(c.get().wrapping_add(ticks)));
+            }
+
             pub fn rdtsc() -> u64 {
-                0
+                TSC.with(Cell::get)
             }
 
             pub fn tsc_hz() -> u64 {
-                0
+                TSC_HZ.with(Cell::get)
             }
         }
     }
