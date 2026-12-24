@@ -96,6 +96,9 @@ struct Session {
     /// Where the terminal's cursor was before the last edit, so its old cell
     /// is repainted along with the new one.
     last_cursor: (usize, usize),
+    /// Last reported overflow count for the active terminal window's key queue,
+    /// so desktop key drops are reported once per advance instead of silently lost.
+    term_dropped_keys: u32,
     /// Set when a rollback could not return everything its attempt took.
     /// Terminal: a later attempt would adopt a compositor whose owner is
     /// unknown, so the desktop stays down and the serial console carries on.
@@ -128,6 +131,7 @@ static SESSION: SessionCell = SessionCell(UnsafeCell::new(Session {
     terminal_notice: None,
     bar_notice_dirty: false,
     last_cursor: (0, 0),
+    term_dropped_keys: 0,
     rollback_incomplete: false,
     fb_takeover: true,
 }));
@@ -821,6 +825,11 @@ pub fn poll_key() -> Option<u8> {
     if !s.running || !s.term.is_valid() {
         return None;
     }
+    let dropped = wm::dropped_keys(s.term);
+    if dropped > s.term_dropped_keys {
+        s.term_dropped_keys = dropped;
+        crate::kprintln!("[DESKTOP] terminal key queue overflow dropped={dropped}");
+    }
     wm::poll_key_byte(s.term)
 }
 
@@ -945,6 +954,7 @@ fn toggle_terminal(s: &mut Session) {
             return;
         }
         s.term = WinId::INVALID;
+        s.term_dropped_keys = 0;
         crate::kprintln!("[DESKTOP] launcher: terminal closed");
         return;
     }
@@ -954,6 +964,7 @@ fn toggle_terminal(s: &mut Session) {
     match wm::create_window(layout::TERM_TITLE, rect(layout.terminal)) {
         Ok(id) => {
             s.term = id;
+            s.term_dropped_keys = 0;
             paint_term(s);
             wm::damage_window(id);
             wm::focus(id);
@@ -1061,6 +1072,7 @@ pub(super) fn reset_for_test() {
     s.terminal_notice = None;
     s.bar_notice_dirty = false;
     s.last_cursor = (0, 0);
+    s.term_dropped_keys = 0;
     s.rollback_incomplete = false;
     s.fb_takeover = true;
 }
@@ -1104,6 +1116,7 @@ mod tests {
         s.launcher = super::launcher::Launcher::new();
         s.terminal_notice = None;
         s.bar_notice_dirty = false;
+        s.term_dropped_keys = 0;
     }
 
     fn screen() -> wm::ScreenInfo {

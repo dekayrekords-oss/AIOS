@@ -5557,3 +5557,184 @@ fn pmm_pixels_free_refusal_logs_once_per_surface_outside_pmm_lock_and_completes_
         assert_eq!(pmm::live_pages(), 6);
     }
 }
+
+#[test]
+fn input_queue_mouse_motion_burst_preserves_queued_keyboard_bytes() {
+    use aios_ps2kbd::{
+        shell_byte, Classifier, Decoder, InputEvent, InputQueue, MouseDecoder,
+        INPUT_QUEUE_CAPACITY,
+    };
+    use std::collections::VecDeque;
+
+    let mut held = 0u32;
+    let mut class = Classifier::new();
+    let mut dec = Decoder::new();
+    let mut mouse = MouseDecoder::new();
+    let mut queue = InputQueue::new();
+
+    // Advance the ring head so wrap-around eviction paths are exercised.
+    for _ in 0..17 {
+        queue.push(InputEvent::PointerMove { dx: 1, dy: 0 });
+        assert_eq!(queue.pop(), Some(InputEvent::PointerMove { dx: 1, dy: 0 }));
+    }
+
+    // Queue "help\n" (make + break = 10 keyboard events) via scan_controller.
+    let kbd_port = RuntimeWirePort::new(&[
+        kbd_ok(0x23), kbd_ok(0xA3), // h
+        kbd_ok(0x12), kbd_ok(0x92), // e
+        kbd_ok(0x26), kbd_ok(0xA6), // l
+        kbd_ok(0x19), kbd_ok(0x99), // p
+        kbd_ok(0x1C), kbd_ok(0x9C), // Enter
+    ]);
+    kbd_port.drain(true, &mut held, &mut class, &mut dec, &mut queue);
+    assert_eq!(queue.len(), 10);
+
+    // Flood the shared InputQueue with 80 valid 3-byte PS/2 mouse motion packets
+    // through the real `aux_service::drain`, exceeding INPUT_QUEUE_CAPACITY (64)
+    // while the fallback console polls one shell byte per read_line iteration.
+    let mut aux_bytes: VecDeque<(u8, bool)> = VecDeque::new();
+    for _ in 0..80 {
+        aux_bytes.push_back((0x08, false));
+        aux_bytes.push_back((2, false));
+        aux_bytes.push_back((0, false));
+    }
+    let mut typed = Vec::new();
+    for _ in 0..5 {
+        let discarded = aux_service::drain(
+            48,
+            true,
+            &mut mouse,
+            || aux_bytes.pop_front(),
+            |packet| {
+                if packet.dx != 0 || packet.dy != 0 {
+                    queue.push(InputEvent::PointerMove {
+                        dx: packet.dx,
+                        dy: packet.dy,
+                    });
+                }
+            },
+        );
+        assert_eq!(discarded, 0);
+        while let Some(ev) = queue.pop() {
+            if let InputEvent::Key(kev) = ev {
+                if let Some(byte) = shell_byte(kev) {
+                    typed.push(byte);
+                    break;
+                }
+            }
+        }
+    }
+
+    assert!(aux_bytes.is_empty());
+    assert_eq!(
+        queue.dropped(),
+        19,
+        "motion burst must saturate the 64-slot InputQueue"
+    );
+    assert_eq!(
+        typed, b"help\n",
+        "mouse PointerMove overflow must never evict queued keyboard bytes"
+    );
+    assert!(queue.len() <= INPUT_QUEUE_CAPACITY);
+
+    let mut extra_keys = Vec::new();
+    while let Some(ev) = queue.pop() {
+        if let InputEvent::Key(kev) = ev {
+            if let Some(byte) = shell_byte(kev) {
+                extra_keys.push(byte);
+            }
+        }
+    }
+    assert!(extra_keys.is_empty());
+}
+
+#[test]
+fn desktop_terminal_key_queue_overflow_logs_once_per_drop_and_resets_on_reopen() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    let term = session::terminal_window();
+    assert_eq!(wm::focused(), Some(term));
+    let logs = crate::desktop_host::captured_logs::capture();
+
+    // Normal typing within queue capacity logs nothing.
+    assert_eq!(wm::handle_key(&key(Key::A, Action::Press, false)), Some(term));
+    assert_eq!(session::poll_key(), Some(b'a'));
+    assert_eq!(session::poll_key(), None);
+    assert!(logs.take().is_empty());
+
+    // Overflow the 32-slot terminal EventQueue by 3 (1 release + 34 presses).
+    assert_eq!(
+        wm::handle_key(&key(Key::LShift, Action::Release, false)),
+        Some(term)
+    );
+    for _ in 0..(aios_ps2kbd::QUEUE_CAPACITY + 2) {
+        assert_eq!(wm::handle_key(&key(Key::X, Action::Press, false)), Some(term));
+    }
+    assert_eq!(wm::dropped_keys(term), 3);
+
+    // First poll reports the drop once; second poll with no new drop is quiet.
+    assert_eq!(session::poll_key(), Some(b'x'));
+    assert_eq!(
+        logs.take(),
+        vec!["[DESKTOP] terminal key queue overflow dropped=3".to_string()]
+    );
+    assert_eq!(session::poll_key(), Some(b'x'));
+    assert!(logs.take().is_empty());
+
+    // A busy-compositor refusal (returning 0 from wm::dropped_keys) must neither
+    // emit a bogus log nor reset the watermark for subsequent polls.
+    let bar = session::bar_window();
+    assert!(wm::with_window_surface(bar, |_| {
+        assert_eq!(session::poll_key(), None);
+    })
+    .is_some());
+    assert!(logs.take().is_empty());
+    assert_eq!(session::poll_key(), Some(b'x'));
+    assert!(logs.take().is_empty());
+
+    // Queue now holds 28 presses (len 28); 6 more presses advance dropped 3 -> 5.
+    for _ in 0..6 {
+        assert_eq!(wm::handle_key(&key(Key::Y, Action::Press, false)), Some(term));
+    }
+    assert_eq!(wm::dropped_keys(term), 5);
+    assert_eq!(session::poll_key(), Some(b'x'));
+    assert_eq!(
+        logs.take(),
+        vec!["[DESKTOP] terminal key queue overflow dropped=5".to_string()]
+    );
+
+    // Closing and reopening the terminal resets the drop watermark so a fresh
+    // window reports its own first overflow.
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'1'), None);
+    assert!(!session::terminal_window().is_valid());
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'1'), None);
+    let reopened = session::terminal_window();
+    assert!(reopened.is_valid() && reopened != term);
+    assert_eq!(wm::focused(), Some(reopened));
+    let toggle_logs = logs.take();
+    assert!(
+        toggle_logs.iter().any(|line| line.contains("terminal closed"))
+            && toggle_logs.iter().any(|line| line.contains("terminal opened"))
+    );
+
+    for _ in 0..=aios_ps2kbd::QUEUE_CAPACITY {
+        assert_eq!(
+            wm::handle_key(&key(Key::Z, Action::Press, false)),
+            Some(reopened)
+        );
+    }
+    assert_eq!(wm::dropped_keys(reopened), 1);
+    assert_eq!(session::poll_key(), Some(b'z'));
+    assert_eq!(
+        logs.take(),
+        vec!["[DESKTOP] terminal key queue overflow dropped=1".to_string()]
+    );
+
+    drop(logs);
+    drop(cleanup);
+    drop(lock);
+}
