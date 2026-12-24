@@ -14,7 +14,9 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::classify::{scan_byte, Class, Classifier, STATUS_AUX, STATUS_OBF};
+use crate::classify::{
+    scan_byte, Class, Classifier, STATUS_AUX, STATUS_ERROR_MASK, STATUS_OBF,
+};
 use crate::decode::Decoder;
 use crate::events::{InputEvent, InputQueue};
 
@@ -106,12 +108,19 @@ pub fn take_aux_irq(
     mut read_status: impl FnMut() -> u8,
     mut read_data: impl FnMut() -> u8,
     mut push_aux: impl FnMut(u8),
+    mut on_aux_error: impl FnMut(),
 ) -> bool {
     let _owner = claim();
-    if !aux_pending(read_status()) {
+    let status = read_status();
+    if !aux_pending(status) {
         return false;
     }
-    push_aux(read_data());
+    let data = read_data();
+    if status & STATUS_ERROR_MASK != 0 {
+        on_aux_error();
+    } else {
+        push_aux(data);
+    }
     true
 }
 
@@ -131,6 +140,7 @@ pub fn scan_controller(
     mut read_data: impl FnMut() -> u8,
     mut note_read: impl FnMut(),
     mut push_aux: impl FnMut(u8),
+    mut on_aux_error: impl FnMut(),
     mut mask: impl FnMut() -> u64,
     mut unmask: impl FnMut(u64),
 ) {
@@ -143,8 +153,14 @@ pub fn scan_controller(
             Sample::TakeAux => {
                 let flags = mask();
                 let owner = claim();
-                if aux_pending(read_status()) {
-                    push_aux(read_data());
+                let recheck = read_status();
+                if aux_pending(recheck) {
+                    let data = read_data();
+                    if recheck & STATUS_ERROR_MASK != 0 {
+                        on_aux_error();
+                    } else {
+                        push_aux(data);
+                    }
                 }
                 drop(owner);
                 unmask(flags);

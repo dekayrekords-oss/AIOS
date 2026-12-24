@@ -5,7 +5,7 @@
 //! until a possible packet start arrives. A packet with either overflow bit set
 //! is discarded: its displacement is not a valid standard three-byte report.
 
-use crate::classify::{STATUS_AUX, STATUS_IBF, STATUS_OBF};
+use crate::classify::{STATUS_AUX, STATUS_ERROR_MASK, STATUS_IBF, STATUS_OBF, STATUS_TIMEOUT};
 use crate::owner::with_port_owner;
 
 pub const CMD_READ_MODE: u8 = 0x20;
@@ -384,6 +384,13 @@ where
             if status & STATUS_OBF != 0 {
                 let data = (self.read_data)();
                 if status & STATUS_AUX != 0 {
+                    if status & STATUS_ERROR_MASK != 0 {
+                        return Err(if status & STATUS_TIMEOUT != 0 {
+                            "aux timeout"
+                        } else {
+                            "aux parity"
+                        });
+                    }
                     return Ok(data);
                 }
                 // Startup-input policy: `bring_up_i8042` runs at boot before
@@ -557,8 +564,12 @@ where
                                 break;
                             }
                             Ok(_) => {}
-                            Err("aux obf timeout") => {
+                            Err("aux obf timeout") | Err("aux timeout") => {
                                 f5_err = Some("aux disarm f5 timeout");
+                                break;
+                            }
+                            Err("aux parity") => {
+                                f5_err = Some("aux disarm f5 ack");
                                 break;
                             }
                             Err(err) => {

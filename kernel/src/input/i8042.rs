@@ -324,6 +324,7 @@ fn service(d: &mut Driver, budget: u32) {
         || in_port(DATA),
         || super::telemetry::controller_read(),
         aux_push,
+        aux_drop_corrupt,
         mask_for_aux_reclaim,
         restore_after_aux_reclaim,
     );
@@ -372,7 +373,12 @@ fn push_mouse_packet(d: &mut Driver, packet: MousePacket) {
 /// does not call `driver()`: the shell thread may own that cell.
 pub fn on_mouse_irq() {
     MOUSE_IRQS.fetch_add(1, Ordering::Relaxed);
-    if !take_aux_irq(|| in_port(STATUS), || in_port(DATA), aux_push) {
+    if !take_aux_irq(
+        || in_port(STATUS),
+        || in_port(DATA),
+        aux_push,
+        aux_drop_corrupt,
+    ) {
         MOUSE_SPURIOUS.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -426,6 +432,15 @@ fn aux_clear() {
     // resetting the producer's index underneath a concurrent IRQ12.
     let write = AUX_WRITE.load(Ordering::Acquire);
     AUX_READ.store(write, Ordering::Release);
+}
+
+fn aux_drop_corrupt() {
+    // Called only under the shared port owner when an aux byte arrives with
+    // controller parity/timeout status bits set. Drop the corrupted byte and
+    // mark the next published slot so the consumer resyncs its 3-byte packet.
+    let write = AUX_WRITE.load(Ordering::Relaxed);
+    AUX_RESYNC[write].store(true, Ordering::Relaxed);
+    AUX_DROPPED.fetch_add(1, Ordering::Relaxed);
 }
 
 fn bring_up(d: &mut Driver) -> Result<(), &'static str> {

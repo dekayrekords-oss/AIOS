@@ -1522,6 +1522,7 @@ fn scan_port(port: &PortScan, held: &mut u32, queue: &mut aios_ps2kbd::InputQueu
         || port.pop_data(),
         || {},
         |byte| port.pushed.borrow_mut().push(byte),
+        || panic!("clean PortScan sample must not report an aux wire error"),
         || {
             port.depth.set(port.depth.get() + 1);
             1
@@ -1588,6 +1589,7 @@ fn stuck_aux_byte_is_reclaimed_so_the_keyboard_behind_it_is_read() {
         },
         || {},
         |_| panic!("absent status must not publish"),
+        || panic!("absent status must not report an aux wire error"),
         || 1,
         |_| {},
     );
@@ -1657,9 +1659,12 @@ fn irq_between_polls_leaves_the_keyboard_byte_for_the_shell() {
     assert_eq!(held, 1);
 
     port.in_irq.set(true);
-    let took = aios_ps2kbd::take_aux_irq(|| port.status(), || port.pop_data(), |byte| {
-        port.pushed.borrow_mut().push(byte)
-    });
+    let took = aios_ps2kbd::take_aux_irq(
+        || port.status(),
+        || port.pop_data(),
+        |byte| port.pushed.borrow_mut().push(byte),
+        || panic!("clean aux sample must not report a wire error"),
+    );
     port.in_irq.set(false);
     assert!(took);
     assert_eq!(port.pushed.borrow().as_slice(), &[0x08]);
@@ -1707,6 +1712,7 @@ fn stale_aux_sample_does_not_publish_the_keyboard_byte() {
                     || port.status(),
                     || port.pop_data(),
                     |byte| port.pushed.borrow_mut().push(byte),
+                    || panic!("clean aux sample must not report a wire error"),
                 );
                 port.in_irq.set(false);
                 assert!(took, "the other CPU took the aux byte the shell had sampled");
@@ -1720,6 +1726,7 @@ fn stale_aux_sample_does_not_publish_the_keyboard_byte() {
         || port.pop_data(),
         || {},
         |_| panic!("the keyboard byte behind a stolen aux byte is not aux traffic"),
+        || panic!("clean sample must not report an aux wire error"),
         || {
             port.depth.set(port.depth.get() + 1);
             1
@@ -1877,7 +1884,9 @@ struct FakeI8042State {
     rejected_mode_bits: u8,
     kbd_reply: u8,
     mouse_reply: FakeMouseReply,
+    aux_status_err: u8,
     f5_reply: FakeF5Reply,
+    f5_status_err: u8,
     cleanup_fault: CleanupFault,
     ioapic: FakeIoapicGsi12,
     in_bring_up: bool,
@@ -1912,7 +1921,9 @@ impl FakeI8042State {
             rejected_mode_bits: 0,
             kbd_reply: aios_ps2kbd::PS2_ACK,
             mouse_reply,
+            aux_status_err: 0,
             f5_reply: FakeF5Reply::Ack,
+            f5_status_err: 0,
             cleanup_fault: CleanupFault::None,
             ioapic: if route_ok {
                 FakeIoapicGsi12::healthy()
@@ -2052,6 +2063,13 @@ impl FakeI8042 {
             }
         }
         let mut status = out_status(s.out_latch.as_ref());
+        if matches!(s.out_latch, Some(OutByte { aux: true, .. })) {
+            status |= if s.in_aux_cleanup {
+                s.f5_status_err
+            } else {
+                s.aux_status_err
+            };
+        }
         if s.ibf_stuck {
             status |= aios_ps2kbd::STATUS_IBF;
         }
@@ -2337,6 +2355,7 @@ impl FakeI8042 {
             || self.read_data(),
             || {},
             |_| panic!("disarmed aux port must not publish irq12 aux bytes"),
+            || panic!("disarmed aux port must not report aux wire errors"),
             || 1,
             |_| {},
         );
@@ -3003,6 +3022,7 @@ fn port_transactions_hold_shared_owner_with_irqs_masked_and_never_run_after_unma
                     },
                     || panic!("disarm_aux must drain 0x60 before releasing OWNER"),
                     |_| panic!("no aux byte may remain for IRQ12 after disarm_aux"),
+                    || panic!("no aux wire error may remain for IRQ12 after disarm_aux"),
                 );
                 assert!(!took);
                 assert!(!aios_ps2kbd::aux_port_held());
@@ -3827,6 +3847,7 @@ struct RuntimeWirePort {
     samples: std::cell::RefCell<std::collections::VecDeque<RuntimeWireSample>>,
     reads: std::cell::Cell<u32>,
     aux_published: std::cell::RefCell<Vec<u8>>,
+    aux_errors: std::cell::Cell<u32>,
 }
 
 impl RuntimeWirePort {
@@ -3835,6 +3856,7 @@ impl RuntimeWirePort {
             samples: std::cell::RefCell::new(samples.iter().copied().collect()),
             reads: std::cell::Cell::new(0),
             aux_published: std::cell::RefCell::new(Vec::new()),
+            aux_errors: std::cell::Cell::new(0),
         }
     }
 
@@ -3875,6 +3897,7 @@ impl RuntimeWirePort {
                 || self.read_data(),
                 || {},
                 |aux| self.aux_published.borrow_mut().push(aux),
+                || self.aux_errors.set(self.aux_errors.get() + 1),
                 || 1,
                 |_| {},
             );
@@ -3892,6 +3915,7 @@ impl RuntimeWirePort {
                     || self.read_data(),
                     || {},
                     |aux| self.aux_published.borrow_mut().push(aux),
+                    || self.aux_errors.set(self.aux_errors.get() + 1),
                     || 1,
                     |_| {},
                 );
@@ -5124,4 +5148,200 @@ fn boot_drop_source_guards() {
     assert!(sample.contains("crate::input::mirror::truncation_pending()"));
     assert!(!sample.contains("take_truncated"));
     assert!(sample.contains("arch::serial_write(line)"));
+}
+
+#[test]
+fn aux_bring_up_timeout_and_parity_status_errors_keep_keyboard_live_and_never_accept_corrupt_ack() {
+    // 1. Standard PC i8042 absent-mouse timeout: controller latches `0xFE` with
+    //    `STATUS_TIMEOUT | STATUS_AUX | STATUS_OBF` on `0xD4 0xF4`. Bring-up must
+    //    reject the wire-errored byte before marking `aux_replied`, skip `0xD4 0xF5`
+    //    (even when an `0xF5` would time out), isolate the controller, and keep the
+    //    PS/2 keyboard working.
+    let absent = FakeI8042::new(FakeMouseReply::ErrorByteThenStream(0xFE), true);
+    {
+        let mut s = absent.state.borrow_mut();
+        s.aux_status_err = aios_ps2kbd::STATUS_TIMEOUT;
+        s.f5_reply = FakeF5Reply::Timeout;
+    }
+    let report = absent.run_bring_up();
+    assert!(report.ready, "absent-mouse STATUS_TIMEOUT must keep keyboard live");
+    assert_eq!(report.reason, "ok");
+    assert!(!report.mouse_ready);
+    assert!(report.controller_isolated);
+    assert_eq!(report.mouse_reason, "aux timeout");
+    assert_eq!(report.irq12_state, aios_ps2kbd::Irq12RouteState::Untouched);
+    {
+        let s = absent.state.borrow();
+        assert_eq!(s.mouse_disable_cmds, 0, "must not send 0xF5 to a timed-out absent port");
+        assert_eq!(s.ioapic.unmask_calls, 0);
+        assert!(!s.ever_armed_mouse_int);
+        assert!(aios_ps2kbd::kbd_only_mode_verified(s.mode));
+        assert!(s.out_latch.is_none());
+    }
+    absent.push_kbd_bytes(&[0x1E]);
+    let mut queue = aios_ps2kbd::InputQueue::new();
+    absent.scan_into(report.mouse_ready, &mut queue);
+    let key = only_key(&mut queue);
+    assert_eq!(key.key, Key::A);
+    assert_eq!(key.action, Action::Press);
+
+    // 2. Wire-corrupted `0xFA` on `0xD4 0xF4` (STATUS_TIMEOUT or STATUS_PARITY):
+    //    must NEVER be accepted as `PS2_ACK`, must skip `0xF5`, isolate aux, and
+    //    leave keyboard working.
+    for (err_bits, expected_reason) in [
+        (aios_ps2kbd::STATUS_TIMEOUT, "aux timeout"),
+        (aios_ps2kbd::STATUS_PARITY, "aux parity"),
+    ] {
+        let corrupt = FakeI8042::new(FakeMouseReply::Ack, true);
+        {
+            let mut s = corrupt.state.borrow_mut();
+            s.aux_status_err = err_bits;
+            s.f5_reply = FakeF5Reply::Timeout;
+        }
+        let r = corrupt.run_bring_up();
+        assert!(r.ready, "wire-corrupted 0xF4 ACK must keep keyboard live ({expected_reason})");
+        assert!(!r.mouse_ready, "wire-corrupted 0xFA must not arm the mouse");
+        assert!(r.controller_isolated);
+        assert_eq!(r.mouse_reason, expected_reason);
+        assert_eq!(corrupt.state.borrow().mouse_disable_cmds, 0);
+        assert_eq!(corrupt.state.borrow().ioapic.unmask_calls, 0);
+    }
+
+    // 3. Real mouse that cleanly ACKed `0xF4` then fails masked IRQ12 verification,
+    //    and returns a wire-corrupted `0xFA` on `0xD4 0xF5`: must NOT accept the
+    //    errored `0xFA`, must still isolate the controller, and must fail closed.
+    for (err_bits, expected_reason) in [
+        (aios_ps2kbd::STATUS_TIMEOUT, "aux disarm f5 timeout"),
+        (aios_ps2kbd::STATUS_PARITY, "aux disarm f5 ack"),
+    ] {
+        let disarm = FakeI8042::new(FakeMouseReply::Ack, false);
+        disarm.state.borrow_mut().f5_status_err = err_bits;
+        let r = disarm.run_bring_up();
+        assert!(!r.ready, "wire-corrupted 0xF5 ACK must fail closed ({expected_reason})");
+        assert!(!r.mouse_ready);
+        assert!(r.controller_isolated);
+        assert_eq!(r.mouse_reason, "irq12 route");
+        assert_eq!(r.reason, expected_reason);
+        assert_eq!(disarm.state.borrow().mouse_disable_cmds, 1);
+        assert_eq!(disarm.state.borrow().ioapic.unmask_calls, 0);
+    }
+}
+
+#[test]
+fn aux_wire_parity_and_timeout_errors_drop_corrupt_bytes_resync_packets_and_preserve_keys() {
+    use aios_ps2kbd::{MouseDecoder, MousePacket, STATUS_AUX, STATUS_OBF, STATUS_PARITY, STATUS_TIMEOUT};
+    use std::collections::VecDeque;
+
+    // 1. IRQ12 path (`take_aux_irq`) through a ring modeling `AUX_BUF`/`AUX_RESYNC`
+    //    and production `aux_service::drain`:
+    //    - partial packet [0x08, 0x05] interrupted by parity-errored 0x7F -> dropped
+    //      + resync marked so [0x08, 0x05] never combines with 0x7F or next packet's 0x29;
+    //    - idle timeout-errored 0x09 (bit 3 + Left Button) -> dropped so zero phantom click;
+    //    - unsynced byte 0x01 (bit 3 clear) and overflow packets (0x48/0x88) -> dropped;
+    //    - clean packet [0x29, 0x03, 0xFE] decodes cleanly (dx=3, dy=+2, buttons=1).
+    let irq_samples = std::cell::RefCell::new(VecDeque::from([
+        (STATUS_OBF | STATUS_AUX, 0x08u8),
+        (STATUS_OBF | STATUS_AUX, 0x05),
+        (STATUS_OBF | STATUS_AUX | STATUS_PARITY, 0x7F),
+        (STATUS_OBF | STATUS_AUX | STATUS_TIMEOUT, 0x09),
+        (STATUS_OBF | STATUS_AUX, 0x01), // bit 3 clear -> resync_dropped
+        (STATUS_OBF | STATUS_AUX, 0x48), // X overflow -> overflow_dropped
+        (STATUS_OBF | STATUS_AUX, 0x10),
+        (STATUS_OBF | STATUS_AUX, 0x20),
+        (STATUS_OBF | STATUS_AUX, 0x88), // Y overflow -> overflow_dropped
+        (STATUS_OBF | STATUS_AUX, 0x10),
+        (STATUS_OBF | STATUS_AUX, 0x20),
+        (STATUS_OBF | STATUS_AUX, 0x29), // bit3 | Y-sign | Left -> dx=+3, ps2_dy=-2 (dy=+2)
+        (STATUS_OBF | STATUS_AUX, 0x03),
+        (STATUS_OBF | STATUS_AUX, 0xFE),
+    ]));
+    let ring = std::cell::RefCell::new(VecDeque::<(u8, bool)>::new());
+    let pending_resync = std::cell::Cell::new(false);
+    let corrupt_drops = std::cell::Cell::new(0u32);
+    let reads = std::cell::Cell::new(0u32);
+    while !irq_samples.borrow().is_empty() {
+        let took = aios_ps2kbd::take_aux_irq(
+            || irq_samples.borrow().front().map_or(0, |s| s.0),
+            || {
+                reads.set(reads.get() + 1);
+                irq_samples.borrow_mut().pop_front().expect("sample").1
+            },
+            |byte| {
+                ring.borrow_mut()
+                    .push_back((byte, pending_resync.replace(false)));
+            },
+            || {
+                pending_resync.set(true);
+                corrupt_drops.set(corrupt_drops.get() + 1);
+            },
+        );
+        assert!(took, "wire-errored aux IRQ is still a drained aux IRQ, not spurious");
+    }
+    assert_eq!(reads.get(), 14, "0x60 latch must be drained for every aux byte including errored ones");
+    assert_eq!(corrupt_drops.get(), 2);
+    let mut decoder = MouseDecoder::new();
+    let mut packets = Vec::new();
+    assert_eq!(
+        aux_service::drain(
+            32,
+            true,
+            &mut decoder,
+            || ring.borrow_mut().pop_front(),
+            |p| packets.push(p),
+        ),
+        0
+    );
+    assert_eq!(packets, [MousePacket { dx: 3, dy: 2, buttons: 1 }]);
+    assert_eq!(decoder.resync_dropped(), 1);
+    assert_eq!(decoder.overflow_dropped(), 2);
+
+    // 2. Shell reclaim path (`scan_controller` `Sample::TakeAux`): stuck wire-errored
+    //    aux byte behind `mouse_ready == true` is dropped via `on_aux_error` without
+    //    publishing a corrupt byte, and the keyboard byte behind it still decodes.
+    let mut held = 0u32;
+    let mut class = aios_ps2kbd::Classifier::new();
+    let mut dec = aios_ps2kbd::Decoder::new();
+    let mut queue = aios_ps2kbd::InputQueue::new();
+    let reclaim_port = RuntimeWirePort::new(&[
+        RuntimeWireSample {
+            status: STATUS_OBF | STATUS_AUX | STATUS_PARITY,
+            data: 0x09,
+        },
+        kbd_ok(0x1E),
+        kbd_ok(0x9E),
+    ]);
+    reclaim_port.drain(true, &mut held, &mut class, &mut dec, &mut queue);
+    assert_eq!(reclaim_port.reads.get(), 3);
+    assert!(reclaim_port.aux_published.borrow().is_empty());
+    assert_eq!(reclaim_port.aux_errors.get(), 1);
+    assert_eq!(collect_shell_bytes(&mut queue), b"a");
+
+    // 3. Kernel wiring guard: `i8042.rs` wires `aux_drop_corrupt` into both
+    //    `service()` and `on_mouse_irq()`, setting `AUX_RESYNC[write]` and `AUX_DROPPED`.
+    let i8042 = include_str!("../../kernel/src/input/i8042.rs");
+    let drop_fn = i8042
+        .split_once("fn aux_drop_corrupt() {")
+        .expect("aux_drop_corrupt exists")
+        .1
+        .split_once("\n}")
+        .expect("aux_drop_corrupt closed")
+        .0;
+    assert!(drop_fn.contains("AUX_RESYNC[write].store(true"));
+    assert!(drop_fn.contains("AUX_DROPPED.fetch_add(1"));
+    let service = i8042
+        .split_once("fn service(d: &mut Driver, budget: u32) {")
+        .expect("service exists")
+        .1
+        .split_once("\n}")
+        .expect("service closed")
+        .0;
+    assert!(service.contains("aux_drop_corrupt"));
+    let irq = i8042
+        .split_once("pub fn on_mouse_irq() {")
+        .expect("on_mouse_irq exists")
+        .1
+        .split_once("\n}")
+        .expect("on_mouse_irq closed")
+        .0;
+    assert!(irq.contains("aux_drop_corrupt"));
 }
