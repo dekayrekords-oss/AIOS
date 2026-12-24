@@ -56,6 +56,7 @@ fn main() {
     write_acpi_xsdt_fixture(&package);
     write_fallback_present_fixture(&package);
     write_ap_trampoline_fixture(&package);
+    write_bar_retire_policy_fixture(&package);
 
     println!("cargo:rerun-if-changed=../storage/exfat/src/tier.rs");
     let tier = fs::read_to_string(package.join("../storage/exfat/src/tier.rs"))
@@ -405,4 +406,31 @@ fn write_ap_trampoline_fixture(package: &PathBuf) {
     fixture.push_str(&source[start..end]);
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     fs::write(out.join("ap_trampoline_bytes.rs"), fixture).expect("write AP trampoline fixture");
+}
+
+// Include the exact production BAR retirement policy and walk validator in host tests.
+fn write_bar_retire_policy_fixture(package: &PathBuf) {
+    println!("cargo:rerun-if-changed=../kernel/src/hardware/pci.rs");
+    let source = fs::read_to_string(package.join("../kernel/src/hardware/pci.rs"))
+        .expect("read BAR retirement policy");
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    let starts: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("mod bar_retire_policy {"))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(starts.len(), 1, "one production BAR policy module");
+    let mut policy = String::new();
+    let mut closed = false;
+    for line in &lines[starts[0]..] {
+        policy.push_str(line);
+        if line.trim_end_matches(['\r', '\n']) == "}" {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "closed production BAR policy module");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    fs::write(out.join("bar_retire_policy.rs"), policy).expect("write BAR policy include");
 }

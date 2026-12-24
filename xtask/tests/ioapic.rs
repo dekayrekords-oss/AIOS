@@ -1218,3 +1218,293 @@ fn out_of_range_pin_index_above_119_refuses_route_read_and_unmask_while_index_11
         assert!(writes.is_empty());
     }
 }
+
+// The existing ioapic integration target also hosts boot-time driver policy fixtures.
+mod bar_retire {
+    include!(concat!(env!("OUT_DIR"), "/bar_retire_policy.rs"));
+    use self::bar_retire_policy::{
+        classify, valid_table, walk_is_trustworthy, Step, TABLE_BYTES,
+    };
+
+    const TOP: u64 = 0x10_000;
+
+    // Contiguous RAM cover helper for unit cases that focus on alignment,
+    // zero, huge, and upper-bound checks.
+    fn contiguous_cover(addr: u64, len: u64) -> bool {
+        addr.checked_add(len).map_or(false, |end| end <= TOP)
+    }
+
+    // Split-RAM q35 layout: low RAM [0x10_0000..0x8000_0000), unmapped 2..4 GiB
+    // MMIO hole [0x8000_0000..0x1_0000_0000), high RAM [0x1_0000_0000..0x1_8000_0000).
+    const SPLIT_TOP: u64 = 0x1_8000_0000;
+    const LOW_RAM_START: u64 = 0x0010_0000;
+    const LOW_RAM_END: u64 = 0x8000_0000;
+    const HIGH_RAM_START: u64 = 0x1_0000_0000;
+    const HIGH_RAM_END: u64 = SPLIT_TOP;
+
+    fn split_ram_cover(addr: u64, len: u64) -> bool {
+        let Some(end) = addr.checked_add(len) else {
+            return false;
+        };
+        (LOW_RAM_START <= addr && end <= LOW_RAM_END)
+            || (HIGH_RAM_START <= addr && end <= HIGH_RAM_END)
+    }
+
+    #[test]
+    fn absent_entries_end_the_walk_without_quarantine() {
+        for level in 0..4 {
+            assert_eq!(classify(0, level, TOP, &contiguous_cover), Step::Absent);
+            assert_eq!(
+                classify(0xffff_ffff_ffff_f000, level, TOP, &contiguous_cover),
+                Step::Absent
+            );
+        }
+    }
+
+    #[test]
+    fn live_pages_keep_valid_table_steps_and_a_present_leaf() {
+        for level in 0..3 {
+            assert_eq!(
+                classify(0x4001, level, TOP, &contiguous_cover),
+                Step::Next(0x4000)
+            );
+        }
+        assert_eq!(classify(0x5001, 3, TOP, &contiguous_cover), Step::Leaf);
+        // Physical page zero can be a data leaf; it cannot be a table pointer.
+        assert_eq!(classify(1, 3, TOP, &contiguous_cover), Step::Leaf);
+        assert!(valid_table(0x4000, TOP, &contiguous_cover));
+    }
+
+    #[test]
+    fn huge_leaves_are_live_and_pml4_huge_is_invalid() {
+        assert_eq!(classify(0x81, 0, TOP, &contiguous_cover), Step::Invalid);
+        assert_eq!(classify(0x81, 1, TOP, &contiguous_cover), Step::Leaf);
+        assert_eq!(classify(0x81, 2, TOP, &contiguous_cover), Step::Leaf);
+        // At PT level bit 7 is PAT, not a child-table pointer or huge flag.
+        assert_eq!(classify(0x81, 3, TOP, &contiguous_cover), Step::Leaf);
+    }
+
+    #[test]
+    fn zero_table_addresses_are_invalid_at_every_intermediate_level() {
+        assert!(!valid_table(0, TOP, &contiguous_cover));
+        for level in 0..3 {
+            assert_eq!(classify(1, level, TOP, &contiguous_cover), Step::Invalid);
+        }
+    }
+
+    #[test]
+    fn out_of_ram_and_unaligned_table_addresses_are_invalid() {
+        for table in [TOP, TOP + TABLE_BYTES, u64::MAX, u64::MAX - 4095, 1, 0x4001] {
+            assert!(!valid_table(table, TOP, &contiguous_cover));
+        }
+        // A table whose last byte crosses `mem_top` is rejected even if `table < mem_top`.
+        let always_cover = |_: u64, _: u64| true;
+        assert!(!valid_table(TOP - TABLE_BYTES, TOP - 1, &always_cover));
+        for level in 0..3 {
+            assert_eq!(
+                classify(TOP | 1, level, TOP, &contiguous_cover),
+                Step::Invalid
+            );
+            assert_eq!(
+                classify((TOP + TABLE_BYTES) | 1, level, TOP, &contiguous_cover),
+                Step::Invalid
+            );
+        }
+        assert_eq!(classify(0, 4, TOP, &contiguous_cover), Step::Invalid);
+    }
+
+    #[test]
+    fn below_mem_top_hole_is_invalid_and_never_dereferenced_by_walk() {
+        // Every hole address is aligned, non-zero, and strictly below SPLIT_TOP,
+        // yet outside the published identity-mapped RAM extents.
+        let hole_addrs = [
+            0x0008_0000u64, // below low-RAM start
+            0x8000_0000u64, // start of 2..4 GiB MMIO hole
+            0x9000_0000u64, // middle of hole
+            0xffff_f000u64, // last page of hole
+        ];
+        for hole in hole_addrs {
+            assert!(hole < SPLIT_TOP && hole % TABLE_BYTES == 0);
+            assert!(!valid_table(hole, SPLIT_TOP, &split_ram_cover));
+            for level in 0..3 {
+                assert_eq!(
+                    classify(hole | 1, level, SPLIT_TOP, &split_ram_cover),
+                    Step::Invalid
+                );
+            }
+        }
+        // A frame only partially inside an extent (trailing bytes uncovered) is rejected.
+        let partial_extent = |addr: u64, len: u64| {
+            addr.checked_add(len)
+                .map_or(false, |end| 0x0010_0000 <= addr && end <= 0x0010_1800)
+        };
+        assert!(valid_table(0x0010_0000, SPLIT_TOP, &partial_extent));
+        assert!(!valid_table(0x0010_1000, SPLIT_TOP, &partial_extent));
+
+        // Valid RAM frames on both sides of the hole are accepted.
+        assert!(valid_table(0x0020_0000, SPLIT_TOP, &split_ram_cover));
+        assert!(valid_table(0x1_0000_0000, SPLIT_TOP, &split_ram_cover));
+        assert!(valid_table(0x1_7fff_f000, SPLIT_TOP, &split_ram_cover));
+
+        let pml4 = 0x0020_0000u64;
+        let pdpt = 0x0020_1000u64;
+        let pd = 0x1_0000_0000u64;
+        let hole = 0x8000_0000u64;
+        let indices = [1, 2, 3, 4];
+
+        // Case 0: CR3 itself points into the hole -> 0 reads.
+        let mut reads: Vec<(u64, usize)> = Vec::new();
+        assert!(!walk_is_trustworthy(
+            hole,
+            indices,
+            SPLIT_TOP,
+            split_ram_cover,
+            |table: u64, idx: usize| {
+                reads.push((table, idx));
+                0
+            }
+        ));
+        assert!(reads.is_empty());
+
+        // Case 1: PML4E points into the hole -> only PML4 read, never hole.
+        reads.clear();
+        assert!(!walk_is_trustworthy(
+            pml4,
+            indices,
+            SPLIT_TOP,
+            split_ram_cover,
+            |table: u64, idx: usize| {
+                reads.push((table, idx));
+                assert_ne!(table, hole, "hole must never be dereferenced");
+                hole | 1
+            }
+        ));
+        assert_eq!(reads, vec![(pml4, 1)]);
+
+        // Case 2: PDPTE points into the hole -> PML4 + PDPT read, never hole.
+        reads.clear();
+        assert!(!walk_is_trustworthy(
+            pml4,
+            indices,
+            SPLIT_TOP,
+            split_ram_cover,
+            |table: u64, idx: usize| {
+                reads.push((table, idx));
+                assert_ne!(table, hole, "hole must never be dereferenced");
+                if table == pml4 {
+                    pdpt | 1
+                } else {
+                    hole | 1
+                }
+            }
+        ));
+        assert_eq!(reads, vec![(pml4, 1), (pdpt, 2)]);
+
+        // Case 3: PDE points into the hole -> PML4 + PDPT + PD read, never hole.
+        reads.clear();
+        assert!(!walk_is_trustworthy(
+            pml4,
+            indices,
+            SPLIT_TOP,
+            split_ram_cover,
+            |table: u64, idx: usize| {
+                reads.push((table, idx));
+                assert_ne!(table, hole, "hole must never be dereferenced");
+                if table == pml4 {
+                    pdpt | 1
+                } else if table == pdpt {
+                    pd | 1
+                } else {
+                    hole | 1
+                }
+            }
+        ));
+        assert_eq!(reads, vec![(pml4, 1), (pdpt, 2), (pd, 3)]);
+    }
+
+    #[test]
+    fn full_walk_accepts_absent_leaf_and_huge_paths_across_split_ram() {
+        let pml4 = 0x0020_0000u64;
+        let pdpt = 0x1_0000_0000u64;
+        let pd = 0x0020_2000u64;
+        let pt = 0x1_7fff_f000u64;
+        let indices = [5, 6, 7, 8];
+
+        // Normal 4 KiB leaf spanning low and high RAM extents -> 4 reads, trustworthy.
+        let mut reads: Vec<(u64, usize)> = Vec::new();
+        assert!(walk_is_trustworthy(
+            pml4,
+            indices,
+            SPLIT_TOP,
+            split_ram_cover,
+            |table: u64, idx: usize| {
+                reads.push((table, idx));
+                if table == pml4 {
+                    pdpt | 1
+                } else if table == pdpt {
+                    pd | 1
+                } else if table == pd {
+                    pt | 1
+                } else {
+                    // PT leaf pointing at MMIO BAR address (not RAM, allowed for leaves).
+                    0xfe00_0000 | 1
+                }
+            }
+        ));
+        assert_eq!(reads, vec![(pml4, 5), (pdpt, 6), (pd, 7), (pt, 8)]);
+
+        // Absent PD entry terminates cleanly without descending to PT.
+        reads.clear();
+        assert!(walk_is_trustworthy(
+            pml4,
+            indices,
+            SPLIT_TOP,
+            split_ram_cover,
+            |table: u64, idx: usize| {
+                reads.push((table, idx));
+                if table == pml4 {
+                    pdpt | 1
+                } else if table == pdpt {
+                    pd | 1
+                } else {
+                    0
+                }
+            }
+        ));
+        assert_eq!(reads, vec![(pml4, 5), (pdpt, 6), (pd, 7)]);
+
+        // 2 MiB PD huge leaf terminates cleanly without descending to PT.
+        reads.clear();
+        assert!(walk_is_trustworthy(
+            pml4,
+            indices,
+            SPLIT_TOP,
+            split_ram_cover,
+            |table: u64, idx: usize| {
+                reads.push((table, idx));
+                if table == pml4 {
+                    pdpt | 1
+                } else if table == pdpt {
+                    pd | 1
+                } else {
+                    0x8000_0081
+                }
+            }
+        ));
+        assert_eq!(reads, vec![(pml4, 5), (pdpt, 6), (pd, 7)]);
+
+        // Unpublished / empty extent map fails closed before any dereference.
+        reads.clear();
+        assert!(!walk_is_trustworthy(
+            pml4,
+            indices,
+            SPLIT_TOP,
+            |_: u64, _: u64| false,
+            |table: u64, idx: usize| {
+                reads.push((table, idx));
+                0
+            }
+        ));
+        assert!(reads.is_empty());
+    }
+}

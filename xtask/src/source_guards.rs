@@ -5770,3 +5770,98 @@ fn boot_early_df_ist_allocates_before_gate_and_routes_to_fatal_path() {
         "smp.rs must stay untouched by the early boot #DF IST3 change"
     );
 }
+
+#[test]
+fn bar_unmap_validates_with_identity_covers_and_serializes_walks() {
+    let pci = include_str!("../../kernel/src/hardware/pci.rs");
+    let body = rust_body_without_comments(pci, "unmap_bar");
+    assert_ordered(
+        &body,
+        &[
+            "let map_guard = BAR_MAP_LOCK.lock();",
+            "for i in 0..pages {",
+            "let va = vbase + i * crate::mm::PAGE_SIZE;",
+            "if !bar_walk_is_trustworthy(cr3, va) {",
+            "all_unmapped = false;",
+            "break;",
+            "let _ = crate::mm::vmm::unmap_page(cr3, va);",
+            "if !bar_walk_is_trustworthy(cr3, va) {",
+            "all_unmapped = false;",
+            "break;",
+            "if crate::mm::vmm::walk(cr3, va).is_some() {",
+            "all_unmapped = false;",
+            "drop(map_guard);",
+        ],
+    );
+    assert_eq!(body.matches("unmap_page(").count(), 1);
+    assert_eq!(body.matches("break;").count(), 2);
+    assert!(!body.contains(".is_err()"));
+
+    let remap = rust_body_without_comments(pci, "remap_bar");
+    assert_ordered(
+        &remap,
+        &[
+            "let _map_guard = BAR_MAP_LOCK.lock();",
+            "crate::mm::vmm::map_page(",
+        ],
+    );
+
+    let trust = rust_body_without_comments(pci, "bar_walk_is_trustworthy");
+    assert_ordered(
+        &trust,
+        &[
+            "walk_is_trustworthy(",
+            "[pml4_index(va), pdpt_index(va), pd_index(va), pt_index(va)]",
+            "crate::mm::mem_top()",
+            "crate::mm::identity_covers",
+            "read_entry",
+        ],
+    );
+    assert!(!trust.contains("unsafe"));
+}
+
+#[test]
+fn bar_unmap_quarantines_the_whole_range_before_free_list_reuse() {
+    let pci = include_str!("../../kernel/src/hardware/pci.rs");
+    let body = rust_body_without_comments(pci, "unmap_bar");
+    let tail = body.split_once("if !all_unmapped {").unwrap().1;
+    let wrapped = format!("fn quarantine() {{{tail}");
+    let quarantine = rust_body_without_comments(&wrapped, "quarantine");
+    assert!(quarantine.contains("return;"));
+    assert!(!quarantine.contains("release_mmio_va"));
+    assert!(!quarantine.contains("MMIO_FREE"));
+    assert_eq!(body.matches("release_mmio_va(").count(), 1);
+    assert_ordered(
+        &body,
+        &[
+            "drop(map_guard);",
+            "if !all_unmapped {",
+            "return;",
+            "release_mmio_va(vbase, map_size);",
+        ],
+    );
+}
+
+#[test]
+fn bar_unmap_quarantine_refusal_is_named_and_reported_once() {
+    let pci = include_str!("../../kernel/src/hardware/pci.rs");
+    assert!(pci.contains(concat!(
+        "static BAR_UNMAP_REFUSAL_REPORTED: core::sync::atomic::AtomicBool =\n",
+        "    core::sync::atomic::AtomicBool::new(false);",
+    )));
+    let body = rust_body_without_comments(pci, "unmap_bar");
+    assert_ordered(
+        &body,
+        &[
+            "drop(map_guard);",
+            "if !all_unmapped {",
+            "if !BAR_UNMAP_REFUSAL_REPORTED.swap(true, core::sync::atomic::Ordering::Relaxed) {",
+            "crate::kprintln!(",
+            "[PCI] BAR-UNMAP-REFUSED: VA range quarantined",
+            "return;",
+        ],
+    );
+    assert_eq!(body.matches("BAR_UNMAP_REFUSAL_REPORTED.swap(").count(), 1);
+    assert_eq!(body.matches("BAR-UNMAP-REFUSED").count(), 1);
+    assert_eq!(body.matches("unsafe").count(), 1, "only the existing CR3 read");
+}

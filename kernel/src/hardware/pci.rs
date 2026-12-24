@@ -348,6 +348,18 @@ static MMIO_FREE: crate::sync::SpinLock<MmioFreeList> = crate::sync::SpinLock::n
     len: 0,
 });
 
+/// Serializes page-table walks and mutations on `[MMIO_VA_BASE, MMIO_VA_LIMIT)`
+/// across [`remap_bar`] and [`unmap_bar`].
+///
+/// `[MMIO_VA_BASE, MMIO_VA_LIMIT)` is exclusively owned by `hardware::pci` (no
+/// other page-table writer targets this VA window), and callers hold exclusive
+/// lifetime ownership of a BAR window until `unmap_bar` retires it to
+/// `MMIO_FREE`. Holding this lock across validate, `unmap_page`, and post-check
+/// prevents concurrent BAR map/unmap operations from mutating shared page-table
+/// levels between those steps. Always dropped before `kprintln!` or
+/// `release_mmio_va` so it never nests with `CONSOLE_LOCKED` or `MMIO_FREE`.
+static BAR_MAP_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+
 /// Take the smallest freed window that fits `size`, splitting off the tail.
 fn reuse_mmio_va(size: u64) -> Option<u64> {
     let mut free = MMIO_FREE.lock();
@@ -431,16 +443,116 @@ pub fn map_bar(bar_phys: u64, size: u64, wc: bool) -> Option<u64> {
     let map_size = (size + 0xFFF) & !0xFFF;
     let vbase = alloc_mmio_va(map_size)?;
     if remap_bar(vbase, bar_phys, map_size, wc).is_none() {
-        // Do not leak a half-mapped window (and the VA) when a page map fails.
+        // Retire a partial map; an uncertain unmap keeps its VA quarantined.
         unmap_bar(vbase, map_size);
         return None;
     }
     Some(vbase)
 }
 
+// Pure policy shared with the host fixture; no page-table dereferences here.
+mod bar_retire_policy {
+    pub(super) const TABLE_BYTES: u64 = 4096;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Step {
+        Absent,
+        Leaf,
+        Next(u64),
+        Invalid,
+    }
+
+    pub(super) fn valid_table<F>(table: u64, mem_top: u64, covers: &F) -> bool
+    where
+        F: Fn(u64, u64) -> bool,
+    {
+        if table == 0 || table % TABLE_BYTES != 0 {
+            return false;
+        }
+        let Some(end) = table.checked_add(TABLE_BYTES) else {
+            return false;
+        };
+        end <= mem_top && covers(table, TABLE_BYTES)
+    }
+
+    pub(super) fn classify<F>(entry: u64, level: usize, mem_top: u64, covers: &F) -> Step
+    where
+        F: Fn(u64, u64) -> bool,
+    {
+        if level > 3 {
+            return Step::Invalid;
+        }
+        if entry & 1 == 0 {
+            return Step::Absent;
+        }
+        if level == 3 {
+            return Step::Leaf;
+        }
+        if entry & (1 << 7) != 0 {
+            return if level == 0 { Step::Invalid } else { Step::Leaf };
+        }
+        let next = entry & 0x000f_ffff_ffff_f000;
+        if valid_table(next, mem_top, covers) {
+            Step::Next(next)
+        } else {
+            Step::Invalid
+        }
+    }
+
+    pub(super) fn walk_is_trustworthy<C, R>(
+        cr3: u64,
+        indices: [usize; 4],
+        mem_top: u64,
+        covers: C,
+        mut read_entry: R,
+    ) -> bool
+    where
+        C: Fn(u64, u64) -> bool,
+        R: FnMut(u64, usize) -> u64,
+    {
+        let mut table = cr3;
+        if !valid_table(table, mem_top, &covers) {
+            return false;
+        }
+        for (level, index) in indices.into_iter().enumerate() {
+            match classify(read_entry(table, index), level, mem_top, &covers) {
+                Step::Absent | Step::Leaf => return true,
+                Step::Next(next) => table = next,
+                Step::Invalid => return false,
+            }
+        }
+        false
+    }
+}
+
+/// Validate every page-table frame against published identity-mapped RAM
+/// extents (`mm::identity_covers`) before either mutable unmap or read-only
+/// walk. A pointer into a below-`mem_top` unmapped hole is rejected before
+/// `read_entry` can dereference it.
+fn bar_walk_is_trustworthy(cr3: u64, va: u64) -> bool {
+    use self::bar_retire_policy::walk_is_trustworthy;
+    use crate::mm::vmm::{pd_index, pdpt_index, pml4_index, pt_index, read_entry};
+
+    walk_is_trustworthy(
+        cr3,
+        [pml4_index(va), pdpt_index(va), pd_index(va), pt_index(va)],
+        crate::mm::mem_top(),
+        crate::mm::identity_covers,
+        read_entry,
+    )
+}
+
+static BAR_UNMAP_REFUSAL_REPORTED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Unmap a region returned by [`map_bar`] and return its VA window for reuse.
-/// Pages that were never mapped are ignored; the TLB is flushed per page by
-/// `unmap_page`.
+///
+/// Serialized under [`BAR_MAP_LOCK`] across pre-validation, `unmap_page`, and
+/// post-check so no concurrent BAR map/unmap alters the shared page-table path
+/// mid-retirement. An invalid path stops further unmap attempts and quarantines
+/// the whole range, with one diagnostic per boot emitted after releasing
+/// [`BAR_MAP_LOCK`]. `unmap_page` retains its existing per-page local TLB
+/// invalidation.
 pub fn unmap_bar(vbase: u64, size: u64) {
     if size == 0 || vbase < MMIO_VA_BASE || vbase >= MMIO_VA_LIMIT {
         return;
@@ -455,10 +567,33 @@ pub fn unmap_bar(vbase: u64, size: u64) {
     if end > MMIO_VA_LIMIT {
         return;
     }
+    let map_guard = BAR_MAP_LOCK.lock();
     let cr3 = unsafe { crate::mm::vmm::read_cr3() };
     let pages = map_size / crate::mm::PAGE_SIZE;
+    let mut all_unmapped = true;
     for i in 0..pages {
-        let _ = crate::mm::vmm::unmap_page(cr3, vbase + i * crate::mm::PAGE_SIZE);
+        let va = vbase + i * crate::mm::PAGE_SIZE;
+        if !bar_walk_is_trustworthy(cr3, va) {
+            all_unmapped = false;
+            break;
+        }
+        let _ = crate::mm::vmm::unmap_page(cr3, va);
+        if !bar_walk_is_trustworthy(cr3, va) {
+            all_unmapped = false;
+            break;
+        }
+        if crate::mm::vmm::walk(cr3, va).is_some() {
+            all_unmapped = false;
+        }
+    }
+    drop(map_guard);
+    if !all_unmapped {
+        if !BAR_UNMAP_REFUSAL_REPORTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            crate::kprintln!(
+                "[PCI] BAR-UNMAP-REFUSED: VA range quarantined base=0x{vbase:x} size=0x{map_size:x}"
+            );
+        }
+        return;
     }
     release_mmio_va(vbase, map_size);
 }
@@ -470,6 +605,7 @@ pub fn remap_bar(vbase: u64, bar_phys: u64, size: u64, wc: bool) -> Option<()> {
         return None;
     }
     let map_size = (size + 0xFFF) & !0xFFF;
+    let _map_guard = BAR_MAP_LOCK.lock();
     let cr3 = unsafe { crate::mm::vmm::read_cr3() };
     let attrs = bar_attrs(wc);
     let pages = map_size / crate::mm::PAGE_SIZE;
