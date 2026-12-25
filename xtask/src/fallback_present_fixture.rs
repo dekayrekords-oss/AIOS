@@ -44,7 +44,7 @@ mod console_graphics {
     pub use crate::graphics_tests::{surface, framebuffer::PixelFormat};
     pub use surface::Color;
     pub fn descriptor() -> Option<crate::graphics_tests::framebuffer::FramebufferDescriptor> {
-        if super::HIDE_DESC.with(Cell::get) {
+        if super::HIDE_DESC.with(std::cell::Cell::get) {
             return None;
         }
         super::MODEL.with(|model| model.borrow().as_ref().map(|model| model.desc))
