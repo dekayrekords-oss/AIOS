@@ -21,10 +21,13 @@ use super::framing::{read_u16, read_u32, read_u64, FrameError};
 // `src/nvidia/inc/kernel/vgpu/rpc_global_enums.h:252-275`.
 
 /// `NV_VGPU_MSG_EVENT_FIRST_EVENT` — the first event number.
+#[cfg(test)]
 pub const EVENT_FIRST_EVENT: u32 = 0x1000;
 /// `NV_VGPU_MSG_EVENT_GSP_INIT_DONE` — the GSP is up.
+#[cfg(test)]
 pub const EVENT_GSP_INIT_DONE: u32 = 0x1001;
 /// `NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER`.
+#[cfg(test)]
 pub const EVENT_GSP_RUN_CPU_SEQUENCER: u32 = 0x1002;
 /// `NV_VGPU_MSG_EVENT_POST_EVENT`.
 pub const EVENT_POST_EVENT: u32 = 0x1003;
@@ -32,12 +35,15 @@ pub const EVENT_POST_EVENT: u32 = 0x1003;
 pub const EVENT_RC_TRIGGERED: u32 = 0x1004;
 /// `NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED` — see [`MmuFaultQueued`]; the payload
 /// travels as a GMCAPI command, not as an RM RPC event body.
+#[cfg(test)]
 pub const EVENT_MMU_FAULT_QUEUED: u32 = 0x1005;
 /// `NV_VGPU_MSG_EVENT_OS_ERROR_LOG`.
 pub const EVENT_OS_ERROR_LOG: u32 = 0x1006;
 /// `NV_VGPU_MSG_EVENT_SEMAPHORE_SCHEDULE_CALLBACK`.
+#[cfg(test)]
 pub const EVENT_SEMAPHORE_SCHEDULE_CALLBACK: u32 = 0x100b;
 /// `NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT`.
+#[cfg(test)]
 pub const EVENT_UCODE_LIBOS_PRINT: u32 = 0x100c;
 
 // ── Xid error numbers ───────────────────────────────────────────────────────
@@ -47,13 +53,17 @@ pub const EVENT_UCODE_LIBOS_PRINT: u32 = 0x100c;
 /// `GSP_RPC_TIMEOUT` = 119 (`nverror.h:114`).
 pub const XID_GSP_RPC_TIMEOUT: u32 = 119;
 /// `GSP_ERROR` = 120 (`nverror.h:115`). Both heartbeat timeouts report this.
+#[cfg(test)]
 pub const XID_GSP_ERROR: u32 = 120;
 /// `UNRECOVERABLE_ECC_ERROR_ESCAPE` = 140 (`nverror.h:135`). The GSP poison
 /// path returns this immediately, outside the normal classification.
+#[cfg(test)]
 pub const XID_UNRECOVERABLE_ECC_ERROR_ESCAPE: u32 = 140;
 /// `MEMORY_SUBSYSTEM_ERROR` = 175 (`nverror.h:170`).
+#[cfg(test)]
 pub const XID_MEMORY_SUBSYSTEM_ERROR: u32 = 175;
 /// `GPU_CONTAINMENT_ERROR` = 179 (`nverror.h:174`).
+#[cfg(test)]
 pub const XID_GPU_CONTAINMENT_ERROR: u32 = 179;
 /// `INVALID_CHID` — `rpc_os_error_log_v17_00.chid` carries this when the error
 /// is not tied to a channel (`kernel_gsp.c`, `_kgspRpcOsErrorLog`).
@@ -139,6 +149,7 @@ pub fn decode_post_event(buf: &[u8]) -> Result<PostEvent, FrameError> {
 }
 
 /// The `eventData[]` slice of a decoded `POST_EVENT`.
+#[cfg(test)]
 pub fn post_event_data<'a>(buf: &'a [u8], event: &PostEvent) -> Result<&'a [u8], FrameError> {
     let start = POST_EVENT_FIXED_BYTES;
     let end = start
@@ -231,6 +242,7 @@ pub struct RcTriggered {
     pub rc_journal_buffer_size: u32,
 }
 
+#[cfg(test)]
 impl RcTriggered {
     /// The 64-bit instance-block address the driver reconstructs:
     /// `((NvU64)instblkAddrHi << 32) | instblkAddrLo`
@@ -282,6 +294,7 @@ pub fn decode_rc_triggered(buf: &[u8]) -> Result<RcTriggered, FrameError> {
 }
 
 /// The `rcJournalBuffer[]` slice of a decoded `RC_TRIGGERED`.
+#[cfg(test)]
 pub fn rc_journal_buffer<'a>(buf: &'a [u8], rc: &RcTriggered) -> Result<&'a [u8], FrameError> {
     let start = RC_FIXED_BYTES;
     let end = start
@@ -327,6 +340,7 @@ pub struct OsErrorLog {
     pub err_string_len: usize,
 }
 
+#[cfg(test)]
 impl OsErrorLog {
     /// True when the error is tied to a channel, i.e. `chid != INVALID_CHID`.
     pub const fn is_channel_bound(&self) -> bool {
@@ -363,6 +377,7 @@ pub fn decode_os_error_log(buf: &[u8]) -> Result<OsErrorLog, FrameError> {
 
 /// The NUL-terminated prefix of `errString` as bytes, for a caller that prints
 /// it. `Truncated` if the buffer is short.
+#[cfg(test)]
 pub fn os_error_log_string<'a>(buf: &'a [u8], log: &OsErrorLog) -> Result<&'a [u8], FrameError> {
     if buf.len() < OS_ERROR_LOG_BYTES {
         return Err(FrameError::Truncated);
@@ -395,11 +410,14 @@ pub fn os_error_log_string<'a>(buf: &'a [u8], log: &OsErrorLog) -> Result<&'a [u
 pub struct MmuFaultQueued;
 
 /// `GMCAPI_CATEGORY_MEMORY_MGMT` = 0x04 (`gmcapi_table.h:284`).
+#[cfg(test)]
 pub const GMCAPI_CATEGORY_MEMORY_MGMT: u32 = 0x04;
 /// `GMCAPI_ID(cat, id)` = `((cat & 0xFF) << 16) | (id & 0xFFFF)`
 /// (`gmcapi_table.h:74`), so `GMCAPI_ID(MEMORY_MGMT, 0x0001)` = 0x0004_0001.
+#[cfg(test)]
 pub const GMCAPI_CMD_MMU_FAULT_QUEUED: u32 = (GMCAPI_CATEGORY_MEMORY_MGMT << 16) | 0x0001;
 /// `GMCAPI_FLAGS_FIRE_AND_FORGET` = 0x00000001 (`gmcapi_base.h`).
+#[cfg(test)]
 pub const GMCAPI_FLAGS_FIRE_AND_FORGET: u32 = 0x0000_0001;
 
 // ── GMCAPI header ───────────────────────────────────────────────────────────
@@ -420,13 +438,17 @@ pub const GMCAPI_RESERVED: usize = 20;
 /// `data[]` offset, i.e. the header size: 16 + 4 + 20 = 40.
 pub const GMCAPI_HEADER_BYTES: usize = 40;
 /// `GMCAPI_HEADER_COMMAND_ID_MASK` (`gmcapi_base.h:47`).
+#[cfg(test)]
 pub const GMCAPI_HEADER_COMMAND_ID_MASK: u32 = 0x00ff_ffff;
 /// `GMCAPI_HEADER_COMMAND_FLAGS_MASK` (`gmcapi_base.h:51`).
+#[cfg(test)]
 pub const GMCAPI_HEADER_COMMAND_FLAGS_MASK: u32 = 0xff00_0000;
 /// `GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE` (`gmcapi_base.h:59`).
+#[cfg(test)]
 pub const GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE: u32 = 0x0100_0000;
 /// `GMCAPI_HEADER_COMMAND_FLAGS_INVALID_MASK` (`gmcapi_base.h:53-54`): the flag
 /// bits that are not currently defined as valid.
+#[cfg(test)]
 pub const GMCAPI_HEADER_COMMAND_FLAGS_INVALID_MASK: u32 =
     GMCAPI_HEADER_COMMAND_FLAGS_MASK & !GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE;
 
@@ -446,6 +468,7 @@ pub struct GmcapiHeader {
     pub reserved_dirty: bool,
 }
 
+#[cfg(test)]
 impl GmcapiHeader {
     /// `GMCAPI_HEADER_COMMAND_ID(cmd)`.
     pub const fn command_id(&self) -> u32 {
@@ -501,6 +524,7 @@ pub fn decode_gmcapi_header(buf: &[u8]) -> Result<GmcapiHeader, FrameError> {
 // ── Timeout classification ──────────────────────────────────────────────────
 
 /// `GSP_ERROR_TYPE` (`kernel_gsp.c:112-121`), in declaration order.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GspErrorType {
     /// `GSP_ERROR_TYPE_NO_ERROR`.
@@ -518,8 +542,10 @@ pub enum GspErrorType {
 }
 
 /// `GSP_ERROR_TYPE_COUNT` (`kernel_gsp.c:120`).
+#[cfg(test)]
 pub const GSP_ERROR_TYPE_COUNT: usize = 6;
 
+#[cfg(test)]
 impl GspErrorType {
     /// The declaration index, so a caller can index a per-type table.
     pub const fn index(self) -> usize {
@@ -547,6 +573,7 @@ impl GspErrorType {
 }
 
 /// `GSP_TIMEOUT_CHECK_ORIGIN` (`kernel_gsp.c:167-173`).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeoutOrigin {
     /// `GSP_TIMEOUT_CHECK_ORIGIN_NONE`.
@@ -558,9 +585,11 @@ pub enum TimeoutOrigin {
 }
 
 /// `GSP_TIMEOUT_CHECK_ORIGIN_COUNT` (`kernel_gsp.c:172`).
+#[cfg(test)]
 pub const GSP_TIMEOUT_CHECK_ORIGIN_COUNT: usize = 3;
 
 /// The result of classifying one timeout.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimeoutVerdict {
     /// The error type the driver assigns.
@@ -574,6 +603,7 @@ pub struct TimeoutVerdict {
     pub containment_code: u32,
 }
 
+#[cfg(test)]
 impl TimeoutVerdict {
     /// True when this verdict reports no error at all, which is what
     /// `_kgspCheckAndLogTimeout` returns for an origin that matched nothing.
@@ -584,6 +614,7 @@ impl TimeoutVerdict {
 
 /// The facts a classifier needs about the running driver, all taken as inputs
 /// so this stays pure.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimeoutState {
     /// `pRpc->timeoutCount` — how many RPCs have timed out.
@@ -626,6 +657,7 @@ pub struct TimeoutState {
 ///    RPC origin defers to `_kgspIsRpcTimeoutFatal`; a periodic healthcheck
 ///    treats everything as fatal except a heartbeat `GSP_ERROR` when
 ///    classification is inactive.
+#[cfg(test)]
 pub fn classify_timeout(origin: TimeoutOrigin, state: &TimeoutState) -> TimeoutVerdict {
     // 1. Poison: its own side effects, returned immediately, not overridable.
     if state.poison_error {
@@ -704,6 +736,7 @@ pub fn classify_timeout(origin: TimeoutOrigin, state: &TimeoutState) -> TimeoutV
 ///    the caller can downgrade it to `GSP_RPC_TIMEOUT`;
 /// 3. "all other errors would be fatal, such as HW errors";
 /// 4. a plain `GSP_RPC_TIMEOUT` is not fatal.
+#[cfg(test)]
 pub fn is_rpc_timeout_fatal(state: &TimeoutState, error_num: u32) -> bool {
     if state.rpc_timeout_count == state.rpc_timeout_reset_threshold {
         return true;
@@ -719,6 +752,7 @@ pub fn is_rpc_timeout_fatal(state: &TimeoutState, error_num: u32) -> bool {
 
 /// `_kgspHeartbeatIsInitialized` (`kernel_gsp.c:3767-3771`): both heartbeat
 /// timeouts must be non-zero for the heartbeat path to be usable.
+#[cfg(test)]
 pub const fn heartbeat_is_initialized(
     rm_heartbeat_timeout_ms: u64,
     libos_heartbeat_timeout_ms: u64,
@@ -730,6 +764,7 @@ pub const fn heartbeat_is_initialized(
 /// ("Set the GSP-RM heartbeat timeout to 2x the default timeout. This is to
 /// ensure that GSP-RM is confidently hung and that there are no slow RPCs.",
 /// `kernel_gsp.c:2780-2790`), unless an override is present.
+#[cfg(test)]
 pub const fn rm_heartbeat_timeout_ms(default_timeout_ms: u64, override_ms: u64) -> u64 {
     if override_ms != 0 {
         override_ms
@@ -739,6 +774,7 @@ pub const fn rm_heartbeat_timeout_ms(default_timeout_ms: u64, override_ms: u64) 
 }
 
 /// True for an event number in the `NV_VGPU_MSG_EVENT_*` range.
+#[cfg(test)]
 pub const fn is_event_number(function: u32) -> bool {
     function >= EVENT_FIRST_EVENT
 }

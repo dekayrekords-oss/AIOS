@@ -30,12 +30,16 @@ pub const MSGQ_VERSION_MAJOR: u16 = 2;
 pub const MSGQ_VERSION_MINOR: u16 = 0;
 
 /// `FCN_FLAG_BACKEND_ACCESS_READ` (`msgq.h:43`).
+#[cfg(test)]
 pub const FCN_FLAG_BACKEND_ACCESS_READ: u32 = 0x0000;
 /// `FCN_FLAG_BACKEND_ACCESS_WRITE` (`msgq.h:44`).
+#[cfg(test)]
 pub const FCN_FLAG_BACKEND_ACCESS_WRITE: u32 = 0x0001;
 /// `FCN_FLAG_BACKEND_QUEUE_RX` (`msgq.h:48`).
+#[cfg(test)]
 pub const FCN_FLAG_BACKEND_QUEUE_RX: u32 = 0x0000;
 /// `FCN_FLAG_BACKEND_QUEUE_TX` (`msgq.h:49`).
+#[cfg(test)]
 pub const FCN_FLAG_BACKEND_QUEUE_TX: u32 = 0x0100;
 
 // ── Backing-store header ────────────────────────────────────────────────────
@@ -75,6 +79,7 @@ pub enum MsgqError {
     /// MSGQ_META_MAX_ALIGN]`.
     BadAlign,
     /// The backing store pointer was null.
+    #[cfg(test)]
     NullBackingStore,
     /// The backing store is too small for the header plus one entry.
     TooSmall,
@@ -97,6 +102,7 @@ pub enum MsgqError {
     OutOfBounds,
 }
 
+#[cfg(test)]
 impl MsgqError {
     /// A short static reason, so a caller can print without allocating.
     pub const fn reason(self) -> &'static str {
@@ -297,6 +303,7 @@ pub struct Msgq<M: MsgqMemory> {
     /// `rxAvail` — cached, "may undercount".
     rx_avail: u32,
     /// How many stale-`SEEN` messages the receive path skipped.
+    #[cfg(test)]
     seen_skipped: u32,
     /// `txLinked`.
     tx_linked: bool,
@@ -317,6 +324,7 @@ impl<M: MsgqMemory> Msgq<M> {
             rx_write_ptr: 0,
             rx_read_ptr: 0,
             rx_avail: 0,
+            #[cfg(test)]
             seen_skipped: 0,
             tx_linked: false,
             rx_linked: false,
@@ -522,6 +530,7 @@ impl<M: MsgqMemory> Msgq<M> {
     }
 
     /// `msgqTxGetPending` (`msgq.c:383-399`): how many slots are in flight.
+    #[cfg(test)]
     pub fn tx_get_pending(&mut self) -> u32 {
         let Some(tx) = self.tx else {
             return 0;
@@ -610,16 +619,19 @@ impl<M: MsgqMemory> Msgq<M> {
 
     /// The cached TX read pointer (`txReadPtr`), for a test that checks the
     /// reset-recovery branch.
+    #[cfg(test)]
     pub fn tx_read_ptr_value(&self) -> u32 {
         self.tx_read_ptr
     }
 
     /// The monotonic RX read pointer.
+    #[cfg(test)]
     pub fn rx_read_ptr(&self) -> u32 {
         self.rx_read_ptr
     }
 
     /// How many stale-`SEEN` messages [`Msgq::rx_receive`] skipped.
+    #[cfg(test)]
     pub fn seen_skipped(&self) -> u32 {
         self.seen_skipped
     }
@@ -663,6 +675,7 @@ impl<M: MsgqMemory> Msgq<M> {
                 return Err(MsgqError::NoSpace);
             }
             ignores -= 1;
+            #[cfg(test)]
             self.seen_skipped += 1;
             self.rx_mark_consumed(1)?;
         }

@@ -73,18 +73,24 @@ pub const METHOD_MAX: u32 = PKHDR_ADDRESS_MASK << 2;
 /// module and the stand-in model.
 pub const OPCODE_INCR: u32 = 1;
 /// `NV906F_DMA_SEC_OP_GRP0_USE_TERT`.
+#[cfg(test)]
 pub const OPCODE_GRP0_USE_TERT: u32 = 0;
 /// `NV906F_DMA_SEC_OP_GRP2_USE_TERT`.
+#[cfg(test)]
 pub const OPCODE_GRP2_USE_TERT: u32 = 2;
 /// `NV906F_DMA_SEC_OP_NON_INC_METHOD`. Refused: `cl906f.h` names no field
 /// layout for it, so modelling it would be a guess.
+#[cfg(test)]
 pub const OPCODE_NON_INC: u32 = 3;
 /// `NV906F_DMA_SEC_OP_IMMD_DATA_METHOD`. Refused: its data is bits 28:16, and
 /// every method modelled here takes a full 32-bit word.
+#[cfg(test)]
 pub const OPCODE_IMMD: u32 = 4;
 /// `NV906F_DMA_SEC_OP_ONE_INC`.
+#[cfg(test)]
 pub const OPCODE_ONE_INC: u32 = 5;
 /// `NV906F_DMA_SEC_OP_RESERVED6`.
+#[cfg(test)]
 pub const OPCODE_RESERVED6: u32 = 6;
 /// `NV906F_DMA_SEC_OP_END_PB_SEGMENT`. Refused: the stand-in models one
 /// segment, so there is nothing to end.
@@ -94,6 +100,7 @@ pub const OPCODE_END_PB_SEGMENT: u32 = 7;
 pub const SUBC_NVC6C0: u32 = 1;
 
 /// One decoded method header.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
     /// `NV906F_DMA_SEC_OP`, bits 31:29.
@@ -108,6 +115,7 @@ pub struct Header {
 
 /// Split a header word into its fields. Every field is masked, so a word with
 /// junk in the unused bits decodes to the same header the hardware would see.
+#[cfg(test)]
 pub fn decode_header(word: u32) -> Header {
     Header {
         opcode: word >> PKHDR_OPCODE_SHIFT,
@@ -165,6 +173,7 @@ pub const NVC6C0_SET_NOTIFY_B: u32 = 0x0108;
 /// `NVC6C0_NOTIFY`: `TYPE 31:0`.
 pub const NVC6C0_NOTIFY: u32 = 0x010c;
 /// `NVC6C0_WAIT_FOR_IDLE`: `V 31:0`.
+#[cfg(test)]
 pub const NVC6C0_WAIT_FOR_IDLE: u32 = 0x0110;
 /// `NVC6C0_SET_QMD_VERSION`: `CURRENT 15:0`, `OLDEST_SUPPORTED 31:16`.
 pub const NVC6C0_SET_QMD_VERSION: u32 = 0x0288;
@@ -193,11 +202,13 @@ pub const fn set_object_word(class_id: u32, engine_id: u32) -> u32 {
 }
 
 /// The class a `SET_OBJECT` word binds.
+#[cfg(test)]
 pub const fn set_object_class(word: u32) -> u32 {
     word & SET_OBJECT_CLASS_ID_MASK
 }
 
 /// Whether this module (and the stand-in) models the method at all.
+#[cfg(test)]
 pub const fn is_modelled_method(method: u32) -> bool {
     matches!(
         method,
@@ -249,11 +260,13 @@ pub const fn nak_qmd_version_word() -> u32 {
 }
 
 /// The `CURRENT` half of a version word.
+#[cfg(test)]
 pub const fn qmd_version_current(word: u32) -> u32 {
     word & QMD_VERSION_CURRENT_MASK
 }
 
 /// The `OLDEST_SUPPORTED` half of a version word.
+#[cfg(test)]
 pub const fn qmd_version_oldest(word: u32) -> u32 {
     (word >> QMD_VERSION_OLDEST_SHIFT) & QMD_VERSION_CURRENT_MASK
 }
@@ -261,11 +274,13 @@ pub const fn qmd_version_oldest(word: u32) -> u32 {
 // ── the notify address ─────────────────────────────────────────────────────
 
 /// `NVC6C0_SET_NOTIFY_A_ADDRESS_UPPER`: bits 7:0.
+#[cfg(test)]
 pub const NOTIFY_ADDRESS_UPPER_MASK: u32 = 0x0000_00ff;
 /// The two methods together carry 8 + 32 bits.
 pub const NOTIFY_ADDRESS_BITS: u32 = 40;
 
 /// The address `SET_NOTIFY_A` (upper) and `SET_NOTIFY_B` (lower) name.
+#[cfg(test)]
 pub const fn notify_address(upper: u32, lower: u32) -> u64 {
     (((upper & NOTIFY_ADDRESS_UPPER_MASK) as u64) << 32) | (lower as u64)
 }
@@ -306,11 +321,13 @@ impl<'a> PushBuilder<'a> {
     }
 
     /// Whether nothing has been written.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     /// The stream written so far.
+    #[cfg(test)]
     pub fn words(&self) -> &[u32] {
         &self.words[..self.len]
     }
@@ -344,6 +361,7 @@ impl<'a> PushBuilder<'a> {
     }
 
     /// `WAIT_FOR_IDLE` with a zero `V`.
+    #[cfg(test)]
     pub fn wait_for_idle(&mut self) -> Result<(), PushError> {
         self.method(NVC6C0_WAIT_FOR_IDLE, &[0])
     }
@@ -398,6 +416,7 @@ pub fn build_exit_test_stream(
 // ── interpreting a stream (what the stand-in mirrors) ──────────────────────
 
 /// What a stream did, in the order it ran.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Outcome {
     /// Methods that executed.
@@ -424,6 +443,7 @@ pub struct Outcome {
 /// write and its interrupt — the engine executes in order — so a caller that has
 /// to know what already happened reads [`interpret_with_outcome`] instead of
 /// this alone.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmitError {
     /// An opcode this module does not model (anything but `OPCODE_INCR`).
@@ -459,6 +479,7 @@ pub enum SubmitError {
 /// A refusal drops the outcome: a stream that already ran a `NOTIFY` before the
 /// offending word did write its word and did raise its interrupt, and this
 /// signature cannot say so. [`interpret_with_outcome`] is the one that can.
+#[cfg(test)]
 pub fn interpret(words: &[u32]) -> Result<Outcome, SubmitError> {
     let (outcome, result) = interpret_with_outcome(words);
     result.map(|()| outcome)
@@ -471,6 +492,7 @@ pub fn interpret(words: &[u32]) -> Result<Outcome, SubmitError> {
 /// executes methods in order and an interrupt already raised is not withdrawn.
 /// This is the signature that models that: `outcome` says what ran before the
 /// refusal, `result` says why the walk stopped.
+#[cfg(test)]
 pub fn interpret_with_outcome(words: &[u32]) -> (Outcome, Result<(), SubmitError>) {
     let mut out = Outcome::default();
     let mut at = 0usize;

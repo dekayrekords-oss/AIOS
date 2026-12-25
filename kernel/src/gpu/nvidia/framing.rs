@@ -63,10 +63,12 @@ pub const MCTP_MSG_HEADER_NVDM_TYPE_MASK: u32 = 0xff;
 /// `MCTP_MSG_HEADER_TYPE_VENDOR_PCI` (`mctp_format.h:57`), what the driver uses.
 pub const MCTP_MSG_HEADER_TYPE_VENDOR_PCI: u32 = 0x7e;
 /// `MCTP_MSG_HEADER_TYPE_VENDOR_IANA` (`mctp_format.h:58`).
+#[cfg(test)]
 pub const MCTP_MSG_HEADER_TYPE_VENDOR_IANA: u32 = 0x7f;
 /// `MCTP_MSG_HEADER_VENDOR_ID_NV` (`mctp_format.h:60`).
 pub const MCTP_MSG_HEADER_VENDOR_ID_NV: u32 = 0x10de;
 /// `MCTP_MSG_HEADER_VENDOR_ID_IANA_NV` (`mctp_format.h:61`).
+#[cfg(test)]
 pub const MCTP_MSG_HEADER_VENDOR_ID_IANA_NV: u32 = 0x1647;
 
 // ── NVDM message types ──────────────────────────────────────────────────────
@@ -78,8 +80,10 @@ pub const NVDM_TYPE_RM_RPC: u32 = 0x25;
 /// `NVDM_TYPE_GMCAPI` — GSP-RM GMCAPI messages (`nvdm_format.h:53`).
 pub const NVDM_TYPE_GMCAPI: u32 = 0x26;
 /// `NVDM_TYPE_RESET` (`nvdm_format.h:44`), the lowest allocated type.
+#[cfg(test)]
 pub const NVDM_TYPE_RESET: u32 = 0x4;
 /// `NVDM_TYPE_FSP_GSP_RM_METHOD_OF_COMMS` (`nvdm_format.h:51`), the highest.
+#[cfg(test)]
 pub const NVDM_TYPE_FSP_GSP_RM_METHOD_OF_COMMS: u32 = 0x23;
 
 // ── Queue element magic ─────────────────────────────────────────────────────
@@ -109,6 +113,7 @@ pub const QE_NVDM_HEADER_OFFSET: usize = 12;
 pub const QE_UNION_OFFSET: usize = 16;
 /// `GSP_MSG_QUEUE_ENCRYPTION_TAG` size: `authTagBuffer[16]`
 /// (`message_queue_priv.h:46-49`).
+#[cfg(test)]
 pub const QE_ENCRYPTION_TAG_BYTES: usize = 16;
 /// `nvdmPayloadSize` offset in the unencrypted tail.
 pub const QE_NOENC_PAYLOAD_SIZE_OFFSET: usize = 16;
@@ -117,10 +122,13 @@ pub const QE_NOENC_RESERVED_OFFSET: usize = 20;
 /// `payload[]` offset in the unencrypted tail.
 pub const QE_NOENC_PAYLOAD_OFFSET: usize = 24;
 /// `nvdmPayloadSize` offset in the encrypted tail.
+#[cfg(test)]
 pub const QE_ENC_PAYLOAD_SIZE_OFFSET: usize = 32;
 /// `reserved` offset in the encrypted tail.
+#[cfg(test)]
 pub const QE_ENC_RESERVED_OFFSET: usize = 36;
 /// `payload[]` offset in the encrypted tail.
+#[cfg(test)]
 pub const QE_ENC_PAYLOAD_OFFSET: usize = 40;
 
 /// `GSP_MSG_QUEUE_ELEMENT_SIZE_NO_ENCRYPTION` (`message_queue_priv.h:127-128`):
@@ -128,10 +136,12 @@ pub const QE_ENC_PAYLOAD_OFFSET: usize = 40;
 pub const QE_SIZE_NO_ENCRYPTION: usize = 24;
 /// `GSP_MSG_QUEUE_ELEMENT_SIZE_WITH_ENCRYPTION` (`message_queue_priv.h:126`):
 /// `sizeof(GSP_MSG_QUEUE_ELEMENT)` = 16 + 16 + 8.
+#[cfg(test)]
 pub const QE_SIZE_WITH_ENCRYPTION: usize = 40;
 /// `GSP_MSG_QUEUE_ELEMENT_ENCRYPTION_OFFSET` (`message_queue_priv.h:123-124`):
 /// `NV_OFFSETOF(..., withEncryption) + sizeof(GSP_MSG_QUEUE_ENCRYPTION_TAG)`
 /// = 16 + 16. The first encrypted byte.
+#[cfg(test)]
 pub const QE_ENCRYPTION_OFFSET: usize = 32;
 
 // ── Queue sizing ────────────────────────────────────────────────────────────
@@ -149,12 +159,15 @@ pub const DEFAULT_COMMAND_QUEUE_SIZE: u64 = 0x4_0000;
 /// `_getMsgQueueParams`).
 pub const DEFAULT_STATUS_QUEUE_SIZE: u64 = 0x8_0000;
 /// `queueElementSizeMin` — `RM_PAGE_SIZE` (`message_queue_cpu.c`).
+#[cfg(test)]
 pub const QUEUE_ELEMENT_SIZE_MIN: u64 = RM_PAGE_SIZE;
 /// `queueElementSizeMax` — `RM_PAGE_SIZE * 16` (`message_queue_cpu.c`).
 pub const QUEUE_ELEMENT_SIZE_MAX: u64 = RM_PAGE_SIZE * 16;
 /// `queueHeaderAlign` — 4 (`message_queue_cpu.c`).
+#[cfg(test)]
 pub const QUEUE_HEADER_ALIGN: u32 = 4;
 /// `queueElementAlign` — `RM_PAGE_SHIFT` (`message_queue_cpu.c`).
+#[cfg(test)]
 pub const QUEUE_ELEMENT_ALIGN: u32 = RM_PAGE_SHIFT;
 
 // ── RPC message header ──────────────────────────────────────────────────────
@@ -188,6 +201,7 @@ pub const RPC_HEADER_VERSION_MINOR_TOT: u32 = 0;
 /// `NV_VGPU_MSG_SIGNATURE_VALID` — "VRPC" (`rpc_headers.h:61`).
 pub const RPC_SIGNATURE_VALID: u32 = 0x4350_5256;
 /// `NV_VGPU_MSG_SIGNATURE_VALID_MCTP` — "MCTP" (`rpc_headers.h:63`).
+#[cfg(test)]
 pub const RPC_SIGNATURE_VALID_MCTP: u32 = 0x4D43_5450;
 /// `NV_VGPU_MSG_HEADER_VERSION_MAJOR` field — bits 31:24 (`rpc_headers.h:56`).
 pub const RPC_VERSION_MAJOR_SHIFT: u32 = 24;
@@ -196,13 +210,20 @@ pub const RPC_VERSION_MINOR_SHIFT: u32 = 16;
 
 /// Word indices in a queue element, from `rpc_headers.h:65-70`:
 /// `NV_VGPU_MSG_MCTP_INDEX_*`. Used when the element is viewed as a DWORD array.
+#[cfg(test)]
 pub const MCTP_INDEX_MAGIC: usize = 0;
+#[cfg(test)]
 pub const MCTP_INDEX_PAYLOAD_SIZE: usize = 1;
+#[cfg(test)]
 pub const MCTP_INDEX_MCTP_HEADER: usize = 2;
+#[cfg(test)]
 pub const MCTP_INDEX_NVDM_HEADER: usize = 3;
+#[cfg(test)]
 pub const MCTP_INDEX_NVDM_PAYLOAD_SIZE: usize = 4;
+#[cfg(test)]
 pub const MCTP_INDEX_NVDM_RESERVED: usize = 5;
 /// `NV_VGPU_MSG_MCTP_INDEX_COUNT` (`rpc_headers.h:72`).
+#[cfg(test)]
 pub const MCTP_INDEX_COUNT: usize = 6;
 
 // ── Errors ──────────────────────────────────────────────────────────────────
@@ -227,15 +248,18 @@ pub enum FrameError {
     /// The NVDM type is not one this driver sends.
     BadNvdmType,
     /// `nvdmPayloadSize` disagreed with `mctpPayloadSize`.
+    #[cfg(test)]
     SizeMismatch,
     /// The RPC header version was not 3.0.
     BadRpcVersion,
     /// The RPC signature was not `NV_VGPU_MSG_SIGNATURE_VALID`.
     BadRpcSignature,
     /// An RPC header field exceeded the width the wire format gives it.
+    #[cfg(test)]
     FieldTooWide,
 }
 
+#[cfg(test)]
 impl FrameError {
     /// A short static reason, so a caller can print without allocating.
     pub const fn reason(self) -> &'static str {
@@ -309,11 +333,13 @@ pub const fn mctp_version_of(transport_header: u32) -> u32 {
 }
 
 /// The SOM flag of a transport header.
+#[cfg(test)]
 pub const fn som_of(transport_header: u32) -> bool {
     (transport_header >> MCTP_HEADER_SOM_SHIFT) & 1 != 0
 }
 
 /// The EOM flag of a transport header.
+#[cfg(test)]
 pub const fn eom_of(transport_header: u32) -> bool {
     (transport_header >> MCTP_HEADER_EOM_SHIFT) & 1 != 0
 }
@@ -352,6 +378,7 @@ pub fn read_u16(buf: &[u8], offset: usize) -> Result<u16, FrameError> {
 }
 
 /// Write a little-endian `u16` at `offset`, or `Truncated` if the buffer is short.
+#[cfg(test)]
 pub fn write_u16(buf: &mut [u8], offset: usize, value: u16) -> Result<(), FrameError> {
     let end = offset.checked_add(2).ok_or(FrameError::Truncated)?;
     let slot = buf.get_mut(offset..end).ok_or(FrameError::Truncated)?;
@@ -384,6 +411,7 @@ pub enum Encryption {
     /// No tag: `GSP_MSG_QUEUE_ELEMENT_SIZE_NO_ENCRYPTION` = 24 bytes of header.
     None,
     /// Tag present: `GSP_MSG_QUEUE_ELEMENT_SIZE_WITH_ENCRYPTION` = 40 bytes.
+    #[cfg(test)]
     Enabled,
 }
 
@@ -392,6 +420,7 @@ impl Encryption {
     pub const fn header_bytes(self) -> usize {
         match self {
             Encryption::None => QE_SIZE_NO_ENCRYPTION,
+            #[cfg(test)]
             Encryption::Enabled => QE_SIZE_WITH_ENCRYPTION,
         }
     }
@@ -400,6 +429,7 @@ impl Encryption {
     pub const fn payload_size_offset(self) -> usize {
         match self {
             Encryption::None => QE_NOENC_PAYLOAD_SIZE_OFFSET,
+            #[cfg(test)]
             Encryption::Enabled => QE_ENC_PAYLOAD_SIZE_OFFSET,
         }
     }
@@ -408,6 +438,7 @@ impl Encryption {
     pub const fn reserved_offset(self) -> usize {
         match self {
             Encryption::None => QE_NOENC_RESERVED_OFFSET,
+            #[cfg(test)]
             Encryption::Enabled => QE_ENC_RESERVED_OFFSET,
         }
     }
@@ -416,11 +447,13 @@ impl Encryption {
     pub const fn payload_offset(self) -> usize {
         match self {
             Encryption::None => QE_NOENC_PAYLOAD_OFFSET,
+            #[cfg(test)]
             Encryption::Enabled => QE_ENC_PAYLOAD_OFFSET,
         }
     }
 
     /// Bytes of the MCTP header (four DWORDs), the same either way.
+    #[cfg(test)]
     pub const fn mctp_header_bytes(self) -> usize {
         QE_UNION_OFFSET
     }
@@ -448,6 +481,7 @@ pub struct QueueElement {
     pub encryption: Encryption,
 }
 
+#[cfg(test)]
 impl QueueElement {
     /// The NVDM type this element carries.
     pub const fn nvdm_type(&self) -> u32 {
@@ -488,6 +522,7 @@ pub const fn mctp_payload_size_no_encryption(nvdm_payload_size: u32) -> u32 {
 /// `mctpPayloadSize = 4096` and `nvdmPayloadSize = 132` with CC, because the
 /// whole message is padded to the 4 KiB element size; the unpadded figure is
 /// 16 + 16 (tag) + 8 + 132 = 172.
+#[cfg(test)]
 pub const fn mctp_payload_size_with_encryption(nvdm_payload_size: u32) -> u32 {
     QE_UNION_OFFSET as u32 + QE_ENCRYPTION_TAG_BYTES as u32 + 2 * 4 + nvdm_payload_size
 }
@@ -495,6 +530,7 @@ pub const fn mctp_payload_size_with_encryption(nvdm_payload_size: u32) -> u32 {
 /// Round a message up to the encryption alignment the send path applies:
 /// `NV_ALIGN_UP(pCQE->mctpPayloadSize, pMQI->queueElementSizeMin)`
 /// (`message_queue_cpu.c`, `GspMsgQueueSendCommand`).
+#[cfg(test)]
 pub const fn align_to_element_size(mctp_payload_size: u32) -> u64 {
     let min = QUEUE_ELEMENT_SIZE_MIN;
     ((mctp_payload_size as u64) + min - 1) / min * min
@@ -504,6 +540,7 @@ pub const fn align_to_element_size(mctp_payload_size: u32) -> u64 {
 ///
 /// `gspMsgQueueBytesToElements` (`message_queue_priv.h:189-192`):
 /// `NV_DIV_AND_CEIL(bytes, pMQI->queueElementSizeMin)`.
+#[cfg(test)]
 pub const fn elements_for(mctp_payload_size: u32) -> u64 {
     let min = QUEUE_ELEMENT_SIZE_MIN;
     (mctp_payload_size as u64 + min - 1) / min
@@ -542,6 +579,7 @@ pub fn encode_queue_element(
     }
     let mctp_payload_size = match encryption {
         Encryption::None => mctp_payload_size_no_encryption(nvdm_payload_size),
+        #[cfg(test)]
         Encryption::Enabled => mctp_payload_size_with_encryption(nvdm_payload_size),
     };
     // SOM and EOM are both set: the send path assumes a single packet, and a
@@ -576,7 +614,7 @@ pub fn encode_queue_element(
 /// NVIDIA's, and `mctpPayloadSize` must lie inside
 /// `[queueElementHdrSize, queueElementSizeMax]`. A `SEEN` magic is *not* an
 /// error: it is the stale-duplicate marker, reported through
-/// [`QueueElement::is_seen`] so the caller can skip it and count it.
+/// `QueueElement::is_seen` so the caller can skip it and count it.
 pub fn decode_queue_element(
     buf: &[u8],
     encryption: Encryption,
@@ -627,6 +665,7 @@ pub fn decode_queue_element(
 /// over `MCTP_MAGIC` and issues a store fence
 /// (`message_queue_cpu.c`, `GspMsgQueueReceiveStatus`). Returns `Truncated` if
 /// the buffer cannot hold the magic word.
+#[cfg(test)]
 pub fn mark_element_seen(buf: &mut [u8]) -> Result<(), FrameError> {
     write_u32(buf, QE_MAGIC_OFFSET, MCTP_MAGIC_SEEN)
 }
@@ -862,14 +901,20 @@ pub fn default_queue_layout() -> Option<QueueLayout> {
 /// The `GSP_ARGUMENTS_MAGIC_VALUE` the CPU writes into `GSP_ARGUMENTS_CACHED`
 /// (`src/nvidia/inc/kernel/gpu/gsp/gsp_init_args.h:64`):
 /// `(' ' << 24 | 'P' << 16 | 'S' << 8 | 'G')` = `0x2050_5347`.
+#[cfg(test)]
 pub const GSP_ARGUMENTS_MAGIC_VALUE: u32 = 0x2050_5347;
 /// `GSP_ARGUMENTS_CACHED` is at most 4096 bytes (`gsp_init_args.h:122`).
+#[cfg(test)]
 pub const GSP_ARGUMENTS_MAX_BYTES: usize = 4096;
 /// `GSP_ARGUMENTS_FLAG_IN_PM_TRANSITION` (`gsp_init_args.h:68`).
+#[cfg(test)]
 pub const GSP_ARGUMENTS_FLAG_IN_PM_TRANSITION: u64 = 0x01;
 /// `GSP_ARGUMENTS_FLAG_STACK_IN_DMEM` (`gsp_init_args.h:69`).
+#[cfg(test)]
 pub const GSP_ARGUMENTS_FLAG_STACK_IN_DMEM: u64 = 0x02;
 /// `GSP_ARGUMENTS_FLAG_RECOVERY_MARGIN_PRESENT` (`gsp_init_args.h:70`).
+#[cfg(test)]
 pub const GSP_ARGUMENTS_FLAG_RECOVERY_MARGIN_PRESENT: u64 = 0x04;
 /// `GSP_ARGUMENTS_FLAG_SCAN_RECOVERY_MARGIN` (`gsp_init_args.h:71`).
+#[cfg(test)]
 pub const GSP_ARGUMENTS_FLAG_SCAN_RECOVERY_MARGIN: u64 = 0x08;

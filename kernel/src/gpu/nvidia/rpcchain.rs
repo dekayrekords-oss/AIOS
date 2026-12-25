@@ -12,7 +12,9 @@
 //! No `crate::` dependencies and no allocator, so `xtask/src/gpu_tests.rs`
 //! compiles this exact file.
 
-use super::framing::{read_u32, read_u64, FrameError, RpcHeader};
+use super::framing::{read_u32, FrameError, RpcHeader};
+#[cfg(test)]
+use super::framing::read_u64;
 
 // ── The handshake is GMCAPI, not an RM RPC ─────────────────────────────────
 //
@@ -42,6 +44,7 @@ pub const GMCAPI_CMD_GSP_INIT: u32 = (GMCAPI_CATEGORY_GSP_MGMT << 16) | 0x0001;
 /// `GMCAPI_CMD_GSP_INIT`'s `input_type` and `output_type` are both
 /// `GMCAPI_DYNAMIC` (`gmcapi_table.h:88-89`): the payload is an NVKV `NvU64`
 /// array, not a fixed struct.
+#[cfg(test)]
 pub const GMCAPI_INIT_IS_DYNAMIC: bool = true;
 
 // ── RPC function numbers ───────────────────────────────────────────────────
@@ -55,10 +58,12 @@ pub const RPC_NOP: u32 = 0;
 pub const RPC_SET_GUEST_SYSTEM_INFO: u32 = 1;
 /// `NV_VGPU_MSG_FUNCTION_ALLOC_ROOT` = 2 — legacy, superseded by
 /// `GSP_RM_ALLOC` with `hClass = NV01_ROOT_CLIENT`.
+#[cfg(test)]
 pub const RPC_ALLOC_ROOT: u32 = 2;
 /// `NV_VGPU_MSG_FUNCTION_FREE` = 10.
 pub const RPC_FREE: u32 = 10;
 /// `NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL` = 76.
+#[cfg(test)]
 pub const RPC_GSP_RM_CONTROL: u32 = 76;
 /// `NV_VGPU_MSG_FUNCTION_GSP_RM_ALLOC` = 103.
 pub const RPC_GSP_RM_ALLOC: u32 = 103;
@@ -66,8 +71,10 @@ pub const RPC_GSP_RM_ALLOC: u32 = 103;
 // ── Class ids ───────────────────────────────────────────────────────────────
 
 /// `NV01_ROOT` = 0x0 (`nvos.h:171`).
+#[cfg(test)]
 pub const NV01_ROOT: u32 = 0x0;
 /// `NV01_ROOT_NON_PRIV` = 0x1 (`nvos.h:176`).
+#[cfg(test)]
 pub const NV01_ROOT_NON_PRIV: u32 = 0x1;
 /// `NV01_ROOT_CLIENT` = 0x41 — "This will eventually replace NV01_ROOT_USER in
 /// RM client code. Please use this RM client object type for any new RM client
@@ -88,6 +95,7 @@ pub const AMPERE_COMPUTE_A: u32 = 0xC6C0;
 /// `NV_OK` = 0x00000000, "Success" (`nvstatuscodes.h:27`).
 pub const NV_OK: u32 = 0x0000_0000;
 /// `NV_ERR_INSUFFICIENT_RESOURCES` = 0x0000001A (`nvstatuscodes.h:55`).
+#[cfg(test)]
 pub const NV_ERR_INSUFFICIENT_RESOURCES: u32 = 0x0000_001A;
 /// `NV_ERR_INVALID_ARGUMENT` = 0x0000001F (`nvstatuscodes.h:60`).
 pub const NV_ERR_INVALID_ARGUMENT: u32 = 0x0000_001F;
@@ -106,6 +114,7 @@ pub const NV_ERR_INVALID_STATE: u32 = 0x0000_0040;
 /// (`nvstatuscodes.h:116`). The double-free answer.
 pub const NV_ERR_OBJECT_NOT_FOUND: u32 = 0x0000_0057;
 /// `NV_ERR_OBJECT_TYPE_MISMATCH` = 0x00000058 (`nvstatuscodes.h:117`).
+#[cfg(test)]
 pub const NV_ERR_OBJECT_TYPE_MISMATCH: u32 = 0x0000_0058;
 
 // ── GSP_RM_ALLOC ────────────────────────────────────────────────────────────
@@ -134,8 +143,10 @@ pub const ALLOC_FIXED_BYTES: usize = 32;
 /// `RMAPI_RPC_FLAGS_NONE` = 0 (`rmapi/rmapi.h:168`).
 pub const RMAPI_RPC_FLAGS_NONE: u32 = 0;
 /// `RMAPI_RPC_FLAGS_COPYOUT_ON_ERROR` = `NVBIT(0)` (`rmapi/rmapi.h:169`).
+#[cfg(test)]
 pub const RMAPI_RPC_FLAGS_COPYOUT_ON_ERROR: u32 = 1;
 /// `RMAPI_RPC_FLAGS_SERIALIZED` = `NVBIT(1)` (`rmapi/rmapi.h:170`).
+#[cfg(test)]
 pub const RMAPI_RPC_FLAGS_SERIALIZED: u32 = 2;
 
 /// A decoded `rpc_gsp_rm_alloc_v03_00`.
@@ -207,11 +218,13 @@ impl AllocParams {
 /// `sizeof(rpc_message_header_v) + sizeof(rpc_gsp_rm_alloc_v03_00)` — the fixed
 /// cost `rpc.c` computes before sizing the params
 /// (`src/nvidia/src/kernel/vgpu/rpc.c`, `RpcAlloc`).
+#[cfg(test)]
 pub const ALLOC_FIXED_PARAM_SIZE: usize = super::framing::RPC_HEADER_BYTES + ALLOC_FIXED_BYTES;
 
 /// True when a params block of `params_size` bytes still fits one queue
 /// element: `message_buffer_remaining = pRpc->maxRpcSize - fixed_param_size`
 /// (`rpc.c`, `RpcAlloc`).
+#[cfg(test)]
 pub const fn alloc_params_fit(params_size: u32, max_rpc_size: u32) -> bool {
     (ALLOC_FIXED_PARAM_SIZE as u32).saturating_add(params_size) <= max_rpc_size
 }
@@ -223,21 +236,28 @@ pub const fn alloc_params_fit(params_size: u32, max_rpc_size: u32) -> bool {
 // `NV01_ROOT_CLIENT`.
 
 /// `NV_PROC_NAME_MAX_LENGTH` = 100 (`nvlimits.h:47`).
+#[cfg(test)]
 pub const NV_PROC_NAME_MAX_LENGTH: usize = 100;
 /// `hClient` offset — "CORERM-2934: hClient must remain the first member until
 /// all allocations use these params" (`cl0000.h:48`).
+#[cfg(test)]
 pub const ROOT_PARAMS_HCLIENT: usize = 0;
 /// `processID` offset.
+#[cfg(test)]
 pub const ROOT_PARAMS_PROCESS_ID: usize = 4;
 /// `processName[NV_PROC_NAME_MAX_LENGTH]` offset.
+#[cfg(test)]
 pub const ROOT_PARAMS_PROCESS_NAME: usize = 8;
 /// `pOsPidInfo` offset — `NV_DECLARE_ALIGNED(NvP64 pOsPidInfo, 8)`, so it lands
 /// on the next 8-byte boundary after the 100-byte name: 8 + 100 = 108 -> 112.
+#[cfg(test)]
 pub const ROOT_PARAMS_OS_PID_INFO: usize = 112;
 /// `sizeof(NV0000_ALLOC_PARAMETERS)` = 120.
+#[cfg(test)]
 pub const ROOT_PARAMS_BYTES: usize = 120;
 
 /// A decoded `NV0000_ALLOC_PARAMETERS`.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RootAllocParams {
     /// `hClient` — the first member, and the handle the root will own.
@@ -250,6 +270,7 @@ pub struct RootAllocParams {
     pub process_name_len: usize,
 }
 
+#[cfg(test)]
 impl RootAllocParams {
     /// Encode into `buf` at `offset`. The process name is written as a
     /// NUL-padded 100-byte field.
@@ -358,6 +379,7 @@ impl FreeParams {
 // ── The chain ───────────────────────────────────────────────────────────────
 
 /// Why the fake GSP refused an allocation.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChainError {
     /// The handle the caller asked for is already live.
@@ -374,6 +396,7 @@ pub enum ChainError {
     NoHandshake,
 }
 
+#[cfg(test)]
 impl ChainError {
     /// The `NV_ERR_*` status word the real GSP would answer with.
     pub const fn status(self) -> u32 {
@@ -401,6 +424,7 @@ impl ChainError {
 }
 
 /// One live object in the fake GSP's table.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveObject {
     /// The handle the GSP assigned.
@@ -415,6 +439,7 @@ pub struct LiveObject {
 ///
 /// It answers with the same `NV_ERR_*` words the real GSP puts in `status`, so
 /// a caller exercising an error path sees the status it would really get.
+#[cfg(test)]
 pub struct FakeGspRpc {
     handshake_done: bool,
     objects: [Option<LiveObject>; 8],
@@ -426,6 +451,7 @@ pub struct FakeGspRpc {
     client: u32,
 }
 
+#[cfg(test)]
 impl Default for FakeGspRpc {
     fn default() -> Self {
         FakeGspRpc {
@@ -443,6 +469,7 @@ impl Default for FakeGspRpc {
     }
 }
 
+#[cfg(test)]
 impl FakeGspRpc {
     /// A GSP with nothing allocated and no handshake.
     pub fn new() -> Self {
@@ -604,12 +631,16 @@ impl FakeGspRpc {
 
 /// The handles a driver picks for the four chain steps. Any non-zero values
 /// work; these keep a test readable.
+#[cfg(test)]
 pub const HANDLE_CLIENT: u32 = 0xC1_0000;
 /// The device handle.
+#[cfg(test)]
 pub const HANDLE_DEVICE: u32 = 0xC1_0001;
 /// The subdevice handle.
+#[cfg(test)]
 pub const HANDLE_SUBDEVICE: u32 = 0xC1_0002;
 /// The compute-channel handle.
+#[cfg(test)]
 pub const HANDLE_COMPUTE: u32 = 0xC1_0003;
 
 /// Build the `GSP_RM_ALLOC` params for one chain step.
@@ -617,6 +648,7 @@ pub const HANDLE_COMPUTE: u32 = 0xC1_0003;
 /// `params_size` is `sizeof(NV0000_ALLOC_PARAMETERS)` (120) for the root — `rpc.c`
 /// forces that for `NV01_ROOT` and `NV01_ROOT_CLIENT` — and 0 for the steps that
 /// take no params.
+#[cfg(test)]
 pub const fn alloc_step(
     _step: u32,
     h_client: u32,
@@ -640,6 +672,7 @@ pub const fn alloc_step(
 }
 
 /// Build the `FREE` params for one handle, given its parent.
+#[cfg(test)]
 pub const fn free_step(h_root: u32, h_object_parent: u32, h_object_old: u32) -> FreeParams {
     FreeParams {
         h_root,
