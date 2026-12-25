@@ -676,7 +676,9 @@ impl<M: MsgqMemory> Msgq<M> {
             }
             ignores -= 1;
             #[cfg(test)]
-            self.seen_skipped += 1;
+            {
+                self.seen_skipped += 1;
+            }
             self.rx_mark_consumed(1)?;
         }
     }
