@@ -149,6 +149,8 @@ struct Glue {
     projector_pid: u16,
     /// The context topics are initialised, so a worker may be spawned.
     projector_done: bool,
+    /// The projector exited non-zero, so the context topics were not initialised.
+    projector_failed: bool,
     projector_wait: recovery::ProjectorWait,
     // Reuse the elapsed startup wait policy, with a helper-specific reason.
     helper_wait: recovery::ProjectorWait,
@@ -196,6 +198,7 @@ impl Glue {
             regions: [0; REGIONS],
             projector_pid: 0,
             projector_done: false,
+            projector_failed: false,
             projector_wait: recovery::ProjectorWait::new(),
             helper_wait: recovery::ProjectorWait::new(),
             helper_pid: 0,
@@ -268,7 +271,9 @@ pub fn start_transport() -> bool {
 /// The one start path: already up, given up, or worth one more attempt.
 fn ensure_started(g: &mut Glue) -> bool {
     g.clock_failed = !clock_available();
-    if g.helper_failed || g.clock_failed || g.projector_wait.expired() || g.helper_wait.expired() {
+    if g.helper_failed || g.clock_failed || g.projector_failed || g.projector_wait.expired()
+        || g.helper_wait.expired()
+    {
         return false;
     }
     if g.start.is_started() {
@@ -290,19 +295,19 @@ fn ensure_started(g: &mut Glue) -> bool {
     up
 }
 
-/// Whether startup or helper exit is terminal, the clock is unavailable,
-/// or a projector/helper readiness wait has expired.
-/// A late projector completion or helper heartbeat clears its own timeout
-/// during service. Closing and reopening resets every failure and starts a
-/// fresh transport.
+/// Whether startup, projector exit, or helper exit is terminal, the clock is
+/// unavailable, or a projector/helper readiness wait has expired.
+/// A late zero-exit projector completion or helper heartbeat clears its own
+/// timeout during service. Closing and reopening resets every failure and
+/// starts a fresh transport.
 ///
 /// The window uses this to replace a queued prompt's `ai> ...` with a visible
 /// `err>` line: nothing will ever answer that prompt, and leaving the ellipsis
 /// on screen is the one state the panel should not present as progress.
 pub fn gave_up() -> bool {
     let g = glue();
-    g.start.gave_up() || g.helper_failed || g.clock_failed || g.projector_wait.expired()
-        || g.helper_wait.expired()
+    g.start.gave_up() || g.helper_failed || g.clock_failed || g.projector_failed
+        || g.projector_wait.expired() || g.helper_wait.expired()
 }
 
 /// Why a prompt still owned by the window cannot be accepted now.
@@ -317,7 +322,7 @@ pub fn failure_reason() -> Option<&'static str> {
         recovery::HELPER_EXITED_REASON
     } else if g.clock_failed {
         CLOCK_UNAVAILABLE_REASON
-    } else if g.projector_wait.expired() {
+    } else if g.projector_failed || g.projector_wait.expired() {
         recovery::PROJECTOR_STALLED_REASON
     } else if g.helper_wait.expired() {
         HELPER_NOT_READY_REASON
@@ -402,6 +407,13 @@ pub fn service<F: FnMut(LlmEvent<'_>)>(apply: &mut F) {
         g.fail_armed = false;
         return;
     }
+    if g.projector_failed {
+        fail_outstanding(g, apply, recovery::PROJECTOR_STALLED_REASON);
+        g.projector_wait = recovery::ProjectorWait::new();
+        g.helper_wait = recovery::ProjectorWait::new();
+        g.fail_armed = false;
+        return;
+    }
     // Measure only accepted-request waiting, independently of service rate.
     // Reaping above observes late completion before this timer can fail IDs;
     // expiry retains ownership and clears automatically once completion arrives.
@@ -460,7 +472,7 @@ fn clock_available() -> bool {
 /// Arm a failure without firing it: the helper may still be holding a chunk for
 /// a request whose worker has already gone.
 fn arm_failure(g: &mut Glue, reason: &'static str) {
-    if g.fail_armed {
+    if g.fail_armed || g.outstanding_len == 0 {
         return;
     }
     g.fail_armed = true;
@@ -484,6 +496,9 @@ fn settle_failure<F: FnMut(LlmEvent<'_>)>(g: &mut Glue, apply: &mut F) {
     // SAFETY: see `submit`.
     let forwarded = unsafe { llm_bridge::raw::header(g.region) }.responses_forwarded;
     let took = drain(g, apply);
+    if !g.fail_armed {
+        return;
+    }
     if took == 0 && forwarded == g.fail_forwarded {
         g.fail_quiet = g.fail_quiet.saturating_add(1);
     } else {
@@ -660,9 +675,16 @@ fn release(ids: &[RegionId; REGIONS]) {
 /// still running.
 fn reap_children(g: &mut Glue) -> Option<i64> {
     recovery::reap_helper(&mut g.helper_pid, &mut g.helper_failed, proc::reap);
-    if g.projector_pid != 0 && proc::reap(g.projector_pid).is_some() {
-        g.projector_pid = 0;
-        g.projector_done = true;
+    if g.projector_pid != 0 {
+        if let Some(code) = proc::reap(g.projector_pid) {
+            g.projector_pid = 0;
+            if code == 0 {
+                g.projector_done = true;
+            } else {
+                g.projector_failed = true;
+                env::kprintln!("[DESKTOP] assistant transport: projector exited with {code}");
+            }
+        }
     }
     if g.worker_pid != 0 {
         if let Some(code) = proc::reap(g.worker_pid) {
@@ -796,6 +818,10 @@ fn drain<F: FnMut(LlmEvent<'_>)>(g: &mut Glue, apply: &mut F) -> u32 {
             }
         }
     }
+    if g.outstanding_len == 0 {
+        g.fail_armed = false;
+        g.fail_quiet = 0;
+    }
     took
 }
 
@@ -810,8 +836,9 @@ fn drain<F: FnMut(LlmEvent<'_>)>(g: &mut Glue, apply: &mut F) -> u32 {
 /// failure. A reaped helper is terminal even before its first heartbeat;
 /// `service` fails its requests directly, and no new worker is spawned.
 fn supervise(g: &mut Glue, header: &BridgeHeader) -> bool {
-    if g.helper_failed || g.clock_failed || g.projector_wait.expired()
-        || g.helper_wait.expired() || g.fail_armed {
+    if g.helper_failed || g.clock_failed || g.projector_failed || g.projector_wait.expired()
+        || g.helper_wait.expired() || g.fail_armed
+    {
         return false;
     }
     if g.worker_pid != 0 || !g.projector_done {

@@ -14,6 +14,10 @@ pub(crate) use log_message as kprintln;
 struct System {
     now_ns: u64,
     clock_unavailable: bool,
+    missing_binary: Option<&'static str>,
+    max_regions: Option<usize>,
+    refuse_phys_base: bool,
+    refuse_spawn: Option<&'static str>,
     next_id: u64,
     next_pid: u16,
     bridge: Option<u64>,
@@ -49,6 +53,22 @@ pub fn set_clock_available(available: bool) {
     with_system(|s| s.clock_unavailable = !available);
 }
 
+pub fn set_missing_binary(name: Option<&'static str>) {
+    with_system(|s| s.missing_binary = name);
+}
+
+pub fn set_max_regions(limit: Option<usize>) {
+    with_system(|s| s.max_regions = limit);
+}
+
+pub fn set_phys_base_available(available: bool) {
+    with_system(|s| s.refuse_phys_base = !available);
+}
+
+pub fn set_refuse_spawn(name: Option<&'static str>) {
+    with_system(|s| s.refuse_spawn = name);
+}
+
 pub fn exit(name: &str, code: i64) {
     with_system(|s| {
         let child = s.children.values_mut().find(|c| c.0 == name).unwrap();
@@ -70,12 +90,25 @@ pub fn reply(response: &BridgeResponse) {
     });
 }
 
+pub fn forward_reply(response: &BridgeResponse) {
+    with_system(|s| {
+        let id = s.bridge.unwrap();
+        let region = s.regions.get_mut(&id).unwrap();
+        assert!(llm_bridge::push_response(region, response));
+        region.header.responses_forwarded = region.header.responses_forwarded.wrapping_add(1);
+    });
+}
+
 pub fn events() -> Vec<String> {
     with_system(|s| s.events.clone())
 }
 
 pub fn live_regions() -> usize {
     with_system(|s| s.regions.len())
+}
+
+pub fn live_children() -> usize {
+    with_system(|s| s.children.len())
 }
 
 pub mod ipc {
@@ -101,6 +134,11 @@ pub mod mm {
         pub type RegionId = u64;
         pub fn create(_pages: u64) -> Result<RegionId, &'static str> {
             with_system(|s| {
+                if let Some(limit) = s.max_regions {
+                    if s.regions.len() >= limit {
+                        return Err("region limit");
+                    }
+                }
                 s.next_id += 1;
                 // Every fake region has enough aligned storage for the bridge.
                 let mut region: Box<llm_bridge::BridgeRegion> = Box::new(unsafe { core::mem::zeroed() });
@@ -110,9 +148,14 @@ pub mod mm {
             })
         }
         pub fn phys_base(id: RegionId) -> Option<u64> {
-            with_system(|s| s.regions.get_mut(&id).map(|r| {
-                (&mut **r as *mut llm_bridge::BridgeRegion) as u64
-            }))
+            with_system(|s| {
+                if s.refuse_phys_base {
+                    return None;
+                }
+                s.regions.get_mut(&id).map(|r| {
+                    (&mut **r as *mut llm_bridge::BridgeRegion) as u64
+                })
+            })
         }
         pub fn release_handle_ref(id: RegionId) -> Result<(), &'static str> {
             with_system(|s| {
@@ -126,7 +169,9 @@ pub mod mm {
 }
 
 pub mod embedded {
-    pub fn find(_name: &str) -> Option<()> { Some(()) }
+    pub fn find(name: &str) -> Option<()> {
+        super::with_system(|s| if matches!(s.missing_binary, Some(m) if m == name) { None } else { Some(()) })
+    }
 }
 
 pub mod arch { pub mod x86_64 { pub mod apic {
@@ -153,6 +198,9 @@ pub mod proc {
         name: &str, _args: &[&str], grants: &[HandleGrant],
     ) -> Result<(u16, u64), &'static str> {
         with_system(|s| {
+            if matches!(s.refuse_spawn, Some(m) if m == name) {
+                return Err("spawn refused");
+            }
             s.next_pid += 1;
             let pid = s.next_pid;
             s.children.insert(pid, (name.into(), None));

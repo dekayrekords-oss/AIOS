@@ -555,10 +555,15 @@ impl TransportFixture {
     }
 
     fn open_without_heartbeat() -> Self {
+        let fixture = Self::unstarted();
+        assert!(llm_bridge_glue::start_transport());
+        fixture
+    }
+
+    fn unstarted() -> Self {
         let lock = TRANSPORT_TEST_LOCK.lock().unwrap();
         llm_bridge_glue::stop();
         llm_bridge_test_support::reset();
-        assert!(llm_bridge_glue::start_transport());
         Self(lock)
     }
 }
@@ -825,7 +830,7 @@ fn unavailable_clock_fails_accepted_requests_even_with_projector_done() {
 mod window_service {
     use core::cell::UnsafeCell;
     use super::assistant::{Assistant, LlmEvent, Role};
-    use super::{chunk, llm_bridge_glue, llm_bridge_test_support as os, TransportFixture, STATUS_DONE};
+    use super::{chunk, llm_bridge_glue, llm_bridge_test_support as os, TransportFixture, STATUS_DONE, STATUS_RUNNING};
 
     const MAX_PENDING: usize = 8;
     struct Pending {
@@ -1091,6 +1096,792 @@ mod window_service {
         assert_eq!(llm_bridge_glue::stats().submitted, 0);
         assert_eq!(llm_bridge_glue::stats().completed, 0);
         assert_eq!(llm_bridge_glue::failure_reason(), None);
+    }
+
+    #[test]
+    fn projector_nonzero_exit_fails_requests_blocks_worker_and_recovers_on_reopen() {
+        for code in [3_i64, 4, 5] {
+            let _transport = TransportFixture::open();
+            let _window = WindowFixture::open();
+            os::set_time(1_000_000_000);
+            let first = queue("buffered before projector fail");
+            let second = queue("still waiting on projector");
+            service();
+            assert_eq!(state().unwrap().pending.len(), 0);
+            assert_eq!(state().unwrap().panel.pending(), 2);
+            assert_eq!(llm_bridge_glue::stats().submitted, 2);
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 0);
+
+            // A buffered terminal reply survives; remaining accepted requests
+            // fail immediately on the non-zero projector exit without spawning
+            // a worker or waiting for PROJECTOR_WAIT_NS.
+            os::reply(&chunk(first, 0, STATUS_DONE, "buffered"));
+            os::exit("world_projector", code);
+            service();
+            assert_reply(first, Role::Assistant, "buffered", 1);
+            assert_reply(second, Role::Error, super::recovery::PROJECTOR_STALLED_REASON, 0);
+            assert_eq!(state().unwrap().panel.pending(), 0);
+            assert_eq!(state().unwrap().pending.len(), 0);
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 0);
+            assert_eq!(llm_bridge_glue::stats().submitted, 2);
+            assert_eq!(llm_bridge_glue::stats().received, 1);
+            assert_eq!(llm_bridge_glue::stats().completed, 2);
+            assert!(llm_bridge_glue::gave_up());
+            assert_eq!(
+                llm_bridge_glue::failure_reason(),
+                Some(super::recovery::PROJECTOR_STALLED_REASON)
+            );
+
+            // Repeated ticks and duplicate replies stay silent; new prompts are
+            // rejected before queueing and failed via the existing window path.
+            os::reply(&chunk(first, 0, STATUS_DONE, "duplicate"));
+            service();
+            assert_reply(first, Role::Assistant, "buffered", 1);
+            assert_eq!(llm_bridge_glue::stats().received, 1);
+            assert_eq!(llm_bridge_glue::stats().completed, 2);
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 0);
+            let after_fail = queue("typed after projector exit");
+            service();
+            assert_reply(after_fail, Role::Error, super::recovery::PROJECTOR_STALLED_REASON, 0);
+            assert_eq!(state().unwrap().panel.pending(), 0);
+            assert_eq!(state().unwrap().pending.len(), 0);
+            assert_eq!(llm_bridge_glue::stats().submitted, 2);
+            assert_eq!(llm_bridge_glue::stats().refusals, 0);
+            assert_eq!(llm_bridge_glue::stats().completed, 2);
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 0);
+
+            // Closing cleans up the remaining live helper before releasing regions,
+            // and reopening with a healthy exit-0 projector spawns the worker.
+            llm_bridge_glue::stop();
+            assert_eq!(os::live_regions(), 0);
+            let events = os::events();
+            let last_wait = events.iter().rposition(|e| e.starts_with("wait:")).unwrap();
+            let first_free = events.iter().position(|e| e.starts_with("release:")).unwrap();
+            assert!(last_wait < first_free, "children leave before region release");
+            assert!(!llm_bridge_glue::stats().started);
+            assert!(!llm_bridge_glue::gave_up());
+            assert_eq!(llm_bridge_glue::failure_reason(), None);
+
+            assert!(llm_bridge_glue::start_transport());
+            os::heartbeat();
+            os::exit("world_projector", 0);
+            let reopened = queue("after close and reopen");
+            service();
+            assert!(!llm_bridge_glue::gave_up());
+            assert_eq!(llm_bridge_glue::failure_reason(), None);
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+            assert_eq!(llm_bridge_glue::stats().submitted, 1);
+            os::reply(&chunk(reopened, 0, STATUS_DONE, "reopened"));
+            service();
+            assert_reply(reopened, Role::Assistant, "reopened", 1);
+            assert_eq!(state().unwrap().panel.pending(), 0);
+            assert_eq!(llm_bridge_glue::stats().completed, 1);
+        }
+    }
+
+    #[test]
+    fn projector_nonzero_exit_when_idle_after_timeout_or_with_helper_exit() {
+        // 1. Non-zero exit while idle latches immediately before any prompt arrives.
+        {
+            let _transport = TransportFixture::open();
+            let _window = WindowFixture::open();
+            os::set_time(1_000_000_000);
+            os::exit("world_projector", 3);
+            service();
+            assert!(llm_bridge_glue::gave_up());
+            assert_eq!(
+                llm_bridge_glue::failure_reason(),
+                Some(super::recovery::PROJECTOR_STALLED_REASON)
+            );
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 0);
+            assert_eq!(llm_bridge_glue::stats().completed, 0);
+
+            let id = queue("prompt after idle projector failure");
+            service();
+            assert_reply(id, Role::Error, super::recovery::PROJECTOR_STALLED_REASON, 0);
+            assert_eq!(llm_bridge_glue::stats().submitted, 0);
+            assert_eq!(llm_bridge_glue::stats().completed, 0);
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 0);
+        }
+
+        // 2. A late non-zero projector exit after timeout stays terminal (unlike exit 0).
+        {
+            let _transport = TransportFixture::open();
+            let _window = WindowFixture::open();
+            let old = queue("timed out waiting for projector");
+            service();
+            os::set_time(super::recovery::PROJECTOR_WAIT_NS);
+            service();
+            assert_reply(old, Role::Error, super::recovery::PROJECTOR_STALLED_REASON, 0);
+            assert!(llm_bridge_glue::gave_up());
+
+            os::exit("world_projector", 5);
+            service();
+            assert!(llm_bridge_glue::gave_up());
+            assert_eq!(
+                llm_bridge_glue::failure_reason(),
+                Some(super::recovery::PROJECTOR_STALLED_REASON)
+            );
+            assert!(!llm_bridge_glue::submit("must not recover on non-zero exit", 99));
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 0);
+        }
+
+        // 3. Simultaneous helper exit and non-zero projector exit: helper exit wins once.
+        {
+            let _transport = TransportFixture::open();
+            let _window = WindowFixture::open();
+            os::set_time(1_000_000_000);
+            let id = queue("simultaneous exits");
+            service();
+            os::exit("llm_bridge", -1);
+            os::exit("world_projector", 4);
+            service();
+            assert_reply(id, Role::Error, super::recovery::HELPER_EXITED_REASON, 0);
+            assert_eq!(
+                llm_bridge_glue::failure_reason(),
+                Some(super::recovery::HELPER_EXITED_REASON)
+            );
+            assert_eq!(llm_bridge_glue::stats().completed, 1);
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 0);
+            service();
+            assert_eq!(llm_bridge_glue::stats().completed, 1);
+            assert_eq!(state().unwrap().panel.dropped_events(), 0);
+        }
+    }
+
+    #[test]
+    fn start_missing_embedded_binary_releases_nothing_and_gives_up() {
+        for binary in ["world_projector", "llm_bridge", "m2_llm_worker"] {
+            let _transport = TransportFixture::unstarted();
+            let _window = WindowFixture::open();
+            os::set_missing_binary(Some(binary));
+
+            for _ in 1..super::llm_start_gate::MAX_START_ATTEMPTS {
+                assert!(!llm_bridge_glue::start_transport());
+                assert_eq!(os::live_regions(), 0);
+                assert_eq!(os::live_children(), 0);
+                assert!(os::events().is_empty());
+                assert!(!llm_bridge_glue::stats().started);
+                assert!(!llm_bridge_glue::gave_up());
+                assert_eq!(llm_bridge_glue::failure_reason(), None);
+            }
+
+            let id = queue("missing embedded binary");
+            service();
+            assert_reply(id, Role::Error, llm_bridge_glue::START_FAILED_REASON, 0);
+            assert_eq!(state().unwrap().pending.len(), 0);
+            assert_eq!(state().unwrap().panel.pending(), 0);
+            assert_eq!(os::live_regions(), 0);
+            assert_eq!(os::live_children(), 0);
+            assert!(os::events().is_empty());
+            assert!(!llm_bridge_glue::stats().started);
+            assert_eq!(llm_bridge_glue::stats().submitted, 0);
+            assert!(llm_bridge_glue::gave_up());
+            assert_eq!(
+                llm_bridge_glue::failure_reason(),
+                Some(llm_bridge_glue::START_FAILED_REASON)
+            );
+
+            assert!(!llm_bridge_glue::start_transport());
+            assert!(os::events().is_empty());
+
+            llm_bridge_glue::stop();
+            os::set_missing_binary(None);
+            assert!(!llm_bridge_glue::gave_up());
+            assert_eq!(llm_bridge_glue::failure_reason(), None);
+            assert!(llm_bridge_glue::start_transport());
+            assert_eq!(os::live_regions(), 8);
+            assert_eq!(os::live_children(), 2);
+        }
+    }
+
+    #[test]
+    fn start_partial_region_create_refusal_releases_allocated_regions_and_gives_up() {
+        for created_before_fail in [0_usize, 4, 7] {
+            let _transport = TransportFixture::unstarted();
+            let _window = WindowFixture::open();
+            os::set_max_regions(Some(created_before_fail));
+
+            for attempt in 1..super::llm_start_gate::MAX_START_ATTEMPTS {
+                assert!(!llm_bridge_glue::start_transport());
+                assert_eq!(os::live_regions(), 0);
+                assert_eq!(os::live_children(), 0);
+                assert!(!llm_bridge_glue::stats().started);
+                assert!(!llm_bridge_glue::gave_up());
+                assert_eq!(llm_bridge_glue::failure_reason(), None);
+                let events = os::events();
+                assert_eq!(
+                    events.iter().filter(|e| e.starts_with("release:")).count(),
+                    created_before_fail * attempt as usize
+                );
+                assert!(!events.iter().any(|e| e.starts_with("spawn:")));
+            }
+
+            let id = queue("region create refused");
+            service();
+            assert_reply(id, Role::Error, llm_bridge_glue::START_FAILED_REASON, 0);
+            assert_eq!(state().unwrap().pending.len(), 0);
+            assert_eq!(state().unwrap().panel.pending(), 0);
+            assert_eq!(os::live_regions(), 0);
+            assert_eq!(os::live_children(), 0);
+            assert!(!llm_bridge_glue::stats().started);
+            assert!(llm_bridge_glue::gave_up());
+            assert_eq!(
+                llm_bridge_glue::failure_reason(),
+                Some(llm_bridge_glue::START_FAILED_REASON)
+            );
+            let events = os::events();
+            let expected_releases =
+                created_before_fail * super::llm_start_gate::MAX_START_ATTEMPTS as usize;
+            assert_eq!(
+                events.iter().filter(|e| e.starts_with("release:")).count(),
+                expected_releases
+            );
+            assert!(!events.iter().any(|e| e.starts_with("spawn:")));
+
+            // After give-up, no further start attempt allocates or releases regions.
+            assert!(!llm_bridge_glue::start_transport());
+            assert_eq!(os::events().len(), events.len());
+
+            llm_bridge_glue::stop();
+            os::set_max_regions(None);
+            assert!(llm_bridge_glue::start_transport());
+            assert_eq!(os::live_regions(), 8);
+            assert_eq!(os::live_children(), 2);
+        }
+    }
+
+    #[test]
+    fn start_missing_phys_base_releases_all_regions_and_gives_up() {
+        let _transport = TransportFixture::unstarted();
+        let _window = WindowFixture::open();
+        os::set_phys_base_available(false);
+
+        for attempt in 1..super::llm_start_gate::MAX_START_ATTEMPTS {
+            assert!(!llm_bridge_glue::start_transport());
+            assert_eq!(os::live_regions(), 0);
+            assert_eq!(os::live_children(), 0);
+            assert!(!llm_bridge_glue::stats().started);
+            assert!(!llm_bridge_glue::gave_up());
+            assert_eq!(llm_bridge_glue::failure_reason(), None);
+            let events = os::events();
+            assert_eq!(
+                events.iter().filter(|e| e.starts_with("release:")).count(),
+                8 * attempt as usize
+            );
+            assert!(!events.iter().any(|e| e.starts_with("spawn:")));
+        }
+
+        let id = queue("missing phys_base");
+        service();
+        assert_reply(id, Role::Error, llm_bridge_glue::START_FAILED_REASON, 0);
+        assert_eq!(state().unwrap().pending.len(), 0);
+        assert_eq!(state().unwrap().panel.pending(), 0);
+        assert_eq!(os::live_regions(), 0);
+        assert_eq!(os::live_children(), 0);
+        assert!(!llm_bridge_glue::stats().started);
+        assert!(llm_bridge_glue::gave_up());
+        assert_eq!(
+            llm_bridge_glue::failure_reason(),
+            Some(llm_bridge_glue::START_FAILED_REASON)
+        );
+        let events = os::events();
+        assert_eq!(
+            events.iter().filter(|e| e.starts_with("release:")).count(),
+            8 * super::llm_start_gate::MAX_START_ATTEMPTS as usize
+        );
+        assert!(!events.iter().any(|e| e.starts_with("spawn:")));
+
+        assert!(!llm_bridge_glue::start_transport());
+        assert_eq!(os::events().len(), events.len());
+
+        llm_bridge_glue::stop();
+        os::set_phys_base_available(true);
+        assert!(llm_bridge_glue::start_transport());
+        assert_eq!(os::live_regions(), 8);
+        assert_eq!(os::live_children(), 2);
+    }
+
+    #[test]
+    fn start_projector_spawn_refusal_releases_all_regions_and_gives_up() {
+        let _transport = TransportFixture::unstarted();
+        let _window = WindowFixture::open();
+        os::set_refuse_spawn(Some("world_projector"));
+
+        for attempt in 1..super::llm_start_gate::MAX_START_ATTEMPTS {
+            assert!(!llm_bridge_glue::start_transport());
+            assert_eq!(os::live_regions(), 0);
+            assert_eq!(os::live_children(), 0);
+            assert!(!llm_bridge_glue::stats().started);
+            assert!(!llm_bridge_glue::gave_up());
+            assert_eq!(llm_bridge_glue::failure_reason(), None);
+            let events = os::events();
+            assert_eq!(
+                events.iter().filter(|e| e.starts_with("release:")).count(),
+                8 * attempt as usize
+            );
+            assert!(!events.iter().any(|e| e.starts_with("spawn:")));
+        }
+
+        let id = queue("projector spawn refused");
+        service();
+        assert_reply(id, Role::Error, llm_bridge_glue::START_FAILED_REASON, 0);
+        assert_eq!(state().unwrap().pending.len(), 0);
+        assert_eq!(state().unwrap().panel.pending(), 0);
+        assert_eq!(os::live_regions(), 0);
+        assert_eq!(os::live_children(), 0);
+        assert!(!llm_bridge_glue::stats().started);
+        assert!(llm_bridge_glue::gave_up());
+        assert_eq!(
+            llm_bridge_glue::failure_reason(),
+            Some(llm_bridge_glue::START_FAILED_REASON)
+        );
+        let events = os::events();
+        assert_eq!(
+            events.iter().filter(|e| e.starts_with("release:")).count(),
+            8 * super::llm_start_gate::MAX_START_ATTEMPTS as usize
+        );
+        assert!(!events.iter().any(|e| e.starts_with("spawn:")));
+
+        assert!(!llm_bridge_glue::start_transport());
+        assert_eq!(os::events().len(), events.len());
+
+        llm_bridge_glue::stop();
+        os::set_refuse_spawn(None);
+        assert!(llm_bridge_glue::start_transport());
+        assert_eq!(os::live_regions(), 8);
+        assert_eq!(os::live_children(), 2);
+    }
+
+    #[test]
+    fn start_helper_spawn_refusal_terminates_waits_projector_releases_regions_and_gives_up() {
+        // 1. Exhaust all StartGate retries: each attempt must terminate and wait
+        //    the already-spawned projector before releasing all 8 regions.
+        {
+            let _transport = TransportFixture::unstarted();
+            let _window = WindowFixture::open();
+            os::set_refuse_spawn(Some("llm_bridge"));
+
+            for attempt in 1..super::llm_start_gate::MAX_START_ATTEMPTS {
+                assert!(!llm_bridge_glue::start_transport());
+                assert_eq!(os::live_regions(), 0);
+                assert_eq!(os::live_children(), 0);
+                assert!(!llm_bridge_glue::stats().started);
+                assert!(!llm_bridge_glue::gave_up());
+                assert_eq!(llm_bridge_glue::failure_reason(), None);
+                let events = os::events();
+                let base = (attempt as usize - 1) * 11;
+                assert_eq!(events.len(), attempt as usize * 11);
+                assert_eq!(events[base], "spawn:world_projector");
+                assert_eq!(events[base + 1], format!("terminate:{attempt}"));
+                assert_eq!(events[base + 2], format!("wait:{attempt}"));
+                assert!(events[base + 3..base + 11].iter().all(|e| e.starts_with("release:")));
+            }
+
+            let id = queue("helper spawn refused");
+            service();
+            assert_reply(id, Role::Error, llm_bridge_glue::START_FAILED_REASON, 0);
+            assert_eq!(state().unwrap().pending.len(), 0);
+            assert_eq!(state().unwrap().panel.pending(), 0);
+            assert_eq!(os::live_regions(), 0);
+            assert_eq!(os::live_children(), 0);
+            assert!(!llm_bridge_glue::stats().started);
+            assert!(llm_bridge_glue::gave_up());
+            assert_eq!(
+                llm_bridge_glue::failure_reason(),
+                Some(llm_bridge_glue::START_FAILED_REASON)
+            );
+            let attempts = super::llm_start_gate::MAX_START_ATTEMPTS as usize;
+            let events = os::events();
+            assert_eq!(events.len(), attempts * 11);
+            let base = (attempts - 1) * 11;
+            assert_eq!(events[base], "spawn:world_projector");
+            assert_eq!(events[base + 1], format!("terminate:{attempts}"));
+            assert_eq!(events[base + 2], format!("wait:{attempts}"));
+            assert!(events[base + 3..base + 11].iter().all(|e| e.starts_with("release:")));
+            assert!(!events.iter().any(|e| e.as_str() == "spawn:llm_bridge"));
+
+            // No further projector spawn or region wave after StartGate gives up.
+            assert!(!llm_bridge_glue::start_transport());
+            assert_eq!(os::events().len(), events.len());
+
+            llm_bridge_glue::stop();
+            os::set_refuse_spawn(None);
+            assert!(llm_bridge_glue::start_transport());
+            assert_eq!(os::live_regions(), 8);
+            assert_eq!(os::live_children(), 2);
+        }
+
+        // 2. Transient refusal cleared before the final retry starts cleanly and
+        //    delivers the queued prompt without reopening the window.
+        {
+            let _transport = TransportFixture::unstarted();
+            let _window = WindowFixture::open();
+            os::set_time(1_000_000_000);
+            os::set_refuse_spawn(Some("llm_bridge"));
+
+            assert!(!llm_bridge_glue::start_transport());
+            let id = queue("succeeds on third attempt");
+            service();
+            assert_eq!(os::live_regions(), 0);
+            assert_eq!(os::live_children(), 0);
+            assert!(!llm_bridge_glue::stats().started);
+            assert!(!llm_bridge_glue::gave_up());
+            assert_eq!(llm_bridge_glue::failure_reason(), None);
+            assert_eq!(state().unwrap().pending.len(), 1);
+            assert_eq!(state().unwrap().panel.pending(), 1);
+
+            os::set_refuse_spawn(None);
+            service();
+            assert!(llm_bridge_glue::stats().started);
+            assert!(!llm_bridge_glue::gave_up());
+            assert_eq!(os::live_regions(), 8);
+            assert_eq!(os::live_children(), 2);
+            assert_eq!(state().unwrap().pending.len(), 0);
+            assert_eq!(llm_bridge_glue::stats().submitted, 1);
+
+            os::heartbeat();
+            os::exit("world_projector", 0);
+            service();
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+            os::reply(&chunk(id, 0, STATUS_DONE, "third try worked"));
+            service();
+            assert_reply(id, Role::Assistant, "third try worked", 1);
+            assert_eq!(state().unwrap().panel.pending(), 0);
+            assert_eq!(llm_bridge_glue::stats().completed, 1);
+        }
+    }
+
+    #[test]
+    fn worker_nonzero_exit_arms_and_settles_after_quiet_ticks_then_recovers() {
+        let _transport = TransportFixture::open();
+        let _window = WindowFixture::open();
+        os::set_time(1_000_000_000);
+        os::exit("world_projector", 0);
+
+        let buffered = queue("buffered before crash");
+        let unanswered = queue("unanswered after crash");
+        service();
+        assert_eq!(llm_bridge_glue::stats().submitted, 2);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+        assert_eq!(os::live_children(), 2);
+        assert_eq!(state().unwrap().panel.pending(), 2);
+
+        // Non-zero worker exit with zero delivered chunks arms failure rather
+        // than firing immediately, so a helper-buffered reply is preserved.
+        os::exit("m2_llm_worker", 9);
+        service();
+        assert_eq!(llm_bridge_glue::stats().worker_exits, 1);
+        assert_eq!(llm_bridge_glue::stats().last_worker_code, 9);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+        assert_eq!(os::live_children(), 1);
+        assert_eq!(state().unwrap().panel.pending(), 2);
+        assert_eq!(llm_bridge_glue::stats().completed, 0);
+
+        // A helper-buffered terminal reply arriving while armed is delivered intact.
+        os::forward_reply(&chunk(buffered, 0, STATUS_DONE, "helper buffered"));
+        service();
+        assert_reply(buffered, Role::Assistant, "helper buffered", 1);
+        assert_eq!(llm_bridge_glue::stats().completed, 1);
+        assert_eq!(state().unwrap().panel.pending(), 1);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+
+        // Bounded quiet ticks settle the remaining unanswered request without
+        // respawning, leaving no prompt stuck on "ai> ...".
+        os::set_time(1_250_000_000);
+        for _ in 0..4 {
+            if state().unwrap().panel.pending() == 0 {
+                break;
+            }
+            service();
+        }
+        assert_reply(buffered, Role::Assistant, "helper buffered", 1);
+        assert_reply(unanswered, Role::Error, "the model could not answer this request", 0);
+        assert_eq!(state().unwrap().panel.pending(), 0);
+        assert_eq!(state().unwrap().pending.len(), 0);
+        assert_eq!(llm_bridge_glue::stats().completed, 2);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+        assert!(!llm_bridge_glue::gave_up());
+        assert_eq!(llm_bridge_glue::failure_reason(), None);
+
+        // Once settled, a subsequent prompt spawns a fresh worker without reopening.
+        os::set_time(1_500_000_000);
+        let third = queue("after worker crash settled");
+        service();
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 2);
+        assert_eq!(os::live_children(), 2);
+        os::forward_reply(&chunk(third, 0, STATUS_DONE, "worker recovered"));
+        service();
+        assert_reply(third, Role::Assistant, "worker recovered", 1);
+        assert_eq!(state().unwrap().panel.pending(), 0);
+        assert_eq!(llm_bridge_glue::stats().completed, 3);
+        assert_eq!(llm_bridge_glue::stats().responses_forwarded, 2);
+    }
+
+    #[test]
+    fn worker_nonzero_exit_preserves_helper_buffered_multi_chunk_reply() {
+        let _transport = TransportFixture::open();
+        let _window = WindowFixture::open();
+        os::set_time(1_000_000_000);
+        os::exit("world_projector", 0);
+
+        let first = queue("buffered in helper");
+        let second = queue("never answered");
+        service();
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+        assert_eq!(state().unwrap().panel.pending(), 2);
+
+        // Tick 1: worker exits non-zero before the helper forwards its chunks.
+        // Failure is armed (fail_quiet = 1), preserving both pending replies.
+        os::exit("m2_llm_worker", 1);
+        service();
+        assert_eq!(llm_bridge_glue::stats().worker_exits, 1);
+        assert_eq!(llm_bridge_glue::stats().last_worker_code, 1);
+        assert_eq!(state().unwrap().panel.pending(), 2);
+        assert_eq!(llm_bridge_glue::stats().completed, 0);
+
+        // Tick 2: helper forwards chunk 0 and bumps responses_forwarded (0 -> 1);
+        // drain delivers chunk 0 and settle_failure resets fail_quiet to 0.
+        os::forward_reply(&chunk(first, 0, STATUS_RUNNING, "part 1 "));
+        service();
+        assert_eq!(llm_bridge_glue::stats().received, 1);
+        assert_eq!(llm_bridge_glue::stats().responses_forwarded, 1);
+        assert_eq!(state().unwrap().panel.pending(), 2);
+        assert_eq!(llm_bridge_glue::stats().completed, 0);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+
+        // Tick 3: one quiet tick advances fail_quiet from 0 to 1 without firing,
+        // proving responses_forwarded reset the quiet counter.
+        service();
+        assert_eq!(state().unwrap().panel.pending(), 2);
+        assert_eq!(llm_bridge_glue::stats().completed, 0);
+
+        // Tick 4: helper forwards final chunk 1 (STATUS_DONE, responses_forwarded 1 -> 2).
+        // First request completes intact; second remains pending until two quiet ticks.
+        os::forward_reply(&chunk(first, 1, STATUS_DONE, "part 2"));
+        service();
+        assert_reply(first, Role::Assistant, "part 1 part 2", 2);
+        assert_eq!(llm_bridge_glue::stats().received, 2);
+        assert_eq!(llm_bridge_glue::stats().completed, 1);
+        assert_eq!(llm_bridge_glue::stats().responses_forwarded, 2);
+        assert_eq!(state().unwrap().panel.pending(), 1);
+
+        // Tick 5 (fail_quiet = 1) keeps second pending; Tick 6 (fail_quiet = 2) fails it.
+        service();
+        assert_eq!(state().unwrap().panel.pending(), 1);
+        assert_eq!(llm_bridge_glue::stats().completed, 1);
+        service();
+        assert_reply(first, Role::Assistant, "part 1 part 2", 2);
+        assert_reply(second, Role::Error, "the model could not answer this request", 0);
+        assert_eq!(state().unwrap().panel.pending(), 0);
+        assert_eq!(llm_bridge_glue::stats().completed, 2);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+    }
+
+    #[test]
+    fn worker_spawn_refusal_exhausts_idle_spawns_and_fails_without_spawning() {
+        let _transport = TransportFixture::open();
+        let _window = WindowFixture::open();
+        os::exit("world_projector", 0);
+        os::set_refuse_spawn(Some("m2_llm_worker"));
+
+        let first = queue("worker refused 1");
+        let second = queue("worker refused 2");
+
+        // Eight refused spawn attempts spaced by RESPAWN_GAP_NS (250 ms) exhaust
+        // MAX_IDLE_SPAWNS without spawning any worker; sub-gap ticks do not count.
+        let mut now = 1_000_000_000_u64;
+        for attempt in 0..8_u32 {
+            os::set_time(now);
+            service();
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 0);
+            assert_eq!(llm_bridge_glue::stats().worker_exits, 0);
+            assert_eq!(os::live_children(), 1);
+            assert_eq!(state().unwrap().panel.pending(), 2);
+            assert_eq!(llm_bridge_glue::stats().completed, 0);
+            if attempt < 7 {
+                os::set_time(now + 250_000_000 - 1);
+                service();
+                assert_eq!(state().unwrap().panel.pending(), 2);
+                now += 250_000_000;
+            }
+        }
+
+        // Next tick sees spawns_since_progress >= MAX_IDLE_SPAWNS (before RESPAWN_GAP_NS)
+        // and arms "no worker could answer this request" (fail_quiet = 1).
+        service();
+        assert_eq!(state().unwrap().panel.pending(), 2);
+        assert_eq!(llm_bridge_glue::stats().completed, 0);
+
+        // Second quiet tick settles and fails both outstanding requests.
+        service();
+        assert_reply(first, Role::Error, "no worker could answer this request", 0);
+        assert_reply(second, Role::Error, "no worker could answer this request", 0);
+        assert_eq!(state().unwrap().panel.pending(), 0);
+        assert_eq!(llm_bridge_glue::stats().completed, 2);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 0);
+        assert_eq!(llm_bridge_glue::stats().worker_exits, 0);
+        assert!(!llm_bridge_glue::gave_up());
+        assert_eq!(llm_bridge_glue::failure_reason(), None);
+        assert!(!os::events().iter().any(|e| e.as_str() == "spawn:m2_llm_worker"));
+
+        // Clearing the refusal lets a fresh prompt spawn a worker and succeed.
+        os::set_refuse_spawn(None);
+        os::set_time(now + 250_000_000);
+        let third = queue("spawn allowed again");
+        service();
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+        assert_eq!(os::live_children(), 2);
+        os::forward_reply(&chunk(third, 0, STATUS_DONE, "spawn allowed"));
+        service();
+        assert_reply(third, Role::Assistant, "spawn allowed", 1);
+        assert_eq!(state().unwrap().panel.pending(), 0);
+        assert_eq!(llm_bridge_glue::stats().completed, 3);
+    }
+
+    #[test]
+    fn worker_idle_zero_exits_exhaust_max_idle_spawns_and_fail_requests() {
+        // 1. Eight consecutive exit-0 workers with zero replies exhaust MAX_IDLE_SPAWNS
+        //    and fail every outstanding request with "no worker could answer this request".
+        {
+            let _transport = TransportFixture::open();
+            let _window = WindowFixture::open();
+            os::exit("world_projector", 0);
+
+            let first = queue("zero-exit worker 1");
+            let second = queue("zero-exit worker 2");
+
+            let mut now = 1_000_000_000_u64;
+            for n in 1..=8_u32 {
+                os::set_time(now);
+                service();
+                assert_eq!(llm_bridge_glue::stats().worker_spawns, n);
+                assert_eq!(os::live_children(), 2);
+
+                os::exit("m2_llm_worker", 0);
+                service();
+                assert_eq!(llm_bridge_glue::stats().worker_exits, n);
+                assert_eq!(llm_bridge_glue::stats().last_worker_code, 0);
+                assert_eq!(os::live_children(), 1);
+                assert_eq!(state().unwrap().panel.pending(), 2);
+                assert_eq!(llm_bridge_glue::stats().completed, 0);
+                if n < 8 {
+                    now += 250_000_000;
+                }
+            }
+
+            // Reaping the 8th worker already saw spawns_since_progress == 8, armed
+            // failure, and counted fail_quiet = 1; one more quiet tick fires it.
+            service();
+            assert_reply(first, Role::Error, "no worker could answer this request", 0);
+            assert_reply(second, Role::Error, "no worker could answer this request", 0);
+            assert_eq!(state().unwrap().panel.pending(), 0);
+            assert_eq!(llm_bridge_glue::stats().completed, 2);
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 8);
+            assert_eq!(llm_bridge_glue::stats().worker_exits, 8);
+            assert!(!llm_bridge_glue::gave_up());
+            assert_eq!(llm_bridge_glue::failure_reason(), None);
+
+            // fail_outstanding reset spawns_since_progress, so a fresh prompt spawns #9.
+            os::set_time(now + 250_000_000);
+            let third = queue("after idle spawn exhaustion");
+            service();
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 9);
+            os::forward_reply(&chunk(third, 0, STATUS_DONE, "fresh worker"));
+            service();
+            assert_reply(third, Role::Assistant, "fresh worker", 1);
+            assert_eq!(state().unwrap().panel.pending(), 0);
+            assert_eq!(llm_bridge_glue::stats().completed, 3);
+        }
+
+        // 2. A non-zero exit after delivering a partial STATUS_RUNNING chunk does not
+        //    immediately arm failure (received != received_at_spawn); a replacement
+        //    worker spawns after RESPAWN_GAP_NS, and only a subsequent zero-progress
+        //    non-zero exit arms and settles failure so the prompt cannot hang forever.
+        {
+            let _transport = TransportFixture::open();
+            let _window = WindowFixture::open();
+            os::set_time(1_000_000_000);
+            os::exit("world_projector", 0);
+
+            let id = queue("partial chunk then crash");
+            service();
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+
+            os::forward_reply(&chunk(id, 0, STATUS_RUNNING, "partial "));
+            service();
+            assert_eq!(llm_bridge_glue::stats().received, 1);
+            assert_eq!(state().unwrap().panel.pending(), 1);
+
+            os::exit("m2_llm_worker", 2);
+            service();
+            service();
+            service();
+            assert_eq!(llm_bridge_glue::stats().worker_exits, 1);
+            assert_eq!(llm_bridge_glue::stats().last_worker_code, 2);
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+            assert_eq!(state().unwrap().panel.pending(), 1);
+            assert_eq!(llm_bridge_glue::stats().completed, 0);
+
+            os::set_time(1_250_000_000);
+            service();
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 2);
+            assert_eq!(os::live_children(), 2);
+
+            os::exit("m2_llm_worker", 2);
+            service();
+            assert_eq!(state().unwrap().panel.pending(), 1);
+            service();
+            assert_reply(id, Role::Error, "the model could not answer this request", 1);
+            assert_eq!(state().unwrap().panel.pending(), 0);
+            assert_eq!(llm_bridge_glue::stats().completed, 1);
+            assert_eq!(llm_bridge_glue::stats().worker_spawns, 2);
+            assert_eq!(llm_bridge_glue::stats().worker_exits, 2);
+        }
+    }
+
+    #[test]
+    fn worker_armed_failure_disarms_after_buffered_completion_and_fresh_prompt_succeeds() {
+        let _transport = TransportFixture::open();
+        let _window = WindowFixture::open();
+        os::set_time(1_000_000_000);
+        os::exit("world_projector", 0);
+
+        let first = queue("answered in helper buffer");
+        service();
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 1);
+
+        // Worker exits non-zero and arms failure before the helper forwards its reply.
+        os::exit("m2_llm_worker", 1);
+        service();
+        assert_eq!(llm_bridge_glue::stats().completed, 0);
+        assert_eq!(state().unwrap().panel.pending(), 1);
+
+        // Helper delivers the buffered STATUS_DONE for `first`, emptying outstanding;
+        // every request covered by the armed failure has completed, so fail_armed disarms.
+        os::forward_reply(&chunk(first, 0, STATUS_DONE, "buffered ok"));
+        service();
+        assert_reply(first, Role::Assistant, "buffered ok", 1);
+        assert_eq!(llm_bridge_glue::stats().completed, 1);
+        assert_eq!(state().unwrap().panel.pending(), 0);
+
+        // A fresh prompt queued on the next tick must spawn a new worker and succeed
+        // rather than being blocked by stale fail_armed and failed without a spawn.
+        os::set_time(2_000_000_000);
+        let fresh = queue("new prompt after buffered completion");
+        service();
+        assert_eq!(llm_bridge_glue::stats().submitted, 2);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 2);
+        assert_eq!(os::live_children(), 2);
+        assert_eq!(state().unwrap().panel.pending(), 1);
+
+        os::forward_reply(&chunk(fresh, 0, STATUS_DONE, "fresh answered"));
+        service();
+        assert_reply(first, Role::Assistant, "buffered ok", 1);
+        assert_reply(fresh, Role::Assistant, "fresh answered", 1);
+        assert_eq!(state().unwrap().panel.pending(), 0);
+        assert_eq!(llm_bridge_glue::stats().completed, 2);
+        assert_eq!(llm_bridge_glue::stats().worker_spawns, 2);
     }
 }
 
