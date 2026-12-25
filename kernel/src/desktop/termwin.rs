@@ -237,9 +237,13 @@ impl<const COLS: usize, const ROWS: usize> TermWin<COLS, ROWS> {
         let (w, h) = (surface.width(), surface.height());
         let cell = Self::cell_px(w, h)?;
         let (cx, cy) = self.term.cursor();
-        let dmg = dmg
-            .union(Damage::cell(last_cursor.0, last_cursor.1))
-            .union(Damage::cell(cx, cy));
+        let mut dmg = dmg;
+        if last_cursor.0 < COLS && last_cursor.1 < ROWS {
+            dmg = dmg.union(Damage::cell(last_cursor.0, last_cursor.1));
+        }
+        if cx < COLS && cy < ROWS {
+            dmg = dmg.union(Damage::cell(cx, cy));
+        }
         let (y0, y1) = if dmg.full {
             (0, ROWS.saturating_sub(1))
         } else {

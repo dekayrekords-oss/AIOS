@@ -6464,6 +6464,120 @@ fn terminal_cursor_only_moves_repaint_and_present_without_unrelated_event() {
     drop(lock);
 }
 
+#[test]
+fn termwin_repaint_damage_handles_deferred_wrap_cursor_without_none() {
+    let look = look::Look::DEFAULT;
+    let cell = termwin::CELL_LARGE;
+    let (w, h) = layout::TermGrid::client_px(cell);
+    let mut buf = vec![0u32; w * h];
+    let mut surface = aios_text_render::Surface::new(&mut buf, w, h, w, FMT).expect("surface");
+
+    let render_ref = |grid: &layout::TermGrid| -> Vec<u32> {
+        let mut out = vec![0u32; w * h];
+        let mut s = aios_text_render::Surface::new(&mut out, w, h, w, FMT).expect("ref surface");
+        grid.render(&mut s, &look);
+        out
+    };
+
+    let mut win = layout::TermGrid::new();
+    win.reset();
+    win.prompt();
+    assert_eq!(win.cursor(), (6, 1));
+    // Advance cursor to the last column (59, 1) of row 1; 53 inserts keep marks < MARK_CAP.
+    for _ in 0..(layout::TERM_COLS - 7) {
+        win.insert(b'a');
+    }
+    assert_eq!(win.cursor(), (layout::TERM_COLS - 1, 1));
+    win.render(&mut surface, &look);
+
+    // 1. Writing the final column advances cursor to deferred-wrap (COLS, 1).
+    //    `repaint_damage` must NOT union off-grid `(COLS, 1)` into `dmg` (which
+    //    makes `Damage::pixel_rect` return `None`).
+    let last_cursor = win.cursor();
+    let dmg = win.insert(b'z');
+    assert_eq!(win.cursor(), (layout::TERM_COLS, 1));
+    let rect = win.repaint_damage(&mut surface, &look, dmg, last_cursor);
+    assert_eq!(
+        rect,
+        Some((
+            termwin::PAD + (layout::TERM_COLS - 1) * cell,
+            termwin::PAD + cell,
+            cell,
+            cell,
+        )),
+        "writing the last column must return its exact cell rect, not None"
+    );
+    assert_eq!(surface.words(), render_ref(&win).as_slice());
+
+    // 2. Backspace from deferred-wrap `last_cursor = (COLS, 1)` back to (59, 1)
+    //    must not poison `dmg` with off-grid `last_cursor`.
+    let last_cursor = win.cursor();
+    let dmg = win.backspace();
+    assert_eq!(win.cursor(), (layout::TERM_COLS - 1, 1));
+    let rect = win.repaint_damage(&mut surface, &look, dmg, last_cursor);
+    assert_eq!(
+        rect,
+        Some((
+            termwin::PAD + (layout::TERM_COLS - 1) * cell,
+            termwin::PAD + cell,
+            cell,
+            cell,
+        )),
+        "backspace from deferred-wrap column must return the erased cell rect"
+    );
+    assert_eq!(surface.words(), render_ref(&win).as_slice());
+
+    // 3. Re-enter deferred wrap (COLS, 1), then type one more char wrapping to
+    //    (0, 2) with cursor at (1, 2): must return the 2-cell rect on row 2.
+    let last_cursor = win.cursor();
+    let dmg = win.insert(b'z');
+    assert!(win
+        .repaint_damage(&mut surface, &look, dmg, last_cursor)
+        .is_some());
+    assert_eq!(win.cursor(), (layout::TERM_COLS, 1));
+
+    let last_cursor = win.cursor();
+    let dmg = win.insert(b'w');
+    assert_eq!(win.cursor(), (1, 2));
+    let rect = win.repaint_damage(&mut surface, &look, dmg, last_cursor);
+    assert_eq!(
+        rect,
+        Some((termwin::PAD, termwin::PAD + 2 * cell, 2 * cell, cell)),
+        "wrapping from deferred-wrap column must return the wrapped row cells, not None"
+    );
+    assert_eq!(surface.words(), render_ref(&win).as_slice());
+
+    // 4. Cursor-only non-scrolling Enter from deferred-wrap (COLS, 2) to (0, 3)
+    //    (the exact call `session::damage_term` makes): must return the single
+    //    cursor cell rect on row 3 instead of forcing a full-window fallback.
+    for _ in 0..(layout::TERM_COLS - 1) {
+        win.insert(b'b');
+    }
+    assert_eq!(win.cursor(), (layout::TERM_COLS, 2));
+    win.render(&mut surface, &look);
+    let last_cursor = win.cursor();
+    assert!(win.newline().is_empty());
+    assert_eq!(win.cursor(), (0, 3));
+    let rect = win.repaint_damage(
+        &mut surface,
+        &look,
+        aios_ps2kbd::Damage::cell(0, 3),
+        last_cursor,
+    );
+    assert_eq!(
+        rect,
+        Some((termwin::PAD, termwin::PAD + 3 * cell, cell, cell)),
+        "cursor-only Enter from deferred-wrap column must return the new cursor cell rect"
+    );
+    assert_eq!(surface.words(), render_ref(&win).as_slice());
+
+    // 5. Empty damage still returns None without touching the surface.
+    assert_eq!(
+        win.repaint_damage(&mut surface, &look, aios_ps2kbd::Damage::none(), (0, 0)),
+        None
+    );
+}
+
 fn client_back_buffer_pixels(win: WinId) -> Vec<u32> {
     let client = wm::window_client_rect(win).expect("window client");
     let (x0, y0) = (client.x as usize, client.y as usize);
