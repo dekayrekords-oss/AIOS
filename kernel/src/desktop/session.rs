@@ -76,6 +76,15 @@ pub use super::look::BAR_H;
 /// Gap between the bar and the windows below it, and between two windows.
 pub use super::look::GAP;
 
+#[derive(Clone, Copy)]
+enum BarNotice {
+    Terminal(wm::WmError),
+    AssistantUnavailable,
+    AssistantNoRoom,
+    AssistantRefused,
+    Menu(wm::WmError),
+}
+
 struct Session {
     running: bool,
     bar: WinId,
@@ -89,8 +98,8 @@ struct Session {
     launcher: launcher::Launcher,
     last_refresh: u64,
     last_data: BarData,
-    /// A terminal reopen refusal owns the bar until a successful retry.
-    terminal_notice: Option<wm::WmError>,
+    /// A launcher/terminal/assistant refusal owns the bar until a successful retry.
+    bar_notice: Option<BarNotice>,
     /// Retry a refused bar borrow from service without spinning or allocating.
     bar_notice_dirty: bool,
     /// Retry a refused top-bar refresh paint or damage call from service.
@@ -134,7 +143,7 @@ static SESSION: SessionCell = SessionCell(UnsafeCell::new(Session {
     launcher: launcher::Launcher::new(),
     last_refresh: 0,
     last_data: BarData::UNAVAILABLE,
-    terminal_notice: None,
+    bar_notice: None,
     bar_notice_dirty: false,
     bar_refresh_dirty: false,
     info_refresh_dirty: false,
@@ -207,6 +216,56 @@ fn heap_need() -> usize {
 /// that took the last page would break the commands it hosts.
 const HEAP_SLACK: usize = 256 * 1024;
 
+fn bar_notice_text(notice: BarNotice) -> &'static str {
+    match notice {
+        BarNotice::Terminal(wm::WmError::NotInitialised) => {
+            "Terminal refused: window manager unavailable; Tab, 1 retries"
+        }
+        BarNotice::Terminal(wm::WmError::AlreadyInitialised) => {
+            "Terminal refused: another compositor; Tab, 1 retries"
+        }
+        BarNotice::Terminal(wm::WmError::TooManyWindows) => {
+            "Terminal refused: window limit; Tab, 1 retries"
+        }
+        BarNotice::Terminal(wm::WmError::InvalidRect) => {
+            "Terminal refused: window geometry; Tab, 1 retries"
+        }
+        BarNotice::Terminal(wm::WmError::ScreenTooLarge) => {
+            "Terminal refused: screen geometry; Tab, 1 retries"
+        }
+        BarNotice::Terminal(wm::WmError::OutOfMemory) => {
+            "Terminal refused: out of memory; Tab, 1 retries"
+        }
+        BarNotice::Terminal(wm::WmError::Busy) => {
+            "Terminal refused: window manager busy; Tab, 1 retries"
+        }
+        BarNotice::AssistantUnavailable => {
+            "Assistant refused: window manager unavailable; Tab, 2 retries"
+        }
+        BarNotice::AssistantNoRoom => "Assistant refused: no room on this screen",
+        BarNotice::AssistantRefused => "Assistant refused: could not open; Tab, 2 retries",
+        BarNotice::Menu(wm::WmError::NotInitialised) => {
+            "Launcher refused: window manager unavailable; Tab retries"
+        }
+        BarNotice::Menu(wm::WmError::AlreadyInitialised) => {
+            "Launcher refused: another compositor; Tab retries"
+        }
+        BarNotice::Menu(wm::WmError::TooManyWindows) => {
+            "Launcher refused: window limit; Tab retries"
+        }
+        BarNotice::Menu(wm::WmError::InvalidRect) => {
+            "Launcher refused: window geometry; Tab retries"
+        }
+        BarNotice::Menu(wm::WmError::ScreenTooLarge) => {
+            "Launcher refused: screen geometry; Tab retries"
+        }
+        BarNotice::Menu(wm::WmError::OutOfMemory) => {
+            "Launcher refused: out of memory; Tab retries"
+        }
+        BarNotice::Menu(wm::WmError::Busy) => "Launcher refused: window manager busy; Tab retries",
+    }
+}
+
 fn paint_bar(s: &Session, data: &BarData) -> bool {
     if !s.running && !wm::begin_initial_paint(report_initial_refusal) {
         check_initial_paint(s, false, layout::BAR_TITLE);
@@ -214,19 +273,11 @@ fn paint_bar(s: &Session, data: &BarData) -> bool {
     }
     let look = s.look;
     let painted = wm::with_window_surface(s.bar, |surface| {
-        let Some(reason) = s.terminal_notice else {
+        let Some(notice) = s.bar_notice else {
             topbar::paint(surface, data, &look);
             return;
         };
-        let text = match reason {
-            wm::WmError::NotInitialised => "Terminal refused: window manager unavailable; Tab, 1 retries",
-            wm::WmError::AlreadyInitialised => "Terminal refused: another compositor; Tab, 1 retries",
-            wm::WmError::TooManyWindows => "Terminal refused: window limit; Tab, 1 retries",
-            wm::WmError::InvalidRect => "Terminal refused: window geometry; Tab, 1 retries",
-            wm::WmError::ScreenTooLarge => "Terminal refused: screen geometry; Tab, 1 retries",
-            wm::WmError::OutOfMemory => "Terminal refused: out of memory; Tab, 1 retries",
-            wm::WmError::Busy => "Terminal refused: window manager busy; Tab, 1 retries",
-        };
+        let text = bar_notice_text(notice);
         let (w, h) = (surface.width(), surface.height());
         let scale = if super::look::text_width(text, 2) + 2 * topbar::PAD_X <= w
             && 2 * super::look::GLYPH_PX <= h
@@ -280,9 +331,13 @@ fn report_initial_refusal(kind: wm::InitialRefusal) {
 }
 
 fn repaint_bar_notice(s: &mut Session) {
+    if !s.bar.is_valid() {
+        s.bar_notice_dirty = false;
+        return;
+    }
     s.bar_notice_dirty = !paint_bar(s, &s.last_data)
-        || (s.terminal_notice.is_some() && !wm::raise(s.bar));
-    if !s.bar_notice_dirty && s.terminal_notice.is_some()
+        || (s.bar_notice.is_some() && !wm::raise(s.bar));
+    if !s.bar_notice_dirty && s.bar_notice.is_some()
         && s.menu.is_valid() && s.launcher.is_open()
     {
         // A retry menu opened before this deferred paint must remain the top
@@ -927,10 +982,7 @@ fn current_layout() -> Option<layout::Layout> {
     layout::compute(desc.width, desc.height)
 }
 
-/// The assistant window's outer frame: to the right of the terminal, below the
-/// bar. `None` when the screen leaves no room for it at all.
-fn assistant_rect(layout: &layout::Layout) -> Option<Rect> {
-    let screen = wm::screen()?;
+fn assistant_rect_on(screen: wm::ScreenInfo, layout: &layout::Layout) -> Option<Rect> {
     let x = layout.terminal.0 + layout.terminal.2 as i32 + GAP as i32;
     let y = BAR_H as i32 + GAP as i32;
     let w = screen.width as i32 - x - GAP as i32;
@@ -940,6 +992,13 @@ fn assistant_rect(layout: &layout::Layout) -> Option<Rect> {
     } else {
         None
     }
+}
+
+/// The assistant window's outer frame: to the right of the terminal, below the
+/// bar. `None` when the screen leaves no room for it at all.
+fn assistant_rect(layout: &layout::Layout) -> Option<Rect> {
+    let screen = wm::screen()?;
+    assistant_rect_on(screen, layout)
 }
 
 /// The menu's frame: under the bar at the left edge, at twice the text scale
@@ -974,6 +1033,9 @@ fn open_menu(s: &mut Session) {
         return;
     }
     let Some(rect) = menu_rect() else {
+        crate::kprintln!("[DESKTOP] launcher: window manager unavailable; menu refused");
+        s.bar_notice = Some(BarNotice::Menu(wm::WmError::NotInitialised));
+        repaint_bar_notice(s);
         return;
     };
     let look = s.look;
@@ -989,8 +1051,16 @@ fn open_menu(s: &mut Session) {
     ) {
         Ok((id, ())) => {
             s.menu = id;
+            if matches!(s.bar_notice, Some(BarNotice::Menu(_))) {
+                s.bar_notice = None;
+                repaint_bar_notice(s);
+            }
         }
-        Err(_) => crate::kprintln!("[DESKTOP] launcher: the window manager refused the menu"),
+        Err(reason) => {
+            crate::kprintln!("[DESKTOP] launcher: the window manager refused the menu");
+            s.bar_notice = Some(BarNotice::Menu(reason));
+            repaint_bar_notice(s);
+        }
     }
 }
 
@@ -1054,13 +1124,14 @@ fn toggle_terminal(s: &mut Session) {
             repaint_term(s);
             wm::focus(id);
             crate::kprintln!("[DESKTOP] launcher: terminal opened");
-            if s.terminal_notice.take().is_some() {
+            if matches!(s.bar_notice, Some(BarNotice::Terminal(_))) {
+                s.bar_notice = None;
                 repaint_bar_notice(s);
             }
         }
         Err(reason) => {
             crate::kprintln!("[DESKTOP] launcher: the window manager refused the terminal");
-            s.terminal_notice = Some(reason);
+            s.bar_notice = Some(BarNotice::Terminal(reason));
             repaint_bar_notice(s);
         }
     }
@@ -1069,11 +1140,9 @@ fn toggle_terminal(s: &mut Session) {
 /// Open or close the assistant window.
 ///
 /// Closing it tears its transport down with it (`assistant_window::close`
-/// stops the bridge glue), and nothing here starts it again: the glue has no
-/// public start, and starting another agent's transport from the launcher is
-/// not this card's business. A reopened assistant is therefore a live panel
-/// whose replies stay pending until its own card gives the transport back.
-fn toggle_assistant() {
+/// stops the bridge glue); reopening calls `assistant_window::open`, which
+/// restarts the transport via `llm_bridge_glue::start_transport`.
+fn toggle_assistant(s: &mut Session) {
     if super::assistant_window::win().is_some() {
         if super::assistant_window::close() {
             crate::kprintln!("[DESKTOP] launcher: assistant closed");
@@ -1082,12 +1151,34 @@ fn toggle_assistant() {
         }
         return;
     }
-    let Some(rect) = current_layout().and_then(|layout| assistant_rect(&layout)) else {
+    let Some(screen) = wm::screen() else {
+        crate::kprintln!("[DESKTOP] launcher: window manager unavailable; assistant refused");
+        s.bar_notice = Some(BarNotice::AssistantUnavailable);
+        repaint_bar_notice(s);
+        return;
+    };
+    let Some(rect) = current_layout().and_then(|layout| assistant_rect_on(screen, &layout)) else {
         crate::kprintln!("[DESKTOP] launcher: no room for the assistant");
+        s.bar_notice = Some(BarNotice::AssistantNoRoom);
+        repaint_bar_notice(s);
         return;
     };
     if super::assistant_window::open(rect).is_some() {
         crate::kprintln!("[DESKTOP] launcher: assistant opened");
+        if matches!(
+            s.bar_notice,
+            Some(
+                BarNotice::AssistantUnavailable
+                    | BarNotice::AssistantNoRoom
+                    | BarNotice::AssistantRefused
+            )
+        ) {
+            s.bar_notice = None;
+            repaint_bar_notice(s);
+        }
+    } else {
+        s.bar_notice = Some(BarNotice::AssistantRefused);
+        repaint_bar_notice(s);
     }
 }
 
@@ -1134,7 +1225,7 @@ pub fn route_key(byte: u8) -> Option<u8> {
     match action {
         Action::Consumed => {}
         Action::Toggle(Entry::Terminal) => toggle_terminal(s),
-        Action::Toggle(Entry::Assistant) => toggle_assistant(),
+        Action::Toggle(Entry::Assistant) => toggle_assistant(s),
         Action::Toggle(_) => {}
         Action::Missing(entry) => {
             crate::kprintln!("[DESKTOP] launcher: {} is not installed yet", entry.label())
@@ -1159,7 +1250,7 @@ pub(super) fn reset_for_test() {
     s.launcher = launcher::Launcher::new();
     s.last_refresh = 0;
     s.last_data = BarData::UNAVAILABLE;
-    s.terminal_notice = None;
+    s.bar_notice = None;
     s.bar_notice_dirty = false;
     s.bar_refresh_dirty = false;
     s.info_refresh_dirty = false;
@@ -1212,7 +1303,7 @@ mod tests {
         s.info = WinId::INVALID;
         s.menu = WinId::INVALID;
         s.launcher = super::launcher::Launcher::new();
-        s.terminal_notice = None;
+        s.bar_notice = None;
         s.bar_notice_dirty = false;
         s.bar_refresh_dirty = false;
         s.info_refresh_dirty = false;

@@ -780,13 +780,40 @@ impl DamageList {
         self.count = 0;
     }
 
-    fn push(&mut self, rect: Rect) {
+    fn push(&mut self, mut rect: Rect) {
         if self.full || rect.is_empty() {
             return;
         }
-        for i in 0..self.count {
-            if self.rects[i].contains_rect(&rect) {
+        // Evict older rects contained in `rect` and coalesce overlapping rects
+        // whenever their union paints no more pixels than the two separately.
+        // Re-scan after each merge because the grown union can subsume or
+        // beneficially coalesce with earlier entries.
+        let mut i = 0;
+        while i < self.count {
+            let existing = self.rects[i];
+            if existing.contains_rect(&rect) {
                 return;
+            }
+            let merged = if rect.contains_rect(&existing) {
+                Some(rect)
+            } else if existing.intersect(&rect).is_some() {
+                let combined = existing.union(&rect);
+                let combined_area = (combined.w as u64) * (combined.h as u64);
+                let sum_area = ((existing.w as u64) * (existing.h as u64))
+                    .saturating_add((rect.w as u64) * (rect.h as u64));
+                (combined_area <= sum_area).then_some(combined)
+            } else {
+                None
+            };
+            if let Some(combined) = merged {
+                rect = combined;
+                self.count -= 1;
+                for j in i..self.count {
+                    self.rects[j] = self.rects[j + 1];
+                }
+                i = 0;
+            } else {
+                i += 1;
             }
         }
         if self.count == MAX_DAMAGE_RECTS {
@@ -909,6 +936,9 @@ impl<'a> Canvas<'a> {
             let gx0 = x + i as i32 * advance;
             if gx0 >= clip.right() {
                 break;
+            }
+            if gx0.saturating_add(advance) <= clip.x {
+                continue;
             }
             let glyph = glyph_or_fallback(ch);
             for (row, bits) in glyph.iter().enumerate() {
@@ -1278,6 +1308,7 @@ impl Compositor {
                 }
             }
             self.focus = Some(win);
+            self.damage_rect(self.windows[idx].frame);
         }
         self.raise(win)
     }
@@ -1516,14 +1547,18 @@ impl Compositor {
                     };
                     let text_x = bar.x + 4;
                     let text_y = bar.y + (window.title_bar_h - (GLYPH_H as i32) * scale) / 2;
-                    canvas.text(
-                        window.title.as_str(),
-                        text_x,
-                        text_y,
-                        scale,
-                        Rect::new(bar.x, bar.y, bar.w.saturating_sub(4), bar.h),
-                        theme.title_fg.to_pixel(format),
-                    );
+                    let title_clip =
+                        Rect::new(bar.x, bar.y, bar.w.saturating_sub(4), bar.h).intersect(&clip);
+                    if let Some(title_clip) = title_clip {
+                        canvas.text(
+                            window.title.as_str(),
+                            text_x,
+                            text_y,
+                            scale,
+                            title_clip,
+                            theme.title_fg.to_pixel(format),
+                        );
+                    }
                     let client = window.client_rect();
                     canvas.blit(
                         // SAFETY: the surface is live while the window is.

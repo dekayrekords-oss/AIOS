@@ -1432,16 +1432,7 @@ impl Standin {
             nvdm as u32,
         )
         .map_err(|_| "encode_queue_element refused the RPC element")?;
-        let header = nv_framing::RpcHeader {
-            header_version: nv_framing::RpcHeader::version_word(),
-            signature: nv_framing::RPC_SIGNATURE_VALID,
-            length: nvdm as u32,
-            function,
-            rpc_result: nv_rpc::NV_OK,
-            rpc_result_private: 0,
-            sequence,
-            cpu_rm_gfid: 0,
-        };
+        let header = nv_framing::new_rpc_header(function, sequence, params.len() as u32);
         nv_framing::encode_rpc_header(&mut element, nv_framing::QE_NOENC_PAYLOAD_OFFSET, &header)
             .map_err(|_| "encode_rpc_header refused")?;
         let at = nv_framing::QE_NOENC_PAYLOAD_OFFSET + nv_framing::RPC_HEADER_BYTES;

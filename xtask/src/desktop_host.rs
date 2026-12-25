@@ -117,16 +117,33 @@ pub mod arch {
 }
 
 pub mod graphics {
+    use std::cell::Cell;
+
     pub struct Descriptor {
         pub width: usize,
         pub height: usize,
     }
 
+    thread_local! {
+        static SIZE: Cell<(usize, usize)> = const { Cell::new((1280, 800)) };
+    }
+
+    pub struct ScreenGuard;
+
+    impl Drop for ScreenGuard {
+        fn drop(&mut self) {
+            SIZE.with(|s| s.set((1280, 800)));
+        }
+    }
+
+    pub fn set_screen_for_test(width: usize, height: usize) -> ScreenGuard {
+        SIZE.with(|s| s.set((width, height)));
+        ScreenGuard
+    }
+
     pub fn descriptor() -> Option<Descriptor> {
-        Some(Descriptor {
-            width: 1280,
-            height: 800,
-        })
+        let (width, height) = SIZE.with(Cell::get);
+        Some(Descriptor { width, height })
     }
 }
 

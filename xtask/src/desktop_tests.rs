@@ -293,6 +293,128 @@ fn z_order_raise_and_hit_test() {
 }
 
 #[test]
+fn focus_on_already_topmost_window_damages_and_repaints_its_frame() {
+    let mut c = comp(320, 200);
+    let theme = Theme::DEFAULT;
+    let border = theme.border.to_pixel(FMT);
+    let border_focused = theme.border_focused.to_pixel(FMT);
+    let title_bg = theme.title_bg.to_pixel(FMT);
+    let title_bg_focused = theme.title_bg_focused.to_pixel(FMT);
+    assert_ne!(border, border_focused);
+    assert_ne!(title_bg, title_bg_focused);
+
+    // Two disjoint framed windows. For `a` at (10, 10, 120, 80), (10, 10) is
+    // the top-left border pixel and (12, 12) is title-bar background outside
+    // title text (which starts at x=15, y=13). Same for `b` at (160, 10) / (162, 12).
+    let a = c.create_window("Alpha", Rect::new(10, 10, 120, 80)).unwrap();
+    let b = c.create_window("Beta", Rect::new(160, 10, 120, 80)).unwrap();
+    assert_eq!(c.z_order(), vec![a, b]);
+    assert_eq!(c.focused(), Some(b));
+
+    // Raise `a` to the top without moving focus: `a` is now topmost but unfocused.
+    assert!(c.raise(a));
+    assert_eq!(c.z_order(), vec![b, a]);
+    assert_eq!(c.focused(), Some(b));
+    let initial = c.compose();
+    assert!(initial.full);
+    assert_eq!(c.back_buffer_pixel(10, 10), Some(border));
+    assert_eq!(c.back_buffer_pixel(12, 12), Some(title_bg));
+    assert_eq!(c.back_buffer_pixel(160, 10), Some(border_focused));
+    assert_eq!(c.back_buffer_pixel(162, 12), Some(title_bg_focused));
+
+    // Direct focus() on already-topmost unfocused `a` must damage and repaint `a`
+    // as well as `b`, even though `raise(a)` is a z-order no-op.
+    let mut front = c.back_buffer().to_vec();
+    assert!(c.focus(a));
+    assert_eq!(c.focused(), Some(a));
+    assert_eq!(c.z_order(), vec![b, a]);
+    let mut rect_count = 0usize;
+    let transferred = c.compose_and_present(|report, back, screen| {
+        rect_count = report.rect_count;
+        let mut total = 0usize;
+        for rect in report.rects() {
+            for row in 0..rect.h {
+                let start = (rect.y + row) * screen.width + rect.x;
+                front[start..start + rect.w].copy_from_slice(&back[start..start + rect.w]);
+                total += rect.w;
+            }
+        }
+        total
+    });
+    assert_eq!(
+        c.back_buffer_pixel(10, 10),
+        Some(border_focused),
+        "focusing an already-topmost frame must repaint its border as focused"
+    );
+    assert_eq!(
+        c.back_buffer_pixel(12, 12),
+        Some(title_bg_focused),
+        "focusing an already-topmost frame must repaint its title bar as focused"
+    );
+    assert_eq!(
+        front[10 * 320 + 10],
+        border_focused,
+        "presented framebuffer must receive the newly focused frame's border"
+    );
+    assert_eq!(
+        front[12 * 320 + 12],
+        title_bg_focused,
+        "presented framebuffer must receive the newly focused frame's title bar"
+    );
+    assert_eq!(c.back_buffer_pixel(160, 10), Some(border));
+    assert_eq!(c.back_buffer_pixel(162, 12), Some(title_bg));
+    assert_eq!(rect_count, 2, "both old and new focused frames must be damaged");
+    assert_eq!(transferred, 2 * 120 * 80);
+
+    // Re-focusing an already-focused topmost window stays a damage no-op.
+    assert!(c.focus(a));
+    assert!(
+        c.compose().is_empty(),
+        "re-focusing an already-focused topmost window must not queue damage"
+    );
+
+    // Pointer click inside an already-topmost unfocused frame must also repaint it.
+    assert!(c.raise(b));
+    c.compose();
+    assert_eq!(c.z_order(), vec![a, b]);
+    assert_eq!(c.focused(), Some(a));
+    assert_eq!(c.back_buffer_pixel(160, 10), Some(border));
+    c.set_pointer(200, 60);
+    c.handle_pointer(0, 0, BUTTON_LEFT);
+    assert_eq!(c.focused(), Some(b));
+    let report = c.compose();
+    assert_eq!(report.rect_count, 2);
+    assert_eq!(c.back_buffer_pixel(160, 10), Some(border_focused));
+    assert_eq!(c.back_buffer_pixel(162, 12), Some(title_bg_focused));
+    assert_eq!(c.back_buffer_pixel(10, 10), Some(border));
+    assert_eq!(c.back_buffer_pixel(12, 12), Some(title_bg));
+    c.handle_pointer(0, 0, 0);
+
+    // Alt+Tab onto an already-topmost unfocused frame must also repaint it.
+    assert!(c.raise(a));
+    c.compose();
+    assert_eq!(c.z_order(), vec![b, a]);
+    assert_eq!(c.focused(), Some(b));
+    assert_eq!(c.back_buffer_pixel(10, 10), Some(border));
+    assert_eq!(c.handle_key(&key(Key::Tab, Action::Press, true)), Some(a));
+    assert_eq!(c.focused(), Some(a));
+    let report = c.compose();
+    assert_eq!(report.rect_count, 2);
+    assert_eq!(c.back_buffer_pixel(10, 10), Some(border_focused));
+    assert_eq!(c.back_buffer_pixel(12, 12), Some(title_bg_focused));
+    assert_eq!(c.back_buffer_pixel(160, 10), Some(border));
+    assert_eq!(c.back_buffer_pixel(162, 12), Some(title_bg));
+
+    // Focusing a non-topmost frame must still deduplicate its frame damage cleanly.
+    assert!(c.focus(b));
+    let report = c.compose();
+    assert_eq!(report.rect_count, 2);
+    assert_eq!(report.dropped_rects, 0);
+    assert_eq!(c.back_buffer_pixel(160, 10), Some(border_focused));
+    assert_eq!(c.back_buffer_pixel(10, 10), Some(border));
+}
+
+#[test]
 fn compose_paints_wallpaper_frames_and_client_pixels() {
     let mut c = comp(320, 240);
     c.set_wallpaper(Wallpaper::Solid(Rgb::rgb(10, 20, 30)));
@@ -475,6 +597,117 @@ fn damage_rect_is_clipped_to_the_client_area() {
 }
 
 #[test]
+fn damage_list_evicts_subsumed_and_coalesces_overlapping_rects() {
+    let mut c = comp(400, 240);
+    let bg = Rgb::rgb(10, 20, 30);
+    c.set_wallpaper(Wallpaper::Solid(bg));
+    let bg_px = bg.to_pixel(FMT);
+    let bar = c
+        .create_window_with("Bar", Rect::new(0, 0, 400, 28), WindowKind::Panel)
+        .unwrap();
+    let term = c
+        .create_window("Terminal", Rect::new(10, 40, 200, 120))
+        .unwrap();
+    c.compose();
+
+    // 1. Subsumed-rect eviction at MAX_DAMAGE_RECTS: fill 31 slots with small
+    // client rects inside `term` and slot 31 with `bar`, then damage `term`'s
+    // whole frame. Evicting the 31 covered rects avoids hitting the cap and
+    // prevents merging `term` with `bar` across untouched wallpaper.
+    for i in 0..(MAX_DAMAGE_RECTS as i32 - 1) {
+        assert!(c.damage_window_rect(term, Rect::new(i * 4, 0, 2, 2)));
+    }
+    assert!(c.damage_window(bar));
+    assert!(c.damage_window(term));
+    let report = c.compose();
+    assert_eq!(
+        report.rect_count, 2,
+        "covering term frame must evict all 31 subsumed client rects instead of overflowing"
+    );
+    assert_eq!(
+        report.dropped_rects, 0,
+        "evicting subsumed rects must avoid spurious cap overflow"
+    );
+    assert_eq!(report.pixels, 400 * 28 + 200 * 120);
+    assert_eq!(
+        report.rects()[0],
+        wm::DamageRect {
+            x: 0,
+            y: 0,
+            w: 400,
+            h: 28
+        }
+    );
+    assert_eq!(
+        report.rects()[1],
+        wm::DamageRect {
+            x: 10,
+            y: 40,
+            w: 200,
+            h: 120
+        }
+    );
+
+    // 2. Window drag burst (matching i8042::drain_input_events before present):
+    // 8 small drag steps of (2, 1) with visible cursor inside the title bar
+    // must coalesce into 1 bounding rect instead of 11 overlapping rects (7.8x
+    // pixel bloat) while repainting exposed wallpaper and moved border cleanly.
+    c.set_pointer(50, 50);
+    c.set_cursor_visible(true);
+    c.compose();
+    let st = c.handle_pointer(0, 0, BUTTON_LEFT);
+    assert_eq!(st.drag, Some(term));
+    c.compose();
+    for _ in 0..8 {
+        c.handle_pointer(2, 1, BUTTON_LEFT);
+    }
+    let report = c.compose();
+    assert_eq!(
+        report.rect_count, 1,
+        "overlapping drag and cursor rects must coalesce into one rect"
+    );
+    assert_eq!(report.dropped_rects, 0);
+    assert_eq!(
+        report.rects()[0],
+        wm::DamageRect {
+            x: 10,
+            y: 40,
+            w: 216,
+            h: 128
+        }
+    );
+    assert_eq!(report.pixels, 216 * 128);
+    assert_eq!(c.back_buffer_pixel(10, 40), Some(bg_px));
+    assert_eq!(
+        c.back_buffer_pixel(26, 48),
+        Some(Theme::DEFAULT.border_focused.to_pixel(FMT))
+    );
+    c.handle_pointer(0, 0, 0);
+    c.compose();
+
+    // 3. Small overlapping cursor move coalesces old+new sprite rects (456 -> 280 px).
+    c.set_pointer(300, 100);
+    c.compose();
+    c.handle_pointer(2, 1, 0);
+    let report = c.compose();
+    assert_eq!(report.rect_count, 1);
+    assert_eq!(report.pixels, 14 * 20);
+    assert_eq!(c.back_buffer_pixel(300, 100), Some(bg_px));
+    assert_eq!(
+        c.back_buffer_pixel(302, 101),
+        Some(Theme::DEFAULT.cursor_outline.to_pixel(FMT))
+    );
+
+    // 4. Sparse crossing rects whose union would inflate area (40000 > 1600)
+    // must NOT be coalesced.
+    c.damage_rect(Rect::new(0, 100, 200, 4));
+    c.damage_rect(Rect::new(100, 0, 4, 200));
+    let report = c.compose();
+    assert_eq!(report.rect_count, 2);
+    assert_eq!(report.pixels, 200 * 4 + 4 * 200);
+}
+
+#[test]
 fn damage_list_merges_past_the_cap() {
     let mut c = comp(400, 400);
     c.compose();
@@ -489,6 +722,144 @@ fn damage_list_merges_past_the_cap() {
     assert!(
         report.dropped_rects > 0,
         "the overflow was merged, and counted"
+    );
+}
+
+#[test]
+fn partial_damage_never_bleeds_title_text_outside_clip() {
+    let mut c = comp(320, 200);
+    c.set_wallpaper(Wallpaper::Solid(Rgb::rgb(10, 20, 30)));
+    let theme = Theme::DEFAULT;
+    let title_fg = theme.title_fg.to_pixel(FMT);
+    let cursor_outline = theme.cursor_outline.to_pixel(FMT);
+    let overlay_px = Rgb::rgb(40, 180, 90).to_pixel(FMT);
+    let edit_px = Rgb::rgb(220, 40, 40).to_pixel(FMT);
+    assert_ne!(overlay_px, title_fg);
+    assert_ne!(cursor_outline, title_fg);
+
+    // Lower framed window at (10, 10, 240, 120): title bar is (11, 11, 238, 20),
+    // client is (11, 31, 238, 98). At default TITLE_BAR_H=20, title text renders
+    // at scale 2 starting at (15, 13): 'T' (index 0) inks (15, 13) and 'T' in
+    // "Tool" (index 9) inks (159, 13).
+    let lower = c
+        .create_window("Terminal Tool", Rect::new(10, 10, 240, 120))
+        .unwrap();
+    // Foreground overlay panel (same geometry relationship as the Launcher menu
+    // over the Terminal title bar) covers the left half of `lower`'s title bar
+    // while leaving `lower`'s lower client area and right title half exposed.
+    let overlay = c
+        .create_window_with("Launcher", Rect::new(10, 10, 120, 50), WindowKind::Panel)
+        .unwrap();
+    c.with_window_surface(overlay, |s| {
+        s.fill_rect(0, 0, s.width(), s.height(), overlay_px);
+    })
+    .expect("overlay surface");
+
+    // Park the visible cursor tip on the exposed 'T' of "Tool" before the first
+    // full compose so the initial back buffer has clean overlay + cursor pixels.
+    c.set_pointer(159, 13);
+    c.set_cursor_visible(true);
+    let initial = c.compose();
+    assert!(initial.full);
+    assert_eq!(c.back_buffer_pixel(15, 13), Some(overlay_px));
+    assert_eq!(c.back_buffer_pixel(159, 13), Some(cursor_outline));
+
+    // Damage only a 16x16 client-area edit at client (4, 50) -> screen (15, 81),
+    // disjoint from both the title bar (y=11..31) and the overlay (y=10..60).
+    c.with_window_surface(lower, |s| {
+        s.fill_rect(4, 50, 16, 16, edit_px);
+    })
+    .expect("lower surface");
+    assert!(c.damage_window_rect(lower, Rect::new(4, 50, 16, 16)));
+    let before: Vec<u32> = c.back_buffer().to_vec();
+    let report = c.compose();
+    assert_eq!(report.rect_count, 1);
+    let dmg = report.rects()[0];
+    assert_eq!(
+        dmg,
+        wm::DamageRect {
+            x: 15,
+            y: 81,
+            w: 16,
+            h: 16
+        }
+    );
+
+    assert_eq!(c.back_buffer_pixel(15, 81), Some(edit_px));
+    assert_eq!(
+        c.back_buffer_pixel(15, 13),
+        Some(overlay_px),
+        "partial client damage must not bleed occluded title text onto foreground overlay"
+    );
+    assert_eq!(
+        c.back_buffer_pixel(159, 13),
+        Some(cursor_outline),
+        "partial client damage must not overwrite cursor resting on the title bar"
+    );
+    for y in 0..200usize {
+        for x in 0..320usize {
+            let inside = x >= dmg.x && x < dmg.x + dmg.w && y >= dmg.y && y < dmg.y + dmg.h;
+            if !inside {
+                assert_eq!(
+                    c.back_buffer()[y * 320 + x],
+                    before[y * 320 + x],
+                    "partial compose modified pixel ({x}, {y}) outside damage rect"
+                );
+            }
+        }
+    }
+
+    // End-to-end present check: when the foreground overlay is damaged first
+    // (e.g. Launcher menu paint) and the lower client area is damaged second in
+    // the same compose_and_present batch, unclipped title text during rect[1]
+    // overwrites rect[0] in `back` before `present` blits `rect[0]` to the
+    // hardware framebuffer, stamping ghost title text over the live overlay.
+    let mut front = c.back_buffer().to_vec();
+    assert!(c.damage_window(overlay));
+    assert!(c.damage_window_rect(lower, Rect::new(4, 50, 16, 16)));
+    let transferred = c.compose_and_present(|report, back, screen| {
+        assert_eq!(report.rect_count, 2);
+        let mut total = 0usize;
+        for rect in report.rects() {
+            for row in 0..rect.h {
+                let start = (rect.y + row) * screen.width + rect.x;
+                front[start..start + rect.w].copy_from_slice(&back[start..start + rect.w]);
+                total += rect.w;
+            }
+        }
+        total
+    });
+    assert_eq!(transferred, 120 * 50 + 16 * 16);
+    assert_eq!(
+        front[13 * 320 + 15],
+        overlay_px,
+        "presented framebuffer must not receive ghost title text over foreground overlay"
+    );
+
+    // Moving the cursor off the exposed right half of the title bar must restore
+    // the exposed title glyph inside the cursor damage rect while keeping the
+    // occluded left half of the title bar untouched under the overlay.
+    c.set_pointer(260, 150);
+    c.compose();
+    assert_eq!(
+        c.back_buffer_pixel(159, 13),
+        Some(title_fg),
+        "partial title-bar damage must repaint exposed title glyphs inside the clip"
+    );
+    assert_eq!(
+        c.back_buffer_pixel(15, 13),
+        Some(overlay_px),
+        "partial damage on the exposed right title half must not bleed over the occluded left half"
+    );
+    assert_eq!(c.back_buffer_pixel(260, 150), Some(cursor_outline));
+
+    // Destroying the overlay damages its footprint and reveals the covered title text.
+    assert!(c.destroy_window(overlay));
+    c.compose();
+    assert_eq!(
+        c.back_buffer_pixel(15, 13),
+        Some(title_fg),
+        "uncovered title text must repaint once the overlay closes"
     );
 }
 
@@ -4184,7 +4555,8 @@ mod compositor {
     }
 
     pub fn init_from_graphics() -> Result<wm::Startup, &'static str> {
-        wm::init_with_ownership(super::screen(1280, 800), &SESSION_PIXELS)
+        let desc = crate::graphics::descriptor().ok_or("compositor refused host screen")?;
+        wm::init_with_ownership(super::screen(desc.width, desc.height), &SESSION_PIXELS)
             .map_err(|_| "compositor refused host screen")
     }
 
@@ -6705,5 +7077,352 @@ fn sysinfo_and_bar_refresh_retries_refused_paint_and_damage() {
     drop(info_guard);
     drop(clock_guard);
     drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn launcher_open_menu_refusal_resets_launcher_and_recovers() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    let bar = session::bar_window();
+    let baseline = bar_pixels(bar);
+    let term = session::terminal_window();
+    let assistant = assistant_window::win();
+    assert!(assistant.is_some());
+    let base_count = wm::window_count();
+    let focus_before = wm::focused();
+    let logs = crate::desktop_host::captured_logs::capture();
+
+    // 1. Out-of-memory surface allocation refusal in open_menu resets s.launcher,
+    //    paints a visible bar notice, and keeps the desktop running.
+    let refusal = compositor::refuse_allocations();
+    assert_eq!(session::route_key(b'\t'), None);
+    drop(refusal);
+
+    assert!(!session::menu_window().is_valid());
+    assert_eq!(wm::window_count(), base_count, "refused menu must not publish a window");
+    assert_eq!(wm::focused(), focus_before, "refused menu must not steal focus");
+    assert!(session::is_running());
+    assert_terminal_refusal_pixels(bar, "Launcher refused: out of memory; Tab retries");
+    assert_eq!(client_back_buffer_pixels(bar), bar_pixels(bar));
+    assert!(
+        logs.take()
+            .iter()
+            .any(|line| line.contains("[DESKTOP] launcher: the window manager refused the menu")),
+        "OOM menu refusal must log its diagnostic"
+    );
+    assert_eq!(session::route_key(b'x'), Some(b'x'), "no stale launcher state swallows keys");
+    assert_eq!(session::route_key(b'1'), Some(b'1'), "digit must not toggle terminal without a menu");
+    assert_eq!(session::route_key(b'2'), Some(b'2'), "digit must not toggle assistant without a menu");
+    assert_eq!(session::terminal_window(), term);
+    assert_eq!(assistant_window::win(), assistant);
+
+    // Next attempt opens a live, active menu and clears the launcher notice.
+    assert_eq!(session::route_key(b'\t'), None);
+    let menu = session::menu_window();
+    assert!(menu.is_valid());
+    assert_eq!(wm::popup_active(menu), Some(true));
+    assert_eq!(bar_pixels(bar), baseline, "opening the menu clears its refusal notice");
+    assert_eq!(client_back_buffer_pixels(bar), baseline);
+    assert_eq!(session::route_key(b'x'), None);
+    assert_eq!(session::route_key(b'\t'), None);
+    assert!(!session::menu_window().is_valid());
+
+    // 2. Busy WM borrow (menu_rect() -> wm::screen() == None) logs once, defers
+    //    its bar notice until service(), and resets s.launcher.
+    let _ = logs.take();
+    assert!(wm::with_window_surface(bar, |_| {
+        assert_eq!(session::route_key(b'\t'), None);
+    })
+    .is_some());
+    assert!(!session::menu_window().is_valid());
+    assert_eq!(wm::window_count(), base_count);
+    assert!(session::is_running());
+    assert!(
+        logs.take()
+            .iter()
+            .any(|line| line.contains("[DESKTOP] launcher: window manager unavailable; menu refused")),
+        "busy-borrow menu refusal must log a serial diagnostic"
+    );
+    assert_eq!(bar_pixels(bar), baseline, "refused bar paint did not touch borrowed surface");
+    session::service();
+    assert_terminal_refusal_pixels(
+        bar,
+        "Launcher refused: window manager unavailable; Tab retries",
+    );
+    assert_eq!(client_back_buffer_pixels(bar), bar_pixels(bar));
+    assert_eq!(session::route_key(b'x'), Some(b'x'));
+    assert_eq!(session::route_key(b'1'), Some(b'1'));
+    assert_eq!(session::terminal_window(), term);
+
+    assert_eq!(session::route_key(b'\t'), None);
+    let menu_after_busy = session::menu_window();
+    assert!(menu_after_busy.is_valid());
+    assert_eq!(wm::popup_active(menu_after_busy), Some(true));
+    assert_eq!(bar_pixels(bar), baseline);
+    assert_eq!(session::route_key(b'\t'), None);
+    assert!(!session::menu_window().is_valid());
+
+    // 3. Full window table (MAX_WINDOWS) shows a bar notice and clears it once a slot frees.
+    let mut fillers = Vec::new();
+    while wm::window_count() < wm::MAX_WINDOWS {
+        fillers.push(
+            wm::create_window("filler", Rect::new(40, 40, 120, 80))
+                .expect("filler fits below MAX_WINDOWS"),
+        );
+    }
+    let focus_when_full = wm::focused();
+    let _ = logs.take();
+    assert_eq!(session::route_key(b'\t'), None);
+    assert!(!session::menu_window().is_valid());
+    assert_eq!(wm::window_count(), wm::MAX_WINDOWS);
+    assert_eq!(wm::focused(), focus_when_full);
+    assert!(session::is_running());
+    assert_terminal_refusal_pixels(bar, "Launcher refused: window limit; Tab retries");
+    assert_eq!(client_back_buffer_pixels(bar), bar_pixels(bar));
+    assert!(
+        logs.take()
+            .iter()
+            .any(|line| line.contains("[DESKTOP] launcher: the window manager refused the menu")),
+        "MAX_WINDOWS menu refusal must log its diagnostic"
+    );
+    assert_eq!(session::route_key(b'x'), Some(b'x'));
+    assert_eq!(session::route_key(b'1'), Some(b'1'));
+    assert_eq!(session::terminal_window(), term);
+
+    assert!(wm::destroy_window(fillers.pop().expect("at least one filler")));
+    assert_eq!(session::route_key(b'\t'), None);
+    let menu_after_free = session::menu_window();
+    assert!(menu_after_free.is_valid());
+    assert_eq!(wm::popup_active(menu_after_free), Some(true));
+    assert_eq!(bar_pixels(bar), baseline);
+    assert_eq!(session::route_key(b'\t'), None);
+    assert!(!session::menu_window().is_valid());
+    for id in fillers {
+        assert!(wm::destroy_window(id));
+    }
+
+    drop(logs);
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn assistant_reopen_refusal_preserves_session_and_recovers() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    let bar = session::bar_window();
+    let term = session::terminal_window();
+    assert!(assistant_window::win().is_some());
+    assert_eq!(llm_bridge_glue::starts(), 1);
+    assert_eq!(llm_bridge_glue::stops(), 0);
+
+    // Close the assistant via the launcher first.
+    let baseline = bar_pixels(bar);
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'2'), None);
+    assert!(assistant_window::win().is_none());
+    assert!(!session::menu_window().is_valid());
+    assert_eq!(bar_pixels(bar), baseline, "ordinary assistant close does not change the bar");
+    assert_eq!(llm_bridge_glue::stops(), 1);
+    let closed_count = wm::window_count();
+    let focus_before = wm::focused();
+    let logs = crate::desktop_host::captured_logs::capture();
+
+    // 1. OOM allocation refusal during assistant_window::open paints a visible bar
+    //    notice, leaves no partial window, and does not start the transport.
+    assert_eq!(session::route_key(b'\t'), None);
+    assert!(session::menu_window().is_valid());
+    let _ = logs.take();
+    let refusal = compositor::refuse_allocations();
+    assert_eq!(session::route_key(b'2'), None);
+    drop(refusal);
+
+    assert!(assistant_window::win().is_none());
+    assert!(!session::menu_window().is_valid());
+    assert_eq!(wm::window_count(), closed_count, "refused reopen must not leak a window");
+    assert_eq!(wm::focused(), focus_before, "refused reopen must not steal focus");
+    assert_eq!(llm_bridge_glue::starts(), 1, "refused reopen must not start transport");
+    assert!(session::is_running());
+    assert_terminal_refusal_pixels(bar, "Assistant refused: could not open; Tab, 2 retries");
+    assert_eq!(client_back_buffer_pixels(bar), bar_pixels(bar));
+    let oom_logs = logs.take();
+    assert!(
+        oom_logs
+            .iter()
+            .any(|line| line.contains("[DESKTOP] assistant skipped: window or panel preparation refused")),
+        "OOM assistant reopen refusal must log its diagnostic"
+    );
+    assert!(!oom_logs.iter().any(|line| line.contains("assistant opened")));
+    assert_eq!(session::route_key(b'x'), Some(b'x'), "no stale launcher state after refusal");
+    assert_eq!(session::route_key(b'1'), Some(b'1'));
+    assert_eq!(session::terminal_window(), term);
+    session::service();
+    assert!(assistant_window::win().is_none());
+    assert!(session::is_running());
+    assert_terminal_refusal_pixels(bar, "Assistant refused: could not open; Tab, 2 retries");
+
+    // 2. Busy WM borrow during toggle_assistant: wm::screen() returns None, so it logs
+    //    window manager unavailable (not "no room") and defers its bar notice to service().
+    assert_eq!(session::route_key(b'\t'), None);
+    assert!(session::menu_window().is_valid());
+    let _ = logs.take();
+    assert!(wm::with_window_surface(bar, |_| {
+        assert_eq!(session::route_key(b'2'), None);
+    })
+    .is_some());
+    assert!(assistant_window::win().is_none());
+    assert_eq!(llm_bridge_glue::starts(), 1);
+    assert!(session::is_running());
+    session::service();
+    assert!(!session::menu_window().is_valid());
+    assert_eq!(wm::window_count(), closed_count);
+    assert_terminal_refusal_pixels(
+        bar,
+        "Assistant refused: window manager unavailable; Tab, 2 retries",
+    );
+    assert_eq!(client_back_buffer_pixels(bar), bar_pixels(bar));
+    assert_eq!(session::route_key(b'x'), Some(b'x'));
+    let busy_logs = logs.take();
+    assert!(
+        busy_logs
+            .iter()
+            .any(|line| line.contains("[DESKTOP] launcher: window manager unavailable; assistant refused")),
+        "busy WM borrow must report window manager unavailable"
+    );
+    assert!(
+        !busy_logs.iter().any(|line| line.contains("no room for the assistant")),
+        "busy WM borrow must not log misleading 'no room for the assistant'"
+    );
+    assert!(
+        !busy_logs.iter().any(|line| line.contains("assistant opened")),
+        "busy borrow must not open the assistant"
+    );
+
+    // 3. Next attempt after refusals clear reopens the assistant, restarts transport,
+    //    and restores the normal top bar.
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'2'), None);
+    let reopened = assistant_window::win().expect("assistant must reopen after refusal clears");
+    assert!(!session::menu_window().is_valid());
+    assert_eq!(wm::focused(), Some(reopened));
+    assert_eq!(wm::window_count(), closed_count + 1);
+    assert_eq!(llm_bridge_glue::starts(), 2);
+    assert_eq!(bar_pixels(bar), baseline, "successful assistant reopen clears the bar notice");
+    assert_eq!(client_back_buffer_pixels(bar), baseline);
+    assert_eq!(session::route_key(b'x'), Some(b'x'));
+    assert!(
+        logs.take()
+            .iter()
+            .any(|line| line.contains("[DESKTOP] launcher: assistant opened")),
+        "successful reopen must log assistant opened"
+    );
+
+    drop(logs);
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn assistant_no_room_on_small_screen_keeps_desktop_running_and_launcher_clean() {
+    let lock = host_lock();
+
+    // 1. 1000x800: terminal fits at 16px cells (970px wide), leaving w <= 0 for
+    //    assistant_rect(&layout) -> None (session.rs:1085-1088).
+    {
+        let screen = crate::graphics::set_screen_for_test(1000, 800);
+        let cleanup = SessionCleanup;
+        session::reset_for_test();
+        llm_bridge_glue::reset();
+        assert!(session::boot(), "desktop session must boot at 1000x800");
+        assert!(session::is_running());
+        assert!(session::terminal_window().is_valid());
+        assert!(assistant_window::win().is_none());
+        assert_eq!(llm_bridge_glue::starts(), 0);
+        let base_count = wm::window_count();
+        assert_eq!(base_count, 3);
+        let focus_before = wm::focused();
+        let logs = crate::desktop_host::captured_logs::capture();
+
+        assert_eq!(session::route_key(b'\t'), None);
+        assert!(session::menu_window().is_valid());
+        assert_eq!(session::route_key(b'2'), None);
+
+        assert!(assistant_window::win().is_none());
+        assert!(!session::menu_window().is_valid());
+        assert_eq!(wm::window_count(), base_count);
+        assert_eq!(wm::focused(), focus_before);
+        assert_eq!(llm_bridge_glue::starts(), 0);
+        assert!(session::is_running());
+        let bar = session::bar_window();
+        assert_terminal_refusal_pixels(bar, "Assistant refused: no room on this screen");
+        assert_eq!(client_back_buffer_pixels(bar), bar_pixels(bar));
+        assert!(
+            logs.take()
+                .iter()
+                .any(|line| line.contains("[DESKTOP] launcher: no room for the assistant")),
+            "small-screen assistant request must log no room for the assistant"
+        );
+        assert_eq!(session::route_key(b'x'), Some(b'x'));
+        assert_eq!(session::route_key(b'1'), Some(b'1'));
+        assert!(session::terminal_window().is_valid());
+        session::service();
+        assert!(session::is_running());
+
+        // Launcher still opens and closes cleanly on the next Tab.
+        assert_eq!(session::route_key(b'\t'), None);
+        assert!(session::menu_window().is_valid());
+        assert_eq!(session::route_key(b'\t'), None);
+        assert!(!session::menu_window().is_valid());
+
+        drop(logs);
+        drop(cleanup);
+        drop(screen);
+    }
+
+    // 2. 1024x768: assistant_rect returns an 18px-wide strip, which assistant_window::open
+    //    refuses as under MIN_COLS x MIN_ROWS without publishing a window or starting transport.
+    {
+        let screen = crate::graphics::set_screen_for_test(1024, 768);
+        let cleanup = SessionCleanup;
+        session::reset_for_test();
+        llm_bridge_glue::reset();
+        assert!(session::boot(), "desktop session must boot at 1024x768");
+        assert!(assistant_window::win().is_none());
+        assert_eq!(wm::window_count(), 3);
+        assert_eq!(llm_bridge_glue::starts(), 0);
+        let logs = crate::desktop_host::captured_logs::capture();
+
+        assert_eq!(session::route_key(b'\t'), None);
+        assert!(session::menu_window().is_valid());
+        assert_eq!(session::route_key(b'2'), None);
+
+        assert!(assistant_window::win().is_none());
+        assert!(!session::menu_window().is_valid());
+        assert_eq!(wm::window_count(), 3);
+        assert_eq!(llm_bridge_glue::starts(), 0);
+        assert!(session::is_running());
+        let bar = session::bar_window();
+        assert_terminal_refusal_pixels(bar, "Assistant refused: could not open; Tab, 2 retries");
+        assert_eq!(client_back_buffer_pixels(bar), bar_pixels(bar));
+        let narrow_logs = logs.take();
+        assert!(
+            narrow_logs.iter().any(|line| {
+                line.contains("[DESKTOP] assistant skipped:") && line.contains("is under 12x6 cells")
+            }),
+            "narrow-strip assistant request must log the cell-minimum skip"
+        );
+        assert!(!narrow_logs.iter().any(|line| line.contains("assistant opened")));
+        assert_eq!(session::route_key(b'x'), Some(b'x'));
+
+        drop(logs);
+        drop(cleanup);
+        drop(screen);
+    }
+
     drop(lock);
 }
