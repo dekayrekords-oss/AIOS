@@ -5,7 +5,7 @@ use fallback_notice::Notice;
 use aios_ps2kbd::{Damage, LineEdit};
 use aios_text_render::{draw_cell, PixelFormat as CrateFormat, Surface, TextTerminal};
 use crate::graphics_tests::viewport::{GridMargins, PresentationStats, Viewport};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::VecDeque;
 
 const COLS: usize = 80;
@@ -16,6 +16,7 @@ thread_local! {
     static BLOCK_AT: Cell<Option<usize>> = const { Cell::new(None) };
     static TICKS: Cell<u64> = const { Cell::new(0) };
     static MODEL: RefCell<Option<Model>> = const { RefCell::new(None) };
+    static HIDE_DESC: Cell<bool> = const { Cell::new(false) };
 }
 fn now_tsc() -> u64 { TICKS.with(|ticks| { let next = ticks.get() + 1; ticks.set(next); next }) }
 
@@ -43,6 +44,9 @@ mod console_graphics {
     pub use crate::graphics_tests::{surface, framebuffer::PixelFormat};
     pub use surface::Color;
     pub fn descriptor() -> Option<crate::graphics_tests::framebuffer::FramebufferDescriptor> {
+        if super::HIDE_DESC.with(Cell::get) {
+            return None;
+        }
         super::MODEL.with(|model| model.borrow().as_ref().map(|model| model.desc))
     }
     pub fn fallback_reason() -> Option<&'static str> { None }
@@ -81,6 +85,7 @@ fn console_at(width: usize, height: usize) -> Cons {
     QUERIES.with(|queries| queries.set(0));
     BLOCK_AT.with(|at| at.set(None));
     TICKS.with(|ticks| ticks.set(0));
+    HIDE_DESC.with(|hide| hide.set(false));
     let vp = Viewport::compute(width, height, width, COLS, ROWS, GridMargins { x: 0, y: 0 }, 2).unwrap();
     let mut term = TextTerminal::new();
     term.set_colors(11, 0);
@@ -293,4 +298,182 @@ pub(super) fn border_stays_pending_until_a_complete_frame() {
     present_with_notice(&mut c, full, &mut notice);
     assert!(text_area_matches(&c));
     assert!(c.bordered && !notice.pending());
+}
+
+fn with_static_console<R>(body: impl FnOnce() -> R) -> R {
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _gate = GATE.lock().unwrap_or_else(|err| err.into_inner());
+    body()
+}
+
+fn mark_static_console() {
+    let c = cons();
+    c.on = true;
+    c.bordered = true;
+    c.vp = Some(
+        Viewport::compute(800, 600, 800, COLS, ROWS, GridMargins { x: 0, y: 0 }, 2).unwrap(),
+    );
+    c.term.reset();
+    c.term.write_str("MARKER");
+}
+
+struct HideDesc;
+
+impl Drop for HideDesc {
+    fn drop(&mut self) {
+        HIDE_DESC.with(|hide| hide.set(false));
+    }
+}
+
+fn hide_descriptor() -> HideDesc {
+    HIDE_DESC.with(|hide| hide.set(true));
+    HideDesc
+}
+
+// fb.rs:181. assert!(!cons().on) fails if this return falls through:
+// the success path sets `on` again and `present` blits.
+pub(super) fn begin_clears_the_console_when_no_descriptor_is_present() {
+    with_static_console(|| {
+        let _model = console();
+        let _desc = crate::graphics::refuse_descriptor_for_test();
+        mark_static_console();
+        let logs = crate::desktop_host::captured_logs::capture();
+        begin();
+        assert!(logs.take().is_empty(), "fb.rs:181");
+        assert!(!cons().on, "fb.rs:181");
+        assert!(cons().vp.is_none(), "fb.rs:181");
+        assert!(!cons().bordered, "fb.rs:181");
+        assert!(text(cons()).contains("MARKER"), "fb.rs:181");
+        assert_eq!(attempts(), 0, "fb.rs:181");
+    });
+}
+
+// fb.rs:198. assert!(!cons().on) fails if this return falls through.
+// assert_eq!(attempts(), 0) fails if `present` runs.
+pub(super) fn begin_clears_the_console_when_viewport_compute_fails() {
+    with_static_console(|| {
+        let _model = console();
+        let _desc = crate::graphics::fix_descriptor_for_test(crate::graphics::Descriptor {
+            width: 640,
+            height: 480,
+            stride: 10,
+            format: crate::graphics::PixelFormat::Rgb,
+        });
+        mark_static_console();
+        let logs = crate::desktop_host::captured_logs::capture();
+        begin();
+        let lines = logs.take();
+        assert!(
+            lines.iter().any(|line| line.contains("fb layout refused")),
+            "fb.rs:198",
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains("fb 80x24")),
+            "fb.rs:198",
+        );
+        assert!(!cons().on, "fb.rs:198");
+        assert!(cons().vp.is_none(), "fb.rs:198");
+        assert!(!cons().bordered, "fb.rs:198");
+        assert!(text(cons()).contains("MARKER"), "fb.rs:198");
+        assert_eq!(attempts(), 0, "fb.rs:198");
+    });
+}
+
+// fb.rs:379. assert_eq!(attempts(), 0) fails if this return is bypassed and
+// `with_surface` runs. assert_eq!(text) fails if `prepare` writes the banner.
+pub(super) fn present_returns_when_the_descriptor_is_gone() {
+    let mut c = console();
+    let initial = text(&c);
+    let before = screen();
+    let _hide = hide_descriptor();
+    let mut notice = Notice::new();
+    present_with_notice(&mut c, Damage::full(COLS, ROWS), &mut notice);
+    assert_eq!(attempts(), 0, "fb.rs:379");
+    assert_eq!(text(&c), initial, "fb.rs:379");
+    assert_eq!(screen(), before, "fb.rs:379");
+    assert!(!notice.pending(), "fb.rs:379");
+}
+
+// fb.rs:382. assert_eq!(text) fails if `prepare` runs. assert_eq!(attempts(), 0)
+// fails if `with_surface` runs.
+pub(super) fn present_returns_when_the_viewport_is_missing() {
+    let mut c = console();
+    let initial = text(&c);
+    let before = screen();
+    c.vp = None;
+    let mut notice = Notice::new();
+    present_with_notice(&mut c, Damage::full(COLS, ROWS), &mut notice);
+    assert_eq!(attempts(), 0, "fb.rs:382");
+    assert_eq!(text(&c), initial, "fb.rs:382");
+    assert_eq!(screen(), before, "fb.rs:382");
+    assert!(!notice.pending(), "fb.rs:382");
+}
+
+// fb.rs:389. Same pair of asserts: `prepare` has not run, and no blit started.
+pub(super) fn present_returns_when_the_offscreen_buffer_is_missing() {
+    let mut c = console();
+    let initial = text(&c);
+    let before = screen();
+    c.off = None;
+    let mut notice = Notice::new();
+    present_with_notice(&mut c, Damage::full(COLS, ROWS), &mut notice);
+    assert_eq!(attempts(), 0, "fb.rs:389");
+    assert_eq!(text(&c), initial, "fb.rs:389");
+    assert_eq!(screen(), before, "fb.rs:389");
+    assert!(!notice.pending(), "fb.rs:389");
+}
+
+// fb.rs:393. A short buffer makes `Surface::new` return Err before `prepare`.
+pub(super) fn present_returns_when_surface_new_fails() {
+    let mut c = console();
+    let vp = c.vp.unwrap();
+    let need = vp.required_buffer_words().unwrap();
+    assert!(need > 1, "fb.rs:393");
+    c.off = Some(vec![0; need - 1]);
+    let initial = text(&c);
+    let before = screen();
+    let mut notice = Notice::new();
+    present_with_notice(&mut c, Damage::full(COLS, ROWS), &mut notice);
+    assert_eq!(attempts(), 0, "fb.rs:393");
+    assert_eq!(text(&c), initial, "fb.rs:393");
+    assert_eq!(screen(), before, "fb.rs:393");
+    assert!(!notice.pending(), "fb.rs:393");
+}
+
+// fb.rs:402. assert_eq!(attempts(), 0) fails if this `return` is removed:
+// execution continues into `Blit::Full` and `with_surface`.
+// `prepare` has already stored the banner; that retry text is not a lost banner.
+pub(super) fn present_returns_when_full_frame_render_fails() {
+    let mut c = console();
+    let mut vp = c.vp.unwrap();
+    assert!(vp.pix_w >= COLS && vp.pix_h >= ROWS, "fb.rs:402");
+    vp.pix_w = COLS - 1;
+    c.off = Some(vec![0; vp.pix_w * vp.pix_h]);
+    c.vp = Some(vp);
+    let before = screen();
+    let mut notice = Notice::new();
+    present_with_notice(&mut c, Damage::full(COLS, ROWS), &mut notice);
+    assert_eq!(attempts(), 0, "fb.rs:402");
+    assert_eq!(screen(), before, "fb.rs:402");
+    assert!(notice.pending(), "fb.rs:402");
+    assert_eq!(text(&c).matches("[DESKTOP]").count(), 1, "fb.rs:402");
+}
+
+// fb.rs:411. assert_eq!(attempts(), seen) fails if this return is bypassed
+// and the partial blit runs. The rect is out of the 80x24 grid, so
+// `pixel_rect` returns None after a completed first frame.
+pub(super) fn present_returns_when_partial_damage_has_no_pixel_rect() {
+    let mut c = console();
+    let mut notice = Notice::new();
+    present_with_notice(&mut c, Damage::full(COLS, ROWS), &mut notice);
+    assert!(c.bordered && !notice.pending(), "fb.rs:411 setup");
+    let seen = attempts();
+    let before = screen();
+    let painted = text(&c);
+    present_with_notice(&mut c, Damage::cell(COLS, 0), &mut notice);
+    assert_eq!(attempts(), seen, "fb.rs:411");
+    assert_eq!(screen(), before, "fb.rs:411");
+    assert_eq!(text(&c), painted, "fb.rs:411");
+    assert!(!notice.pending(), "fb.rs:411");
+    assert!(c.bordered, "fb.rs:411");
 }

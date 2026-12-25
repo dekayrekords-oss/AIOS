@@ -55,6 +55,7 @@ fn main() {
     write_fileio_mount_fixture(&package);
     write_acpi_xsdt_fixture(&package);
     write_fallback_present_fixture(&package);
+    write_i8042_fail_fixture(&package);
     write_ap_trampoline_fixture(&package);
     write_bar_retire_policy_fixture(&package);
 
@@ -268,14 +269,23 @@ fn main() {
 
 }
 
-// The private console is mounted through its non-extracted presentation core.
+// Presentation core plus `begin`. `present_with_notice` stays one copy.
 fn write_fallback_present_fixture(package: &PathBuf) {
     println!("cargo:rerun-if-changed=../kernel/src/input/fb.rs");
     let source = fs::read_to_string(package.join("../kernel/src/input/fb.rs"))
         .expect("read real fallback presenter");
     let lines: Vec<_> = source.split_inclusive('\n').collect();
     let mut fixture = String::new();
-    for prefix in ["struct Cons {", "pub struct PresentationTimings {", "enum Blit {", "fn present_with_notice("] {
+    for prefix in [
+        "struct Cons {",
+        "pub struct PresentationTimings {",
+        "struct ConsCell(",
+        "fn offscreen_buffer(",
+        "enum Blit {",
+        "struct NoticeCell(",
+        "fn present_with_notice(",
+        "pub fn begin(",
+    ] {
         let starts: Vec<_> = lines.iter().enumerate()
             .filter(|(_, line)| line.starts_with(prefix)).map(|(i, _)| i).collect();
         assert_eq!(starts.len(), 1, "one fallback block: {prefix}");
@@ -292,6 +302,130 @@ fn write_fallback_present_fixture(package: &PathBuf) {
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     fs::write(out.join("fallback_present.rs"), fixture).expect("write fallback presenter include");
+}
+
+// Aux ring, arm_shell discard, and the not-ready poll/drain returns.
+// `service` and `in_u8` stay out: those bodies are x86 `asm!`.
+//
+// `init` is the only reader of these four fields, and this fixture does not
+// copy `init`. A struct-literal write is not a read, so the lines stay out.
+fn i8042_fail_keeps_driver_field(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    !trimmed.starts_with("controller_isolated:")
+        && !trimmed.starts_with("post_unmask_fault:")
+        && !trimmed.starts_with("iface:")
+        && !trimmed.starts_with("ack:")
+}
+
+fn write_i8042_fail_fixture(package: &PathBuf) {
+    println!("cargo:rerun-if-changed=../kernel/src/input/i8042.rs");
+    let source = fs::read_to_string(package.join("../kernel/src/input/i8042.rs"))
+        .expect("read production i8042 driver");
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    let mut fixture = String::new();
+    for prefix in [
+        "const DATA: u16 = 0x60;",
+        "const STATUS: u16 = 0x64;",
+        "const SERVICE_BUDGET: u32 = 16;",
+        "static KBD_BYTES: AtomicU32 = AtomicU32::new(0);",
+        "const AUX_QUEUE_CAPACITY: usize = 64;",
+        "static AUX_BUF:",
+        "static AUX_READ: AtomicUsize = AtomicUsize::new(0);",
+        "static AUX_WRITE: AtomicUsize = AtomicUsize::new(0);",
+        "static AUX_DROPPED: AtomicU32 = AtomicU32::new(0);",
+        "static MOUSE_IRQS: AtomicU32 = AtomicU32::new(0);",
+        "struct DriverCell(UnsafeCell<Driver>);",
+    ] {
+        let hits: Vec<_> = lines.iter().filter(|line| line.starts_with(prefix)).collect();
+        assert_eq!(hits.len(), 1, "one i8042 line: {prefix}");
+        fixture.push_str(hits[0]);
+    }
+    let resync: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("static AUX_RESYNC:"))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(resync.len(), 1, "one aux resync static");
+    fixture.push_str(lines[resync[0]]);
+    fixture.push_str(lines[resync[0] + 1]);
+    assert!(
+        lines[resync[0] + 1].contains("];"),
+        "aux resync static is two lines"
+    );
+    let sync_impl: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("unsafe impl Sync for DriverCell {}"))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(sync_impl.len(), 1, "one driver cell sync impl");
+    let mut comment = sync_impl[0];
+    while comment > 0 && lines[comment - 1].starts_with("//") {
+        comment -= 1;
+    }
+    for line in &lines[comment..=sync_impl[0]] {
+        fixture.push_str(line);
+    }
+    let driver: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("static DRIVER:"))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(driver.len(), 1, "one driver static");
+    let mut closed = false;
+    for line in &lines[driver[0]..] {
+        if !i8042_fail_keeps_driver_field(line) {
+            continue;
+        }
+        fixture.push_str(line);
+        if line.trim_end_matches(['\r', '\n']) == "}));" {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "closed driver static");
+    fixture.push('\n');
+    for prefix in [
+        "struct Driver {",
+        "pub struct Probe {",
+        "pub struct MouseStats {",
+        "fn driver() ->",
+        "pub fn probe() ->",
+        "pub fn mouse_stats() ->",
+        "pub fn arm_shell() {",
+        "pub fn poll_shell_byte() -> Option<u8> {",
+        "pub fn drain_input_events<",
+        "fn aux_push(byte: u8) {",
+        "fn aux_pop() -> Option<(u8, bool)> {",
+        "fn aux_clear() {",
+        "fn discard_output(limit: u32) {",
+        "fn discard_keyboard_output(limit: u32) {",
+    ] {
+        let starts: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.starts_with(prefix))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(starts.len(), 1, "one i8042 block: {prefix}");
+        let mut closed = false;
+        for line in &lines[starts[0]..] {
+            if prefix == "struct Driver {" && !i8042_fail_keeps_driver_field(line) {
+                continue;
+            }
+            fixture.push_str(line);
+            if line.trim_end_matches(['\r', '\n']) == "}" {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "closed i8042 block: {prefix}");
+        fixture.push('\n');
+    }
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    fs::write(out.join("i8042_fail.rs"), fixture).expect("write i8042 fail include");
 }
 
 // Compile the original standalone root walker with the host coverage shim.

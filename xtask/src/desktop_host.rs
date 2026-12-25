@@ -119,13 +119,42 @@ pub mod arch {
 pub mod graphics {
     use std::cell::Cell;
 
+    /// Host stand-in for the GOP pixel format. `fb::begin` calls `name`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PixelFormat {
+        Rgb,
+        Bgr,
+    }
+
+    impl PixelFormat {
+        pub const fn name(self) -> &'static str {
+            match self {
+                PixelFormat::Rgb => "RGB32",
+                PixelFormat::Bgr => "BGR32",
+            }
+        }
+    }
+
+    /// Host stand-in for the GOP descriptor. Width and height follow the
+    /// screen-size stand-in. The default format is Bgr and stride equals width.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Descriptor {
         pub width: usize,
         pub height: usize,
+        pub stride: usize,
+        pub format: PixelFormat,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Script {
+        Default,
+        Absent,
+        Fixed(Descriptor),
     }
 
     thread_local! {
         static SIZE: Cell<(usize, usize)> = const { Cell::new((1280, 800)) };
+        static SCRIPT: Cell<Script> = const { Cell::new(Script::Default) };
     }
 
     pub struct ScreenGuard;
@@ -136,14 +165,46 @@ pub mod graphics {
         }
     }
 
+    /// Restores the scripted descriptor. The screen size stays as set.
+    pub struct DescriptorGuard;
+
+    impl Drop for DescriptorGuard {
+        fn drop(&mut self) {
+            SCRIPT.with(|script| script.set(Script::Default));
+        }
+    }
+
     pub fn set_screen_for_test(width: usize, height: usize) -> ScreenGuard {
         SIZE.with(|s| s.set((width, height)));
         ScreenGuard
     }
 
+    /// Next `descriptor()` calls return `None` until this guard drops.
+    pub fn refuse_descriptor_for_test() -> DescriptorGuard {
+        SCRIPT.with(|script| script.set(Script::Absent));
+        DescriptorGuard
+    }
+
+    /// Next `descriptor()` calls return `desc` until this guard drops.
+    pub fn fix_descriptor_for_test(desc: Descriptor) -> DescriptorGuard {
+        SCRIPT.with(|script| script.set(Script::Fixed(desc)));
+        DescriptorGuard
+    }
+
     pub fn descriptor() -> Option<Descriptor> {
-        let (width, height) = SIZE.with(Cell::get);
-        Some(Descriptor { width, height })
+        SCRIPT.with(|script| match script.get() {
+            Script::Default => {
+                let (width, height) = SIZE.with(Cell::get);
+                Some(Descriptor {
+                    width,
+                    height,
+                    stride: width,
+                    format: PixelFormat::Bgr,
+                })
+            }
+            Script::Absent => None,
+            Script::Fixed(desc) => Some(desc),
+        })
     }
 }
 

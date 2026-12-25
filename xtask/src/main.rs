@@ -65,6 +65,10 @@ mod desktop_preview;
 mod png;
 #[cfg(test)]
 mod desktop_tests;
+// Production i8042 text for the aux-ring drop, arm_shell discard exits, and
+// the not-ready poll/drain returns. Port asm stays out of this crate.
+#[cfg(test)]
+mod i8042_fail_host;
 #[cfg(test)]
 mod assistant_tests;
 #[cfg(test)]

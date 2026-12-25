@@ -1039,6 +1039,46 @@ fn post_exit_refusal_fallback_border_waits_for_a_complete_first_frame() {
 }
 
 #[test]
+fn begin_clears_the_console_when_no_descriptor_is_present() {
+    fallback_present_fixture::begin_clears_the_console_when_no_descriptor_is_present();
+}
+
+#[test]
+fn begin_clears_the_console_when_viewport_compute_fails() {
+    fallback_present_fixture::begin_clears_the_console_when_viewport_compute_fails();
+}
+
+#[test]
+fn present_returns_when_the_descriptor_is_gone() {
+    fallback_present_fixture::present_returns_when_the_descriptor_is_gone();
+}
+
+#[test]
+fn present_returns_when_the_viewport_is_missing() {
+    fallback_present_fixture::present_returns_when_the_viewport_is_missing();
+}
+
+#[test]
+fn present_returns_when_the_offscreen_buffer_is_missing() {
+    fallback_present_fixture::present_returns_when_the_offscreen_buffer_is_missing();
+}
+
+#[test]
+fn present_returns_when_surface_new_fails() {
+    fallback_present_fixture::present_returns_when_surface_new_fails();
+}
+
+#[test]
+fn present_returns_when_full_frame_render_fails() {
+    fallback_present_fixture::present_returns_when_full_frame_render_fails();
+}
+
+#[test]
+fn present_returns_when_partial_damage_has_no_pixel_rect() {
+    fallback_present_fixture::present_returns_when_partial_damage_has_no_pixel_rect();
+}
+
+#[test]
 fn bsp_interrupt_stack_readiness_requires_both_ist_tops() {
     for (ist1, ist2, ready) in [
         (0, 0, false), (0, 0x4000, false), (0x8000, 0, false),

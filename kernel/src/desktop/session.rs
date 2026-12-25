@@ -1115,6 +1115,9 @@ fn toggle_terminal(s: &mut Session) {
         return;
     }
     let Some(layout) = current_layout() else {
+        crate::kprintln!("[DESKTOP] launcher: no layout for the terminal");
+        s.bar_notice = Some(BarNotice::Terminal(wm::WmError::ScreenTooLarge));
+        repaint_bar_notice(s);
         return;
     };
     match wm::create_window(layout::TERM_TITLE, rect(layout.terminal)) {

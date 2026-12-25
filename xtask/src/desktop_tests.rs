@@ -7540,3 +7540,270 @@ fn assistant_no_room_on_small_screen_keeps_desktop_running_and_launcher_clean() 
 
     drop(lock);
 }
+
+#[test]
+fn terminal_reopen_without_layout_reports_notice_and_recovers() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    let bar = session::bar_window();
+    let baseline = bar_pixels(bar);
+    let initial_count = wm::window_count();
+
+    // Close the terminal cleanly, then open the launcher menu.
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'1'), None);
+    assert!(!session::terminal_window().is_valid());
+    let closed_count = wm::window_count();
+    assert_eq!(closed_count + 1, initial_count);
+    let focus_before = wm::focused();
+
+    assert_eq!(session::route_key(b'\t'), None);
+    assert!(session::menu_window().is_valid());
+    let logs = crate::desktop_host::captured_logs::capture();
+
+    // Shrink the reported screen descriptor below layout::compute's minimum so
+    // `current_layout()` returns `None` on the terminal open arm (row 76).
+    let small_screen = crate::graphics::set_screen_for_test(320, 240);
+    assert_eq!(session::route_key(b'1'), None);
+    drop(small_screen);
+
+    assert!(!session::terminal_window().is_valid());
+    assert!(!session::menu_window().is_valid());
+    assert_eq!(wm::window_count(), closed_count);
+    assert_eq!(wm::focused(), focus_before);
+    assert!(session::is_running());
+    assert_terminal_refusal_pixels(bar, "Terminal refused: screen geometry; Tab, 1 retries");
+    assert_eq!(client_back_buffer_pixels(bar), bar_pixels(bar));
+    assert!(
+        logs.take()
+            .iter()
+            .any(|line| line.contains("[DESKTOP] launcher: no layout for the terminal")),
+        "missing terminal layout must log a diagnostic instead of failing silently"
+    );
+
+    // Idle service keeps the refusal notice; keys are not swallowed by launcher.
+    let notice = bar_pixels(bar);
+    session::service();
+    assert_eq!(bar_pixels(bar), notice);
+    assert_eq!(session::route_key(b'x'), Some(b'x'));
+
+    // Once the normal 1280x800 screen is back, retrying reopens the terminal
+    // and clears the bar notice back to the normal top bar.
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'1'), None);
+    let reopened = session::terminal_window();
+    assert!(reopened.is_valid());
+    assert_eq!(wm::window_count(), initial_count);
+    assert_eq!(wm::focused(), Some(reopened));
+    assert_eq!(bar_pixels(bar), baseline);
+    assert_eq!(client_back_buffer_pixels(bar), baseline);
+    assert!(
+        logs.take()
+            .iter()
+            .any(|line| line.contains("[DESKTOP] launcher: terminal opened")),
+        "successful retry after layout refusal must log terminal opened"
+    );
+
+    drop(logs);
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn terminal_create_refusal_logs_paints_bar_notice_and_clears_on_retry() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    let bar = session::bar_window();
+    let baseline = bar_pixels(bar);
+    let initial_count = wm::window_count();
+
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'1'), None);
+    assert!(!session::terminal_window().is_valid());
+    let closed_count = wm::window_count();
+    let focus_before = wm::focused();
+
+    assert_eq!(session::route_key(b'\t'), None);
+    assert!(session::menu_window().is_valid());
+    let logs = crate::desktop_host::captured_logs::capture();
+
+    // Refuse surface allocation so wm::create_window returns Err(OutOfMemory) (row 77).
+    let refusal = compositor::refuse_allocations();
+    assert_eq!(session::route_key(b'1'), None);
+    drop(refusal);
+
+    assert!(!session::terminal_window().is_valid());
+    assert!(!session::menu_window().is_valid());
+    assert_eq!(wm::window_count(), closed_count);
+    assert_eq!(wm::focused(), focus_before);
+    assert!(session::is_running());
+    assert_terminal_refusal_pixels(bar, "Terminal refused: out of memory; Tab, 1 retries");
+    assert_eq!(client_back_buffer_pixels(bar), bar_pixels(bar));
+    assert!(
+        logs.take()
+            .iter()
+            .any(|line| line.contains("[DESKTOP] launcher: the window manager refused the terminal")),
+        "terminal create refusal must log its diagnostic"
+    );
+
+    // Retry succeeds cleanly and clears the OOM refusal notice from the bar.
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'1'), None);
+    let reopened = session::terminal_window();
+    assert!(reopened.is_valid());
+    assert_eq!(wm::window_count(), initial_count);
+    assert_eq!(wm::focused(), Some(reopened));
+    assert_eq!(bar_pixels(bar), baseline);
+    assert_eq!(client_back_buffer_pixels(bar), baseline);
+    assert!(
+        logs.take()
+            .iter()
+            .any(|line| line.contains("[DESKTOP] launcher: terminal opened")),
+        "successful retry after OOM refusal must log terminal opened"
+    );
+
+    drop(logs);
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn assistant_close_refusal_keeps_window_and_transport_and_retries() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    let aid = assistant_window::win().expect("assistant window opens at 1280x800");
+    assert_eq!(llm_bridge_glue::starts(), 1);
+    assert_eq!(llm_bridge_glue::stops(), 0);
+    let initial_count = wm::window_count();
+
+    assert_eq!(session::route_key(b'\t'), None);
+    assert!(session::menu_window().is_valid());
+    let logs = crate::desktop_host::captured_logs::capture();
+
+    // Hold the compositor borrow so assistant_window::close() sees
+    // wm::destroy_window(aid) == false (row 78).
+    assert!(wm::with_back_buffer(|_, _| {
+        assert_eq!(session::route_key(b'2'), None);
+    })
+    .is_some());
+
+    assert_eq!(
+        assistant_window::win(),
+        Some(aid),
+        "refused assistant close must keep the assistant window id"
+    );
+    assert!(
+        wm::window_rect(aid).is_some(),
+        "refused assistant close must leave the window alive in the compositor"
+    );
+    assert_eq!(
+        llm_bridge_glue::stops(),
+        0,
+        "refused assistant close must not tear down the transport"
+    );
+    assert!(session::is_running());
+    let refusal_logs = logs.take();
+    assert!(
+        refusal_logs.iter().any(|line| {
+            line.contains("[DESKTOP] launcher: assistant close refused; the window stays")
+        }),
+        "refused assistant close must log that the window stays"
+    );
+    assert!(
+        !refusal_logs
+            .iter()
+            .any(|line| line.contains("[DESKTOP] launcher: assistant closed")),
+        "refused assistant close must not claim the assistant closed"
+    );
+
+    // Service cleans up the dismissed menu window without touching the assistant.
+    session::service();
+    assert!(!session::menu_window().is_valid());
+    assert_eq!(assistant_window::win(), Some(aid));
+    assert_eq!(wm::window_count(), initial_count);
+    assert_eq!(llm_bridge_glue::stops(), 0);
+
+    // Unborrowed retry closes the assistant cleanly and stops its transport.
+    assert_eq!(session::route_key(b'\t'), None);
+    assert_eq!(session::route_key(b'2'), None);
+    assert!(assistant_window::win().is_none());
+    assert!(wm::window_rect(aid).is_none());
+    assert_eq!(wm::window_count() + 1, initial_count);
+    assert_eq!(llm_bridge_glue::stops(), 1);
+    assert!(
+        logs.take()
+            .iter()
+            .any(|line| line.contains("[DESKTOP] launcher: assistant closed")),
+        "successful retry must log assistant closed"
+    );
+
+    drop(logs);
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn launcher_uninstalled_entries_log_and_keep_menu_open() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    let bar = session::bar_window();
+    let baseline = bar_pixels(bar);
+    let term = session::terminal_window();
+    let assistant = assistant_window::win();
+    let base_count = wm::window_count();
+    let focus_before = wm::focused();
+
+    assert_eq!(session::route_key(b'\t'), None);
+    let menu = session::menu_window();
+    assert!(menu.is_valid());
+    let logs = crate::desktop_host::captured_logs::capture();
+
+    // Selecting '3' (Files) and '4' (Monitor) hits Action::Missing (row 81):
+    // both keys are consumed, the menu stays open, windows/bar stay unchanged,
+    // and each entry logs its not-installed diagnostic.
+    assert_eq!(session::route_key(b'3'), None);
+    assert_eq!(session::menu_window(), menu, "missing entry must keep menu open");
+    assert!(wm::window_rect(menu).is_some());
+    assert_eq!(wm::window_count(), base_count + 1);
+    assert_eq!(session::terminal_window(), term);
+    assert_eq!(assistant_window::win(), assistant);
+    assert_eq!(wm::focused(), focus_before);
+    assert_eq!(bar_pixels(bar), baseline);
+    assert!(
+        logs.take()
+            .iter()
+            .any(|line| line.contains("[DESKTOP] launcher: Files is not installed yet")),
+        "selecting Files must log not installed yet"
+    );
+
+    assert_eq!(session::route_key(b'4'), None);
+    assert_eq!(session::menu_window(), menu, "Monitor must also keep menu open");
+    assert!(wm::window_rect(menu).is_some());
+    assert_eq!(wm::window_count(), base_count + 1);
+    assert_eq!(bar_pixels(bar), baseline);
+    assert!(
+        logs.take()
+            .iter()
+            .any(|line| line.contains("[DESKTOP] launcher: Monitor is not installed yet")),
+        "selecting Monitor must log not installed yet"
+    );
+
+    // Menu still owns ordinary keys until Tab closes it, after which keys pass.
+    assert_eq!(session::route_key(b'x'), None);
+    assert_eq!(session::route_key(b'\t'), None);
+    assert!(!session::menu_window().is_valid());
+    assert_eq!(wm::window_count(), base_count);
+    assert_eq!(session::route_key(b'x'), Some(b'x'));
+
+    drop(logs);
+    drop(cleanup);
+    drop(lock);
+}
