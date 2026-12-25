@@ -160,6 +160,7 @@ const fn bar_is(facts: &PciFacts, index: usize, bytes: u64) -> bool {
 /// Version-register offsets inside the register window, for step 2's golden
 /// reads. These are the IP-discovery entry points the driver validates before
 /// trusting any version word; step 3 (creed-mx5029sp) parses the table itself.
+#[cfg(target_os = "uefi")]
 pub mod regs {
     /// `mmGC_VERSION` — the GC IP version word, read to classify the family
     /// before the discovery table is parsed.

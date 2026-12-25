@@ -52,6 +52,7 @@ pub const GMCAPI_INIT_IS_DYNAMIC: bool = true;
 // `src/nvidia/inc/kernel/vgpu/rpc_global_enums.h`.
 
 /// `NV_VGPU_MSG_FUNCTION_NOP` = 0.
+#[cfg(target_os = "uefi")]
 pub const RPC_NOP: u32 = 0;
 /// `NV_VGPU_MSG_FUNCTION_SET_GUEST_SYSTEM_INFO` = 1 — **legacy vGPU, unused by
 /// the GSP-offload path** (see the module note above).
