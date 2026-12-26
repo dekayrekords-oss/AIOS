@@ -1034,6 +1034,106 @@ fn amd_code_object_parses_the_matmul_fixture() {
 }
 
 #[test]
+fn amd_code_object_entry_maps_between_allocated_sections() {
+    use amd_code_object::{SHF_ALLOC, SHT_PROGBITS};
+
+    // Walk the fixture's ELF64 section table independently of symbol lookup.
+    // The entry is a virtual displacement, not a file offset.
+    let file = MATMUL_HSACO;
+    let u16_at = |i: usize| u16::from_le_bytes(file[i..i + 2].try_into().unwrap()) as usize;
+    let u32_at = |i: usize| u32::from_le_bytes(file[i..i + 4].try_into().unwrap());
+    let u64_at = |i: usize| u64::from_le_bytes(file[i..i + 8].try_into().unwrap());
+    let base = u64_at(0x28) as usize;
+    let stride = u16_at(0x3a);
+    let count = u16_at(0x3c);
+    assert_eq!(stride, 64);
+    assert!(base + count * stride <= file.len());
+
+    let map = |offset: usize, size: u64, executable: bool| {
+        let start = offset as u64;
+        let end = start.checked_add(size).unwrap();
+        assert!(size > 0 && end <= file.len() as u64);
+        let mut matches = (0..count).filter_map(|i| {
+            let sh = base + i * stride;
+            let flags = u64_at(sh + 8);
+            if u32_at(sh + 4) != SHT_PROGBITS || flags & SHF_ALLOC == 0 {
+                return None;
+            }
+            let pos = u64_at(sh + 24);
+            let limit = pos.checked_add(u64_at(sh + 32)).unwrap();
+            if start < pos || end > limit {
+                return None;
+            }
+            assert_eq!(flags & 4 != 0, executable); // SHF_EXECINSTR
+            Some(u64_at(sh + 16).checked_add(start - pos).unwrap())
+        });
+        let address = matches.next().expect("whole symbol in an allocated section");
+        assert_eq!(matches.next(), None, "ambiguous symbol mapping");
+        address
+    };
+
+    let elf = amd_code_object::parse(file).unwrap();
+    let kd = map(elf.kd_file_offset, KERNEL_DESCRIPTOR_BYTES as u64, false);
+    let code = map(elf.code_file_offset.unwrap(), elf.code_size.unwrap(), true);
+    assert_eq!((kd, code), (0x980, 0x1a00));
+    assert_eq!(kd.checked_add(elf.entry_offset()), Some(code));
+}
+
+#[test]
+fn amd_code_object_property_bits_and_exception_boundary_are_isolated() {
+    use amd_code_object::{
+        CP_ENABLE_SGPR_GRID_WORKGROUP_COUNT_X, CP_ENABLE_SGPR_GRID_WORKGROUP_COUNT_Y,
+        CP_ENABLE_SGPR_GRID_WORKGROUP_COUNT_Z, CP_IS_DYNAMIC_CALLSTACK, CP_IS_PTR64,
+        CP_RESERVED1_MASK, CP_RESERVED2_MASK, RSRC2_EXCP_EN_SHIFT,
+    };
+
+    let elf = amd_code_object::parse(MATMUL_HSACO).unwrap();
+    let cp = elf.kd.code_properties;
+    assert_eq!(CP_RESERVED1_MASK, 0x0000_f800);
+    assert_eq!(CP_RESERVED2_MASK, 0xff80_0000);
+    assert_eq!(cp & (CP_RESERVED1_MASK | CP_RESERVED2_MASK), 0);
+
+    // Exercise raw descriptor decoding on host copies. The optional properties
+    // must survive independently without changing the decoded wave size.
+    let at = elf.kd_file_offset + KD_CODE_PROPERTIES;
+    let mut bytes = MATMUL_HSACO.to_vec();
+    for (bit, flag) in [
+        (7, CP_ENABLE_SGPR_GRID_WORKGROUP_COUNT_X),
+        (8, CP_ENABLE_SGPR_GRID_WORKGROUP_COUNT_Y),
+        (9, CP_ENABLE_SGPR_GRID_WORKGROUP_COUNT_Z),
+        (19, CP_IS_PTR64),
+        (20, CP_IS_DYNAMIC_CALLSTACK),
+    ] {
+        assert_eq!(cp & flag, 0);
+        for wave32 in [false, true] {
+            let base = if wave32 { cp } else { cp & !(1 << 10) };
+            bytes[at..at + 4].copy_from_slice(&(base | (1_u32 << bit)).to_le_bytes());
+            let sample = amd_code_object::parse(&bytes).unwrap();
+            assert_eq!(sample.kd.code_properties, base | flag);
+            assert_eq!(sample.wavefront_size(), if wave32 { 32 } else { 64 });
+            assert_eq!(sample.kd.pgm_rsrc2, elf.kd.pgm_rsrc2);
+        }
+    }
+
+    // EXCP_EN begins immediately above the nine-bit LDS allocation field.
+    let exception = 1_u32 << RSRC2_EXCP_EN_SHIFT;
+    assert_eq!(exception, 0x0100_0000);
+    for units in 0..=0x1ff_u32 {
+        let raw = elf.kd.pgm_rsrc2.raw | (units << 15);
+        let plain = decode_rsrc2(raw);
+        let with_exception = decode_rsrc2(raw | exception);
+        assert_eq!(with_exception.lds_bytes(), units * 32);
+        assert_eq!(
+            with_exception,
+            amd_code_object::PgmRsrc2 {
+                raw: raw | exception,
+                ..plain
+            }
+        );
+    }
+}
+
+#[test]
 fn amd_code_object_rejects_non_amdgpu_and_truncated() {
     // Too small to be an ELF64 header.
     assert_eq!(
