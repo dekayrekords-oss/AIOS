@@ -7576,6 +7576,60 @@ fn boot_leaves_an_existing_compositor_with_its_owner_and_skips_ready() {
 }
 
 #[test]
+fn boot_and_dispose_refuse_a_live_surface_borrow_then_retry_after_owner_release() {
+    let _lock = host_lock();
+    let _cleanup = SessionCleanup;
+    session::reset_for_test();
+    llm_bridge_glue::reset();
+
+    assert_eq!(compositor::init_from_graphics().unwrap(), wm::Startup::New);
+    let prior = wm::create_window("borrowed owner", Rect::new(10, 10, 100, 60)).unwrap();
+    let logs = crate::desktop_host::captured_logs::capture();
+    let before = wm::reentrancy_refusals();
+    assert!(session::fb_takeover_allowed());
+
+    // Hold a real compositor borrow across both operations. Keep assertions
+    // outside the callback so a failed expectation cannot strand the borrow.
+    let observed = wm::with_window_surface(prior, |_| {
+        let available = session::display_available();
+        let booted = session::boot();
+        let release = wm::dispose_owned();
+        (available, booted, release, wm::compositor_installed())
+    });
+    assert_eq!(observed, Some((false, false, Err(wm::WmError::Busy), true)));
+    assert_eq!(wm::reentrancy_refusals(), before.wrapping_add(2));
+    assert!(!session::is_running());
+    assert!(!session::fb_takeover_allowed());
+    assert!(!session::display_available());
+    assert_eq!(wm::window_count(), 1);
+    assert_eq!(wm::window_title(prior).as_deref(), Some("borrowed owner"));
+    assert_eq!(llm_bridge_glue::starts(), 0);
+    let refused = logs.take();
+    let reason = "[DESKTOP] compositor refused host screen; serial console only";
+    assert_eq!(refused.iter().filter(|line| line.as_str() == reason).count(), 1);
+    assert!(!refused.iter().any(|line| line == session::READY_MARKER));
+
+    // The original owner can now release. No session reset between attempts.
+    assert_eq!(wm::dispose_owned(), Ok(()));
+    assert!(!wm::compositor_installed());
+    assert!(!session::display_available());
+    assert!(session::boot());
+    assert!(session::is_running());
+    assert!(wm::compositor_installed());
+    assert!(!session::display_available());
+    assert_eq!(llm_bridge_glue::starts(), 1);
+    let retried = logs.take();
+    assert_eq!(
+        retried
+            .iter()
+            .filter(|line| line.as_str() == session::READY_MARKER)
+            .count(),
+        1
+    );
+    assert!(!retried.iter().any(|line| line.as_str() == reason));
+}
+
+#[test]
 fn boot_logs_a_refused_compositor_install_skips_ready_and_retries_clean() {
     let lock = host_lock();
     let cleanup = SessionCleanup;
