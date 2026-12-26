@@ -312,6 +312,24 @@ pub const fn mctp_nvdm_header(nvdm_type: u32) -> u32 {
         | ((nvdm_type & MCTP_MSG_HEADER_NVDM_TYPE_MASK) << MCTP_MSG_HEADER_NVDM_TYPE_SHIFT)
 }
 
+// This single-stream driver leaves the reserved nibble, tag, tag owner and
+// integrity-check bit clear. Check the wire positions separately so a shifted
+// mask cannot hide an overlap when every input field is saturated.
+const _: () = {
+    let reserved = 0x0f_u32 << MCTP_HEADER_RSVD_SHIFT;
+    let tag = MCTP_HEADER_TAG_MASK << MCTP_HEADER_TAG_SHIFT;
+    let owner = 1_u32 << MCTP_HEADER_TO_SHIFT;
+    let ic = 1_u32 << MCTP_MSG_HEADER_IC_SHIFT;
+    assert!(reserved == 0x0000_00f0);
+    assert!(tag == 0x0700_0000);
+    assert!(owner == 0x0800_0000);
+    assert!(ic == 0x80);
+
+    let transport = mctp_transport_header(true, true, u32::MAX, u32::MAX, u32::MAX);
+    assert!(transport & (reserved | tag | owner) == 0);
+    assert!(mctp_nvdm_header(u32::MAX) & ic == 0);
+};
+
 /// The NVDM type of a message header.
 pub const fn nvdm_type_of(nvdm_header: u32) -> u32 {
     (nvdm_header >> MCTP_MSG_HEADER_NVDM_TYPE_SHIFT) & MCTP_MSG_HEADER_NVDM_TYPE_MASK

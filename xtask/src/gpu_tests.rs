@@ -1229,6 +1229,27 @@ fn nv_mctp_nvdm_header_matches_the_driver_word() {
 }
 
 #[test]
+fn nv_mctp_mixed_inputs_keep_single_stream_wire_bytes() {
+    use nv_framing::{mctp_nvdm_header, mctp_transport_header};
+
+    // Read the bytes on the wire independently of the packer's field masks.
+    // Distinct endpoint IDs detect a swap. Set all unused input bits as well.
+    for id in 0..=u8::MAX {
+        let other = !id;
+        let src = 0xffff_ff00 | u32::from(id);
+        let dst = 0xffff_ff00 | u32::from(other);
+        for flags in 0..16_u8 {
+            let som = flags & 8 != 0;
+            let eom = flags & 4 != 0;
+            let seq = 0xffff_fffc | u32::from(flags & 3);
+            let word = mctp_transport_header(som, eom, src, dst, seq);
+            assert_eq!(word.to_le_bytes(), [1, other, id, flags << 4]);
+        }
+        assert_eq!(mctp_nvdm_header(src).to_le_bytes(), [0x7e, 0xde, 0x10, id]);
+    }
+}
+
+#[test]
 fn nv_queue_element_sizes_match_the_header_asserts() {
     use nv_framing::*;
 
