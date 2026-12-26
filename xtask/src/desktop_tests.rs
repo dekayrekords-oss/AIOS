@@ -7442,6 +7442,59 @@ fn assistant_reopen_refusal_preserves_session_and_recovers() {
 }
 
 #[test]
+fn boot_without_descriptor_stays_quiet_and_refreshes_framebuffer_ownership_on_retry() {
+    let _lock = host_lock();
+    let _cleanup = SessionCleanup;
+    session::reset_for_test();
+    llm_bridge_glue::reset();
+
+    // A prior boot stage owns a real window. Losing the descriptor must
+    // neither adopt that compositor nor hand its pixels to the fallback.
+    assert_eq!(compositor::init_from_graphics().unwrap(), wm::Startup::New);
+    let prior = wm::create_window("prior owner", Rect::new(10, 10, 100, 60)).unwrap();
+    let absent = crate::graphics::refuse_descriptor_for_test();
+    let logs = crate::desktop_host::captured_logs::capture();
+    assert!(!session::boot());
+    assert!(!session::is_running());
+    assert!(!session::fb_takeover_allowed());
+    assert!(!session::display_available());
+    assert!(wm::compositor_installed());
+    assert_eq!(wm::window_count(), 1);
+    assert_eq!(wm::window_title(prior).as_deref(), Some("prior owner"));
+    assert_eq!(llm_bridge_glue::starts(), 0);
+    assert!(logs.take().is_empty(), "no descriptor is silent by design");
+
+    // Only the original owner releases its compositor. Do not reset the
+    // session here: the next attempt must replace the stale refusal itself.
+    assert_eq!(wm::dispose_owned(), Ok(()));
+    assert!(!session::fb_takeover_allowed());
+    assert!(!session::display_available());
+    assert!(!session::boot());
+    assert!(!session::is_running());
+    assert!(!wm::compositor_installed());
+    assert_eq!(wm::window_count(), 0);
+    assert!(session::fb_takeover_allowed());
+    assert!(session::display_available());
+    assert_eq!(llm_bridge_glue::starts(), 0);
+    assert!(logs.take().is_empty(), "a headless retry must also be silent");
+
+    drop(absent);
+    assert!(session::boot());
+    assert!(session::is_running());
+    assert!(wm::compositor_installed());
+    assert!(!session::display_available());
+    assert_eq!(llm_bridge_glue::starts(), 1);
+    let retried = logs.take();
+    assert_eq!(
+        retried
+            .iter()
+            .filter(|line| line.as_str() == session::READY_MARKER)
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn boot_with_no_layout_logs_the_screen_skips_ready_and_retries_clean() {
     let lock = host_lock();
     let cleanup = SessionCleanup;
