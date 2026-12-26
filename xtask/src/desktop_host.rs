@@ -210,16 +210,36 @@ pub mod graphics {
 
 pub mod mm {
     pub mod heap {
+        use std::cell::Cell;
+
+        type Snapshot = (usize, usize, usize); // size, used, peak used
+        std::thread_local! {
+            static SNAPSHOT: Cell<Snapshot> = const { Cell::new((usize::MAX, 0, 0)) };
+        }
+
+        /// Keep the restore guard on this thread, including during unwinding.
+        pub(crate) fn with_snapshot_for_test<T>(snapshot: Snapshot, run: impl FnOnce() -> T) -> T {
+            struct Restore(Snapshot);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    SNAPSHOT.with(|value| value.set(self.0));
+                }
+            }
+
+            let _restore = Restore(SNAPSHOT.with(|value| value.replace(snapshot)));
+            run()
+        }
+
         pub fn size_bytes() -> usize {
-            usize::MAX
+            SNAPSHOT.with(Cell::get).0
         }
 
         pub fn used_bytes() -> usize {
-            0
+            SNAPSHOT.with(Cell::get).1
         }
 
         pub fn peak_used_bytes() -> usize {
-            0
+            SNAPSHOT.with(Cell::get).2
         }
     }
 

@@ -7558,6 +7558,67 @@ fn boot_without_descriptor_stays_quiet_and_refreshes_framebuffer_ownership_on_re
 }
 
 #[test]
+fn boot_heap_shortfall_and_underflow_refuse_before_first_frame_then_exact_fit_commits() {
+    use crate::mm::heap;
+
+    // Independent budget: desktop bookkeeping, assistant transcript, shell slack.
+    const NEED: usize = (64 + 64 + 256) * 1024;
+    const USED: usize = 17;
+    const PEAK: usize = 31;
+    const REFUSAL: &str = "[DESKTOP] heap cannot hold the desktop; serial console only";
+    let _lock = host_lock();
+    let cleanup = SessionCleanup;
+    session::reset_for_test();
+    llm_bridge_glue::reset();
+    let logs = crate::desktop_host::captured_logs::capture();
+    let before = compositor::transfer_calls();
+    let boot = |size| heap::with_snapshot_for_test((size, USED, PEAK), session::boot);
+    let snapshot = |free: usize| {
+        format!(
+            "[DESKTOP] boot screen=1280x800 cell=16 heap free={free} need={NEED} peak_used={PEAK}"
+        )
+    };
+    let readings = || (heap::size_bytes(), heap::used_bytes(), heap::peak_used_bytes());
+
+    // Start without another owner. The second reading must saturate, never wrap.
+    assert!(!wm::compositor_installed());
+    for (size, free) in [(NEED + USED - 1, NEED - 1), (USED - 1, 0)] {
+        assert!(!boot(size));
+        assert_eq!(readings(), (usize::MAX, 0, 0));
+        assert_eq!(logs.take(), [snapshot(free), REFUSAL.to_owned()]);
+        assert!(!session::is_running());
+        assert!(!wm::compositor_installed());
+        assert_eq!(wm::window_count(), 0);
+        assert!(assistant_window::win().is_none());
+        assert!(session::fb_takeover_allowed());
+        assert!(session::display_available());
+        assert_eq!(compositor::transfer_calls(), before);
+        assert_eq!((llm_bridge_glue::starts(), llm_bridge_glue::stops()), (0, 0));
+    }
+
+    // No session reset between refusals and the exact-fit retry.
+    assert!(boot(NEED + USED));
+    assert_eq!(readings(), (usize::MAX, 0, 0));
+    assert!(session::is_running());
+    assert!(wm::compositor_installed());
+    assert_eq!(wm::window_count(), 4);
+    assert!(assistant_window::win().is_some());
+    assert!(!session::display_available());
+    assert_eq!(compositor::transfer_calls(), before + 1);
+    assert_eq!((llm_bridge_glue::starts(), llm_bridge_glue::stops()), (1, 0));
+    let retried = logs.take();
+    assert_eq!(retried.first(), Some(&snapshot(NEED)));
+    assert!(!retried.iter().any(|line| line == REFUSAL));
+    assert_eq!(retried.iter().filter(|line| line.as_str() == session::READY_MARKER).count(), 1);
+
+    drop(cleanup);
+    assert!(!session::is_running());
+    assert!(!wm::compositor_installed());
+    assert!(assistant_window::win().is_none());
+    assert!(session::display_available());
+}
+
+#[test]
 fn boot_with_no_layout_logs_the_screen_skips_ready_and_retries_clean() {
     let lock = host_lock();
     let cleanup = SessionCleanup;
