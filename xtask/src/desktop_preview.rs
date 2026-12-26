@@ -592,6 +592,92 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bar_at_800x600_draws_every_item_including_mem() {
+        let look = Look::DEFAULT;
+        let h = look::BAR_H;
+        let bg = px(look.bar_bg);
+        let fg = px(look.bar_fg);
+        let dim = px(look.bar_dim);
+
+        let paint_bar = |w: usize, data: &BarData| {
+            let mut buf = surface_buf(w, h);
+            {
+                let mut s = aios_text_render::Surface::new(&mut buf, w, h, w, FMT).unwrap();
+                topbar::paint(&mut s, data, &look);
+            }
+            buf
+        };
+        let span_has = |buf: &[u32], w: usize, x0: usize, x1: usize, color: u32| {
+            (x0..x1).any(|x| (0..h).any(|y| buf[y * w + x] == color))
+        };
+
+        // Threshold boundaries: 800 drops to 1x so MEM fits; 1024+ keeps 2x; tiny stays 1x.
+        assert_eq!(topbar::WIDE_W, 964);
+        assert_eq!(topbar::scale_for(200, h), 1);
+        assert_eq!(topbar::scale_for(800, h), 1);
+        assert_eq!(topbar::scale_for(topbar::WIDE_W - 1, h), 1);
+        assert_eq!(topbar::scale_for(topbar::WIDE_W, h), 2);
+        assert_eq!(topbar::scale_for(1024, h), 2);
+        assert_eq!(topbar::scale_for(1280, h), 2);
+
+        let large = BarData {
+            clock: Some((23, 59, 59)),
+            uptime_secs: 86_399,
+            cpu_online: 16,
+            cpu_total: 16,
+            mem_used_kb: 1024 * 1024,
+            mem_total_kb: 16_384 * 1024,
+        };
+
+        for (w, expected_scale, data) in [
+            (800, 1, SAMPLE_DATA),
+            (800, 1, large),
+            (topbar::WIDE_W, 2, large),
+            (1024, 2, SAMPLE_DATA),
+            (1024, 2, large),
+        ] {
+            let scale = topbar::scale_for(w, h);
+            assert_eq!(scale, expected_scale, "bar scale at w={w}");
+
+            let buf = paint_bar(w, &data);
+            let mut other_mem = data;
+            other_mem.mem_used_kb += 256 * 1024;
+            let buf_other = paint_bar(w, &other_mem);
+            assert_ne!(
+                buf, buf_other,
+                "changing MEM readout must change painted pixels at w={w}"
+            );
+
+            let gap = topbar::ITEM_GAP * scale;
+            let name_x = topbar::PAD_X + topbar::MARK * scale + topbar::MARK_GAP * scale;
+            let name_end = name_x + look::text_width(topbar::SESSION_NAME, scale);
+            let hint_x = name_end + gap;
+            let left_end = hint_x + look::text_width(topbar::HINT, scale);
+            let clock_w = look::text_width(topbar::clock_text(&data).as_str(), scale);
+            let cpu_w = look::text_width(topbar::cpu_text(&data).as_str(), scale);
+            let mem_w = look::text_width(topbar::mem_text(&data).as_str(), scale);
+            let clock_x = w - topbar::PAD_X - clock_w;
+            let cpu_x = clock_x - gap - cpu_w;
+            let mem_x = cpu_x - gap - mem_w;
+
+            assert!(
+                mem_x >= left_end + gap,
+                "MEM at w={w} must not collide with HINT ({mem_x} < {})",
+                left_end + gap
+            );
+            assert!(span_has(&buf, w, name_x, name_end, fg), "missing name at w={w}");
+            assert!(span_has(&buf, w, hint_x, left_end, dim), "missing HINT at w={w}");
+            assert!(span_has(&buf, w, mem_x, mem_x + mem_w, dim), "missing MEM at w={w}");
+            assert!(span_has(&buf, w, cpu_x, cpu_x + cpu_w, dim), "missing CPU at w={w}");
+            assert!(span_has(&buf, w, clock_x, clock_x + clock_w, fg), "missing clock at w={w}");
+            assert!(
+                (left_end..mem_x).all(|x| (0..h).all(|y| buf[y * w + x] == bg)),
+                "gap between HINT and MEM must remain background at w={w}"
+            );
+        }
+    }
+
     // -------------------------------------------------------------- sysinfo
 
     #[test]

@@ -146,9 +146,26 @@ pub const fn scale_for(w: usize, h: usize) -> usize {
     }
 }
 
+/// Typical character budgets for the right-hand readouts at scale 2:
+/// `MEM 1024/16384 MiB` (18), `CPU 16/16` (9), `HH:MM:SS` (8).
+const WIDE_MEM_CHARS: usize = 18;
+const WIDE_CPU_CHARS: usize = 9;
+const WIDE_CLOCK_CHARS: usize = 8;
+
 /// The narrowest bar that still takes every item at scale 2: the session name
-/// with its marker, the memory readout, the CPU count, the clock, and the gaps.
-pub const WIDE_W: usize = 720;
+/// with its marker, the launcher hint, the memory readout, the CPU count, the
+/// clock, and the four gaps between them.
+pub const WIDE_W: usize = 2 * PAD_X
+    + (MARK
+        + MARK_GAP
+        + (SESSION_NAME.len()
+            + HINT.len()
+            + WIDE_MEM_CHARS
+            + WIDE_CPU_CHARS
+            + WIDE_CLOCK_CHARS)
+            * look::GLYPH_PX
+        + 4 * ITEM_GAP)
+        * 2;
 
 /// Paint the bar into `surface`.
 ///

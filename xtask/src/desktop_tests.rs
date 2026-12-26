@@ -7442,6 +7442,210 @@ fn assistant_reopen_refusal_preserves_session_and_recovers() {
 }
 
 #[test]
+fn boot_with_no_layout_logs_the_screen_skips_ready_and_retries_clean() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    // 1x1 fails `layout::compute` (narrower than `2 * GAP`) before any compositor.
+    let screen = crate::graphics::set_screen_for_test(1, 1);
+    session::reset_for_test();
+    llm_bridge_glue::reset();
+    let logs = crate::desktop_host::captured_logs::capture();
+
+    assert!(!session::boot(), "a 1x1 screen has no layout and must not boot");
+    assert!(!session::is_running());
+    assert!(!wm::compositor_installed(), "layout refusal returns before the compositor");
+    assert_eq!(wm::window_count(), 0);
+    assert_eq!(llm_bridge_glue::starts(), 0, "a layout refusal must not start transport");
+    assert!(
+        session::fb_takeover_allowed(),
+        "nothing was taken, so the fallback stays usable"
+    );
+    let refused = logs.take();
+    let no_layout = "[DESKTOP] no layout for a 1x1 screen; serial console only";
+    assert_eq!(refused.iter().filter(|line| line.as_str() == no_layout).count(), 1);
+    assert!(!refused.iter().any(|line| line == session::READY_MARKER));
+
+    drop(screen);
+    assert!(session::boot(), "a later 1280x800 attempt boots after the layout refusal");
+    assert!(session::is_running());
+    let retried = logs.take();
+    assert_eq!(
+        retried
+            .iter()
+            .filter(|line| line.as_str() == session::READY_MARKER)
+            .count(),
+        1
+    );
+    assert!(!retried.iter().any(|line| line.as_str() == no_layout));
+
+    drop(logs);
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn boot_leaves_an_existing_compositor_with_its_owner_and_skips_ready() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    session::reset_for_test();
+    llm_bridge_glue::reset();
+    // Same screen as the host descriptor, so the second init is `Startup::Existing`.
+    let ownership = compositor::init_from_graphics().expect("the host screen installs");
+    assert_eq!(ownership, wm::Startup::New);
+    assert!(wm::compositor_installed());
+    assert_eq!(wm::window_count(), 0);
+    let logs = crate::desktop_host::captured_logs::capture();
+
+    assert!(!session::boot(), "boot must not adopt a compositor it did not install");
+    assert!(!session::is_running());
+    assert!(wm::compositor_installed(), "the preexisting compositor stays installed");
+    assert_eq!(wm::window_count(), 0);
+    assert_eq!(llm_bridge_glue::starts(), 0);
+    assert!(
+        !session::fb_takeover_allowed(),
+        "an existing owner keeps the fallback serial"
+    );
+    let refused = logs.take();
+    let existing = "[DESKTOP] a compositor already exists; leaving it to its owner";
+    assert_eq!(refused.iter().filter(|line| line.as_str() == existing).count(), 1);
+    assert!(!refused.iter().any(|line| line == session::READY_MARKER));
+
+    assert!(!session::boot(), "a second attempt still leaves the compositor to its owner");
+    let again = logs.take();
+    assert_eq!(again.iter().filter(|line| line.as_str() == existing).count(), 1);
+    assert!(!again.iter().any(|line| line == session::READY_MARKER));
+    assert!(wm::compositor_installed());
+    assert!(!session::is_running());
+
+    drop(logs);
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn boot_logs_a_refused_compositor_install_skips_ready_and_retries_clean() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    session::reset_for_test();
+    llm_bridge_glue::reset();
+    // The host stand-in maps every `WmError` to one reason. `rollback` is not
+    // called: the attempt guard does not exist until init returns `New`.
+    let refusal = compositor::refuse_allocations();
+    let logs = crate::desktop_host::captured_logs::capture();
+
+    assert!(!session::boot(), "a refused back buffer must not boot");
+    drop(refusal);
+    assert!(!session::is_running());
+    assert!(!wm::compositor_installed(), "a refused install must not leave a compositor");
+    assert_eq!(wm::window_count(), 0);
+    assert_eq!(llm_bridge_glue::starts(), 0);
+    assert!(
+        !session::fb_takeover_allowed(),
+        "a refused install leaves ownership on the serial console"
+    );
+    let refused = logs.take();
+    let reason = "[DESKTOP] compositor refused host screen; serial console only";
+    assert_eq!(refused.iter().filter(|line| line.as_str() == reason).count(), 1);
+    assert!(!refused.iter().any(|line| line == session::READY_MARKER));
+
+    assert!(session::boot(), "the session boots once allocation is allowed");
+    assert!(session::is_running());
+    let retried = logs.take();
+    assert_eq!(
+        retried
+            .iter()
+            .filter(|line| line.as_str() == session::READY_MARKER)
+            .count(),
+        1
+    );
+    assert!(!retried.iter().any(|line| line.as_str() == reason));
+
+    drop(logs);
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
+fn assistant_dispose_window_refusal_keeps_state_and_retries() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    let win = assistant_window::win().expect("assistant window opens on a 1280x800 desktop");
+    let rect = wm::window_rect(win).expect("assistant window has a live frame rect");
+    let count_before = wm::window_count();
+    let starts_before = llm_bridge_glue::starts();
+    let stops_before = llm_bridge_glue::stops();
+    assert_eq!(starts_before, 1);
+    assert_eq!(stops_before, 0);
+
+    // 1. Arm the existing one-shot destroy borrow refusal (`wm.rs:2235,2414`):
+    //    `assistant_window::dispose_window` must hit `assistant_window.rs:380`,
+    //    return `Err("assistant window survived the rollback")`, preserve
+    //    `STATE` and the live compositor window, and leave the transport alone.
+    let refusals_before = wm::reentrancy_refusals();
+    let refusal = wm::refuse_destroy_borrow_for_test();
+    assert_eq!(
+        assistant_window::dispose_window(),
+        Err("assistant window survived the rollback"),
+    );
+    drop(refusal);
+    assert_eq!(wm::reentrancy_refusals(), refusals_before.wrapping_add(1));
+    assert_eq!(
+        assistant_window::win(),
+        Some(win),
+        "refused dispose_window must keep STATE and the live window id",
+    );
+    assert_eq!(
+        wm::window_rect(win),
+        Some(rect),
+        "refused destroy must leave the window live in the compositor",
+    );
+    assert_eq!(wm::window_count(), count_before);
+    assert_eq!(
+        assistant_window::open_deferred(rect),
+        Some(win),
+        "kept STATE must adopt the surviving window rather than open a duplicate",
+    );
+    assert!(!assistant_window::created_by_last_open());
+    assert_eq!(wm::window_count(), count_before);
+    assert_eq!(
+        llm_bridge_glue::stops(),
+        stops_before,
+        "dispose_window must not stop an existing transport",
+    );
+    assert_eq!(llm_bridge_glue::starts(), starts_before);
+
+    // 2. After disarming the refusal, retrying `dispose_window` destroys the
+    //    window, clears `STATE`, and still leaves the transport untouched.
+    assert_eq!(assistant_window::dispose_window(), Ok(()));
+    assert_eq!(
+        assistant_window::win(),
+        None,
+        "successful dispose_window must clear STATE",
+    );
+    assert!(
+        wm::window_rect(win).is_none(),
+        "successful dispose_window must remove the window from the compositor",
+    );
+    assert_eq!(wm::window_count(), count_before - 1);
+    assert_eq!(
+        llm_bridge_glue::stops(),
+        stops_before,
+        "dispose_window must never stop the transport on rollback",
+    );
+    assert_eq!(llm_bridge_glue::starts(), starts_before);
+
+    // 3. A subsequent dispose with cleared `STATE` is an idempotent no-op.
+    assert_eq!(assistant_window::dispose_window(), Ok(()));
+    assert_eq!(wm::window_count(), count_before - 1);
+    assert_eq!(llm_bridge_glue::stops(), stops_before);
+
+    drop(cleanup);
+    drop(lock);
+}
+
+#[test]
 fn assistant_no_room_on_small_screen_keeps_desktop_running_and_launcher_clean() {
     let lock = host_lock();
 
