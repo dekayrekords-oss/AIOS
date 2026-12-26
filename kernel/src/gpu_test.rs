@@ -1419,12 +1419,24 @@ impl Standin {
         Ok(())
     }
 
-    /// Encode an RM RPC element, submit it, and return the sequence it carries.
-    fn send_rpc(&mut self, function: u32, params: &[u8]) -> Result<u32, &'static str> {
+    fn next_sequence(&mut self) -> u32 {
         let sequence = self.sequence;
         self.sequence = self.sequence.wrapping_add(1);
-        let mut element = alloc::vec![0u8; nv_standin::ELEMENT_BYTES as usize];
+        sequence
+    }
+
+    /// Encode a pre-built RM RPC header and its payload into a queue element
+    /// and submit it.
+    fn send_rpc_header(
+        &mut self,
+        header: &nv_framing::RpcHeader,
+        params: &[u8],
+    ) -> Result<(), &'static str> {
         let nvdm = nv_framing::RPC_HEADER_BYTES + params.len();
+        if header.length as usize != nvdm {
+            return Err("RPC header length disagrees with params size");
+        }
+        let mut element = alloc::vec![0u8; nv_standin::ELEMENT_BYTES as usize];
         nv_framing::encode_queue_element(
             &mut element,
             nv_framing::Encryption::None,
@@ -1432,12 +1444,18 @@ impl Standin {
             nvdm as u32,
         )
         .map_err(|_| "encode_queue_element refused the RPC element")?;
-        let header = nv_framing::new_rpc_header(function, sequence, params.len() as u32);
-        nv_framing::encode_rpc_header(&mut element, nv_framing::QE_NOENC_PAYLOAD_OFFSET, &header)
+        nv_framing::encode_rpc_header(&mut element, nv_framing::QE_NOENC_PAYLOAD_OFFSET, header)
             .map_err(|_| "encode_rpc_header refused")?;
         let at = nv_framing::QE_NOENC_PAYLOAD_OFFSET + nv_framing::RPC_HEADER_BYTES;
         element[at..at + params.len()].copy_from_slice(params);
-        self.submit(&element)?;
+        self.submit(&element)
+    }
+
+    /// Encode an RM RPC element, submit it, and return the sequence it carries.
+    fn send_rpc(&mut self, function: u32, params: &[u8]) -> Result<u32, &'static str> {
+        let sequence = self.next_sequence();
+        let header = nv_framing::new_rpc_header(function, sequence, params.len() as u32);
+        self.send_rpc_header(&header, params)?;
         Ok(sequence)
     }
 
@@ -1538,7 +1556,8 @@ impl Standin {
         params
             .encode(&mut buf, 0)
             .map_err(|_| "alloc params encode")?;
-        let sequence = self.send_rpc(nv_rpc::RPC_GSP_RM_ALLOC, &buf)?;
+        let sequence = self.next_sequence();
+        self.send_rpc_header(&nv_rpc::alloc_header(sequence, params.params_size), &buf)?;
         self.doorbell();
         let element = self.recv_element()?;
         let (header, data) = self.decode_rpc(&element)?;
@@ -1567,7 +1586,8 @@ impl Standin {
         params
             .encode(&mut buf, 0)
             .map_err(|_| "free params encode")?;
-        let sequence = self.send_rpc(nv_rpc::RPC_FREE, &buf)?;
+        let sequence = self.next_sequence();
+        self.send_rpc_header(&nv_rpc::free_header(sequence), &buf)?;
         self.doorbell();
         let element = self.recv_element()?;
         let (header, data) = self.decode_rpc(&element)?;

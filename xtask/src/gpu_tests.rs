@@ -4815,7 +4815,8 @@ fn rpc_round_trip(
     // The fake GSP consumes the slot and answers with a reply element.
     gsp.sync_from_cpu(cpu);
     let request = gsp.consume_one();
-    let reply = gsp.answer(function, sequence, &request);
+    assert_eq!(&request[32..32 + body.len()], body, "TX changed RPC bytes");
+    let reply = gsp.answer(function, sequence, &request).expect("complete RPC");
     gsp.produce_one(&reply);
     gsp.sync_to_cpu(cpu);
 
@@ -4828,7 +4829,12 @@ fn rpc_round_trip(
     cpu.rx_mark_consumed(1).expect("consume");
 
     let reply_hdr = nv_framing::decode_rpc_header(&got, 0).expect("reply header");
-    let reply_body = got[nv_framing::RPC_HEADER_BYTES..].to_vec();
+    assert_eq!(reply_hdr.length, hdr.length);
+    assert_eq!(reply_hdr.function, function);
+    assert_eq!(reply_hdr.sequence, sequence);
+    let reply_body = nv_framing::rpc_data(&got, 0, &reply_hdr)
+        .expect("declared reply bytes")
+        .to_vec();
     (reply_hdr, reply_body)
 }
 
@@ -4836,15 +4842,24 @@ fn rpc_round_trip(
 /// status word the real GSP would put in `status`.
 impl FakeGsp {
     /// Answer one request element.
-    fn answer(&mut self, function: u32, sequence: u32, request: &[u8]) -> Vec<u8> {
-        let mut reply = vec![0u8; request.len()];
-        let hdr = nv_framing::decode_rpc_header(request, 0).expect("request header");
+    fn answer(
+        &mut self,
+        function: u32,
+        sequence: u32,
+        request: &[u8],
+    ) -> Result<Vec<u8>, nv_framing::FrameError> {
+        let hdr = nv_framing::decode_rpc_header(request, 0)?;
         assert_eq!(hdr.function, function, "the fake GSP checks the function");
         assert_eq!(hdr.signature, nv_framing::RPC_SIGNATURE_VALID);
-        let body = &request[nv_framing::RPC_HEADER_BYTES..];
+        assert_eq!(hdr.sequence, sequence);
+        // A queue slot can be much larger than the message it carries. Bound
+        // both the decoder and the simulated in-place reply to the RPC.
+        let body = nv_framing::rpc_data(request, 0, &hdr)?;
+        let mut reply = request[..hdr.length as usize].to_vec();
         let status = match function {
             nv_rpcchain::RPC_GSP_RM_ALLOC => {
-                let mut params = nv_rpcchain::AllocParams::decode(body, 0).expect("alloc params");
+                let mut params = nv_rpcchain::AllocParams::decode(body, 0)?;
+                assert_eq!(hdr, nv_rpcchain::alloc_header(sequence, params.params_size));
                 let status = self.rpc.alloc(&params);
                 params.status = status;
                 params
@@ -4853,7 +4868,8 @@ impl FakeGsp {
                 status
             }
             nv_rpcchain::RPC_FREE => {
-                let mut params = nv_rpcchain::FreeParams::decode(body, 0).expect("free params");
+                let mut params = nv_rpcchain::FreeParams::decode(body, 0)?;
+                assert_eq!(hdr, nv_rpcchain::free_header(sequence));
                 let status = self.rpc.free(&params);
                 params.status = status;
                 params
@@ -4868,7 +4884,7 @@ impl FakeGsp {
         let reply_hdr = nv_framing::RpcHeader {
             header_version: RpcHeader::version_word(),
             signature: nv_framing::RPC_SIGNATURE_VALID,
-            length: request.len() as u32,
+            length: hdr.length,
             function,
             rpc_result: status,
             rpc_result_private: 0,
@@ -4876,7 +4892,7 @@ impl FakeGsp {
             cpu_rm_gfid: 0,
         };
         nv_framing::encode_rpc_header(&mut reply, 0, &reply_hdr).expect("reply header fits");
-        reply
+        Ok(reply)
     }
 }
 
@@ -4995,6 +5011,79 @@ fn nv_rpcchain_class_ids_and_status_words() {
 }
 
 #[test]
+fn nv_rpcchain_queue_padding_cannot_complete_a_truncated_request() {
+    use nv_framing::{encode_rpc_header, FrameError};
+    use nv_rpcchain::*;
+
+    let (_, mut gsp) = FakeGsp::link(32 + 4 * 4096, 4096, 4, 12);
+    assert_eq!(gsp.rpc.handshake(GMCAPI_CMD_GSP_INIT), NV_OK);
+    let mut slot = element_buf();
+    let root = alloc_step(0, HANDLE_CLIENT, 0, HANDLE_CLIENT, NV01_ROOT_CLIENT, 120);
+    root.encode(&mut slot, 32).expect("fixed fields");
+
+    // The old root fixture declared 120 parameter bytes but sent only
+    // four. Zero padding in the 4096-byte slot used to make it succeed.
+    let mut alloc = alloc_header(1, 120);
+    for length in [63, 68, 183, 4097] {
+        alloc.length = length;
+        encode_rpc_header(&mut slot, 0, &alloc).unwrap();
+        assert_eq!(
+            gsp.answer(RPC_GSP_RM_ALLOC, 1, &slot),
+            Err(FrameError::Truncated),
+            "declared length {length}"
+        );
+        assert_eq!(gsp.rpc.allocated(), 0);
+        assert_eq!(gsp.rpc.client(), 0);
+    }
+
+    // A valid allocation must still work, and a short free must leave it live.
+    encode_rpc_header(&mut slot, 0, &alloc_header(1, 120)).unwrap();
+    let reply = gsp.answer(RPC_GSP_RM_ALLOC, 1, &slot).unwrap();
+    assert_eq!(reply.len(), 184);
+    assert!(gsp.rpc.is_live(HANDLE_CLIENT));
+    let mut free = free_header(2);
+    free_step(HANDLE_CLIENT, 0, HANDLE_CLIENT).encode(&mut slot, 32).unwrap();
+    free.length = 47;
+    encode_rpc_header(&mut slot, 0, &free).unwrap();
+    assert_eq!(gsp.answer(RPC_FREE, 2, &slot), Err(FrameError::Truncated));
+    assert!(gsp.rpc.is_live(HANDLE_CLIENT));
+    encode_rpc_header(&mut slot, 0, &free_header(2)).unwrap();
+    assert_eq!(gsp.answer(RPC_FREE, 2, &slot).unwrap().len(), 48);
+    assert_eq!(gsp.rpc.allocated(), 0);
+}
+
+#[test]
+fn nv_rpcchain_header_lengths_match_wire_boundaries() {
+    use nv_framing::{encode_rpc_header, rpc_data, FrameError};
+    use nv_rpcchain::*;
+
+    // Independent v03_00 little-endian words, including the length in bytes
+    // from the start of the header. Exercise a full 4 KiB slot and wrap edge.
+    for (header, bytes, function, sequence) in [
+        (alloc_header(0, 0), 64u32, 103u32, 0u32),
+        (alloc_header(7, 120), 184, 103, 7),
+        (alloc_header(u32::MAX, 4032), 4096, 103, u32::MAX),
+        (free_header(8), 48, 10, 8),
+    ] {
+        let mut slot = [0xA5u8; 4096];
+        encode_rpc_header(&mut slot, 0, &header).unwrap();
+        let words = [0x0300_0000, 0x4350_5256, bytes, function, 0, 0, sequence, 0];
+        for (wire, expected) in slot[..32].chunks_exact(4).zip(words) {
+            assert_eq!(wire, &expected.to_le_bytes());
+        }
+        assert!(slot[32..].iter().all(|&b| b == 0xA5));
+        let end = bytes as usize;
+        assert_eq!(rpc_data(&slot, 0, &header), Ok(&slot[32..end]));
+        assert_eq!(
+            rpc_data(&slot[..end - 1], 0, &header),
+            Err(FrameError::Truncated)
+        );
+    }
+    assert!(alloc_params_fit(4032, 4096));
+    assert!(!alloc_params_fit(4033, 4096));
+}
+
+#[test]
 fn nv_rpcchain_full_alloc_and_reverse_free_through_msgq() {
     use nv_rpcchain::*;
 
@@ -5017,13 +5106,18 @@ fn nv_rpcchain_full_alloc_and_reverse_free_through_msgq() {
     );
     let mut body = vec![0u8; ALLOC_FIXED_BYTES + ROOT_PARAMS_BYTES];
     alloc.encode(&mut body, 0).expect("alloc encodes");
-    let (hdr, reply) = rpc_round_trip(
-        &mut cpu,
-        &mut gsp,
-        RPC_GSP_RM_ALLOC,
-        1,
-        &body[..ALLOC_FIXED_BYTES + 4],
-    );
+    // Exercise the final eight bytes as well as the handle at the start.
+    let root = RootAllocParams {
+        h_client: HANDLE_CLIENT,
+        process_id: 77,
+        os_pid_info: 0x1020_3040_5060_7080,
+        process_name_len: 0,
+    };
+    root.encode(&mut body, ALLOC_FIXED_BYTES).expect("root params");
+    let (hdr, reply) = rpc_round_trip(&mut cpu, &mut gsp, RPC_GSP_RM_ALLOC, 1, &body);
+    assert_eq!(hdr.length, 184);
+    assert_eq!(reply.len(), 152);
+    assert_eq!(RootAllocParams::decode(&reply, ALLOC_FIXED_BYTES), Ok(root));
     assert_eq!(hdr.function, RPC_GSP_RM_ALLOC);
     assert_eq!(hdr.sequence, 1, "the sequence comes back unchanged");
     assert_eq!(hdr.rpc_result, NV_OK);
