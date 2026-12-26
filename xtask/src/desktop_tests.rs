@@ -6975,6 +6975,69 @@ fn assistant_key_queue_overflow_reports_drop_once_and_resets_on_reopen() {
     drop(lock);
 }
 
+#[test]
+fn topbar_keeps_live_memory_visible_by_sharing_spare_space_between_items() {
+    // Exact pixel expectations for a 28px bar. A fifth digit takes 16px at
+    // 2x. The four gaps can each give back 4px, down to one glyph apiece.
+    let theme = look::Look::DEFAULT;
+    let h = 28;
+    for (w, scale, gap, used, total, show_mem) in [
+        (200, 1, 18, 10_000, 16_384, false),
+        (514, 1, 17, 100_000, 131_072, true),
+        (800, 1, 18, 10_000, 16_384, true),
+        (963, 1, 18, 10_000, 16_384, true),
+        (964, 2, 36, 9_999, 16_384, true),
+        (964, 2, 32, 10_000, 16_384, true),
+        (965, 2, 32, 10_000, 16_384, true),
+        (979, 2, 35, 10_000, 16_384, true),
+        (980, 2, 36, 10_000, 16_384, true),
+        (964, 2, 16, 1_000_000, 2_000_000, true),
+        (964, 2, 36, 1_000_000, 10_000_000, false),
+        (1024, 2, 35, 999_999, 1_048_576, true),
+        (1280, 2, 36, 10_000, 16_384, true),
+    ] {
+        let data = topbar::BarData {
+            cpu_online: 16,
+            cpu_total: 16,
+            mem_used_kb: used * 1024,
+            mem_total_kb: total * 1024,
+            ..topbar::BarData::UNAVAILABLE
+        };
+        let mem = format!("MEM {used}/{total} MiB");
+        let stride = w + 3;
+        let glyph = 8 * scale;
+        let y = (h - glyph) / 2;
+        let name = 12 + 14 * scale;
+        let hint = name + 4 * glyph + gap;
+        let clock = w - 12 - 8 * glyph;
+        let cpu = clock - gap - 9 * glyph;
+        for fmt in [PixelFormat::GOP_BGR, PixelFormat::GOP_RGB] {
+            let mut expected = vec![0x1234_5678; stride * h + 5];
+            let mut actual = expected.clone();
+            {
+                let mut s = aios_text_render::Surface::new(&mut expected, w, h, stride, fmt).unwrap();
+                s.fill_rect(0, 0, w, h, theme.bar_bg.to_pixel(fmt));
+                s.fill_rect(12, y, glyph, glyph, theme.bar_accent.to_pixel(fmt));
+                look::draw_text(&mut s, name, y, "AIOS", theme.bar_fg, scale);
+                look::draw_text(&mut s, clock, y, "--:--:--", theme.bar_fg, scale);
+                if w != 200 {
+                    look::draw_text(&mut s, hint, y, "Tab: menu", theme.bar_dim, scale);
+                    look::draw_text(&mut s, cpu, y, "CPU 16/16", theme.bar_dim, scale);
+                }
+                if show_mem {
+                    let x = cpu - gap - mem.len() * glyph;
+                    assert!(x >= hint + 9 * glyph + gap);
+                    look::draw_text(&mut s, x, y, &mem, theme.bar_dim, scale);
+                }
+            }
+            let mut s = aios_text_render::Surface::new(&mut actual, w, h, stride, fmt).unwrap();
+            topbar::paint(&mut s, &data, &theme);
+            let mismatch = actual.iter().zip(&expected).position(|(a, b)| a != b);
+            assert_eq!(mismatch, None, "width {w}, {mem}, format {fmt:?}");
+        }
+    }
+}
+
 fn info_pixels(info_win: WinId) -> Vec<u32> {
     wm::with_window_surface(info_win, |surface| surface.words().to_vec()).expect("info surface")
 }

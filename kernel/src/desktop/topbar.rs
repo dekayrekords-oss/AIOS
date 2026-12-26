@@ -133,7 +133,7 @@ pub fn mem_text(data: &BarData) -> TextBuf<32> {
 }
 
 /// The text scale a `w x h` bar gets: 2 when a 16-pixel line fits the bar's
-/// height and every item fits its width, else 1.
+/// height and the typical readings fit its width, else 1.
 ///
 /// The 8-pixel font is legible but small on a 1024-wide screen, and the bar is
 /// the one place where a number has to be read at a glance; doubling it there
@@ -181,7 +181,6 @@ pub fn paint(surface: &mut Surface<'_>, data: &BarData, look: &Look) {
     let scale = scale_for(w, h);
     let text_h = look::GLYPH_PX * scale;
     let mark = MARK * scale;
-    let gap = ITEM_GAP * scale;
     let text_y = h.saturating_sub(text_h) / 2;
     let mark_y = h.saturating_sub(mark) / 2;
     surface.fill_rect(PAD_X, mark_y, mark, mark, look.bar_accent.to_pixel(format));
@@ -192,27 +191,37 @@ pub fn paint(surface: &mut Surface<'_>, data: &BarData, look: &Look) {
     let clock = clock_text(data);
     let cpu = cpu_text(data);
     let mem = mem_text(data);
+    let hint_w = look::text_width(HINT, scale);
+    let clock_w = look::text_width(clock.as_str(), scale);
+    let cpu_w = look::text_width(cpu.as_str(), scale);
+    let mem_w = look::text_width(mem.as_str(), scale);
+
+    // WIDE_W budgets typical readings. A value gaining a digit should not
+    // hide the entire field if the four gaps can absorb the extra width.
+    // Keep at least one glyph between items. If even that cannot fit, use
+    // normal spacing and let the priority rules below drop whole fields.
+    let content = name_end + hint_w + clock_w + cpu_w + mem_w + PAD_X;
+    let room = w.saturating_sub(content) / 4;
+    let normal = ITEM_GAP * scale;
+    let gap = if room >= text_h { normal.min(room) } else { normal };
 
     // The launcher's key, next to the session name — but never at the cost of
     // the clock, which is the one item a narrow bar has to keep. A bar that
     // cannot hold the hint and the clock together drops the hint.
     let hint_x = name_end + gap;
-    let hint_w = look::text_width(HINT, scale);
-    let clock_w = look::text_width(clock.as_str(), scale);
     let left_end = if hint_x + hint_w + gap + clock_w <= w.saturating_sub(PAD_X) {
         look::draw_text(surface, hint_x, text_y, HINT, look.bar_dim, scale);
         hint_x + hint_w
     } else {
         name_end
     };
-    let items: [(&str, Rgb); 3] = [
-        (clock.as_str(), look.bar_fg),
-        (cpu.as_str(), look.bar_dim),
-        (mem.as_str(), look.bar_dim),
+    let items: [(&str, Rgb, usize); 3] = [
+        (clock.as_str(), look.bar_fg, clock_w),
+        (cpu.as_str(), look.bar_dim, cpu_w),
+        (mem.as_str(), look.bar_dim, mem_w),
     ];
     let mut right = w.saturating_sub(PAD_X);
-    for (text, color) in items {
-        let tw = look::text_width(text, scale);
+    for (text, color, tw) in items {
         if tw == 0 || right < tw {
             break;
         }
