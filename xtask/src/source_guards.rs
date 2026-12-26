@@ -5381,6 +5381,48 @@ fn ap_counters_and_parking_cannot_bypass_the_bsp_launch_decision() {
 }
 
 
+/// A desktop start can reap the short-lived projector after the prompt is
+/// visible. Only a *recorded* success may skip the framebuffer copy. Check
+/// the actual kernel wiring, including where each logging path delivers.
+#[test]
+fn routine_reclaim_keeps_serial_evidence_without_overwriting_the_desktop_prompt() {
+    let rt = include_str!("../../kernel/src/mm/shootdown_rt.rs");
+    let logger = include_str!("../../kernel/src/logger.rs");
+    let wm = include_str!("../../kernel/src/desktop/wm.rs");
+    let body = |source: &str, name: &str| {
+        rust_body_without_comments(source, name).split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let caller = body(rt, "unmap_reclaim");
+    let finish = "finish_reclaim(pid, range, phys, pages)";
+    assert_ordered(&caller, &[
+        "RecAction::FinishOnly =>", finish, "RecAction::UnmapThenFinish",
+        "unmap_original_leaves(", "if already_freed {", "return Ok(());", finish,
+    ]);
+    let reclaim = body(rt, "finish_reclaim");
+    let route = r#"if recorded && crate::desktop::wm::compositor_installed() { log::info!("{line}"); } else { crate::kprintln!("{line}"); }"#;
+    assert_ordered(&reclaim, &[
+        "let freed = crate::mm::with(|fa| fa.free(phys, pages));",
+        "if !freed {", "crate::kprintln!(", "unmap-reclaim RETAINED", "return Err(",
+        "let recorded = with_recs(|| release_busy_to(pid, range.start, pages, phys, 2));",
+        "let report = |line:", route, "report(format_args!(", "unmap-reclaim FREED",
+        r#"if recorded { "freed" } else { "missing" }"#, "Ok(())",
+        "Outcome::Incomplete", "crate::kprintln!(", "unmap-reclaim RETAINED",
+    ]);
+    assert_eq!(reclaim.matches("unmap-reclaim FREED").count(), 1);
+    assert_eq!(reclaim.matches("log::info!").count(), 1);
+    assert!(body(wm, "compositor_installed").contains("INSTALLED.load(Ordering::Acquire)"));
+
+    let info = body(logger, "log");
+    let serial = body(logger, "emit_bytes");
+    assert!(info.contains("emit_bytes(&raw[..n]);"));
+    assert!(serial.contains("serial::pump(bytes);"));
+    assert!(!info.contains("mirror::") && !serial.contains("mirror::"));
+    assert!(body(logger, "_print").contains("print_with_admission(args, terminal::Admission::Ordinary)"));
+    assert_ordered(&body(logger, "print_with_admission"), &[
+        "serial::pump(&raw[..n]);", "mirror::write_bytes(&raw[..n]);",
+    ]);
+}
+
 #[test]
 fn kernel_fatal_exceptions_use_terminal_console_admission_before_the_optional_raster() {
     let idt = include_str!("../../kernel/src/arch/x86_64/idt.rs");

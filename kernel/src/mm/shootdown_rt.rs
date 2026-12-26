@@ -1094,12 +1094,22 @@ fn finish_reclaim(pid: SpaceId, range: VaRange, phys: u64, pages: u64) -> Result
             // line that says so, because state 2 is the only thing that tells
             // a later pass this run is done.
             let recorded = with_recs(|| release_busy_to(pid, range.start, pages, phys, 2));
-            crate::kprintln!(
+            // Keep ordinary teardown noise out of the desktop's shell mirror.
+            // Only read the atomic ownership flag here, never the BSP session.
+            // A lost record is actionable even though the frames were freed.
+            let report = |line: core::fmt::Arguments<'_>| {
+                if recorded && crate::desktop::wm::compositor_installed() {
+                    log::info!("{line}");
+                } else {
+                    crate::kprintln!("{line}");
+                }
+            };
+            report(format_args!(
                 "shootdown: unmap-reclaim FREED pid={pid} gen={gen} \
                  va=0x{:x} pages={pages} phys=0x{phys:x} outcome={outcome:?} record={}",
                 range.start,
                 if recorded { "freed" } else { "missing" }
-            );
+            ));
             Ok(())
         }
         Outcome::Incomplete {
