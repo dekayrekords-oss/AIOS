@@ -3518,6 +3518,11 @@ fn amd_classify_never_confuses_a_non_amd_device() {
 #[test]
 fn amd_identify_accepts_the_measured_meow_layout() {
     let facts = meow_raphael();
+    // Pin the measured PCI identity independently of the fixture constants.
+    assert_eq!(
+        (facts.vendor, facts.device, facts.revision),
+        (0x1002, 0x164e, 0xc1)
+    );
     let windows = identify(&facts).expect("meow's Raphael is the GPU-7 target");
     assert_eq!(windows.regs_phys, 0xfc00_0000);
     assert_eq!(windows.regs_bytes, 256 * MIB);
@@ -3701,6 +3706,11 @@ fn nv_identify_accepts_the_measured_meow_layout() {
     use nv_identify::*;
 
     let facts = meow_3090();
+    // Pin the measured PCI identity independently of the fixture constants.
+    assert_eq!(
+        (facts.vendor, facts.device, facts.revision),
+        (0x10de, 0x2204, 0xa1)
+    );
     let layout = identify(&facts).expect("meow's 3090 is the GPU-9 target");
     assert_eq!(layout.regs_phys, 0xde00_0000);
     assert_eq!(layout.regs_bytes, 16 * MIB);
@@ -3720,6 +3730,7 @@ fn nv_identify_accepts_the_measured_meow_layout() {
         device: GA102_3090TI_DEVICE,
         ..facts
     };
+    assert_eq!((ti.vendor, ti.device, ti.revision), (0x10de, 0x2203, 0xa1));
     assert!(identify(&ti).is_ok());
 }
 
