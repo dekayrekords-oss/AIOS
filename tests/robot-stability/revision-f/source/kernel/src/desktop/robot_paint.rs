@@ -99,7 +99,7 @@ fn graph(s: &mut Surface<'_>, p: &Panel) {
 }
 // On the native slide, expose signed motion as words. The goal and actual
 // direction can disagree while the cart brakes. Never infer motion from a
-// target, from the last Qwen response, or from a prior paint.
+// target, from the last chat response, or from a prior paint.
 fn live_state(f: Option<Frame>) -> (&'static str, Rgb) {
     match f {
         None => ("NO FEED", GOLD),
@@ -160,7 +160,7 @@ pub(super) fn damage_for(
     // transfer sequentially, without claiming an atomic display swap.
     if let Content::Camera(feed) = mode {
         let ok = if feed.is_some_and(|v| v.repeats_picture()) {
-            // Only the age line and the ROS/M1/Qwen readout can change
+            // Only the age line and the ROS/M1/chat readout can change
             // within the same fresh, already displayed camera receipt.
             area(228, 418, WIDTH - 228, 14) && area(16, 499, WIDTH - 16, 14)
         } else {
@@ -290,7 +290,7 @@ fn network(status: u8) -> (&'static str, Rgb) {
         wire::REPORT => ("Readback", MINT),
         wire::EXPIRED => ("Snapshot", BLUE),
         wire::OLD => ("Expired", GOLD),
-        _ => ("Ready", TEXT),
+        _ => ("Idle", TEXT),
     }
 }
 fn camera_panel(s: &mut Surface<'_>, feed: Option<&super::vision_feed::Feed>, data: Option<Frame>) {
@@ -405,7 +405,7 @@ fn camera_panel(s: &mut Surface<'_>, feed: Option<&super::vision_feed::Feed>, da
         line.push_dec(f.age_ms as u64);
         line.push_str(" ms   /   M1  ");
         line.push_dec(f.net_age_ms as u64);
-        line.push_str(" ms   /   Qwen  ");
+        line.push_str(" ms   /   Chat  ");
         line.push_str(network(f.state()).0)
     } else {
         line.push_str("Waiting for the simulated control loop")
@@ -515,7 +515,7 @@ pub(super) fn draw_for(p: &Panel, s: &mut Surface<'_>, mode: Content<'_>) -> boo
     block(s, 18, 431, 452, 1, EDGE);
     label(s, 18, 447, "ROS 2 SAMPLE AGE", SOFT);
     label(s, 178, 447, "M1 INPUT AGE", SOFT);
-    label(s, 338, 447, "QWEN", SOFT);
+    label(s, 338, 447, "CHAT", SOFT);
     for (x, n) in [
         (18, data.map(|f| f.age_ms)),
         (178, data.map(|f| f.net_age_ms)),
@@ -547,9 +547,9 @@ pub(super) fn draw_for(p: &Panel, s: &mut Surface<'_>, mode: Content<'_>) -> boo
         } else if data.is_some_and(|v| v.hold()) {
             "Motion paused. Waiting for fresh control data."
         } else if p.native {
-            "ROS 2 CDR   /   Screen on CPU 0   /   Qwen read-only"
+            "ROS 2 CDR   /   Screen on CPU 0   /   Chat read-only"
         } else {
-            "Ages at send   /   Qwen is read-only"
+            "Ages at send   /   Chat is read-only"
         },
         SOFT,
     );

@@ -261,7 +261,7 @@ fn open_without_transport(rect: Rect) -> Option<WinId> {
     let title = TITLE;
     #[cfg(target_os = "uefi")]
     let title = if super::local_assistant::enabled() {
-        "Assistant  /  Qwen3.5 4B  /  Local"
+        "Assistant  /  Local chat"
     } else {
         title
     };
@@ -475,6 +475,7 @@ fn service_local(s: &mut State) {
             Err(reason) => { let _ = s.panel.fail_request(req_id, reason); }
         }
     }
+    s.panel.set_contact(link.contact());
 }
 
 // Give the opt-in Assistant editing keys that do not produce shell bytes.

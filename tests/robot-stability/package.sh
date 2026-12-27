@@ -6,10 +6,24 @@ test "$1" = "package" -o "$1" = "simulation"
 test "$PWD" = "$GITHUB_WORKSPACE"
 src=tests/robot-stability
 echo "eca5e00a94014c921a8dcc603a81674752470e50cfa76bc7203ac0d9063630e6  $src/turns.sh" | sha256sum --check
-echo "6be29ec32dca481cfce3551430bbca5b9523a34cfbc5bac1946f76c3568cf493  $src/inputs.sha256" | sha256sum --check
+echo "403435c98ce4a1197ff6bcdd975fa9ad10b110ac46179ca9e451094ac754a4ce  $src/inputs.sha256" | sha256sum --check
 # Use exactly the verified compiler and program inventory steps from the
 # prior branch. Stop before the other matrix arms and keep their workdir.
 source <(sed -n '8,17p;20,57p' "$src/turns.sh")
+check_inputs
+echo "4d13606708d8c0108f1ca16889a5e92e2183d3fcc1ff5abeaf8bb4c1e50e4751  contact.rs" | sha256sum --check
+rustc --edition=2021 --crate-type rlib --crate-name aios_text_render revision-f/source/desktop/text/src/lib.rs -o "$out/libaios_text_render.rlib"
+for pass in checked optimized; do
+    flags=(-C debuginfo=0 -C overflow-checks=on)
+    if test "$pass" = optimized; then flags=(-O); fi
+    rustc --edition=2021 --test "${flags[@]}" --extern aios_text_render="$out/libaios_text_render.rlib" contact.rs -o "$out/contact-$pass"
+    "$out/contact-$pass" --test-threads=1 | tee "$out/$pass.log"
+    grep -Eq 'test result: ok. ([7-9]|[1-9][0-9]+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$out/$pass.log"
+    for name in link_open_is_not_a_model_probe lost_contact_rejects_late_old_reply_then_recovers visible_and_compact_connection_damage transport_loss_does_not_produce_or_erase_a_reply legacy_panel_is_unchanged; do
+        grep -Fqx "test $name ... ok" "$out/$pass.log"
+    done
+    echo "CONTACT_PANEL $pass verified"
+done
 check_inputs
 efi="$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/aios-kernel.efi"
 test -s "$efi" && test -f "$out/inventory.log"

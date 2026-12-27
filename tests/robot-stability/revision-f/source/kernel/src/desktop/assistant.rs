@@ -170,6 +170,35 @@ impl RenderDamage {
     }
 }
 
+/// The startup barrier only proves a reply from the text bridge. No model
+/// identity, resident weights or OS identity is carried in that exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LocalContact {
+    Checking,
+    Answered,
+    NoReply,
+}
+
+impl LocalContact {
+    pub(super) fn observe(answered: bool, opened: Option<u64>, now: u64) -> Self {
+        if answered {
+            Self::Answered
+        } else if opened.is_some_and(|start| now.saturating_sub(start) >= 12_000_000_000) {
+            Self::NoReply
+        } else {
+            Self::Checking
+        }
+    }
+
+    fn welcome(self) -> (&'static str, u8) {
+        match self {
+            Self::Checking => ("  Checking the local chat connection...", 11),
+            Self::Answered => ("  Local service replied. Ask to test the model.", 10),
+            Self::NoReply => ("  No local reply. Check the chat service.", 9),
+        }
+    }
+}
+
 /// The chat panel: transcript, input line, and per-request stream state.
 pub struct Assistant {
     cols: usize,
@@ -188,6 +217,7 @@ pub struct Assistant {
     reordered_chunks: u32,
     ever_rendered: bool,
     local_style: bool,
+    contact: LocalContact,
     composer: local_composer::Composer,
     refusal: Option<&'static str>,
 }
@@ -216,6 +246,7 @@ impl Assistant {
             reordered_chunks: 0,
             ever_rendered: false,
             local_style: false,
+            contact: LocalContact::Checking,
             composer: local_composer::Composer::new(),
             refusal: None,
         };
@@ -651,6 +682,12 @@ impl Assistant {
         self.local_style = true;
     }
 
+    pub(super) fn set_contact(&mut self, state: LocalContact) {
+        if self.local_style {
+            self.contact = state;
+        }
+    }
+
     fn local_chat(&self) -> bool {
         self.local_style && self.cols >= 30 && self.rows >= 10
     }
@@ -752,8 +789,9 @@ impl Assistant {
             put_chars(&mut next, cols, 1, "  Ask a question".chars(), 14, 0);
             put_chars(&mut next, cols, 3, "  Type below and press Enter.".chars(), 15, 0);
             if cols >= 51 && visible >= 18 {
+                let (notice, color) = self.contact.welcome();
                 for (row,text,ink) in [
-                    (5,"  Qwen3.5 4B runs offline on this Mac.",10),
+                    (5,notice,color),
                     (6,"  Replies can be wrong. Check important facts.",7),
                     (9,"  Keyboard",14),
                     (11,"  Up / Down      Browse recent questions",15),
@@ -794,14 +832,19 @@ impl Assistant {
             put_chars(&mut next, cols, sep_row, reason.chars(), 9, 0);
         } else if local {
             let busy = self.pending() != 0;
-            let status = if busy {
-                "  Generating locally...    Esc stops  "
-            } else if cols >= 42 {
-                "  Enter sends   Up recalls   PgUp / PgDn scroll  "
+            let (status, ink) = if busy {
+                ("  Waiting for reply  Esc stops", 11)
             } else {
-                "  Enter sends  "
+                match self.contact {
+                    LocalContact::Checking => ("  Checking local link...", 11),
+                    LocalContact::NoReply if cols >= 46 => ("  No reply. Reopen to start a fresh chat.", 9),
+                    LocalContact::NoReply => ("  No reply. Check service.", 9),
+                    LocalContact::Answered if cols >= 49 =>
+                        ("  Enter sends   Up recalls   PgUp / PgDn scroll  ", 7),
+                    LocalContact::Answered => ("  Enter sends  ", 7),
+                }
             };
-            put_chars(&mut next, cols, sep_row, status.chars(), if busy { 11 } else { 7 }, 0);
+            put_chars(&mut next, cols, sep_row, status.chars(), ink, 0);
         }
         let input_row = rows.saturating_sub(1);
         let input_len = self.input().chars().count();

@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[path = "local_wire.rs"]
 mod wire;
 use wire::Port;
+use super::assistant::LocalContact;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -119,13 +120,19 @@ impl Link {
         self.opened = None;
         self.next_sync = 0;
     }
+    pub(super) fn contact(&self) -> LocalContact {
+        let answered = self.greeting.ready() && CONTROL.ready() && self.barrier.ready();
+        let now = if answered { 0 } else { crate::syscall::clock_ns_now() };
+        LocalContact::observe(answered, self.opened, now)
+    }
     pub(super) fn idle(&self) -> bool {
-        if !self.greeting.ready() || !CONTROL.ready() || !self.barrier.ready() {
-            return self.opened.is_some_and(|at| {
-                crate::syscall::clock_ns_now().saturating_sub(at) >= 12_000_000_000
-            });
+        match self.contact() {
+            LocalContact::Answered => self.channel.idle(),
+            LocalContact::Checking => false,
+            // Keep the existing bounded handoff to send(), which will
+            // settle the queued request with its original unavailable error.
+            LocalContact::NoReply => true,
         }
-        self.channel.idle()
     }
     pub(super) fn stop(&mut self) -> Option<u64> {
         let id = self.channel.stop_question()?;
