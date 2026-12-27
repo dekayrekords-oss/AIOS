@@ -125,12 +125,12 @@ case "$1" in
             python3 -B -I verify_bridge.py "$report"
         done
         summary "Three complete 12-group bridge trials with scripted model endpoints."
-        for name in aios_bus m1_infer; do
-            path="$source_dir/sdk/${name#aios_}/src/lib.rs"
-            "${r[@]}" --test --crate-name "$name" "$path" -o "$out/$name"
-            "$out/$name" --test-threads=1 | tee "$out/$name.log"
-            grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$out/$name.log" >> "$GITHUB_STEP_SUMMARY"
-        done
+        bus_src="$source_dir/sdk/bus/src/lib.rs"
+        "${r[@]}" --crate-type rlib --crate-name aios_bus "$bus_src" -o "$out/libaios_bus.rlib"
+        "${r[@]}" --test --crate-name aios_bus "$bus_src" -o "$out/aios_bus"
+        suite aios_bus 133
+        "${r[@]}" --test --crate-name m1_infer "$source_dir/sdk/m1_infer/src/lib.rs" --extern aios_bus="$out/libaios_bus.rlib" -o "$out/m1_infer"
+        suite m1_infer 6
         ;;
     *) exit 2 ;;
 esac
