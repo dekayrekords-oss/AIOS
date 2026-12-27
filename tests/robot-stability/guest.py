@@ -23,6 +23,7 @@ import runner as core
 import witness
 import observer
 import recovery
+import probe
 
 need = core.need
 PINS = {
@@ -36,10 +37,13 @@ PINS = {
     "base.img": "8ab7360d349af47a76920ba7a48afb4c923deca697157be66ae3a474c0e0264a"
 }
 SOURCE = {
-    "recovery.py": "bbbbfeb9f179930ca5e6671e575816dedce642a2aabad4b6a4f43cd14c393436",
+    "probe.py": "828111aa942139efeba180d1b34adfb72892d13a7655f79753b16e32b46350e3",
+    "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
+    "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
+    "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "82900464ee0432222f1fe50875f020077b82506bfd8c9ee75ba433fbbb332d25",
     "runner.py": "ff86891be248954231c0ee41730d07a5028180fc7b1984ffc08d517eb89fd2ff",
-    "witness.py": "a98436148484253cad9db8f06feefc1d4824c6db830e0dfab57cb78c8343c115",
+    "witness.py": "93b04265d5cc5a312d7a09ecce6e3c9ca7b80abe6853314f50025761c2a13e5d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
 FAILED = (b"[ONBOARD] refused:", b"[ONBOARD] abort:", b"[ONBOARD] closed clean=false",
@@ -136,7 +140,7 @@ class Monitor:
         cpus = self.command("query-cpus-fast")
         need(sorted(c["cpu-index"] for c in cpus) == list(range(4)), "cpu topology")
         need(len({c["thread-id"] for c in cpus}) == 4, "MTTCG workers")
-        print("TCG virtual_cpus=4 threads=4 network=none COM2=test_fixture", flush=True)
+        print("TCG virtual_cpus=4 threads=4 network=none COM2=GGUF_fixture", flush=True)
         self.command("cont")
         need(self.command("query-status")["running"], "resume state")
 
@@ -183,8 +187,8 @@ def exercise(run, vm, observer_tap, verify, chat):
     targets = iter([24, 42, 49, 71, 114, 150, 216, 235, 242, 270, 298, 327, 364, 406,
                     439, 508, 560, 620, 624, 629, 679, 687, 695, 704,
                     807, 827, 850, 880, 958, 973, 990, 1000, 1100, 1115, 1140, 1180,
-                    1370, 1390, 1410, 1440, 1615, 1630, 1650, 1660, 1676, 1690, 1708,
-                    1749, 1756, 1763, 1810, 1850, 1860, 1880, 1906, 1960, 1980, 2060])
+                    1370, 1390, 1410, 1440, 1615, 1630, 1650, 1660, 1676, 1690,
+                    1763, 1780, 1810, 1830, 1850, 1943, 1947, 1953, 1960, 1980, 1989, 1994, 1997, 2060])
     target = next(targets)
     ending = None
     shots = seq = report = 0
@@ -221,6 +225,7 @@ def exercise(run, vm, observer_tap, verify, chat):
                 report = seq
             tick=len(observer_tap.joints)
             sample=(tick, *observer_tap.joints[tick]) if tick else (0,0,0,0)
+            chat.probe.update(observer_tap.joints,tick)
             chat.poll(seq,sample)
             chat.drive(vm,seq)
             if seq and seq >= target:
@@ -241,7 +246,7 @@ def exercise(run, vm, observer_tap, verify, chat):
             time.sleep(0.027 if not seq or target-seq > 3 else 0.012)
 
 
-def operate(run, media, verify):
+def operate(run, media, verify, built):
     flags = os.O_NONBLOCK | os.O_RDWR | os.O_NOFOLLOW
     launch = options(media)
     env = {"PATH": "/usr/bin:/bin", "HOME": str(run), "TMPDIR": str(run), "LC_ALL": "C", "TZ": "UTC"}
@@ -269,6 +274,7 @@ def operate(run, media, verify):
         chat=recovery.Fixture(*pipes[2:],run,work / "revision-f/source")
         stack.callback(chat.check)
         stack.callback(observer_tap.close)
+        chat.probe=stack.enter_context(probe.start(run,env,built))
         media.check(False)
         verify()
         core.census("launch", run, 3072)
@@ -338,7 +344,8 @@ def simulate(mode, run, media, verify):
             "-o", str(exe)], cwd=work, check=True, timeout=70)
     key = core.ident(exe, 0o700), core.sha(exe)
     bind(work)
-    audit_data, answers = operate(run, media, verify)
+    built=probe.prepare(work,run,bind,verify)
+    audit_data, answers = operate(run, media, verify, built)
     verify()
     core.census("replay", run, 3072)
     need(key == (core.ident(exe, 0o700), core.sha(exe)), "replay binary changed")

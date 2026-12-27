@@ -1,4 +1,4 @@
-"""Regression witness for the synthetic guest only. No photo or model service."""
+"""Regression witness for the synthetic guest only. Runner-local generated GGUF diagnostic."""
 import binascii
 import collections
 import hashlib
@@ -276,6 +276,9 @@ def validate(run, source, answers):
     for b in [t,t+h-9]:fill(a,b,2,9,ink)
   return bytes(out)
  letters={char:pattern for pattern,char in glyphs.items()}
+ # Independently retained fixed 1x pointer shape from the prior boot.
+ # Compare exposed glyph pixels and the exact cursor on top of row 16.
+ pointer=["b............","bb...........","bwb..........","bwwb.........","bwwwb........","bwwwwb.......","bwwwwwb......","bwwwwwwb.....","bwwwwwwwb....","bwwwwwwwwb...","bwwwwwwwwwb..","bwwwwwwbbbbb.","bwwwbwwb.....","bwwb.bwwb....","bwb...bwwb...","bb.....bwwb..","b.......bwwb.",".........bwb.","..........bb.",".............","............."]
  def assistant_row(buf,x,y,step,text,ink,slots,marker=None):
   back={43:(38,108,196),727:(20,33,48)}.get(y,(16,24,35))
   if marker and marker[0]=='you> ':back=(23,44,61)
@@ -288,6 +291,13 @@ def validate(run, source, answers):
    for r in range(16):
     p=3*(1280*(y+r)+x+step*k)
     row=bytes(b for bit in mask[5*(r//2):5*(r//2+1)] for b in (fg if bit=='#' else back)*2)
+    if y==412 and x+step*k<653 and x+step*k+10>640:
+     covered=bytearray(row)
+     for dx in range(10):
+      at=x+step*k+dx-640
+      if 0<=at<13 and r+12<len(pointer) and pointer[r+12][at]!='.':
+       covered[3*dx:3*dx+3]=bytes([255 if pointer[r+12][at]=='w' else 0])*3
+     row=bytes(covered)
     assert buf[p:p+30]==row, ("contact glyph",x,y,k,r,repr(char))
  def contact(buf,at):
   white=(238,244,255);blue=(120,220,255);green=(120,235,165)
@@ -325,7 +335,11 @@ def validate(run, source, answers):
   ask(3);line(8,"err> ",red,chat.ERROR)
   if at<1520:return "g_refused"
   ask(4);line(11,"ai> ",green,answers[4])
-  return "h_recovered"
+  if at<1700:return "h_recovered"
+  ask(5);line(14,"err> ",red,chat.BAD_MODEL)
+  if at<1870:return "i_numeric"
+  ask(6);line(17,"ai> ",green,answers[6])
+  return "j_resumed"
  states=[]
  approved=[]
  missed_pictures=0
@@ -355,10 +369,10 @@ def validate(run, source, answers):
         'why',row[10],'exact_pixels',192*128,'sha256',sha(buf))
   approved.append((row[10],seq,speed,row[6],p))
  assert len(approved)>=3 and len({a[1] for a in approved if a[2]})>=2
- required="a_checking b_offline c_connected d_stalled e_stopped f_answer g_refused h_recovered".split()
+ required="a_checking b_offline c_connected d_stalled e_stopped f_answer g_refused h_recovered i_numeric j_resumed".split()
  freq=collections.Counter(states)
  assert states==sorted(states) and sorted(freq)==required and min(freq.values())>=3, freq
  print("CONTACT_PIXELS",dict(freq),"all_transcripts_verified=1")
- best=next(a for a in approved if a[1]>1600 and a[2]!=0 and 0<a[3]<=12)
+ best=next(a for a in approved if a[1]>1930 and a[2]!=0 and 0<a[3]<=12)
  print('DISPLAY',len(approved),'unavailable',missed_pictures,'selected',best[1])
  return read(best[4])[16:]

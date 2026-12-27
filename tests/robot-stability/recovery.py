@@ -1,4 +1,4 @@
-"""COM2 test double. No model, no motor port. Only the public synthetic guest."""
+"""Test-only chat peer with a GGUF direction probe. No motor port."""
 import json
 import os
 import re
@@ -48,7 +48,8 @@ IDLE='  Enter sends   Up recalls   PgUp / PgDn scroll  '
 BUSY='  Waiting for reply  Esc stops'
 PREVIEW='This test reply will stall.'
 ERROR='Local link error. Try again.'
-PROMPTS=('status','speed','retry','speed')
+PROMPTS=('status','speed','retry','speed','test','speed')
+BAD_MODEL='Invalid model output.'
 TITLE='Assistant  /  Local chat'
 HELPTEXT='  Ask a question'
 
@@ -94,7 +95,7 @@ class Fixture:
         self.started=True
 
     def send(self,kind,num,text,role):
-        assert self.waiting is None and role in ('sync','stall','fresh','broken')
+        assert self.waiting is None and role in ('sync','stall','fresh','broken','invalid')
         self.waiting=role
         self.pending_at=time.monotonic()
         self.encoded=frame(kind,num,text)
@@ -119,7 +120,7 @@ class Fixture:
             self.block()
             return
         role=self.waiting
-        assert b==(21 if role=='broken' else 4),('finish status',role,b,seq)
+        assert b==(21 if role in ('broken','invalid') else 4),('finish status',role,b,seq)
         self.waiting=None
         if role=='sync':
             self.clocks+=1
@@ -151,7 +152,7 @@ class Fixture:
             day=time.time_ns()%(86400*10**9)
             self.send('R1',num,f'{day:014d}','sync')
             return
-        assert self.number==self.finished and self.number<4
+        assert self.number==self.finished and self.number<6
         assert text==PROMPTS[self.number] and reset==(self.number<2),('question',self.number,num,reset,len(text))
         self.number+=1
         print('CHAT received',self.number,num,seq,'first',reset,flush=True)
@@ -162,7 +163,13 @@ class Fixture:
         else:
             tick,at,u,v=sample
             assert tick>0 and 20000<=u<=480000 and abs(v)<=160
-            answer=f'Simulated tick {tick}: {v} mm/s.'
+            a,b,word=self.probe.ask(tick,u,self.number)
+            if self.number==5:
+                assert word=='invalid'
+                self.send('E1',num,BAD_MODEL,'invalid')
+                return
+            answer=f'Tick {tick}: {v} mm/s. Bins {a} to {b}: {word}.'
+            assert len(answer)<=49
             self.answers[self.number]=answer
             self.records.append((self.number,tick,at,u,v))
             self.send('R1',num,answer,'fresh')
@@ -219,9 +226,9 @@ class Fixture:
                 self.escape=True
                 self.keys=['esc']
             else:return
-        if not self.keys and self.number==self.finished and self.number<4:
+        if not self.keys and self.number==self.finished and self.number<6:
             if self.number==1 and (not self.cancel_at or self.clocks<2):return
-            if seq >= (716,1020,1300,1520)[self.number] and self.sent==self.number:
+            if seq >= (716,1020,1300,1520,1700,1870)[self.number] and self.sent==self.number:
                 self.keys=list(PROMPTS[self.number])+['ret']
                 self.sent+=1
         if self.keys and now>=self.confirmed_key_at:
@@ -236,16 +243,17 @@ class Fixture:
         self.check()
         print("CHAT totals",self.attempt,self.clocks,self.finished,self.rejected,self.controls,flush=True)
         assert self.hello and self.ready and self.attempt==4 and self.clocks>=3
-        assert self.sent==self.finished==self.number==4 and self.rejected
+        assert self.sent==self.finished==self.number==6 and self.rejected
         assert not self.keys and not self.reader and self.waiting is None
-        assert [t[0] for t in self.transfers if t[0]!='sync']==['stall','fresh','broken','fresh']
-        assert [r[0] for r in self.records]==[2,4]
+        assert [t[0] for t in self.transfers if t[0]!='sync']==['stall','fresh','broken','fresh','invalid','fresh']
+        assert [r[0] for r in self.records]==[2,4,6]
         for num,tick,at,u,v in self.records:
             assert joints[tick]==(at,u,v)
             print("CHAT sample",num,tick,"at",at,"position_um",u,"mm_s",v)
         start,a=self.waited
         end,b=self.cancel_at
         nmove=sum(1 for i in range(a+1,b+1) if joints[i][2])
+        self.probe.audit(joints,a,b)
         assert end-start>=100 and b-a>=720 and nmove>=100 and joints[b][0]-joints[a][0]>=3_000_000_000
         print("CHAT_STALL camera_span",end-start,"releases",b-a,"moving",nmove,
               "elapsed_ns",joints[b][0]-joints[a][0],"stale_gate=held rejected_crc=1 recovered=1",flush=True)
