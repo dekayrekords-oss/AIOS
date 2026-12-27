@@ -1,0 +1,469 @@
+//! Data shared by the private virtual slide profile. Every mapped page has one
+//! writer. Readers use a bounded snapshot and never spin on a paused writer.
+use core::sync::atomic::{
+    fence, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+
+pub const MS: u64 = 1_000_000;
+pub const PERIOD: u64 = 4 * MS;
+pub const SENSOR_TTL: u64 = 40 * MS;
+pub const MODEL_TTL: u64 = 100 * MS;
+// The mailbox may retain an older diagnostic. Each simulated control step
+// has its own, much shorter validity window measured from the observation.
+pub const DECISION_TICKS: u64 = 2;
+pub const DECISION_NS: u64 = DECISION_TICKS * PERIOD;
+const _: () = assert!(DECISION_NS <= SENSOR_TTL && SENSOR_TTL <= MODEL_TTL);
+
+/// Both limits apply. A delayed release shortens the tick allowance and
+/// closely spaced releases cannot extend it by relying on elapsed time.
+pub fn usable_at(source: u64, stamp: u64, step: u64, now: u64) -> bool {
+    source != 0
+        && source < step
+        && step - source <= DECISION_TICKS
+        && fresh(stamp, now, DECISION_NS)
+}
+// Report slot 31 is a startup sentinel only when tick == 0. Once the
+// releases start it holds the worst age of every decision actually used.
+pub const READY: u64 = 0x5245_4144_5931;
+// Tail counters 112..127 fit exactly below the independent history.
+pub const REPORT_WORDS: usize = 127;
+pub type ModelStats = Page<24>;
+pub const HW_BINS: [u64; 15] = [
+    50, 100, 200, 350, 500, 750, 1000, 1500, 2000, 3000, 4000, 5000, 6000, 8000, 20000,
+];
+
+#[repr(C, align(64))]
+pub struct Page<const N: usize> {
+    revision: AtomicU64,
+    data: [AtomicU64; N],
+}
+pub type Report = Page<REPORT_WORDS>;
+// [arm time, stop time, audit mode, stop requested]. The only writer is the BSP.
+pub type Window = Page<4>;
+const _: () =
+    assert!(core::mem::size_of::<Report>() <= 4096 && core::mem::size_of::<Window>() <= 4096);
+
+impl<const N: usize> Page<N> {
+    /// Each region starts zeroed. Keep the mapping alive for the borrow.
+    /// Safety: the caller must own an aligned, normal-memory mapping for
+    /// this layout, keep all writes atomic and have only one writer.
+    pub unsafe fn mapped<'a>(addr: usize, len: usize) -> Option<&'a Self> {
+        if addr == 0
+            || addr % core::mem::align_of::<Self>() != 0
+            || len < core::mem::size_of::<Self>()
+        {
+            return None;
+        }
+        Some(unsafe { &*(addr as *const Self) })
+    }
+    pub fn publish(&self, values: &[u64; N]) {
+        let v = self.revision.load(Relaxed);
+        self.revision.store(v.wrapping_add(1), Relaxed);
+        fence(Release);
+        for (w, x) in self.data.iter().zip(values) {
+            w.store(*x, Relaxed);
+        }
+        self.revision.store(v.wrapping_add(2), Release);
+    }
+    pub fn read(&self) -> Option<[u64; N]> {
+        for _ in 0..3 {
+            let rev = self.revision.load(Acquire);
+            if rev == 0 {
+                return None;
+            }
+            if rev & 1 != 0 {
+                continue;
+            }
+            let out = core::array::from_fn(|i| self.data[i].load(Relaxed));
+            fence(Acquire);
+            if rev == self.revision.load(Relaxed) {
+                return Some(out);
+            }
+        }
+        None
+    }
+}
+pub fn fresh(stamp: u64, now: u64, ttl: u64) -> bool {
+    stamp != 0 && stamp <= now && now - stamp <= ttl
+}
+pub fn bin(ns: u64) -> usize {
+    HW_BINS.partition_point(|&us| ns > us * 1000)
+}
+
+// The controller owns the entire report mapping. Its first cache lines carry
+// the latest observation. Independently versioned rows in the remaining bytes
+// are only for catch-up. Only the writer carries the last two
+// generations forward. Neither policy nor control depends on a reader.
+pub const DEPTH: usize = 48;
+pub const ARCHIVE_DEPTH: usize = 3 * DEPTH;
+const HISTORY_OFFSET: usize = 1024;
+#[repr(C, align(64))]
+pub struct History {
+    slots: [Page<7>; DEPTH],
+}
+const _: () = assert!(
+    core::mem::size_of::<Report>() == HISTORY_OFFSET
+        && HISTORY_OFFSET + core::mem::size_of::<History>() == 4096
+);
+
+// Only the bare-metal publisher and its host tests need the write path.
+#[cfg(any(target_os = "none", test))]
+pub fn cdr_check(wire: &[u8]) -> u16 {
+    let mut crc = 0xffffu16;
+    for &b in wire {
+        let x = (crc >> 8) ^ b as u16;
+        let x = x ^ (x >> 4);
+        crc = (crc << 8) ^ (x << 12) ^ (x << 5) ^ x;
+    }
+    crc
+}
+
+impl History {
+    /// # Safety
+    /// Same mapping requirements as Page. The suffix after byte 1024 is
+    /// reserved exclusively for this object and held for the entire borrow.
+    pub unsafe fn mapped<'a>(base: usize, len: usize) -> Option<&'a Self> {
+        let addr = base.checked_add(HISTORY_OFFSET)?;
+        if base == 0
+            || addr % core::mem::align_of::<Self>() != 0
+            || len.checked_sub(HISTORY_OFFSET)? < core::mem::size_of::<Self>()
+        {
+            return None;
+        }
+        addr.checked_add(core::mem::size_of::<Self>())?;
+        Some(unsafe { &*(addr as *const Self) })
+    }
+
+    // One 64-byte seqlock per bucket. These seven payload words replace
+    // the original five plus two words of cache-line padding. Every sample
+    // keeps its exact nanosecond stamp. A bucket stores rows for N, N-48
+    // and N-96. Missing generations use a zero payload, never a best guess.
+    // High bits distinguish this packed layout from a legacy plain position.
+    const LAYOUT: u64 = 0xA2401;
+    #[cfg(any(target_os = "none", test))]
+    pub fn record(&self, tick: u64, stamp: u64, um: u64, speed: i64, wire: &[u8; 80]) {
+        let slot = &self.slots[tick as usize % DEPTH];
+        let mut next = [0; 7];
+        next[0] = tick;
+        if tick != 0
+            && (20_000..=480_000).contains(&um)
+            && (-160..=160).contains(&speed)
+            && stamp > 0
+            && stamp < (1u64 << 31) * 1_000_000_000
+        {
+            next[1] = stamp;
+            next[2] = (Self::LAYOUT << 44)
+                | ((cdr_check(wire) as u64) << 28)
+                | (((speed + 160) as u64) << 19)
+                | um;
+        }
+        // This is the sole publisher. Carry only generations whose full
+        // tick can be established without wrapping. An interrupted read
+        // or a gap must not relabel a row or inhibit publishing the head.
+        if let Some(old) = slot.read() {
+            for age in 1..3 {
+                if let Some(earlier) = tick.checked_sub((age * DEPTH) as u64) {
+                    if let Some(at) = Self::index(old[0], earlier) {
+                        next[2 * age + 1] = old[at];
+                        next[2 * age + 2] = old[at + 1];
+                    }
+                }
+            }
+        }
+        slot.publish(&next);
+    }
+
+    fn index(newest: u64, tick: u64) -> Option<usize> {
+        let delta = newest.checked_sub(tick)?;
+        if tick == 0 || delta >= ARCHIVE_DEPTH as u64 || delta % DEPTH as u64 != 0 {
+            return None;
+        }
+        Some(1 + 2 * (delta as usize / DEPTH))
+    }
+    fn read_at(&self, tick: u64, deep: bool) -> Option<[u64; 5]> {
+        let row = self.slots[tick as usize % DEPTH].read()?;
+        if !deep && row[0] != tick {
+            return None;
+        }
+        let at = Self::index(row[0], tick)?;
+        let (stamp, packed) = (row[at], row[at + 1]);
+        let um = packed & 0x7ffff;
+        let v = ((packed >> 19) & 511) as i64 - 160;
+        if packed >> 44 != Self::LAYOUT
+            || stamp == 0
+            || stamp >= (1u64 << 31) * 1_000_000_000
+            || !(20_000..=480_000).contains(&um)
+            || !(-160..=160).contains(&v)
+        {
+            return None;
+        }
+        Some([tick, stamp, um, v as u64, (packed >> 28) & 0xffff])
+    }
+
+    /// Original one-generation view for legacy packet readers.
+    pub fn sample(&self, tick: u64) -> Option<[u64; 5]> {
+        self.read_at(tick, false)
+    }
+
+    /// Exact historical row for the extended transport only.
+    pub fn retained(&self, tick: u64) -> Option<[u64; 5]> {
+        self.read_at(tick, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_and_history_share_one_page_without_aliasing() {
+        #[repr(C, align(4096))]
+        struct Aligned([u8; 4096]);
+        let mut mem = Aligned([0; 4096]);
+        let base = mem.0.as_mut_ptr() as usize;
+        let r = unsafe { Report::mapped(base, 4096) }.unwrap();
+        let hist = unsafe { History::mapped(base, 4096) }.unwrap();
+        for (p, n) in [
+            (0, 4096),
+            (base + 1, 4096),
+            (base, 4095),
+            (base, 1023),
+            (usize::MAX - 2047, 4096),
+        ] {
+            assert!(unsafe { History::mapped(p, n) }.is_none());
+        }
+        assert_eq!(hist.sample(1), None);
+        r.publish(&[99; REPORT_WORDS]);
+        assert_eq!(cdr_check(b"123456789"), 0x29b1);
+        for i in 1..=96 {
+            let bytes = [i as u8; 80];
+            hist.record(i, i * PERIOD, 20000 + i, -160, &bytes);
+            assert_eq!(
+                hist.sample(i),
+                Some([
+                    i,
+                    i * PERIOD,
+                    20000 + i,
+                    (-160i64) as u64,
+                    cdr_check(&bytes) as u64
+                ])
+            );
+            if i > 48 {
+                assert_eq!(hist.sample(i - 48), None);
+                assert_eq!(hist.sample(i - 47).unwrap()[0], i - 47);
+            }
+        }
+        hist.slots[0].revision.store(3, Release);
+        assert_eq!(hist.sample(96), None);
+        assert!(hist.sample(95).is_some());
+        assert_eq!(r.read(), Some([99; REPORT_WORDS]));
+    }
+
+    #[test]
+    fn running_writer_cannot_alias_old_sequence_numbers() {
+        let table = History {
+            slots: core::array::from_fn(|_| Page {
+                revision: AtomicU64::new(0),
+                data: core::array::from_fn(|_| AtomicU64::new(0)),
+            }),
+        };
+        std::thread::scope(|s| {
+            let h = &table;
+            for _ in 0..2 {
+                s.spawn(move || {
+                    for t in 1..=24000 {
+                        if let Some(x) = h.sample(t) {
+                            assert_eq!(
+                                x,
+                                [
+                                    t,
+                                    t * PERIOD,
+                                    20000 + t,
+                                    (-(t as i64 % 160)) as u64,
+                                    cdr_check(&[t as u8; 80]) as u64
+                                ]
+                            )
+                        }
+                    }
+                });
+            }
+            for t in 1..=24000 {
+                table.record(t, t * PERIOD, 20000 + t, -(t as i64 % 160), &[t as u8; 80]);
+            }
+        });
+        assert!(table.sample(24000).is_some());
+        assert!(table.sample(23952).is_none());
+    }
+
+    #[test]
+    fn stopped_writer_is_not_a_lock() {
+        let p = Window {
+            revision: AtomicU64::new(0),
+            data: core::array::from_fn(|_| AtomicU64::new(0)),
+        };
+        assert_eq!(p.read(), None);
+        p.publish(&[10, 20, 1, 0]);
+        assert_eq!(p.read(), Some([10, 20, 1, 0]));
+        p.revision.store(3, Release);
+        assert_eq!(p.read(), None);
+        assert!(unsafe { Page::<4>::mapped((&p as *const Window) as usize, 8) }.is_none());
+        assert!(!fresh(1, 0, u64::MAX));
+        assert!(!fresh(0, 1, 100));
+        assert!(fresh(1, 1 + MODEL_TTL, MODEL_TTL));
+        assert!(!fresh(1, 2 + MODEL_TTL, MODEL_TTL));
+        assert_eq!(bin(500_000), 4);
+        assert_eq!(bin(500_001), 5);
+        assert_eq!(bin(u64::MAX), 15);
+    }
+    #[test]
+    fn multi_reader_no_torn_frames() {
+        let p = Page::<16> {
+            revision: AtomicU64::new(0),
+            data: core::array::from_fn(|_| AtomicU64::new(0)),
+        };
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    for _ in 0..60000 {
+                        if let Some(x) = p.read() {
+                            assert!(x.iter().all(|v| *v == x[0]))
+                        }
+                    }
+                });
+            }
+            for i in 1..=60000 {
+                p.publish(&[i; 16]);
+            }
+        });
+        assert_eq!(p.read(), Some([60000; 16]));
+    }
+}
+
+#[cfg(test)]
+mod retention {
+    use super::*;
+    fn ring() -> History {
+        History {
+            slots: core::array::from_fn(|_| Page {
+                revision: AtomicU64::new(0),
+                data: core::array::from_fn(|_| AtomicU64::new(0)),
+            }),
+        }
+    }
+    fn inputs(t: u64) -> (u64, u64, i64, [u8; 80]) {
+        let stamp = 1_999_999_300 + t * PERIOD + t % 19;
+        let p = match t % 5 {
+            0 => 20_000,
+            1 => 480_000,
+            _ => 20000 + t % 460001,
+        };
+        let v = match t % 4 {
+            0 => 160,
+            1 => -160,
+            _ => (t % 321) as i64 - 160,
+        };
+        let raw = crate::slide_cdr::encode(stamp, p, v).unwrap();
+        (stamp, p, v, raw)
+    }
+    fn publish(h: &History, t: u64) {
+        let (s, p, v, c) = inputs(t);
+        h.record(t, s, p, v, &c);
+    }
+    fn expected(t: u64) -> [u64; 5] {
+        let (s, p, v, c) = inputs(t);
+        [t, s, p, v as u64, cdr_check(&c) as u64]
+    }
+    #[test]
+    fn three_generations_do_not_expand_the_mapping_or_legacy_reader() {
+        let h = ring();
+        assert_eq!(core::mem::size_of::<History>(), 3072);
+        assert_eq!(core::mem::size_of::<Report>(), 1024);
+        assert_eq!(core::mem::align_of::<History>(), 64);
+        assert_eq!(ARCHIVE_DEPTH, 144);
+        assert!(h.retained(0).is_none());
+        for t in 1u64..=481 {
+            publish(&h, t);
+            for k in t.saturating_sub(151).max(1)..=t + 1 {
+                assert_eq!(h.retained(k), (k <= t && k + 144 > t).then(|| expected(k)));
+                assert_eq!(h.sample(k), (k <= t && k + 48 > t).then(|| expected(k)));
+            }
+        }
+        assert_eq!(h.retained(0), None);
+        assert_eq!(h.retained(u64::MAX), None);
+    }
+    #[test]
+    fn no_fabrication_on_skips_reuse_invalid_bits_or_an_interrupted_writer() {
+        let h = ring();
+        for t in [1, 97, 97, 145] {
+            publish(&h, t);
+        }
+        assert_eq!(h.retained(49), None);
+        assert_eq!(h.retained(97), Some(expected(97)));
+        assert_eq!(h.retained(145), Some(expected(145)));
+        assert_eq!(h.retained(1), None);
+        publish(&h, 193);
+        let slot = &h.slots[1];
+        let row = slot.read().unwrap();
+        for i in 0..3 {
+            let t = 193 - 48 * i;
+            assert_eq!(h.retained(t), Some(expected(t)));
+            let ix = 1 + 2 * i as usize;
+            for (idx, bad) in [
+                (ix, 0),
+                (ix, 1u64 << 62),
+                (ix + 1, 0),
+                (ix + 1, row[ix + 1] ^ (1 << 56)),
+                (ix + 1, row[ix + 1] | 0x7ffff),
+                (ix + 1, row[ix + 1] | (511 << 19)),
+            ] {
+                let mut copy = row;
+                copy[idx] = bad;
+                slot.publish(&copy);
+                assert!(h.retained(t).is_none());
+                slot.publish(&row);
+            }
+        }
+        slot.revision.store(11, Release);
+        for t in [97, 145, 193] {
+            assert!(h.retained(t).is_none());
+        }
+        let k = u64::MAX;
+        for d in [96, 48, 0] {
+            h.record(k - d, 200 - d, 20000, -160, &[0; 80]);
+        }
+        for d in [96, 48, 0] {
+            assert_eq!(h.retained(k - d).unwrap()[0], k - d);
+        }
+    }
+    #[test]
+    fn two_independent_readers_match_concurrent_cdr_and_full_timestamps() {
+        let h = ring();
+        for t in 1..=144 {
+            publish(&h, t);
+        }
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for age in [48, 96] {
+                let (h, start) = (&h, &start);
+                scope.spawn(move || {
+                    assert_eq!(h.retained(144 - age), Some(expected(144 - age)));
+                    start.wait();
+                    for t in 145..=24000 {
+                        if let Some(row) = h.retained(t - age) {
+                            assert_eq!(row, expected(t - age));
+                        }
+                    }
+                });
+            }
+            start.wait();
+            for t in 145..=24000 {
+                publish(&h, t);
+            }
+        });
+        assert_eq!(h.retained(24000 - 144), None);
+        for t in 24000 - 143..=24000 {
+            assert_eq!(h.retained(t), Some(expected(t)));
+        }
+    }
+}
