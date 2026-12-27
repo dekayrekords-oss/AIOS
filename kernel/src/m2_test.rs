@@ -69,6 +69,21 @@ impl Outcome {
     }
 }
 
+/// Report the original concurrent test without running the full battery.
+pub(super) fn check_native_batch() -> bool {
+    let result = test_llm_par_concurrent();
+    if result.ok && !result.skip {
+        crate::kprintln!("[TEST:PASS] {}", result.name);
+        true
+    } else {
+        crate::kprintln!(
+            "[TEST:FAIL] {} skip={} reason={}",
+            result.name, result.skip, result.detail
+        );
+        false
+    }
+}
+
 /// Run the M2 gate and return `(passed, failed, skipped)` for the shell tally.
 ///
 /// Each test opens its own `[TEST:BEGIN]` window; the structured M2 marker is
