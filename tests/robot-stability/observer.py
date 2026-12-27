@@ -1,0 +1,409 @@
+"""Read-only A24 virtual joint archive. No actuator command interface."""
+import binascii
+import collections
+import hashlib
+import json
+import os
+import re
+import select
+import struct
+import threading
+import time
+
+from witness import parse
+
+MS=1_000_000
+S=1000*MS
+SIZE=176
+MAGIC=b'A15!'
+
+def observation(b):
+    if len(b)!=SIZE or b[:4]!=MAGIC or binascii.crc_hqx(b[:174],65535)!=int.from_bytes(b[174:],'little'):
+        return None
+    fields=struct.unpack('<4xI4Q9IhH4BIIH80s2x',b)
+    (tick,sample,sent,source,done,cause,seq,missed,holds,accepted,moving,painted,over,um,v,goal,flags,lamp,cpu,model,gap,nonce,hz,cdr)=fields
+    if not (0<tick<1<<21 and 0<sample<=sent<=sample+40*MS and seq<=cause<tick
+            and source<=done<=sample and accepted<=seq and over<=holds<=tick and moving<=tick-holds
+            and 20000<=um<=480000 and abs(v)<=160 and 20<=goal<=480 and flags<=3 and lamp<=7
+            and cpu==2 and model==4 and 0<nonce<1<<24 and hz==250):
+        return None
+    if (flags&1 and v) or (not flags&1 and (not seq or not source or sample-source>8*MS or tick-cause>2)):
+        return None
+    if source and done-source>40*MS:return None
+    expected=struct.pack('<4siII10s2xII6s2xI4xdI4xdI',b'\x00\x01\x00\x00',*divmod(sample,10**9),
+                         10,b'base_link\0',1,6,b'slide\0',1,um/1e6,1,v/1e3,0)
+    if expected!=cdr:return None
+    return dict(tick=tick,sample=sample,sent=sent,source=source,finish=done,cause=cause,seq=seq,
+                skips=missed,holds=holds,accepted=accepted,moving=moving,painted=painted,over=over,
+                um=um,speed=v,goal=goal,flags=flags,lamp=lamp,gap=gap,nonce=nonce,cdr=cdr)
+
+
+# COM3 carries an exact-grid representation. The last two bytes of each row
+# bind it to the actual CDR published by the producer, including sub-mm motion.
+# This is an error-detecting checksum, not a trust or authentication boundary.
+STREAM=b'A18!'
+DEEP_STREAM=b'A24!'
+DEEP_DEPTH=144
+RECORD=struct.Struct('<QQI208s')
+PENDING=192
+def request(state,nonce,through,subscribe=False,extended=False):
+    assert type(state)==int and (0<=state<8 or state==255)
+    assert type(nonce)==int and 0<nonce<1<<24
+    assert type(through)==int and 0<=through<1<<21
+    assert type(subscribe) is bool
+    assert type(extended) is bool and (not extended or subscribe)
+    r=(b'SA' if extended else b'S9' if subscribe else b'S8')+bytes([state])+nonce.to_bytes(3,'little')+struct.pack('<I',through)
+    return r+struct.pack('<H',binascii.crc_hqx(r,65535))
+
+def exact_cdr(stamp,um,v,crc):
+    if not (0<stamp<(1<<31)*10**9 and 20000<=um<=480000 and -160<=v<=160):return None
+    wire=struct.pack('<4siII10s2xII6s2xI4xdI4xdI',b'\x00\x01\x00\x00',*divmod(stamp,10**9),
+                     10,b'base_link\0',1,6,b'slide\0',1,um/1e6,1,v/1e3,0)
+    return wire if binascii.crc_hqx(wire,65535)==crc else None
+
+def burst_size(n):
+    return (100+10*n+15)//16*16 if 0<=n<=10 else 0
+
+FINAL=b'F20!'
+DEEP_FINAL=b'F24!'
+# One credit-bound record after both producers have retired. Size includes
+# the header, checked rows, zero padding and the final CRC.
+def end_size(n,extended=False):
+    return (18+14*n+15)//16*16 if 0<=n<=(DEEP_DEPTH if extended else 48) else 0
+
+def end_batch(b,nonce,through,stamp,extended=False):
+    if len(b)<32 or b[:4]!=(DEEP_FINAL if extended else FINAL) or len(b)!=end_size(b[7],extended):return None
+    if not 0<nonce<1<<24 or int.from_bytes(b[4:7],'little')!=nonce:return None
+    if binascii.crc_hqx(b[:-2],65535)!=int.from_bytes(b[-2:],'little'):return None
+    end,echo=struct.unpack_from('<II',b,8)
+    if not (0<=through==echo<=end<1<<21 and end>0):return None
+    n=b[7]
+    if n!=min(DEEP_DEPTH if extended else 48,end-through) or any(b[16+14*n:-2]):return None
+    rows=[]
+    for i,(ns,state,check) in enumerate(struct.iter_unpack('<QIH',b[16:16+14*n])):
+        if ns<=stamp:return None
+        wire=exact_cdr(ns,state&524287,(state>>19)-160,check)
+        if wire is None:return None
+        rows.append((end-n+1+i,ns,wire));stamp=ns
+    return end,rows
+
+PRESENT=b'P19!'
+PRESENT_RECORD=struct.Struct('<Q16s')
+# Leave 1,040 bytes/s for up to 62.5 notices/s at 16 bytes each, and
+# headroom. The remainder is the absolute A18 credit pacing ceiling.
+BURST_BUDGET=10480
+
+def take_record(trace,extended=False):
+    """None requires more bytes. Empty means corruption and consumed input."""
+    if len(trace)<4:return None
+    stream,final=(DEEP_STREAM,DEEP_FINAL) if extended else (STREAM,FINAL)
+    kind=trace[:4]
+    if kind==final:
+        if len(trace)<8:return None
+        length=end_size(trace[7],extended)
+        if not length:
+            del trace[0];return b''
+    elif kind==PRESENT:
+        length=16
+    elif kind==stream:
+        if len(trace)<97:return None
+        length=burst_size(trace[96])
+        if not length:
+            del trace[0];return b''
+    else:
+        # Preserve an incomplete 4-byte magic across reads.
+        start=min((k for k in (trace.find(stream,1),trace.find(PRESENT,1),trace.find(final,1)) if k>0),default=len(trace)-3)
+        del trace[:start];return b''
+    if len(trace)<length:return None
+    block=bytes(trace[:length])
+    if binascii.crc_hqx(block[:-2],65535)!=int.from_bytes(block[-2:],'little'):
+        del trace[0];return b''
+    del trace[:length]
+    return block
+
+def unpack_burst(b,through,extended=False):
+    if not (len(b)>=112 and b[:4]==(DEEP_STREAM if extended else STREAM) and len(b)==burst_size(b[96])):return None
+    if binascii.crc_hqx(b[:-2],65535)!=int.from_bytes(b[-2:],'little'):return None
+    tick,sample=struct.unpack_from('<IQ',b,4)
+    if not 0<=through<=tick<1<<21 or not tick:return None
+    count,span=b[96:98]
+    if span!=min(DEEP_DEPTH-1 if extended else 47,max(0,tick-through-1)) or count!=min(10,span):return None
+    if any(b[98+count*10:-2]):return None
+    um,v=struct.unpack_from('<Ih',b,72)
+    wire=exact_cdr(sample,um,v,int.from_bytes(b[94:96],'little'))
+    if wire is None:return None
+    # Keep the previous validator for the full state, age, masks and policy.
+    head=MAGIC+b[4:94]+wire
+    full=head+struct.pack('<H',binascii.crc_hqx(head,65535))
+    current=observation(full)
+    if current is None:return None
+    oldest=tick-span
+    previous=0
+    rows=[]
+    for k,(age,packed,check) in enumerate(struct.iter_unpack('<IIH',b[98:98+count*10])):
+        at=sample-age
+        if not previous<at<sample:return None
+        source=exact_cdr(at,packed & 0x7ffff,(packed>>19)-160,check)
+        if source is None:return None
+        previous=at
+        rows.append((oldest+k,at,source))
+    # The current sample is available to chat even if an older contiguous
+    # run still has to be drained. Never forward it twice to the ROS reader.
+    if span==count and tick>through:rows.append((tick,sample,wire))
+    return current,full,rows
+
+class PresentationClock:
+    """Latest completion is independent from ROS decoding and AI inference."""
+    def __init__(self):
+        self.cv=threading.Condition()
+        self.last=(0,0,0,0)
+        self.count=0
+        self.missed=0
+
+    def receive(self,block,ns):
+        # take_record has already validated the checksum and length.
+        seq=int.from_bytes(block[4:7],'little')
+        tick=int.from_bytes(block[7:10],'little')
+        delay=int.from_bytes(block[10:14],'little')
+        with self.cv:
+            then,prev,source,_=self.last
+            if ns<then or not prev<seq<=tick or not source<tick<1<<21:return False
+            self.last=(ns,seq,tick,delay)
+            self.count+=1;self.missed+=seq-prev-1
+            self.cv.notify_all()
+            return True
+
+
+def controls():
+    # Reject a corrupt suffix without consuming the next valid record.
+    sample = struct.pack('<QIH', 4000000, 250000 | (160 << 19), 0)
+    good = request(255, 17, 0, True, True)
+    assert good[:10] == b"SA\xff\x11\0\0\0\0\0\0" and len(good) == 12
+    hdr = DEEP_FINAL + b"\x11\0\0\x01" + struct.pack("<II", 1, 0)
+    def pack(body):
+        return body + struct.pack("<H", binascii.crc_hqx(body, 65535))
+    bad = pack(hdr + sample)
+    assert end_batch(bad, 17, 0, 0, True) is None
+    cdr = struct.pack("<4siII10s2xII6s2xI4xdI4xdI", b"\0\1\0\0", 0, 4000000, 10,
+                      b"base_link\0", 1, 6, b"slide\0", 1, 0.25, 1, 0., 0)
+    pkt = pack(hdr + sample[:-2] + struct.pack("<H", binascii.crc_hqx(cdr, 65535)))
+    assert end_batch(pkt, 17, 0, 0, True) == (1, [(1, 4000000, cdr)])
+    for key in ((16,0,0), (17,1,0), (17,0,4000000)):
+        assert end_batch(pkt, *key, extended=True) is None
+    for i in range(len(pkt)):
+        damaged = bytearray(pkt)
+        damaged[i] ^= 1
+        assert end_batch(damaged, 17, 0, 0, True) is None
+        trace = bytearray(pkt[:i])
+        assert take_record(trace, True) is None
+        trace.extend(pkt[i:])
+        assert take_record(trace, True) == pkt and not trace
+    print("ROS_CONTROLS crc=32 partial=32 stale=1 cursor=1 nonce=1 invalid_cdr=1", flush=True)
+
+
+class Tap:
+    def __init__(self, tx, rx):
+        self.tx, self.rx = tx, rx
+        self.starting = False
+        self.halt = threading.Event()
+        self.abort = threading.Event()
+        self.error = None
+        self.joints = {}
+        self.cdr = hashlib.sha256()
+        self.clock = PresentationClock()
+        self.thread = threading.Thread(target=self.pump, name="ROS-observer", daemon=True)
+
+    def start(self):
+        assert not self.starting
+        self.starting = True
+        self.thread.start()
+
+    def check(self):
+        if self.error is not None:
+            raise RuntimeError("ROS observer failure") from self.error
+
+    def close(self):
+        self.abort.set()
+        if self.starting:
+            self.thread.join(1)
+            assert not self.thread.is_alive()
+
+    def retire(self):
+        assert self.starting and not self.halt.is_set()
+        self.halt.set()
+        self.thread.join(2)
+        self.check()
+        assert not self.thread.is_alive() and self.final == len(self.joints)
+
+    def pump(self):
+        try:
+            self.read()
+        except BaseException as e:
+            self.error = e
+
+    def append(self, rows):
+        for tick, ns, msg in rows:
+            assert tick == len(self.joints) + 1, ("discontinuity", tick, len(self.joints))
+            assert tick < 100000 and len(msg) == 80
+            sec, rem = struct.unpack_from("<iI", msg, 4)
+            position, speed = struct.unpack_from("<d8xd", msg, 52)
+            assert ns == sec*S+rem and rem < S
+            u, v = round(position*1e6), round(speed*1000)
+            if tick > 1:
+                prior, origin, _ = self.joints[tick-1]
+                dt = ns-prior
+                assert dt > 0 and (dt <= 20*MS or v == 0)
+                assert u == origin + (1 if v >= 0 else -1) * (abs(v)*dt//MS)
+            self.joints[tick] = ns, u, v
+            self.cdr.update(struct.pack("<Q", tick) + msg)
+
+    def read(self):
+        nonce = asked = waiting = due = end = final = 0
+        issued = cursor = head = sample = bursts = latest = 0
+        pauses = lag = head_end = joined = 0
+        blocked = False
+        trace = bytearray()
+        while not self.abort.is_set():
+            now = time.monotonic_ns()
+            assert not final or now < end, "retirement suffix timeout"
+            if self.halt.is_set() and not final:
+                nonce += 1
+                final = nonce
+                msg = request(255, final, cursor, True, True)
+                assert os.write(self.tx, msg) == len(msg)
+                end = now + 1000*MS
+            elif not final and not waiting and now >= due:
+                nonce += 1
+                waiting = nonce
+                asked = cursor
+                msg = request(0, waiting, asked, True, True)
+                assert os.write(self.tx, msg) == len(msg)
+                issued = now
+            if not final and waiting:
+                assert now-issued < 120*MS, ("credit timeout", waiting, head)
+            wait = .003 if waiting or final else min(.003, max(0, (due-now)/S))
+            if not select.select([self.rx], [], [], wait)[0]:
+                continue
+            trace.extend(os.read(self.rx, 4096))
+            while True:
+                block = take_record(trace, True)
+                if block is None:
+                    break
+                assert block, "invalid record"
+                received = time.monotonic_ns()
+                if block[:4] == PRESENT:
+                    assert self.clock.receive(block, received)
+                    continue
+                if block[:4] == DEEP_FINAL:
+                    assert final and not trace
+                    stamp = self.joints[cursor][0]
+                    answer = end_batch(block, final, cursor, stamp, True)
+                    assert answer is not None
+                    self.final, suffix = answer
+                    self.append(suffix)
+                    assert self.final == len(self.joints) >= head >= cursor > 1000
+                    assert bursts > 200 and self.clock.count > 12
+                    assert head_end and 60 <= head_end-lag <= 110 and joined >= head_end
+                    print("TELEMETRY samples", self.final, "bursts", bursts, "marks", self.clock.count,
+                          "tail", len(suffix), "max_live_age_ns", latest, "cdr_sha", self.cdr.hexdigest())
+                    print("RECOVERY archive_at", lag, "latest", head_end, "pause_steps", head_end-lag,
+                          "fresh_heads", pauses, "caught_up_at", joined, flush=True)
+                    return
+                assert block[:4] == DEEP_STREAM and waiting
+                assert int.from_bytes(block[88:92], "little") == waiting and asked == cursor
+                data = unpack_burst(block, cursor, True)
+                assert data is not None
+                current, canonical, rows = data
+                assert current["lamp"] == 0 and current["nonce"] == waiting
+                assert current["sample"] >= sample and current["tick"] >= head
+                waiting = 0
+                if final:
+                    continue   # suffix includes everything after the same cursor
+                assert received-issued < 120*MS
+                due = max(issued+13*MS, issued+(len(block)*S+BURST_BUDGET-1)//BURST_BUDGET)
+                latest = max(latest, received-issued+current["sent"]-current["sample"])
+                advanced = current["tick"] > head
+                head, sample = current["tick"], current["sample"]
+                bursts += 1
+                if not lag and cursor >= 6000:
+                    lag = cursor
+                    blocked = True
+                if blocked:
+                    if head-lag < 80:
+                        pauses += int(advanced)
+                        continue
+                    blocked = False
+                    head_end = head
+                    assert pauses >= 4
+                self.append(rows)
+                cursor = len(self.joints)
+                if head_end and not joined and head == cursor:
+                    joined = head
+
+
+
+def audit(run, tap):
+    tap.check()
+    log = (run/"serial.log").read_bytes()
+    rows = re.findall(rb"\[ONBOARD\] ticks=(\d+) start=(\d+) last=(\d+) skipped=(\d+) holds=(\d+) moving=(\d+) over20=(\d+)", log)
+    assert len(rows) == 1
+    n, first, final, missed, holds, moving, over = map(int, rows[0])
+    joints = tap.joints
+    assert len(joints) == n == tap.final and (first,final) == (joints[1][0],joints[n][0])
+    events = collections.defaultdict(list)
+    for kind, data in parse((run/"vision.bin").read_bytes()):
+        events[kind].append(data)
+    origin, period, ttl, w, h, lab = events["A"][0]
+    assert lab == 1 and period == 33333333 and ttl == 90*MS
+    bins = [(joints[t][0]-origin)//(4*MS) for t in range(1,n+1)]
+    assert bins == sorted(set(bins)) and bins[0] >= 0 and bins[-1]+1-n == missed
+    gaps = collections.Counter(new-old-1 for old,new in zip([-1]+bins, bins))
+    assert sum(length*times for length,times in gaps.items()) == missed
+    print("SLOTS measured", n, "scheduled", bins[-1]+1, "missed", missed,
+          "max_consecutive", max(gaps), "duplicates=0", flush=True)
+    stamp = age = 0
+    for seq, exposure, digest, source, u in events["C"]:
+        measured, position, v = joints[source]
+        assert origin <= measured <= exposure <= measured+40*MS and stamp < measured
+        assert u == position
+        age = max(age, exposure-measured)
+        stamp = measured
+    changes = {}
+    for row in events["R"]:
+        tick = row[11]
+        assert tick not in changes and joints[tick] == (row[12], row[13], signed(row[16]))
+        if tick > 1:
+            assert joints[tick-1][2] == signed(row[14])
+        changes[tick] = row[9], row[10], row[2]
+    assert 1 in changes
+    count = expired = blind = blocked = unknown = slowed = 0
+    distance = long = 0
+    for tick in range(1,n+1):
+        if tick in changes:
+            cap, why, provenance = changes[tick]
+        sample, u, v = joints[tick]
+        assert abs(v) <= cap and (not v or why in (1,2,8)), (tick, v, cap, why)
+        if cap:
+            assert provenance and 0 <= sample-provenance < ttl
+        expired += why in (6,7)
+        blind += why == 5
+        blocked += why == 3
+        unknown += why == 4
+        slowed += why == 2 and abs(v) == 48
+        count += v != 0
+        if tick > 1:
+            distance += abs(u-joints[tick-1][1])
+            long += sample-joints[tick-1][0] > 20*MS
+    assert count == moving and long == over, (count, moving, long, over)
+    assert min(expired, blind, blocked, unknown, slowed) > 0
+    for start, end, reason in ((320,335,6),(400,412,5),(500,513,6)):
+        low, high = origin+start*period, origin+end*period
+        trip = next(r[11] for r in events["R"] if low <= r[12] < high and r[10] == reason)
+        assert all(not v for i,(at,u,v) in joints.items() if low<=at<high and (i>=trip or at>=low+ttl))
+    print("AUDIT images",len(events["C"]),"max_sensor_age_ns",age,"releases",n,
+          "moving", count, "distance_um",distance,"expired",expired,"blind",blind,
+          "blocked",blocked,"unknown",unknown,"side_limit",slowed,"cap_violations=0",flush=True)
+
+
+def signed(n):
+    return n-(1<<64) if n >= 1<<63 else n

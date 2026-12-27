@@ -21,6 +21,7 @@ if not (__debug__ and sys.flags.isolated and sys.dont_write_bytecode):
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner as core
 import witness
+import observer
 
 need = core.need
 PINS = {
@@ -34,6 +35,7 @@ PINS = {
     "base.img": "4315283c2cdb5191c4d4208a4c59e8eb448503458597aeec25f82db2ec1ce7d0"
 }
 SOURCE = {
+    "observer.py": "5a8a3bf9c11534ce403b2c70514143d87d032247b596338dc9706ed06efc9951",
     "runner.py": "53ec975c6ed327f1edc7a1fb72c016fca47d1eb2017ea15d9b4e72f465603532",
     "witness.py": "1e8b06f32e139c610b75cdc75d96948ff8668b0af7b78e5c35aa56b436411b01",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
@@ -173,7 +175,7 @@ def retire(run):
           "max_ns", longest, "applied_ns", old, "measured_hz", round((n-1)*1e9/(end-begin), 3), flush=True)
 
 
-def exercise(run, vm, stop_fd, verify):
+def exercise(run, vm, observer_tap, verify):
     vm.start()
     targets = iter([24, 42, 49, 71, 114, 150, 216, 235, 242, 270, 298, 327, 364, 406,
                     439, 508, 560, 620, 695, 827, 914, 1000, 1180, 1370, 1540, 1906, 2060])
@@ -188,6 +190,9 @@ def exercise(run, vm, stop_fd, verify):
             data = (run/"serial.log").read_bytes()
             need(len(data) < 24*1024*1024, "serial size")
             faults(data)
+            if not observer_tap.starting and b"[ONBOARD] armed=" in data:
+                observer_tap.start()
+            observer_tap.check()
             if ending is not None:
                 need(now < ending, "stop deadline")
                 if CLOSED in data:
@@ -218,9 +223,7 @@ def exercise(run, vm, stop_fd, verify):
                 while target <= seq:
                     target = next(targets, 1 << 40)
             if seq >= 2130 and ending is None:
-                packet = b"S5\xff\x01\x00\x00"
-                packet += struct.pack("<H", binascii.crc_hqx(packet, 65535))
-                need(os.write(stop_fd, packet) == len(packet), "stop write")
+                observer_tap.retire()
                 ending = time.monotonic() + 9
                 print("STOP once=1 frame", seq, "captures", shots, flush=True)
             time.sleep(0.027 if not seq or target-seq > 3 else 0.012)
@@ -248,6 +251,9 @@ def operate(run, media, verify):
             records[p] = core.ident(p)
         err = stack.enter_context((run / "qemu.stderr").open("xb", buffering=0))
         records[run / "qemu.stderr"] = core.ident(run / "qemu.stderr")
+        observer.controls()
+        observer_tap = observer.Tap(*pipes)
+        stack.callback(observer_tap.close)
         media.check(False)
         verify()
         core.census("launch", run, 3072)
@@ -263,7 +269,7 @@ def operate(run, media, verify):
             handle = os.pidfd_open(child.pid)
             stack.callback(os.close, handle)
             need(os.path.samefile("/proc/%d/exe" % child.pid, core.EMULATOR), "owned process")
-            exercise(run, vm, pipes[0], verify)
+            exercise(run, vm, observer_tap, verify)
         finally:
             if child.poll() is None:
                 try:
@@ -300,6 +306,7 @@ def operate(run, media, verify):
                     print("SERIAL", re.sub(rb"[^a-zA-Z0-9 ,_:.=/%()\[\]-]", b" ", row[:230]).decode())
         need(rc == 0 and quit_ack and not txt, "clean QMP retirement")
         retire(run)
+        return observer_tap
 
 
 def simulate(mode, run, media, verify):
@@ -315,13 +322,14 @@ def simulate(mode, run, media, verify):
             "-o", str(exe)], cwd=work, check=True, timeout=70)
     key = core.ident(exe, 0o700), core.sha(exe)
     bind(work)
-    operate(run, media, verify)
+    audit_data = operate(run, media, verify)
     verify()
     core.census("replay", run, 3072)
     need(key == (core.ident(exe, 0o700), core.sha(exe)), "replay binary changed")
     sp.run([str(exe), "vision.bin", "rows", "complete"], cwd=run, check=True, timeout=60)
     core.ident(run / "rows")
     print("WITNESS", key[1], core.sha(run / "rows"), flush=True)
+    observer.audit(run, audit_data)
     rgb = witness.validate(run, work / "revision-f/source")
     verify()
     bind(work)
