@@ -263,8 +263,15 @@ class Tap:
         pauses = lag = head_end = joined = 0
         blocked = False
         trace = bytearray()
+        poll_at = time.monotonic_ns()
+        widest = this_gap = max_read = max_parse = max_reply = max_sensor = 0
+        last_tick = 0
+        waits = []
         while not self.abort.is_set():
             now = time.monotonic_ns()
+            widest = max(widest, now - poll_at)
+            this_gap = max(this_gap, now - poll_at)
+            poll_at = now
             assert not final or now < end, "retirement suffix timeout"
             if self.halt.is_set() and not final:
                 nonce += 1
@@ -278,13 +285,15 @@ class Tap:
                 asked = cursor
                 msg = request(0, waiting, asked, True, True)
                 assert os.write(self.tx, msg) == len(msg)
+                this_gap = 0
                 issued = now
             if not final and waiting:
-                assert now-issued < 120*MS, ("credit timeout", waiting, head, "elapsed_us", (now-issued)//1000, "partial", len(trace), "marks", self.clock.count, "received", traffic)
+                assert now-issued < 120*MS, ("credit timeout", waiting, head, "elapsed_us", (now-issued)//1000, "partial", len(trace), "marks", self.clock.count, "received", traffic, "poll_gap_ns", this_gap, "global_gap_ns", widest, "peak_reply_ns", max_reply)
             wait = .003 if waiting or final else min(.003, max(0, (due-now)/S))
             if not select.select([self.rx], [], [], wait)[0]:
                 continue
             piece = os.read(self.rx, 4096)
+            read_at = time.monotonic_ns()
             traffic += len(piece)
             trace.extend(piece)
             while True:
@@ -306,6 +315,11 @@ class Tap:
                     assert self.final == len(self.joints) >= head >= cursor > 1000
                     assert bursts > 200 and self.clock.count > 12
                     assert head_end and 60 <= head_end-lag <= 110 and joined >= head_end
+                    waits.sort()
+                    print("TELEMETRY_TIMING", "replies", len(waits), "highest_at", last_tick,
+                          "p95_ns", waits[95*len(waits)//100], "max_ns", max_reply,
+                          "host_gap_ns", widest, "issue_to_read_ns", max_read,
+                          "read_to_parse_ns", max_parse, "guest_sample_send_ns", max_sensor, flush=True)
                     print("TELEMETRY samples", self.final, "bursts", bursts, "marks", self.clock.count,
                           "tail", len(suffix), "max_live_age_ns", latest, "cdr_sha", self.cdr.hexdigest())
                     print("RECOVERY archive_at", lag, "latest", head_end, "pause_steps", head_end-lag,
@@ -321,7 +335,22 @@ class Tap:
                 waiting = 0
                 if final:
                     continue   # suffix includes everything after the same cursor
-                assert received-issued < 120*MS
+                elapsed = received-issued
+                sensor = current["sent"]-current["sample"]
+                gap = max(this_gap, read_at-poll_at)
+                if elapsed > max_reply:
+                    max_reply, last_tick = elapsed, current["tick"]
+                max_read = max(max_read, read_at-issued)
+                max_parse = max(max_parse, received-read_at)
+                max_sensor = max(max_sensor, sensor)
+                waits.append(elapsed)
+                if elapsed >= 80*MS:
+                    print("TELEMETRY_DELAY", current["nonce"], current["tick"],
+                          "prev", head, "reply_ns", elapsed, "read_ns", read_at-issued,
+                          "parser_ns", received-read_at, "poll_gap_ns", gap,
+                          "guest_sample_send_ns", sensor, "pending_bytes", len(trace), flush=True)
+                assert received-issued < 120*MS, ("late burst", current["nonce"], current["tick"],
+                    "elapsed_ns", elapsed, "host_gap_ns", gap, "guest_age_ns", sensor)
                 due = max(issued+13*MS, issued+(len(block)*S+BURST_BUDGET-1)//BURST_BUDGET)
                 latest = max(latest, received-issued+current["sent"]-current["sample"])
                 advanced = current["tick"] > head
