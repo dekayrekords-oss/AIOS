@@ -1,7 +1,7 @@
 //! Fixed-point foreground localization and learned appearance recognition.
 //! Only the image and the frozen appearance codebook enter classification.
 //! This calibration is for one tabletop object on a registered dark mat.
-use super::vision_wire::{rgb, Box2, Prediction, Rgb, H, UNKNOWN, W};
+use super::vision_wire::{protected_lane, rgb, Box2, Prediction, Rgb, H, TRAVEL_LANE, UNKNOWN, W};
 pub const CELLS: usize = 4;
 pub const DIM: usize = 4 * CELLS * CELLS + 6 * 16 + 8;
 pub const LABELS: usize = 12;
@@ -109,17 +109,16 @@ pub fn describe(img: &Rgb) -> Result<(Box2, Descriptor), Prediction> {
     }
     let (x, w) = range(&cols).ok_or(unknown)?;
     let (y, h) = range(&rows).ok_or(unknown)?;
-    // Overlapping objects are already held by the independent controller.
-    // Reject a nominally clear center if any pixel there is unexplained.
-    if (x + w <= 36 || x >= 60) && !visible_mat(img, 36, 60) {
-        return Err(unknown);
-    }
     let rect = Box2 {
         x: x as u8,
         y: y as u8,
         w: w as u8,
         h: h as u8,
     };
+    // The controller always holds a box crossing the middle of the lane.
+    if rect.outside(TRAVEL_LANE) && !visible_mat(img, TRAVEL_LANE.0, TRAVEL_LANE.1) {
+        return Err(unknown);
+    }
     if w > 56 || h > 56 || count * 5 < (w * h) as u32 || pale > count * 2 {
         return Err(unknown);
     }
@@ -225,7 +224,17 @@ pub fn classify(img: &Rgb, params: &[u8; PARAM_BYTES]) -> Prediction {
     let p = WEIGHTS + 8 * i;
     let limit = u32::from_le_bytes(core::array::from_fn(|k| params[p + k]));
     let ratio = u32::from_le_bytes(core::array::from_fn(|k| params[p + 4 + k]));
-    if d > limit || rival == 0 || ratio > 100 || 100 * d >= ratio * rival {
+    let label = (i + 1) as u64;
+    let lane = protected_lane(label);
+    // A dark intrusion can leave the bright box and class unchanged.
+    // On a wider lane, verify the entire width at one common belt phase.
+    // A box that already overlaps is held by the controller independently.
+    if d > limit
+        || rival == 0
+        || ratio > 100
+        || 100 * d >= ratio * rival
+        || (lane != TRAVEL_LANE && rect.outside(lane) && !visible_mat(img, lane.0, lane.1))
+    {
         return Prediction {
             label: UNKNOWN,
             score: 0,
@@ -235,7 +244,7 @@ pub fn classify(img: &Rgb, params: &[u8; PARAM_BYTES]) -> Prediction {
     // Percentage separation of the nearest two classes, not probability.
     let score = (100 - 100 * d / rival) as u64;
     Prediction {
-        label: (i + 1) as u64,
+        label,
         score,
         rect,
     }

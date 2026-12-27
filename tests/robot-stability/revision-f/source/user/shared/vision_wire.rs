@@ -31,6 +31,18 @@ pub const NAMES: [&str; 13] = [
 ];
 pub const UNKNOWN: u64 = 13;
 pub const BLIND: u64 = 14;
+
+// Half-open columns. The classifier must prove the same area clear that
+// the controller tests against the visible bounding box.
+pub const TRAVEL_LANE: (usize, usize) = (36, 60);
+pub const fn protected_lane(label: u64) -> (usize, usize) {
+    if matches!(label, 2 | 3) {
+        (TRAVEL_LANE.0 - 5, TRAVEL_LANE.1 + 5)
+    } else {
+        TRAVEL_LANE
+    }
+}
+
 pub const fn rgb(r: u16, g: u16, b: u16) -> u16 {
     (r << 11) | (g << 5) | b
 }
@@ -60,6 +72,10 @@ pub struct Box2 {
     pub h: u8,
 }
 impl Box2 {
+    pub fn outside(self, (start, end): (usize, usize)) -> bool {
+        let left = usize::from(self.x);
+        left >= end || left + usize::from(self.w) <= start
+    }
     pub fn pack(self) -> u64 {
         u32::from_le_bytes([self.x, self.y, self.w, self.h]) as u64
     }

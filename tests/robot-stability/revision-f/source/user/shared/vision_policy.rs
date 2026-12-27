@@ -3,7 +3,7 @@
 //! No code here selects a direction, starts a slide or changes the M1 lease.
 #[cfg(not(target_os = "uefi"))]
 use super::vision_wire::{Camera, Reading, TTL};
-use super::vision_wire::{Prediction, BLIND, UNKNOWN};
+use super::vision_wire::{protected_lane, Prediction, BLIND, UNKNOWN};
 pub const OPEN: u64 = 160;
 pub const CRAWL: u64 = 48;
 pub const BOOT: u64 = 0;
@@ -39,12 +39,10 @@ pub fn limit(pred: Prediction) -> (u64, u64) {
         _ => {
             // The middle 24 px are always protected, even under a wrong name.
             // Use a wider caution margin for the two toy vehicles.
-            let extra = if matches!(pred.label, 2 | 3) { 5 } else { 0 };
-            let left = u16::from(pred.rect.x);
-            if left < 60 + extra && left + u16::from(pred.rect.w) > 36 - extra {
-                (0, BLOCKED)
-            } else {
+            if pred.rect.outside(protected_lane(pred.label)) {
                 (CRAWL, SIDE)
+            } else {
+                (0, BLOCKED)
             }
         }
     }
