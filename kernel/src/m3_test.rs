@@ -510,7 +510,7 @@ fn live_inner() -> Result<LiveEvidence, &'static str> {
     result
 }
 
-fn run_live_context() -> bool {
+pub(super) fn run_live_context() -> bool {
     let name = "m3.live_context_changes_tokens";
     crate::kprintln!("[TEST:BEGIN] {name}");
     match live_inner() {

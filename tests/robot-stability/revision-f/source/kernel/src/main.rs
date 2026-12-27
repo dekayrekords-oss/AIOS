@@ -545,6 +545,13 @@ extern "C" fn boot_tail(passed: *const core::ffi::c_void) -> ! {
         // The keyboard is already up (`input::init` above); the guest checks
         // are the battery's, so a desktop boot does not open their windows.
         crate::kprintln!("[BOOTMODE] desktop boot: the self-test battery is skipped");
+        // Only in this disposable CI image. The full battery stays off.
+        crate::kprintln!("[MODEL-CHECK] begin");
+        if m2_test::check_native_batch() && m3_test::run_live_context() {
+            crate::kprintln!("[MODEL-CHECK] passed");
+        } else {
+            crate::kprintln!("[TEST:FAIL] native model preflight");
+        }
     }
 
     // Drain any AP halt reasons latched after the SMP summary before presenting
