@@ -35,7 +35,7 @@ PINS = {
     "base.img": "4315283c2cdb5191c4d4208a4c59e8eb448503458597aeec25f82db2ec1ce7d0"
 }
 SOURCE = {
-    "observer.py": "5a8a3bf9c11534ce403b2c70514143d87d032247b596338dc9706ed06efc9951",
+    "observer.py": "82900464ee0432222f1fe50875f020077b82506bfd8c9ee75ba433fbbb332d25",
     "runner.py": "53ec975c6ed327f1edc7a1fb72c016fca47d1eb2017ea15d9b4e72f465603532",
     "witness.py": "1e8b06f32e139c610b75cdc75d96948ff8668b0af7b78e5c35aa56b436411b01",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
@@ -190,7 +190,8 @@ def exercise(run, vm, observer_tap, verify):
             data = (run/"serial.log").read_bytes()
             need(len(data) < 24*1024*1024, "serial size")
             faults(data)
-            if not observer_tap.starting and b"[ONBOARD] armed=" in data:
+            if not observer_tap.starting and seq >= 3 and b"[ONBOARD] armed=" in data:
+                print("LIVE camera", seq, "wall", round(now-vm.started,3), flush=True)
                 observer_tap.start()
             observer_tap.check()
             if ending is not None:

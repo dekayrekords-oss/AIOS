@@ -258,7 +258,7 @@ class Tap:
             self.cdr.update(struct.pack("<Q", tick) + msg)
 
     def read(self):
-        nonce = asked = waiting = due = end = final = 0
+        nonce = asked = waiting = due = end = final = traffic = 0
         issued = cursor = head = sample = bursts = latest = 0
         pauses = lag = head_end = joined = 0
         blocked = False
@@ -280,11 +280,13 @@ class Tap:
                 assert os.write(self.tx, msg) == len(msg)
                 issued = now
             if not final and waiting:
-                assert now-issued < 120*MS, ("credit timeout", waiting, head)
+                assert now-issued < 120*MS, ("credit timeout", waiting, head, "elapsed_us", (now-issued)//1000, "partial", len(trace), "marks", self.clock.count, "received", traffic)
             wait = .003 if waiting or final else min(.003, max(0, (due-now)/S))
             if not select.select([self.rx], [], [], wait)[0]:
                 continue
-            trace.extend(os.read(self.rx, 4096))
+            piece = os.read(self.rx, 4096)
+            traffic += len(piece)
+            trace.extend(piece)
             while True:
                 block = take_record(trace, True)
                 if block is None:
@@ -325,6 +327,8 @@ class Tap:
                 advanced = current["tick"] > head
                 head, sample = current["tick"], current["sample"]
                 bursts += 1
+                if bursts == 1:
+                    print("ACK first",head,"age_us",(received-issued)//1000,"bytes",traffic, flush=True)
                 if not lag and cursor >= 6000:
                     lag = cursor
                     blocked = True
