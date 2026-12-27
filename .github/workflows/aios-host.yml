@@ -1,5 +1,5 @@
 name: AIOS public host checks
-run-name: Input and console warning cleanup with framebuffer ring test and UEFI link
+run-name: B141F · Concurrent camera, recorder and CPU inference with timed fault injection
 'on':
   workflow_dispatch:
 permissions:
@@ -10,26 +10,26 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/warn-misc-2a791f5e'
-    name: desktop-boot / ${{ matrix.check }}
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/robot-b141f-concurrent-20261227'
+    name: B141F host / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        check: [host-tests, bridge-worker-kernel]
+        check: [host-tests]
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: '81b184192c5a46ddb1e5b26a06469029bf561317'
+      SOURCE_SHA: 'c0570c162083b2c7ea72f504aa50dfa90e4036eb'
       REVISION: desktop-boot
     steps:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '81b184192c5a46ddb1e5b26a06469029bf561317'
+          ref: 'c0570c162083b2c7ea72f504aa50dfa90e4036eb'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -41,38 +41,10 @@ jobs:
           rustup show active-toolchain
           rustc -Vv
           test "$(rustc -V | cut -d' ' -f2)" = 1.98.0
-          echo "Tested $REVISION at $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Check framebuffer console buffering
+          echo "B141F portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Measure three concurrent robot, vision and CPU inference trials
         if: matrix.check == 'host-tests'
         shell: bash
         run: |
           set -euo pipefail
-          grep -F 'crate::input::mirror::write_bytes(' kernel/src/logger.rs
-          rustc --edition=2021 --test .github/host/output_mirror.rs -o "$RUNNER_TEMP/mirror"
-          "$RUNNER_TEMP/mirror" | tee "$RUNNER_TEMP/mirror.log"
-          grep -Fx 'test framebuffer_output_keeps_order_across_overflow_and_wrap ... ok' "$RUNNER_TEMP/mirror.log" >> "$GITHUB_STEP_SUMMARY"
-      - name: Build and embed the bridge and worker, then link the UEFI kernel
-        if: matrix.check == 'bridge-worker-kernel'
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git ls-files 'kernel/embedded/*' | wc -l)" -eq 34
-          CARGO_BUILD_RUSTFLAGS="-C panic=abort -C relocation-model=static -C opt-level=3 --remap-path-prefix=$PWD=/aios" \
-            cargo build --locked --release --target x86_64-unknown-none -p m2_llm_worker -p llm_bridge
-          worker=target/x86_64-unknown-none/release/m2_llm_worker
-          embed=kernel/embedded/m2_llm_worker
-          bridge=target/x86_64-unknown-none/release/llm_bridge
-          test -s "$bridge"
-          cp "$bridge" kernel/embedded/llm_bridge
-          test -s "$worker"
-          cp "$worker" "$embed"
-          cmp "$worker" "$embed"
-          cmp "$bridge" kernel/embedded/llm_bridge
-          git diff --exit-code HEAD -- . ':(exclude)kernel/embedded/llm_bridge' ':(exclude)kernel/embedded/m2_llm_worker'
-          cargo build --locked --release --target x86_64-unknown-uefi -p aios-kernel
-          image=target/x86_64-unknown-uefi/release/aios-kernel.efi
-          test -s "$image"
-          cmp "$worker" "$embed"
-          cmp "$bridge" kernel/embedded/llm_bridge
-          git diff --exit-code HEAD -- . ':(exclude)kernel/embedded/llm_bridge' ':(exclude)kernel/embedded/m2_llm_worker'
-          sha256sum "$bridge" "$worker" "$image" | tee -a "$GITHUB_STEP_SUMMARY"
+          bash tests/robot-stability/run.sh concurrent
