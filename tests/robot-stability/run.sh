@@ -132,6 +132,23 @@ case "$1" in
         "${r[@]}" --test --crate-name m1_infer "$source_dir/sdk/m1_infer/src/lib.rs" --extern aios_bus="$out/libaios_bus.rlib" -o "$out/m1_infer"
         suite m1_infer 6
         ;;
+    concurrent)
+        summary "Concurrent controller, two Latest topics, independent observer, vision and dense CPU inference."
+        echo "9e44e5510db732719a7ea95c6264e0d97700ef3751b12b4e5556624a5379dcc8  parallel.rs" | sha256sum --check --quiet
+        train
+        compile_libs
+        "${r[@]}" --test -Dwarnings parallel.rs \
+            --extern aios_bus="$out/libaios_bus.rlib" \
+            --extern m1_infer="$out/libm1_infer.rlib" -o "$out/parallel"
+        for trial in 1 2 3; do
+            summary "TRIAL $trial nominal_ms=4 duration_ms=17000 synthetic_inputs=true"
+            timeout 55 "$out/parallel" --test-threads=1 --exact concurrent_paths --nocapture | tee "$out/trial-$trial.log"
+            grep -Fx 'CONCURRENT_OK' "$out/trial-$trial.log"
+            grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;' "$out/trial-$trial.log"
+            grep -E '^(GRID |POLICY |STOP |PROGRESS |CROSSCHECK )' "$out/trial-$trial.log" >> "$GITHUB_STEP_SUMMARY"
+        done
+        echo "9e44e5510db732719a7ea95c6264e0d97700ef3751b12b4e5556624a5379dcc8  parallel.rs" | sha256sum --check --quiet
+        ;;
     *) exit 2 ;;
 esac
 check_inputs
