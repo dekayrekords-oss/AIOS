@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner as core
 import witness
 import observer
+import recovery
 
 need = core.need
 PINS = {
@@ -35,9 +36,10 @@ PINS = {
     "base.img": "682394d0c7fc432a15d034bdb0172b83ce9dfb6b7415ef695c1a966c107a73ce"
 }
 SOURCE = {
+    "recovery.py": "bbbbfeb9f179930ca5e6671e575816dedce642a2aabad4b6a4f43cd14c393436",
     "observer.py": "82900464ee0432222f1fe50875f020077b82506bfd8c9ee75ba433fbbb332d25",
     "runner.py": "3a6c72d1700b2751827cb3cc65c692d46362dbf1ce7ebb5d37e091af0ebe216e",
-    "witness.py": "ba61a27c216e12dc2b4e790714e5470ca84f28a90fc1116b8aea797edc5acc06",
+    "witness.py": "a98436148484253cad9db8f06feefc1d4824c6db830e0dfab57cb78c8343c115",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
 FAILED = (b"[ONBOARD] refused:", b"[ONBOARD] abort:", b"[ONBOARD] closed clean=false",
@@ -72,7 +74,8 @@ def options(media):
             "-monitor", "none", "-qmp", "stdio", "-serial", "file:serial.log",
             "-rtc", "base=utc,clock=host", "-no-reboot", "-no-shutdown", "-nic", "none",
             "-fw_cfg", "name=opt/aios.boot,string=desktop",
-            "-fw_cfg", "name=opt/aios.assistant,string=local-v1", "-serial", "null",
+            "-fw_cfg", "name=opt/aios.assistant,string=local-v1",
+            "-chardev", "pipe,id=chatpeer,path=chat", "-serial", "chardev:chatpeer",
             "-fw_cfg", "name=opt/aios.motion,string=sim-v1",
             "-fw_cfg", "name=opt/aios.onboard,string=lab-v1",
             "-chardev", "pipe,id=motionsim,path=stop", "-serial", "chardev:motionsim",
@@ -133,7 +136,7 @@ class Monitor:
         cpus = self.command("query-cpus-fast")
         need(sorted(c["cpu-index"] for c in cpus) == list(range(4)), "cpu topology")
         need(len({c["thread-id"] for c in cpus}) == 4, "MTTCG workers")
-        print("TCG virtual_cpus=4 threads=4 network=none COM2=disconnected", flush=True)
+        print("TCG virtual_cpus=4 threads=4 network=none COM2=test_fixture", flush=True)
         self.command("cont")
         need(self.command("query-status")["running"], "resume state")
 
@@ -175,10 +178,13 @@ def retire(run):
           "max_ns", longest, "applied_ns", old, "measured_hz", round((n-1)*1e9/(end-begin), 3), flush=True)
 
 
-def exercise(run, vm, observer_tap, verify):
+def exercise(run, vm, observer_tap, verify, chat):
     vm.start()
     targets = iter([24, 42, 49, 71, 114, 150, 216, 235, 242, 270, 298, 327, 364, 406,
-                    439, 508, 560, 620, 624, 629, 695, 827, 914, 1000, 1180, 1370, 1540, 1906, 2060])
+                    439, 508, 560, 620, 624, 629, 679, 687, 695, 704,
+                    807, 827, 850, 880, 958, 973, 990, 1000, 1100, 1115, 1140, 1180,
+                    1370, 1390, 1410, 1440, 1615, 1630, 1650, 1660, 1676, 1690, 1708,
+                    1749, 1756, 1763, 1810, 1850, 1860, 1880, 1906, 1960, 1980, 2060])
     target = next(targets)
     ending = None
     shots = seq = report = 0
@@ -213,13 +219,18 @@ def exercise(run, vm, observer_tap, verify):
             if (not report and seq) or seq >= report + 360:
                 print("EXPOSURE", seq, "wall", round(now-vm.started, 3), flush=True)
                 report = seq
+            tick=len(observer_tap.joints)
+            sample=(tick, *observer_tap.joints[tick]) if tick else (0,0,0,0)
+            chat.poll(seq,sample)
+            chat.drive(vm,seq)
             if seq and seq >= target:
                 verify()
-                p = run / ("sim%03d.ppm" % shots)
+                p = run / ("sim%04d.ppm" % target)
                 need(not os.path.lexists(p), "display output exists")
                 vm.command("screendump", filename=p.name)
                 core.ident(p)
                 need(p.stat().st_size == 3072016, "unexpected dimensions")
+                chat.picture(p.read_bytes(),seq)
                 shots += 1
                 while target <= seq:
                     target = next(targets, 1 << 40)
@@ -236,7 +247,7 @@ def operate(run, media, verify):
     env = {"PATH": "/usr/bin:/bin", "HOME": str(run), "TMPDIR": str(run), "LC_ALL": "C", "TZ": "UTC"}
     with contextlib.ExitStack() as stack:
         pipes = []
-        for part in ("stop.in", "stop.out"):
+        for part in ("stop.in", "stop.out", "chat.in", "chat.out"):
             p = run / part
             os.mkfifo(p, 0o600)
             fd = os.open(p, flags)
@@ -253,7 +264,10 @@ def operate(run, media, verify):
         err = stack.enter_context((run / "qemu.stderr").open("xb", buffering=0))
         records[run / "qemu.stderr"] = core.ident(run / "qemu.stderr")
         observer.controls()
-        observer_tap = observer.Tap(*pipes)
+        observer_tap = observer.Tap(*pipes[:2])
+        work=Path((run.parent / "location").read_text().strip())
+        chat=recovery.Fixture(*pipes[2:],run,work / "revision-f/source")
+        stack.callback(chat.check)
         stack.callback(observer_tap.close)
         media.check(False)
         verify()
@@ -270,7 +284,7 @@ def operate(run, media, verify):
             handle = os.pidfd_open(child.pid)
             stack.callback(os.close, handle)
             need(os.path.samefile("/proc/%d/exe" % child.pid, core.EMULATOR), "owned process")
-            exercise(run, vm, observer_tap, verify)
+            exercise(run, vm, observer_tap, verify, chat)
         finally:
             if child.poll() is None:
                 try:
@@ -307,7 +321,8 @@ def operate(run, media, verify):
                     print("SERIAL", re.sub(rb"[^a-zA-Z0-9 ,_:.=/%()\[\]-]", b" ", row[:230]).decode())
         need(rc == 0 and quit_ack and not txt, "clean QMP retirement")
         retire(run)
-        return observer_tap
+        chat.verify(observer_tap.joints)
+        return observer_tap, chat.answers
 
 
 def simulate(mode, run, media, verify):
@@ -323,7 +338,7 @@ def simulate(mode, run, media, verify):
             "-o", str(exe)], cwd=work, check=True, timeout=70)
     key = core.ident(exe, 0o700), core.sha(exe)
     bind(work)
-    audit_data = operate(run, media, verify)
+    audit_data, answers = operate(run, media, verify)
     verify()
     core.census("replay", run, 3072)
     need(key == (core.ident(exe, 0o700), core.sha(exe)), "replay binary changed")
@@ -331,7 +346,7 @@ def simulate(mode, run, media, verify):
     core.ident(run / "rows")
     print("WITNESS", key[1], core.sha(run / "rows"), flush=True)
     observer.audit(run, audit_data)
-    rgb = witness.validate(run, work / "revision-f/source")
+    rgb = witness.validate(run, work / "revision-f/source", answers)
     verify()
     bind(work)
     EVIDENCE.append(rgb)

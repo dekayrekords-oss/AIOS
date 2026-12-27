@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import struct
+import recovery as chat
 
 MS = 10**6
 TTL = 90*MS
@@ -31,7 +32,7 @@ def parse(raw):
 
 names=['Clear belt','Lucky cat','Red car','Toy truck','Green frog','Glue bottle','Wood house','Orange mug','Telephone','Soda can','Rubber duck','Pear','Blue ring','Unknown','No image']
 
-def validate(run, source):
+def validate(run, source, answers):
  blob=read(source/'kernel/src/desktop/vision_views.bin')
  assert len(blob)==192*3200 and sha(blob)=='36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159'
  # Second implementation, with independent coordinate arithmetic and a
@@ -275,11 +276,12 @@ def validate(run, source):
     for b in [t,t+h-9]:fill(a,b,2,9,ink)
   return bytes(out)
  letters={char:pattern for pattern,char in glyphs.items()}
- def assistant_row(buf,x,y,step,text,ink,slots):
-  back={43:(38,108,196),97:(16,24,35),181:(16,24,35),727:(20,33,48)}[y]
+ def assistant_row(buf,x,y,step,text,ink,slots,marker=None):
+  back={43:(38,108,196),727:(20,33,48)}.get(y,(16,24,35))
+  if marker and marker[0]=='you> ':back=(23,44,61)
   assert len(text)<=slots
   for k,char in enumerate(text.ljust(slots)):
-   fg=ink
+   fg=marker[1] if marker and k<len(marker[0]) else ink
    if y==727 and k>=len(text):
     char='-';fg=(80,108,134)
    mask=letters[char]
@@ -287,17 +289,43 @@ def validate(run, source):
     p=3*(1280*(y+r)+x+step*k)
     row=bytes(b for bit in mask[5*(r//2):5*(r//2+1)] for b in (fg if bit=='#' else back)*2)
     assert buf[p:p+30]==row, ("contact glyph",x,y,k,r,repr(char))
- def contact(buf):
-  assistant_row(buf,519,43,16,"Assistant  /  Local chat",(244,246,250),40)
-  assistant_row(buf,531,97,13,"  Ask a question",(120,220,255),55)
-  top=buf[3*(1280*181+531):3*(1280*197+531)]
-  if bytes((255,215,125)*2) in top:
-   assistant_row(buf,531,181,13,"  Checking the local chat connection...",(255,215,125),55)
-   assistant_row(buf,531,727,13,"  Checking local link...",(255,215,125),55)
-   return "checking"
-  assistant_row(buf,531,181,13,"  No local reply. Check the chat service.",(255,145,135),55)
-  assistant_row(buf,531,727,13,"  No reply. Reopen to start a fresh chat.",(255,145,135),55)
-  return "offline"
+ def contact(buf,at):
+  white=(238,244,255);blue=(120,220,255);green=(120,235,165)
+  red=(255,145,135);yellow=(255,215,125);grey=(190,205,220)
+  assistant_row(buf,519,43,16,chat.TITLE,(244,246,250),40)
+  def status(text,ink):assistant_row(buf,531,727,13,text,ink,55)
+  if at<720:
+   assistant_row(buf,531,97,13,chat.HELPTEXT,blue,55)
+   top=buf[3*(1280*181+531):3*(1280*197+531)]
+   if bytes(yellow*2) in top:
+    assistant_row(buf,531,181,13,chat.CHECK,yellow,55)
+    status("  Checking local link...",yellow)
+    return "a_checking"
+   if bytes(red*2) in top:
+    assistant_row(buf,531,181,13,chat.DOWN,red,55)
+    status("  No reply. Reopen to start a fresh chat.",red)
+    return "b_offline"
+   assistant_row(buf,531,181,13,chat.UP,green,55)
+   status(chat.IDLE,grey)
+   return "c_connected"
+  def line(index,label,ink,body):
+   assistant_row(buf,531,76+index*21,13,label+body,white,55,(label,ink))
+  def ask(n):
+   line(1+3*(n-1),"you> ",blue,chat.PROMPTS[n-1])
+  ask(1)
+  if at<895:
+   line(2,"ai> ",green,chat.PREVIEW)
+   status(chat.BUSY,yellow)
+   return "d_stalled"
+  line(2,"err> ",red,"Reply stopped.")
+  status(chat.IDLE,grey)
+  if at<1020:return "e_stopped"
+  ask(2);line(5,"ai> ",green,answers[2])
+  if at<1300:return "f_answer"
+  ask(3);line(8,"err> ",red,chat.ERROR)
+  if at<1520:return "g_refused"
+  ask(4);line(11,"ai> ",green,answers[4])
+  return "h_recovered"
  states=[]
  approved=[]
  missed_pictures=0
@@ -305,7 +333,8 @@ def validate(run, source):
   buf=read(p)
   assert buf[:16]==b'P6\n1280 800\n255\n' and len(buf)==3072016
   buf=buf[16:]
-  states.append(contact(buf))
+  target=int(p.stem[3:])
+  states.append(contact(buf,target))
   stamp=screen_text(buf,363,595,15)
   claim=screen_text(buf,243,706,27)
   subject=screen_text(buf,243,617,15,2)
@@ -326,8 +355,10 @@ def validate(run, source):
         'why',row[10],'exact_pixels',192*128,'sha256',sha(buf))
   approved.append((row[10],seq,speed,row[6],p))
  assert len(approved)>=3 and len({a[1] for a in approved if a[2]})>=2
- assert states==sorted(states) and states.count("checking")>=3 and states.count("offline")>=3
- print("CONTACT_PIXELS checking",states.count("checking"),"no_answer",states.count("offline"),"false_ready=0")
- best=next(a for a in approved if a[0]==3 and a[3]==10 and a[1]>580)
+ required="a_checking b_offline c_connected d_stalled e_stopped f_answer g_refused h_recovered".split()
+ freq=collections.Counter(states)
+ assert states==sorted(states) and sorted(freq)==required and min(freq.values())>=3, freq
+ print("CONTACT_PIXELS",dict(freq),"all_transcripts_verified=1")
+ best=next(a for a in approved if a[1]>1600 and a[2]!=0 and 0<a[3]<=12)
  print('DISPLAY',len(approved),'unavailable',missed_pictures,'selected',best[1])
  return read(best[4])[16:]
