@@ -38,7 +38,7 @@ PINS = {
 SOURCE = {
     "recovery.py": "bbbbfeb9f179930ca5e6671e575816dedce642a2aabad4b6a4f43cd14c393436",
     "observer.py": "82900464ee0432222f1fe50875f020077b82506bfd8c9ee75ba433fbbb332d25",
-    "runner.py": "3a6c72d1700b2751827cb3cc65c692d46362dbf1ce7ebb5d37e091af0ebe216e",
+    "runner.py": "ff86891be248954231c0ee41730d07a5028180fc7b1984ffc08d517eb89fd2ff",
     "witness.py": "a98436148484253cad9db8f06feefc1d4824c6db830e0dfab57cb78c8343c115",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }

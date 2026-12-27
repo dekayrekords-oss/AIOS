@@ -396,6 +396,12 @@ fn generate(
         // Count non-finite logits before argmax consumes them: a corrupt
         // logit must be visible to the M3-5 gate, never silently argmaxed.
         nan_bad += scratch.logits.iter().filter(|v| !v.is_finite()).count() as u64;
+        if nan_bad != 0 {
+            // A numerical failure invalidates the entire turn, including
+            // any earlier tokens. Keep the bad-logit count for metrics.
+            generated = 0;
+            break;
+        }
         let id = argmax(scratch.logits)? as u32;
         if req.flags & REQ_FLAG_STOP_ON_EOS != 0
             && Some(id as usize)
@@ -446,7 +452,7 @@ fn generate(
     } else {
         ((generated as u64) * 100_000_000 / decode_ns) as u32
     };
-    let resp = LlmResponse::final_reply(
+    let mut resp = LlmResponse::final_reply(
         req.req_id,
         req.trace_id,
         req.seq_id,
@@ -454,9 +460,12 @@ fn generate(
         prefill_ns,
         decode_ns,
         rate,
-        &text[..written],
+        if nan_bad == 0 { &text[..written] } else { b"Invalid model output." },
     )
     .map_err(|_| Error::InvalidToken)?;
+    if nan_bad != 0 {
+        resp.status = aios_bus::m2::RESP_STATUS_ERROR;
+    }
     let hot = kv.pinned.len() as u64;
     let warm = kv.delta.len() as u64;
     let cold = kv.ephemeral.len() as u64;
