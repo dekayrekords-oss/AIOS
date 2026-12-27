@@ -64,6 +64,8 @@ pub(super) fn configure(port: &mut impl FwCfgPort) {
         ONBOARD.store(mode, Ordering::Release);
         if mode != 0 && wants_vision(port) {
             VISION.store(true, Ordering::Release);
+            #[cfg(target_arch = "x86_64")]
+            super::compositor::scanout_device::configure(port);
             crate::kprintln!("[VISION] rgb-v1 selected, virtual camera only");
         }
         ENABLED.store(true, Ordering::Release);

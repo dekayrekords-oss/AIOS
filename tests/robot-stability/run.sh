@@ -24,11 +24,11 @@ git archive "$SOURCE_SHA" -- . ':!tests/robot-stability' | tar -xf - -C "$source
 cp -R "$project"/. "$work"/
 cd "$work"
 check_inputs() {
-    test "$(wc -l < inputs.sha256)" -eq 749
+    test "$(wc -l < inputs.sha256)" -eq 752
     sha256sum --check --quiet inputs.sha256
 }
 check_inputs
-echo "749 inputs verified before $1"
+echo "752 inputs verified before $1"
 summary() {
     printf '%s\n' "$*" | tee -a "$GITHUB_STEP_SUMMARY"
 }
@@ -50,6 +50,13 @@ suite() {
     grep -F "test result: ok. $count passed; 0 failed; 0 ignored; 0 measured; 0 filtered out" "$out/$name.log" >> "$GITHUB_STEP_SUMMARY"
 }
 case "$1" in
+    scanout)
+        summary "Hidden-page reuse, prior damage, interrupted copies, readback refusal and partial logical updates."
+        "${r[@]}" --test -Dwarnings "$build/checks/scanout.rs" -o "$out/scanout"
+        "$out/scanout" --test-threads=1 --nocapture | tee "$out/scanout.log"
+        grep -F "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out" "$out/scanout.log" >> "$GITHUB_STEP_SUMMARY"
+        grep -F "600 full-screen comparisons, 32 short writes," "$out/scanout.log" >> "$GITHUB_STEP_SUMMARY"
+        ;;
     host-tests)
         summary "Controller, camera and compositor. Synthetic RGB565 patterns."
         train
@@ -200,7 +207,7 @@ case "$1" in
         timeout 120 python3 -I -B reset.py | tee "$out/boundary.log" || status=$?
         sha256sum --check --quiet reset.sha256
         check_inputs
-        echo "749 original inputs and 3 dialog inputs verified again" | tee -a "$GITHUB_STEP_SUMMARY"
+        echo "752 original inputs and 3 dialog inputs verified again" | tee -a "$GITHUB_STEP_SUMMARY"
         grep -E '^BOUNDARY(_END)? ' "$out/boundary.log" >> "$GITHUB_STEP_SUMMARY"
         test "$status" = 0
         grep -Fxq 'BOUNDARY_END checks=12 violations=0 invalid_controls=24 alive=0' "$out/boundary.log"
@@ -209,4 +216,4 @@ case "$1" in
 esac
 check_inputs
 git -C "$GITHUB_WORKSPACE" diff --exit-code HEAD --
-summary "749 inputs verified again after $1. No guest or device was started."
+summary "752 inputs verified again after $1. No guest or device was started."
