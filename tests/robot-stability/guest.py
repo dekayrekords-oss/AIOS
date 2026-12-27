@@ -32,9 +32,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "fb92ae94ce505882c0f86a5920f0edb43ae7a154f06e2f23ff0a9f579c6e5beb",
-    "from-fat.efi": "fb92ae94ce505882c0f86a5920f0edb43ae7a154f06e2f23ff0a9f579c6e5beb",
-    "base.img": "8ab7360d349af47a76920ba7a48afb4c923deca697157be66ae3a474c0e0264a"
+    "aios-kernel.efi": "7526c56f10d21f728b0faeff3f498a75c94697312ebfa699c5f416d3e90b84ad",
+    "from-fat.efi": "7526c56f10d21f728b0faeff3f498a75c94697312ebfa699c5f416d3e90b84ad",
+    "base.img": "b835fea6d211c84ed3975fde3c38ab4d9463e069db5a83fb2da3004afda4a5b9"
 }
 SOURCE = {
     "probe.py": "828111aa942139efeba180d1b34adfb72892d13a7655f79753b16e32b46350e3",
@@ -42,7 +42,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "82900464ee0432222f1fe50875f020077b82506bfd8c9ee75ba433fbbb332d25",
-    "runner.py": "ff86891be248954231c0ee41730d07a5028180fc7b1984ffc08d517eb89fd2ff",
+    "runner.py": "98bbb3299c39de842d30c0ed010deffc60a009f5d15dde88f7444a6d571940e8",
     "witness.py": "12f059d5358eb79cd5e8872c918e06a85dca25c694bbc98f664883480e831828",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
