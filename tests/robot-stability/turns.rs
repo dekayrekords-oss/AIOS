@@ -18,12 +18,14 @@ fn out(_: &str) {}
 fn out_dec(_: u64) {}
 struct Snapshot;
 impl Snapshot {
-    fn latest(&self, _: u64, raw: &mut [u8]) -> Result<(), ()> {
+    fn latest(&self, _: u64, raw: &mut [u8]) -> Result<aios_bus::latest::Sample, ()> {
         let f = ContextSnapshot { seq: 1, stamp_ns: 12, plant_tick: 6,
             pos_mm: 240, vel_mm_s: 2, obs_dist_mm: 1500, veto_count: 0,
             stale_count: 0, flags:0, summary_len:0, summary_bytes:[0;160] };
         f.to_bytes(raw).unwrap();
-        Ok(())
+        Ok(aios_bus::latest::Sample::Fresh(aios_bus::header::SampleInfo {
+            seq:1, stamp_ns:12, len:ContextSnapshot::BYTES, flags:0, trace_id:11,
+        }))
     }
 }
 struct Pipe(VecDeque<Option<Vec<u8>>>);

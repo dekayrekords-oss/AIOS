@@ -535,8 +535,8 @@ fn run(
     let mut delta_tokens = 0usize;
     while let Ok(read) = deltas.read(&mut delta_raw) {
         match read {
-            aios_bus::ring::Read::Sample(_) => {
-                if ContextDelta::from_bytes(&delta_raw).is_ok() {
+            aios_bus::ring::Read::Sample(info) => {
+                if info.len == ContextDelta::BYTES && ContextDelta::from_bytes(&delta_raw).is_ok() {
                     delta_tokens += 1;
                 }
             }
@@ -633,13 +633,14 @@ fn run(
         let mut req = None;
         loop {
             match requests_sub.read(&mut req_raw) {
-                Ok(aios_bus::ring::Read::Sample(_)) => {
+                Ok(aios_bus::ring::Read::Sample(info)) if info.len == LlmRequest::BYTES => {
                     if let Ok(r) = LlmRequest::from_bytes(&req_raw) {
                         req = Some(r);
                         break;
                     }
                 }
-                Ok(aios_bus::ring::Read::Empty) => {
+                // A partial record cannot supply an identity or extend the deadline.
+                Ok(_) => {
                     if clock_ns() >= deadline {
                         break;
                     }
@@ -954,15 +955,13 @@ fn refuse_par_too_long(
 }
 
 fn read_par_request(sub: &RingSubscriber, raw: &mut [u8; LlmRequest::BYTES]) -> Option<LlmRequest> {
-    loop {
-        match sub.read(raw) {
-            Ok(aios_bus::ring::Read::Sample(_)) => {
-                if let Ok(req) = LlmRequest::from_bytes(raw) {
-                    return Some(req);
-                }
-            }
-            _ => return None,
+    // Return to the scheduler after a short read so another active slot
+    // can make progress even if the producer keeps sending partial records.
+    match sub.read(raw) {
+        Ok(aios_bus::ring::Read::Sample(info)) if info.len == LlmRequest::BYTES => {
+            LlmRequest::from_bytes(raw).ok()
         }
+        _ => None,
     }
 }
 
@@ -1352,8 +1351,8 @@ fn par(
     };
     let mut delta_raw = [0u8; ContextDelta::BYTES];
     let mut delta_tokens = 0usize;
-    while let Ok(aios_bus::ring::Read::Sample(_)) = deltas.read(&mut delta_raw) {
-        if ContextDelta::from_bytes(&delta_raw).is_ok() {
+    while let Ok(aios_bus::ring::Read::Sample(info)) = deltas.read(&mut delta_raw) {
+        if info.len == ContextDelta::BYTES && ContextDelta::from_bytes(&delta_raw).is_ok() {
             delta_tokens += 1;
         }
     }
@@ -1915,13 +1914,15 @@ fn live(
     let pinned_token = {
         let mut raw = [0u8; ContextSnapshot::BYTES];
         match now.latest(clock_ns(), &mut raw) {
-            Ok(_) => match ContextSnapshot::from_bytes(&raw) {
-                Ok(snap) if snap.seq > 0 => {
-                    ((snap.obs_dist_mm.unsigned_abs() / 500) % vocab) as usize
+            Ok(aios_bus::latest::Sample::Fresh(info)) if info.len == ContextSnapshot::BYTES => {
+                match ContextSnapshot::from_bytes(&raw) {
+                    Ok(snap) if snap.seq > 0 && snap.summary().is_some() => {
+                        ((snap.obs_dist_mm.unsigned_abs() / 500) % vocab) as usize
+                    }
+                    _ => 2usize.min(cfg.vocab_size.saturating_sub(1) as usize),
                 }
-                _ => 2usize.min(cfg.vocab_size.saturating_sub(1) as usize),
-            },
-            Err(_) => 2usize.min(cfg.vocab_size.saturating_sub(1) as usize),
+            }
+            _ => 2usize.min(cfg.vocab_size.saturating_sub(1) as usize),
         }
     };
     if forward_zone(
@@ -1956,13 +1957,14 @@ fn live(
         let mut req_opt = None;
         loop {
             match requests_sub.read(&mut req_raw) {
-                Ok(aios_bus::ring::Read::Sample(_)) => {
+                Ok(aios_bus::ring::Read::Sample(info)) if info.len == LlmRequest::BYTES => {
                     if let Ok(r) = LlmRequest::from_bytes(&req_raw) {
                         req_opt = Some(r);
                         break;
                     }
                 }
-                Ok(aios_bus::ring::Read::Empty) => {
+                // A partial record cannot supply an identity or extend the deadline.
+                Ok(_) => {
                     if clock_ns() >= deadline {
                         break;
                     }
@@ -1985,7 +1987,11 @@ fn live(
         // next delta, so no extra deltas should be pending yet.
         loop {
             match deltas.read(&mut delta_raw) {
-                Ok(aios_bus::ring::Read::Sample(_)) => {
+                Ok(aios_bus::ring::Read::Sample(info)) => {
+                    if info.len != ContextDelta::BYTES {
+                        torn += 1;
+                        continue;
+                    }
                     match ContextDelta::from_bytes(&delta_raw) {
                         Ok(rec) => {
                             let tok = (rec.value_a.unsigned_abs() % vocab) as usize;

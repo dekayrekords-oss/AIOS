@@ -9,7 +9,7 @@ root = Path.cwd()
 path = root / "revision-f/source/user/m2_llm_worker/src/main.rs"
 assert path.resolve() == path and path.is_file()
 w = path.read_text()
-assert sha(w) == "df31b7c08a85bba081befb21a82593c799285263ee9c2a31d51708941f9f7568"
+assert sha(w) == "7bcd44151d0e4d59e56383410ecc1e8352d46b9ae41cb4b7396bdd013212cf16"
 
 def block(signature):
     assert w.count("\n" + signature)==1, signature
