@@ -11,9 +11,9 @@ echo "7dbe5ba167c91a0e825e5b4247a27100a18b1ed4223878f854e9904c5574b500  tests/ro
 # Reuse the reviewed and pinned preparation only. No old suites run.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
 echo "ce866738ee1b0fb4a452d89e0049376529162d2481a8032b535f71106fa9786d  turns.rs" | sha256sum --check
-echo "0efc241c3ddfdce6f993b9633835e00c0c403424536a817aee42207644b91b79  select_worker.py" | sha256sum --check
+echo "3917592e74d0339cd1ccfe63a778f97c88b389c91dc80fb9e1dfe575a2af672f  select_worker.py" | sha256sum --check
 sha256sum turns.rs select_worker.py
-echo "afc8c7f828fb06efdd21bac0bfddc6cde6e417d95649fad25fb3cad03c28b835  revision-f/source/user/m2_llm_worker/src/main.rs" | sha256sum --check
+echo "f5da61cfee868ec55d1d606848e6a0ff80343c83c82982e0e9c3228cead31027  revision-f/source/user/m2_llm_worker/src/main.rs" | sha256sum --check
 sha256sum revision-f/source/user/m2_llm_worker/src/main.rs
 if [[ "$1" == "kernel" ]]; then
         summary "Compile-only Linux cross-build with synthetic camera inputs."
@@ -51,7 +51,7 @@ if [[ "$1" == "kernel" ]]; then
             "${r[@]}" .github/host/embedded_inventory.rs -o "$out/inventory"
             "$out/inventory" --image "$image" | tee "$out/inventory.log"
             grep -E '^EMBED_VERIFIED programs=34 image_bytes=[1-9][0-9]+$' "$out/inventory.log" >> "$GITHUB_STEP_SUMMARY"
-            echo "afc8c7f828fb06efdd21bac0bfddc6cde6e417d95649fad25fb3cad03c28b835  user/m2_llm_worker/src/main.rs" | sha256sum --check
+            echo "f5da61cfee868ec55d1d606848e6a0ff80343c83c82982e0e9c3228cead31027  user/m2_llm_worker/src/main.rs" | sha256sum --check
             cmp kernel/embedded/m2_llm_worker "$CARGO_TARGET_DIR/x86_64-unknown-none/release/m2_llm_worker"
             sha256sum kernel/embedded/m2_llm_worker "$image" | tee -a "$GITHUB_STEP_SUMMARY"
         )

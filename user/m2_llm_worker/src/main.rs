@@ -278,11 +278,12 @@ fn generate(
     let seq_len = cfg.context_len.min(MAX_SEQ);
     let layout = ScratchLayout::new(cfg, seq_len)?;
     let mut scratch_buf = [0f32; 1024];
-    let mut scratch = layout.split(&mut scratch_buf[..layout.total_floats()])?;
-    let pairs = rope_table_floats(cfg, seq_len);
+    // Valid disk models can exceed the worker's fixed arena. Let the
+    // checked layout and rotation builders refuse them before slicing.
+    let mut scratch = layout.split(&mut scratch_buf)?;
     let mut cos = [0f32; 64];
     let mut sin = [0f32; 64];
-    let rope = build_rope(cfg, seq_len, &mut cos[..pairs], &mut sin[..pairs])?;
+    let rope = build_rope(cfg, seq_len, &mut cos, &mut sin)?;
 
     let mut pk = [0f32; 64];
     let mut pv = [0f32; 64];
