@@ -516,7 +516,8 @@ fn serve_two_turns(
         if clock_ns() >= deadline {
             return 12;
         }
-        yield_();
+        // The first turn is produced by a lower-priority BestEffort worker.
+        userlib::sleep_ticks(5);
     }
     if !emit_delta(&mut delta_pub, 102, clock_ns(), DELTA_GOAL, 0, 1, 0, b"m3-live-2") {
         return 10;

@@ -11,7 +11,7 @@ echo "7dbe5ba167c91a0e825e5b4247a27100a18b1ed4223878f854e9904c5574b500  tests/ro
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
 echo "38b5b89bf644af332b375e16b5259a494370e24f0fd19b09553ada4e2b367d0f  freshness.rs" | sha256sum --check
 echo "8523a45520f634199d69bf5045540f9f6265f49dacd041212d7f5113fa9051b7  select_freshness.py" | sha256sum --check
-echo "7efd5841123cfd93767a153cb7a9d6d68679161b70ff82e1026f85478a9857fe  turns.sh" | sha256sum --check
+echo "e3fd1ec62afc8c030641a312486c12a2919352872d432f9b808c2971e06c9a9b  turns.sh" | sha256sum --check
 # Use only the verified input hashes from the existing worker suite.
 source <(sed -n '13,17p' turns.sh)
 python3 -I -B select_worker.py

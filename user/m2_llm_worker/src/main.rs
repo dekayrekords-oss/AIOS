@@ -1467,7 +1467,13 @@ fn par(
         // decoding joins as soon as a slot is free. A request that does not
         // fit stays in the ring, in FIFO order; it is never refused for being
         // busy.
-        while batch.free_slots() > 0 {
+        // Charge every attempt to this round, including refusals. Otherwise
+        // a stream of invalid prompts can indefinitely starve active slots.
+        for _ in 0..batch.free_slots() {
+            // Leave later requests in the ring for their intended consumer.
+            if requests != 0 && served >= requests {
+                break;
+            }
             let Some(slot) = seqs
                 .iter()
                 .position(|s| !s.as_ref().is_some_and(|seq| seq.active))
@@ -1654,7 +1660,9 @@ fn par_verify(data_h: u64, tail_h: u64, expected: u64) -> isize {
                 if clock_ns() >= open_deadline {
                     return 4;
                 }
-                yield_();
+                // A runnable Normal verifier outranks the BestEffort publisher.
+                // Leave the run queue while it initializes the response ring.
+                sleep_ticks(5);
             }
         }
     };
@@ -1713,7 +1721,8 @@ fn par_verify(data_h: u64, tail_h: u64, expected: u64) -> isize {
                 }
             }
             Ok(aios_bus::ring::Read::Empty) => {
-                yield_();
+                // Give the producer CPU time between response chunks too.
+                sleep_ticks(5);
             }
             Err(_) => return 5,
         }
