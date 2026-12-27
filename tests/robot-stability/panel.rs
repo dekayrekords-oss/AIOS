@@ -1,0 +1,261 @@
+
+#[path = "../source/kernel/src/desktop/scanout.rs"]
+pub mod scanout;
+
+#[cfg(test)]
+mod end_to_end {
+    use super::*;
+    use aios_text_render::PixelFormat;
+    use robot_paint::{damage_for, draw_for, motion_line, Content};
+    use robot_view::Panel;
+    use scanout::{Chain, Device, Rect as Patch, WIDTH as SW, HEIGHT as SH};
+    use wm::{Compositor, Rect, ScreenInfo};
+
+    struct Display<'a> {
+        pages: &'a mut [Vec<u32>],
+        visible: &'a mut usize,
+        src: &'a [u32],
+        cut: bool,
+    }
+    impl Device for Display<'_> {
+        fn visible_y(&mut self) -> u16 {
+            (*self.visible * SH) as u16
+        }
+        fn copy(&mut self, slot: usize, Patch(x, y, w, h): Patch) -> usize {
+            assert!((1..=3).contains(&slot));
+            assert_ne!(slot, *self.visible);
+            assert!(x + w <= SW && y + h <= SH);
+            let count = if self.cut { h / 2 } else { h };
+            for row in y..y + count {
+                let start = row * SW + x;
+                self.pages[slot][start..start+w].copy_from_slice(&self.src[start..start+w]);
+            }
+            count * w
+        }
+        fn select_y(&mut self, y: u16) {
+            assert!(!self.cut);
+            assert_eq!(y as usize % SH, 0);
+            *self.visible = y as usize / SH;
+        }
+    }
+
+    struct Desktop {
+        wm: Compositor,
+        cam: wm::WinId,
+        side: wm::WinId,
+        cover: wm::WinId,
+    }
+    impl Desktop {
+        fn new(fmt: PixelFormat) -> Self {
+            let mut wm = Compositor::new(ScreenInfo::new(1280, 800, fmt)).unwrap();
+            let cam = wm.create_window("Robotics", Rect::new(13, 231, 490, 546)).unwrap();
+            let side = wm.create_window("Readout", Rect::new(519, 53, 741, 719)).unwrap();
+            let cover = wm.create_window("Status", Rect::new(33, 577, 171, 137)).unwrap();
+            wm.with_window_surface(cover, |s| s.clear(0xff826127)).unwrap();
+            Self { wm, cam, side, cover }
+        }
+        fn draw(&mut self, p: &Panel, old: Option<(robot_packet::Frame,u16)>,
+                feed: &vision_feed::Feed, n: u64, incremental: bool) {
+            if n % 73 == 19 {
+                assert!(self.wm.raise(self.cam));
+            } else if n % 73 == 47 {
+                assert!(self.wm.raise(self.cover));
+            }
+            if n % 3 == 0 {
+                let _ = self.wm.set_pointer((n * 73 % 1280) as i32, (n * 29 % 800) as i32);
+            }
+            let mode = Content::Camera(Some(feed));
+            assert_eq!(self.wm.with_window_surface(self.cam, |s| draw_for(p, s, mode)), Some(true));
+            let foot = self.wm.with_window_surface(self.side, |s| motion_line(s, 33, p.current)).unwrap().unwrap();
+            if incremental {
+                assert!(damage_for(p, old, mode, |r| self.wm.damage_window_rect(self.cam, r)));
+                assert!(self.wm.damage_window_rect(self.side, foot));
+            } else {
+                self.wm.damage_all();
+                assert_eq!(self.wm.compose().pixels, SW*SH);
+            }
+        }
+    }
+
+    #[test]
+    fn frames_survive_worker_and_page_loss() {
+        let name = std::env::var("FORMAT").unwrap();
+        let format = match name.as_str() {
+            "bgr" => PixelFormat::GOP_BGR,
+            "rgb" => PixelFormat::GOP_RGB,
+            "bgra" => PixelFormat::Bgra8888,
+            _ => panic!("invalid pixel format"),
+        };
+        let pages = Pages::new();
+        let (cam, book) = (pages.camera(), pages.journal());
+        let mut feed = vision_feed::Feed::new().unwrap();
+        let mut gate = Gate::new(ARM);
+        let mut rail = Rail::new();
+        let mut model = slide_control::Model::new();
+        let mut bitmap = [0; PIXELS];
+        let mut raw = [0u64; 12];
+        raw[11] = READY;
+        let mut previous_id = 0;
+        let mut ordinal = 0;
+        let mut chain = Chain::new();
+        let mut monitors = vec![vec![0x5a17f3cd; SW*SH]; 4];
+        let mut visible = 0;
+        let mut p = Panel::new();
+        p.mock_open();
+        p.native = true;
+        p.used = 1;
+        p.gap = false;
+        let mut fast = Desktop::new(format);
+        let mut full = Desktop::new(format);
+        let mut old = None;
+        let mut last_frame = 0;
+        let mut retried = false;
+        let mut visits = [0;4];
+        let mut good = 0;
+        let mut failed = 0;
+        let mut reused = 0;
+        let mut partial = 0;
+        let mut stale = [0;2];
+        let mut held = [0;3];
+        let mut moved = [0;4];
+        let mut center_holds = 0;
+        let mut classified = 0;
+        let mut seen = 0;
+        for i in 1..=1500u64 {
+            let now = ARM + 4*i*MS;
+            let no_capture = (342..428).contains(&i);
+            let no_prediction = (751..849).contains(&i);
+            let no_advice = (1206..1306).contains(&i);
+            if !no_capture {
+                feed.service(cam, book, ARM, false, now - 3*MS, Some(&rail.data));
+            }
+            if !no_prediction {
+                if let Some(id) = cam.newer(previous_id, &mut bitmap) {
+                    assert_eq!(pixel_check(&bitmap), id.check);
+                    previous_id = id.seq;
+                    let r = Reading {id, start:now-2*MS, end:now-MS, pred:classify(&bitmap, WEIGHTS)};
+                    raw[..8].copy_from_slice(&r.words());
+                    classified += 1;
+                }
+            }
+            if i > 1 && !no_advice {
+                let a = Advice { seq:i-1, tick:i-1, sensed:now-4*MS, finished:now-MS,
+                    offset:model.infer(i-1, rail.um as u64, rail.speed) };
+                assert!(rail.accept(a, now), "advice {i}");
+            }
+            let change = gate.check(Some(raw), cam, now);
+            let (before, velocity) = (rail.um, rail.speed);
+            let normal = rail.step_with_limit(now, 0, gate.cap as i64);
+            assert_eq!(rail.tick, i);
+            assert!(rail.speed.unsigned_abs() <= gate.cap);
+            if gate.reason == BLOCKED {
+                assert_eq!((rail.um, rail.speed), (before, 0));
+                center_holds += 1;
+            }
+            for (k, range) in [(368..428), (777..849), (1232..1306)].into_iter().enumerate() {
+                if range.contains(&i) {
+                    assert_eq!((rail.um, rail.speed), (before,0), "expired source {k} step {i}");
+                    if k != 2 {
+                        assert_eq!((gate.cap, gate.reason), (0, STALE));
+                    }
+                    held[k] += 1;
+                }
+            }
+            if rail.um != before {
+                match i {
+                    1..=341 => moved[0] += 1,
+                    428..=750 => moved[1] += 1,
+                    849..=1205 => moved[2] += 1,
+                    1306.. => moved[3] += 1,
+                    _ => {}
+                }
+            }
+            if change || ordinal == 0 {
+                ordinal += 1;
+                let mut entry = [0;23];
+                entry[0] = ordinal;
+                entry[1..9].copy_from_slice(&gate.latest().words());
+                entry[9..].copy_from_slice(&[gate.cap,gate.reason,i,now,rail.um as u64,velocity as u64,
+                    normal as u64,rail.speed as u64,rail.data[5],rail.data[6],rail.data[7],rail.data[8],
+                    gate.frames,gate.skipped]);
+                book.push(&entry);
+            }
+            feed.drain(book);
+            if i % 4 != 0 { continue; }
+            let n = i/4;
+            feed.select(book, i, now);
+            let view = feed.view();
+            if (368..428).contains(&i) || (777..849).contains(&i) {
+                assert!(view.is_none());
+                assert_eq!(feed.status(), "Camera expired");
+                stale[usize::from(i > 500)] += 1;
+            }
+            let picture = if let Some(v) = view {
+                assert_eq!(v.reading, gate.latest());
+                assert_eq!((v.cap,v.why), (gate.cap, gate.reason));
+                assert_eq!(pixel_check(v.pixels), v.reading.id.check);
+                assert_eq!(v.age, now-v.reading.id.ns);
+                assert!(v.reading.id.unexpired(now) && v.tick <= i);
+                seen += 1;
+                v.reading.id.seq
+            } else {
+                assert!(matches!(gate.reason, BOOT | STALE | INVALID));
+                0
+            };
+            let repeat = feed.repeats_picture();
+            assert_eq!(repeat, picture != 0 && picture == last_frame);
+            let frame = onboard_wire::screen(&rail.data,0,now).unwrap();
+            p.current = Some(frame);
+            p.history[0] = frame.position;
+            fast.draw(&p, old, &feed, n, true);
+            full.draw(&p, None, &feed, n, false);
+            let cut = n % 17 == 7 || n == 99 || n == 202;
+            let front = visible;
+            let before_cut = cut.then(|| monitors[front].clone());
+            let pixels = fast.wm.compose_and_present(|damage, src, _| {
+                let mut dev = Display { pages:&mut monitors, visible:&mut visible, src, cut };
+                let parts = damage.rects().iter().map(|r| Patch(r.x,r.y,r.w,r.h));
+                let next = chain.submit(parts, damage.pixels, &mut dev);
+                assert_eq!(next.is_some(), !cut);
+                if cut { 0 } else { damage.pixels }
+            });
+            if let Some(frozen) = before_cut {
+                assert_eq!((pixels, visible), (0,front));
+                assert!(monitors[visible] == frozen);
+                assert_eq!(repeat, feed.repeats_picture());
+                old = None;
+                retried = true;
+                failed += 1;
+                continue;
+            }
+            assert!(pixels > 0);
+            if retried { assert_eq!(pixels, SW*SH); }
+            retried = false;
+            if pixels < SW*SH { partial += 1; }
+            assert!(visible != 0 && visible != front);
+            visits[visible] += 1;
+            let gold = full.wm.back_buffer();
+            if let Some(err) = monitors[visible].iter().zip(gold).position(|(a,b)| a != b) {
+                panic!("tick {i} mismatch at {},{} repeat {repeat} page {visible}",err%SW,err/SW);
+            }
+            good += 1;
+            if repeat { reused += 1; }
+            feed.presented(i,now+1);
+            old = Some((frame,frame.position));
+            last_frame = picture;
+        }
+        assert!(monitors[0].iter().all(|&x| x == 0x5a17f3cd));
+        assert!(visits[1..].iter().all(|&n| n > 100));
+        assert_eq!(held, [60,72,74]);
+        assert!(stale.iter().all(|&n| n > 10));
+        assert!(moved.iter().all(|&n| n > 0), "movement {moved:?}");
+        assert!(classified > 130 && seen > 260 && center_holds > 0);
+        assert!(good > 340 && failed >= 20 && good+failed == 375 && !retried);
+        assert!(partial > 200 && reused > 90);
+        println!("FRAMES format={name} accepted={good} interrupted={failed} repeats={reused} incremental={partial} pages={visits:?} pixels={}", (good as u64)*SW as u64*SH as u64);
+        println!("PIPELINE steps=1500 classified={classified} displayed={seen} holds={held:?} stale={stale:?} motion={moved:?} blocked={center_holds}");
+        fast.wm.dispose();
+        full.wm.dispose();
+        println!("PANEL_VERIFIED");
+    }
+}
