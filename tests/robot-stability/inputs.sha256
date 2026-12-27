@@ -24,7 +24,7 @@ cfda2707fae8edcb82455613326f58c3626d6424820eb74a601be1c843ab4d62  revision-f/sou
 0f2b129f4439685937844df134f4918193bd0b0088f3993e11bf4a6a176c1886  revision-f/source/.github/host/reservations.rs
 8c2e7e9b45b632b98278f7ca164dc924617b2ae0d7d4308953ed7a1e4df6418b  revision-f/source/.github/host/rollback.rs
 130bd4bf6c38146160de3b97cb2135fe90c914f94ac47cd91f8318dc7da99356  revision-f/source/.github/host/xsdt.rs
-935e38754c706cf5e8d700708a6c932e458897221e703893e12aa229c314000f  revision-f/source/.github/workflows/aios-host.yml
+3e807efbf79e4f29e10136dec3d0493a48393fb804a974d7fde9b60889bc7b0b  revision-f/source/.github/workflows/aios-host.yml
 1904f042660a407bffb656e35e765a751ece311e1e82220140c802a161c1c0bc  revision-f/source/.gitignore
 ed2f6d8750996fbb3830b4228fd41f61489ccdbf15ddf5161dfbab405cf97afc  revision-f/source/Cargo.lock
 017f4e9fda4477cd3ce6d63bd7ed0b1b465647eb2f63239c527e3c58b1115488  revision-f/source/Cargo.toml
