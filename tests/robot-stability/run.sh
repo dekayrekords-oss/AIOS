@@ -164,6 +164,27 @@ case "$1" in
         grep -E '^(WINDOW |OBSERVE |STREAM )' "$out/duration.log" >> "$GITHUB_STEP_SUMMARY"
         sha256sum --check --quiet window.sha256
         ;;
+    pairs)
+        sha256sum --check --quiet pairs.sha256
+        train
+        "${r[@]}" -Dwarnings --test pairwise/development.rs -o "$out/pair_unit"
+        suite pair_unit 13
+        "${r[@]}" -Dwarnings pairwise/development.rs -o "$out/pair_fit"
+        "$out/pair_fit" train.raw development.raw paired.bin development.jsonl | tee "$out/fit.log"
+        "$out/pair_fit" train.raw development.raw second.bin repeated.jsonl > "$out/repeat.log"
+        cmp paired.bin second.bin
+        cmp development.jsonl repeated.jsonl
+        cmp "$out/fit.log" "$out/repeat.log"
+        test "$(wc -c < paired.bin)" = 223424
+        python3 -I -B pairwise/review.py
+        (set -C; cat pairwise/development.rs pairwise/generated.rs > pairwise/probe.rs)
+        "${r[@]}" -Dwarnings --test pairwise/probe.rs -o "$out/pair_probe"
+        "$out/pair_probe" --test-threads=1 --exact generated::independent_veto_and_crop_check --nocapture | tee "$out/paired.log"
+        grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;' "$out/paired.log"
+        grep '^SYNTHETIC ' "$out/paired.log" >> "$GITHUB_STEP_SUMMARY"
+        sha256sum --check --quiet pairs.sha256
+        summary "PAIRED_OK. Repeated fit matched. Only generated targets were used."
+        ;;
     *) exit 2 ;;
 esac
 check_inputs
