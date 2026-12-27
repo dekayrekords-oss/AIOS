@@ -144,7 +144,7 @@ pub struct RopeTables<'a> {
 }
 
 pub fn rope_table_floats(cfg: &ModelConfig, seq_len: usize) -> usize {
-    seq_len * (cfg.rope_dim / 2)
+    seq_len.saturating_mul(cfg.rope_dim / 2)
 }
 
 /// Prompt tokens that still fit once `context_tokens` already occupy the
@@ -163,7 +163,7 @@ pub fn build_rope<'a>(
     sin: &'a mut [f32],
 ) -> Result<RopeTables<'a>, Error> {
     let pairs = cfg.rope_dim / 2;
-    let need = rope_table_floats(cfg, seq_len);
+    let need = seq_len.checked_mul(pairs).ok_or(Error::Overflow)?;
     if pairs == 0 || cos.len() < need || sin.len() < need {
         return Err(Error::BufferTooSmall);
     }
@@ -175,9 +175,11 @@ pub fn build_rope<'a>(
             sin[pos * pairs + i] = sin_f32(angle);
         }
     }
+    // Only the initialized prefix is usable, even when the caller reuses
+    // unequal or oversized buffers from a longer sequence.
     Ok(RopeTables {
-        cos,
-        sin,
+        cos: &cos[..need],
+        sin: &sin[..need],
         pairs,
         rope_dim: cfg.rope_dim,
         half_split: cfg.arch.rope_half_split(),
@@ -250,8 +252,19 @@ fn sin_f32(x: f32) -> f32 {
 
 impl RopeTables<'_> {
     /// Rotate one head's first `rope_dim` channels, in place.
+    fn row_start(&self, pos: usize) -> Result<usize, Error> {
+        let first = pos.checked_mul(self.pairs).ok_or(Error::InvalidRope)?;
+        let end = first.checked_add(self.pairs).ok_or(Error::InvalidRope)?;
+        if end > self.cos.len() {
+            return Err(Error::InvalidRope);
+        }
+        Ok(first)
+    }
+
     pub fn apply(&self, vec: &mut [f32], head_base: usize, pos: usize) -> Result<(), Error> {
-        if pos * self.pairs + self.pairs > self.cos.len() {
+        let first = self.row_start(pos)?;
+        // Check the entire head before rotating its first pair.
+        if head_base.checked_add(self.rope_dim).ok_or(Error::InvalidRope)? > vec.len() {
             return Err(Error::InvalidRope);
         }
         for i in 0..self.pairs {
@@ -260,11 +273,8 @@ impl RopeTables<'_> {
             } else {
                 (head_base + 2 * i, head_base + 2 * i + 1)
             };
-            if b >= vec.len() {
-                return Err(Error::InvalidRope);
-            }
-            let c = self.cos[pos * self.pairs + i];
-            let s = self.sin[pos * self.pairs + i];
+            let c = self.cos[first + i];
+            let s = self.sin[first + i];
             let x = vec[a];
             let y = vec[b];
             vec[a] = x * c - y * s;
@@ -410,6 +420,21 @@ pub fn forward_zone(
     if token >= cfg.vocab_size {
         return Err(Error::InvalidToken);
     }
+    // Refuse invalid positions and overfull attention before begin_token
+    // can reserve a row or evict a live one. A full ring replaces one row.
+    cfg.validate()?;
+    rope.row_start(pos)?;
+    if rope.rope_dim != cfg.rope_dim || rope.half_split != cfg.arch.rope_half_split() {
+        return Err(Error::InvalidRope);
+    }
+    let selected = kv.zone(zone);
+    let growth = usize::from(selected.len() < selected.cap());
+    let tokens = kv.total_tokens().checked_add(growth).ok_or(Error::Overflow)?;
+    let att_per_head = scratch.att.len() / cfg.heads;
+    if tokens > att_per_head || scratch.q.len() < cfg.dim || scratch.k.len() < cfg.kv_dim() {
+        return Err(Error::BufferTooSmall);
+    }
+
     let head_dim = cfg.head_dim();
     let kv_mul = cfg.kv_mul();
     let inv_sqrt_head = inv_sqrt_f32(head_dim as f32);
@@ -489,11 +514,7 @@ pub fn forward_zone(
         kv.write_layer(zone, layer, scratch.k, scratch.v)?;
 
         let zones: [&ZoneBuf<'_>; 3] = [&kv.pinned, &kv.delta, &kv.ephemeral];
-        let tokens = kv.pinned.len() + kv.delta.len() + kv.ephemeral.len();
-        let att_per_head = scratch.att.len() / cfg.heads;
-        if tokens > att_per_head {
-            return Err(Error::BufferTooSmall);
-        }
+        debug_assert_eq!(tokens, kv.total_tokens());
         for h in 0..cfg.heads {
             let scores = &mut scratch.att[h * att_per_head..(h + 1) * att_per_head];
             let kv_head = h / kv_mul;

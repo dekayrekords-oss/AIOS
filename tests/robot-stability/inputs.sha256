@@ -341,7 +341,7 @@ b5f296131e88146b230be1113ae1b2710f04963ad1ab55b2bd3d767f2770ac46  revision-f/sou
 5e84a328933495d3682a543d029fab494e983699c43cf91c55ab6542406d6d0f  revision-f/source/sdk/m2_gguf/src/gguf.rs
 516eb504895931deafd4c640f94e7155d12f0733856b49d40b3f08e464491801  revision-f/source/sdk/m2_gguf/src/kv.rs
 a3778d04d4b9fbcadfb667223694ede12dc7c8fd14d808cdef51ef6f78b2c332  revision-f/source/sdk/m2_gguf/src/lib.rs
-afb2533224383d2fc7bfdf1c1347b1c9053855419570fae3d0f5c0c751a13767  revision-f/source/sdk/m2_gguf/src/model.rs
+21af9c87806934ac3b2c398afb50443a090b3490cf949baead834588b775cee4  revision-f/source/sdk/m2_gguf/src/model.rs
 c9810cd0a9d74462984f1f10395d044623d44aa2ad52175dcdf7f67a87c96c4d  revision-f/source/sdk/m2_gguf/src/par.rs
 b7d3fd0c52ec11b8786828a99edbc73a801cd9bfbd2bd2f706a476e6cfe7f702  revision-f/source/sdk/m2_gguf/src/quant.rs
 46424282f0d1f5f3f02206691a2ae55777c10872c8004acf5ab6d5fb8d0cd6b2  revision-f/source/sdk/m2_gguf/src/quant/simd.rs
