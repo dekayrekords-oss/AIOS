@@ -32,9 +32,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "ce10f6a9562023f104e5578cc1f67f44a5d247594519b8c32cf57f5eae700891",
-    "from-fat.efi": "ce10f6a9562023f104e5578cc1f67f44a5d247594519b8c32cf57f5eae700891",
-    "base.img": "f9c4b92c459a96e0895a229b617844de7ba1f7b50806ec3f0da2bbd1c450ca2e"
+    "aios-kernel.efi": "b5c4a5714a7cf30507ed9f4f0cc6fd3d2410ce6bbc2e45b9326193e5c33e509b",
+    "from-fat.efi": "b5c4a5714a7cf30507ed9f4f0cc6fd3d2410ce6bbc2e45b9326193e5c33e509b",
+    "base.img": "c4a96d3add84d0793fa075c121b5c88be21d160fec3796dde52e5f2e9ebe5f8b"
 }
 SOURCE = {
     "probe.py": "747c53d268177cd30740194a69af9187a7677592513d391a214c5572b7fef134",
@@ -154,6 +154,26 @@ def faults(raw):
 def retire(run):
     raw = (run / "serial.log").read_bytes()
     faults(raw)
+    # These are native AIOS user processes before the desktop test.
+    chain = [
+        b"[MODEL-CHECK] begin", b"[TEST:BEGIN] m2.llm_par_concurrent",
+        b"[TEST:PASS] m2.llm_par_concurrent",
+        b"[TEST:BEGIN] m3.live_context_changes_tokens",
+        b"[TEST:PASS] m3.live_context_changes_tokens",
+        b"[MODEL-CHECK] passed", b"[DESKTOP] boot screen=1280x800",
+    ]
+    need(all(raw.count(x)==1 for x in chain) and
+         all(raw.index(x)<raw.index(y) for x,y in zip(chain,chain[1:])), "native marker order")
+    part = raw[raw.index(chain[0]):raw.index(chain[-2])]
+    need(b"[TEST:SKIP]" not in part and part.count(b"[TEST:BEGIN]")==2, "native subset")
+    m2 = re.findall(rb"m2: m2\.llm_par_concurrent worker=Some\(0\) verified=true verifier=Some\(0\) done=5 served=5 refused=0 max_active=(\d+) elapsed_ms=(\d+) active=\((\d+)->(\d+)\)", part)
+    need(len(m2)==1 and int(m2[0][0])>=4 and m2[0][2]==m2[0][3], "native batch metrics")
+    m3 = re.findall(rb"m3: live diag worker_rc=0 serve2_rc=0 rt_rc=0 ai_rc=0 turns=2 delta_fw=(\d+)",part)
+    need(len(m3)==1 and int(m3[0])>=2, "native live exits")
+    need(part.count(b"m3: test=m3.live_context_changes_tokens discovery_ipc=0 tokens_changed=1 zone1_reprefill=0 torn=0 rt_misses=0")==1, "native live metrics")
+    print("EMBEDDED_BATCH requests=5 worker=0 verifier=0 active_peak=%d elapsed_ms=%d channel_delta=0" %
+          (int(m2[0][0]),int(m2[0][1])))
+    print("EMBEDDED_LIVE turns=2 tokens=8 delta_updates=%d changed=1 reprefill=0 torn=0 rt_misses=0 exits=0" % int(m3[0]))
     cpus = re.findall(rb"\[SMP\]\s+cpu(\d+): apic_id=(\d+) state=(?:online|parked) init_count=1 ", raw)
     need(sorted(cpus) == [(b"0", b"0"), (b"1", b"1"), (b"2", b"2"), (b"3", b"3")], "smp inventory")
     for phrase in (b"[TEST:PASS] smp cpus=4 verdict=1", b"[VISION] ready mask=8 image_pages=4",
@@ -325,9 +345,9 @@ def operate(run, media, verify, built):
                 print("QEMU diagnostics", re.sub(rb"[^a-zA-Z0-9 ,_.:=/-]", b" ", txt[:500]).decode())
             log = (run / "serial.log").read_bytes()
             for row in log.splitlines():
-                if row.startswith((b"[DESKTOP] boot screen=", b"[ONBOARD]", b"[VISION]", b"[PANIC]",
+                if row.startswith((b"[MODEL-CHECK]", b"m2:", b"m3:", b"m1:", b"[TEST:", b"[DESKTOP] boot screen=", b"[ONBOARD]", b"[VISION]", b"[PANIC]",
                                    b"[FATAL]", b"[SCANOUT]", b"[TEST:FAIL]", b"[BOOT] ERROR")):
-                    print("SERIAL", re.sub(rb"[^a-zA-Z0-9 ,_:.=/%()\[\]-]", b" ", row[:230]).decode())
+                    print("SERIAL", re.sub(rb"[^a-zA-Z0-9 ,_:.=/%()\[\]-]", b" ", row[:300]).decode())
         need(rc == 0 and quit_ack and not txt, "clean QMP retirement")
         retire(run)
         chat.verify(observer_tap.joints)
