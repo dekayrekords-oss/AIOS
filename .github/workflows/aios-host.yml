@@ -1,5 +1,5 @@
 name: AIOS public host checks
-run-name: B141G · Recheck the camera age fix and cross build the controller
+run-name: B141H · Verify sensor freshness, request delivery, inference, control and packaging
 'on':
   workflow_dispatch:
 permissions:
@@ -10,26 +10,38 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/robot-b141g-clock-20261227'
-    name: B141G host / ${{ matrix.check }}
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/robot-read-consistency-141v'
+    name: B141H host / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        check: [host-tests, bridge-worker-kernel, physical-ranges, reservations]
+        check: [fresh-debug, fresh-release, selection-debug, selection-release, retry, package]
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
+      SOURCE_SHA: 'c10cfdd9cfbea52a1675d2114e890e84b82345c2'
       REVISION: desktop-boot
     steps:
+      - name: Install Ubuntu software emulation and FAT tools
+        if: matrix.check == 'package'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS" = Linux
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" != 0
+          sudo -n apt-get -q update
+          sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -qy --no-install-recommends install qemu-system-x86 ovmf mtools
+          dpkg-query -W qemu-system-x86 ovmf mtools
+          sha256sum /usr/bin/qemu-system-x86_64 /usr/share/OVMF/OVMF_{CODE,VARS}_4M.fd
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
+          ref: 'c10cfdd9cfbea52a1675d2114e890e84b82345c2'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -41,36 +53,44 @@ jobs:
           rustup show active-toolchain
           rustc -Vv
           test "$(rustc -V | cut -d' ' -f2)" = 1.98.0
-          echo "B141G portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Exercise 3024 timing traces and all 97 controller, vision and desktop tests
-        if: matrix.check == 'host-tests'
+          echo "B141H portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check selected numerical, simultaneous or package workload
         shell: bash
+        env:
+          MODE: ${{ matrix.check }}
         run: |
           set -euo pipefail
-          for part in receipt-age host-tests; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Compile 33 programs, link UEFI and verify all 34 embeddings
-        if: matrix.check == 'bridge-worker-kernel'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in bridge-worker-kernel; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Train on procedural images and test 3480 obstruction sequences
-        if: matrix.check == 'physical-ranges'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in physical-ranges; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Exercise concurrent inference and ROS plus two simulated hours
-        if: matrix.check == 'reservations'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in concurrent endurance; do
-            bash tests/robot-stability/run.sh "$part"
-          done
+          case "$MODE" in
+            fresh-debug|fresh-release)
+              echo "5ec17bdfce1bc2f2044599f4a36803abecb35be4df1639af461335a30f21c3b6  tests/robot-stability/freshness.sh" | sha256sum --check
+              echo "7efd5841123cfd93767a153cb7a9d6d68679161b70ff82e1026f85478a9857fe  tests/robot-stability/turns.sh" | sha256sum --check
+              bash tests/robot-stability/freshness.sh "$MODE"
+              native=checked
+              if [[ "$MODE" = fresh-release ]]; then native=optimized; fi
+              bash tests/robot-stability/turns.sh "$native" ;;
+            library)
+              echo "7efd5841123cfd93767a153cb7a9d6d68679161b70ff82e1026f85478a9857fe  tests/robot-stability/turns.sh" | sha256sum --check
+              bash tests/robot-stability/turns.sh library ;;
+            selection-debug|selection-release)
+              echo "e7289b91db8cc9f1972b49c5af3865074d306e96c10705e76ad545dad13c6316  tests/robot-stability/selection.sh" | sha256sum --check
+              echo "e77f6e6f70aabc42db5573f8b2823a385e6c6f0b4a6c695a049d2f74408a21d6  tests/robot-stability/attention.sh" | sha256sum --check
+              bash tests/robot-stability/selection.sh "$MODE"
+              suffix=release
+              if [[ "$MODE" = selection-debug ]]; then suffix=debug; fi
+              bash tests/robot-stability/attention.sh "attention-$suffix"
+              echo "8c8d80731b7166ae9eafd9db5879b855e2b7850a9faf59ce824110c430d7723d  tests/robot-stability/numeric.sh" | sha256sum --check
+              echo "271cb1a56aef5bc1b259773233779bf229090952ee89bb291338c865f9b42289  tests/robot-stability/admit.sh" | sha256sum --check
+              bash tests/robot-stability/numeric.sh "numeric-$suffix"
+              if [[ "$MODE" = selection-debug ]]; then
+                bash tests/robot-stability/admit.sh memory-debug
+              else
+                bash tests/robot-stability/admit.sh memory-release
+              fi ;;
+            retry)
+              echo "a2da533d23a688549283eed51a0a43332d851582bffca4d952c8e2288fe45aef  tests/robot-stability/joint.sh" | sha256sum --check
+              bash tests/robot-stability/joint.sh "$MODE" ;;
+            package)
+              echo "8a0fcf8a115decd17eb87dc6bf0fc741b1d7326ed59a220ee4371c6ca9d42709  tests/robot-stability/check.sh" | sha256sum --check
+              bash tests/robot-stability/check.sh "$MODE" ;;
+            *) exit 2 ;;
+          esac
