@@ -55,7 +55,8 @@ pub struct Gate {
     lo: u64,
     last: Reading,
     last_check: u64,
-    window: [u64; 2],
+    // Exposure time and proposed limit for the previous two accepted frames.
+    window: [(u64, u64); 2],
     pub cap: u64,
     pub reason: u64,
     pub frames: u64,
@@ -69,7 +70,7 @@ impl Gate {
             lo: arm,
             last: Reading::default(),
             last_check: 0,
-            window: [0; 2],
+            window: [(0, 0); 2],
             cap: 0,
             reason: BOOT,
             frames: 0,
@@ -83,7 +84,7 @@ impl Gate {
         if self.reason != why {
             self.lo = self.lo.max(now)
         }
-        self.window = [0; 2];
+        self.window = [(0, 0); 2];
         self.cap = 0;
         self.reason = why;
     }
@@ -138,7 +139,7 @@ impl Gate {
             || r.id.ns - self.last.id.ns >= TTL
             || !self.last.id.unexpired(now)
         {
-            self.window = [0; 2]
+            self.window = [(0, 0); 2]
         }
         self.skipped += r.id.seq - self.last.id.seq - 1;
         self.last = r;
@@ -146,8 +147,15 @@ impl Gate {
         let (proposal, kind) = limit(r.pred);
         // A tightening is immediate. To relax, all three distinct, consecutive
         // observations must permit at least the new ceiling. Duplicates never vote.
-        self.cap = proposal.min(self.window[0]).min(self.window[1]);
-        self.window = [self.window[1], proposal];
+        let [(first_ns, first), (_, second)] = self.window;
+        let ceiling = proposal.min(first).min(second);
+        // A delayed third frame can arrive while its predecessor is fresh
+        // but the first vote has expired. Never raise on that old vote.
+        // Accepted exposure times increase strictly and never exceed now.
+        if ceiling <= self.cap || now - first_ns < TTL {
+            self.cap = ceiling;
+        }
+        self.window = [self.window[1], (r.id.ns, proposal)];
         self.reason = if self.cap < proposal { ARMING } else { kind };
     }
 }
