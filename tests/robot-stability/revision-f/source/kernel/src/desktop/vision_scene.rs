@@ -60,6 +60,28 @@ pub fn snapshot(dst: &mut Rgb, seq: u64, um: u64, lab: bool) {
         gain,
         (seq % 200) as usize + mm as usize,
     );
+    // CI lab stimulus, excluded from the ordinary build. Only image
+    // memory changes here. Workers still receive the usual pixel stream.
+    if lab {
+        match seq {
+            696..=698 => {
+                for y in 20..26 {
+                    dst[y * W + 64] = 0;
+                }
+            }
+            744..=746 => {
+                for y in 30..35 {
+                    dst[y * W + 31] = rgb(1, 9, 7);
+                }
+            }
+            1464..=1466 | 1512..=1514 => {
+                let x = if seq < 1500 { 64 } else { 31 };
+                let pixel = &mut dst[28 * W + x];
+                *pixel ^= 1 << 5;
+            }
+            _ => {}
+        }
+    }
 }
 pub const BYTES: usize = SIDE * SIDE * 2;
 pub const TARGET: u16 = rgb(18, 48, 27);
