@@ -194,6 +194,17 @@ case "$1" in
         sha256sum --check --quiet age.sha256
         summary "AGE_OK. All cases agree with the independent controller clock."
         ;;
+    dialog)
+        sha256sum --check --quiet reset.sha256
+        status=0
+        timeout 120 python3 -I -B reset.py | tee "$out/boundary.log" || status=$?
+        sha256sum --check --quiet reset.sha256
+        check_inputs
+        echo "749 original inputs and 3 dialog inputs verified again" | tee -a "$GITHUB_STEP_SUMMARY"
+        grep -E '^BOUNDARY(_END)? ' "$out/boundary.log" >> "$GITHUB_STEP_SUMMARY"
+        test "$status" = 0
+        grep -Fxq 'BOUNDARY_END checks=12 violations=0 invalid_controls=24 alive=0' "$out/boundary.log"
+        ;;
     *) exit 2 ;;
 esac
 check_inputs
