@@ -19,7 +19,7 @@ TEST = ROOT / "tests/robot-stability"
 FIRMWARE = Path("/usr/share/OVMF")
 EMULATOR = Path("/usr/bin/qemu-system-x86_64")
 CATALOG = "403435c98ce4a1197ff6bcdd975fa9ad10b110ac46179ca9e451094ac754a4ce"
-BUILDER = "717629ce334247a81759c52408f44f6223433047d48311e11bce27587654886e"
+BUILDER = "74c2a0cf052b18dcdcb66a9c9b094107c1936af9736c7cfdb508c38d686b038d"
 SELF = Path(__file__).absolute()
 
 
@@ -286,4 +286,7 @@ def main(executor=execute):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        print("LOCK_ABSENT", not os.path.lexists(LOCK), flush=True)

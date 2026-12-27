@@ -108,9 +108,12 @@ fn shape(p: &mut Assistant, pixels: &mut [u32], cols: usize, fmt: PixelFormat)
     (d.full,d.rows().to_vec())
 }
 
-fn line(pixels:&[u32], cols:usize, row:usize, expected:&str, ink:u32, background:u32) {
+fn line(pixels:&[u32], cols:usize, row:usize, expected:&str, ink:u32, background:u32, fmt:PixelFormat) {
     let stride=32+cols*13+7;
     for (j,c) in expected.chars().chain(std::iter::repeat(' ')).take(cols).enumerate() {
+        let (c,ink)=if row==24 && j>=expected.len() {
+            ('-',fmt.pack(80,108,134))
+        } else { (c,ink) };
         let glyph=glyph_or_fallback(c);
         for y in 0..16 {
             for x in 0..12 {
@@ -147,7 +150,7 @@ fn visible_and_compact_connection_damage() {
                     if cols >= 51 { assert_eq!(dirty,[5,24]); }
                     else { assert_eq!(dirty,[24]); }
                 }
-                if cols>=51 {line(&pixels,cols,5,welcome,ink,fmt.pack(16,24,35));}
+                if cols>=51 {line(&pixels,cols,5,welcome,ink,fmt.pack(16,24,35),fmt);}
                 let (hint,fg)=match state {
                     Checking=>("  Checking local link...",ink),
                     NoReply if cols>=46=>("  No reply. Reopen to start a fresh chat.",ink),
@@ -155,7 +158,7 @@ fn visible_and_compact_connection_damage() {
                     Answered if cols>=49=>("  Enter sends   Up recalls   PgUp / PgDn scroll  ",fmt.pack(190,205,220)),
                     Answered=>("  Enter sends  ",fmt.pack(190,205,220)),
                 };
-                line(&pixels,cols,24,hint,fg,fmt.pack(20,33,48));
+                line(&pixels,cols,24,hint,fg,fmt.pack(20,33,48),fmt);
                 p.set_contact(state);
                 assert_eq!(shape(&mut p,&mut pixels,cols,fmt),(false,vec![]));
                 assert!(p.messages().is_empty());
@@ -180,7 +183,7 @@ fn transport_loss_does_not_produce_or_erase_a_reply() {
         a.set_contact(LocalContact::Checking);
         shape(&mut a,&mut pixels,55,PixelFormat::GOP_RGB);
         line(&pixels,55,24,"  Waiting for reply  Esc stops",PixelFormat::GOP_RGB.pack(255,215,125),
-             PixelFormat::GOP_RGB.pack(20,33,48));
+             PixelFormat::GOP_RGB.pack(20,33,48),PixelFormat::GOP_RGB);
         if x==0 {
             a.set_contact(LocalContact::NoReply);
             assert!(a.fail_request(id,"Local model channel unavailable"));

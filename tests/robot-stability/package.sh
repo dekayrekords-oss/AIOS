@@ -11,7 +11,7 @@ echo "403435c98ce4a1197ff6bcdd975fa9ad10b110ac46179ca9e451094ac754a4ce  $src/inp
 # prior branch. Stop before the other matrix arms and keep their workdir.
 source <(sed -n '8,17p;20,57p' "$src/turns.sh")
 check_inputs
-echo "4d13606708d8c0108f1ca16889a5e92e2183d3fcc1ff5abeaf8bb4c1e50e4751  contact.rs" | sha256sum --check
+echo "9f740cc1a706311aca175f3613654aaf46af992e18467d6537750237e9dcf252  contact.rs" | sha256sum --check
 rustc --edition=2021 --crate-type rlib --crate-name aios_text_render revision-f/source/desktop/text/src/lib.rs -o "$out/libaios_text_render.rlib"
 for pass in checked optimized; do
     flags=(-C debuginfo=0 -C overflow-checks=on)
