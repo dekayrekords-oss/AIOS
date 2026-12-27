@@ -149,6 +149,21 @@ case "$1" in
         done
         echo "3c82b5f78eb53cb2b0a0362f5e76b3ea880b2fc046c2263a6d27d89f393a3cae  parallel.rs" | sha256sum --check --quiet
         ;;
+    endurance)
+        summary "Two hours of logical time, all controller periods, camera deadlines, journal turnover and delayed recovery."
+        sha256sum --check --quiet window.sha256
+        train
+        compile_libs
+        (set -C; cat parallel.rs window_driver.rs > duration_root.rs)
+        "${r[@]}" --test -Dwarnings duration_root.rs \
+            --extern aios_bus="$out/libaios_bus.rlib" \
+            --extern m1_infer="$out/libm1_infer.rlib" -o "$out/endurance"
+        timeout 360 "$out/endurance" --test-threads=1 --exact long_window::spans_full_session --nocapture | tee "$out/duration.log"
+        grep -Fxq 'ENDURANCE_OK' "$out/duration.log"
+        grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;' "$out/duration.log"
+        grep -E '^(WINDOW |OBSERVE |STREAM )' "$out/duration.log" >> "$GITHUB_STEP_SUMMARY"
+        sha256sum --check --quiet window.sha256
+        ;;
     *) exit 2 ;;
 esac
 check_inputs
