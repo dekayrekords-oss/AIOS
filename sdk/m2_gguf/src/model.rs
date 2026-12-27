@@ -647,14 +647,17 @@ pub fn forward_zone(
     )
 }
 
-/// Greedy argmax. Ties resolve to the lowest index, deterministically.
+/// Greedy argmax of finite, unmasked scores. Ties resolve to the lowest index.
 pub fn argmax(logits: &[f32]) -> Result<usize, Error> {
     if logits.is_empty() {
         return Err(Error::BufferTooSmall);
     }
     let mut best = 0usize;
-    for i in 1..logits.len() {
-        if logits[i] > logits[best] {
+    for (i, &score) in logits.iter().enumerate() {
+        if !score.is_finite() {
+            return Err(Error::NonFiniteLogits);
+        }
+        if score > logits[best] {
             best = i;
         }
     }
@@ -662,9 +665,13 @@ pub fn argmax(logits: &[f32]) -> Result<usize, Error> {
 }
 
 /// Top-k indices into a caller buffer, ordered by descending logit.
+/// Reject non-finite, unmasked scores before modifying any output.
 pub fn top_k(logits: &[f32], k: usize, out: &mut [usize]) -> Result<usize, Error> {
     if k == 0 || out.len() < k || k > logits.len() {
         return Err(Error::BufferTooSmall);
+    }
+    if logits.iter().any(|score| !score.is_finite()) {
+        return Err(Error::NonFiniteLogits);
     }
     for slot in out.iter_mut().take(k) {
         *slot = usize::MAX;

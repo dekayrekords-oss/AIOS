@@ -54,6 +54,8 @@ pub enum Error {
     InvalidConfig(&'static str),
     /// A tokenizer token id is outside the vocabulary.
     InvalidToken,
+    /// An unmasked model score was NaN or infinite.
+    NonFiniteLogits,
     /// The prompt does not fit the sequence left after the pinned context and
     /// warm deltas. `needed` is the prompt's size in tokens, or in bytes when
     /// the staging buffer could not even tokenize it (`bytes`); `limit` is how
@@ -96,6 +98,7 @@ impl fmt::Display for Error {
             Self::BufferTooSmall => write!(f, "caller buffer too small"),
             Self::InvalidConfig(why) => write!(f, "invalid model config: {why}"),
             Self::InvalidToken => write!(f, "invalid tokenizer token id"),
+            Self::NonFiniteLogits => write!(f, "non-finite model logits"),
             Self::PromptTooLong {
                 needed,
                 limit,

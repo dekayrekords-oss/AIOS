@@ -897,10 +897,20 @@ fn reply_par_error(
     req: &LlmRequest,
     reason: &[u8],
 ) -> Result<(), isize> {
+    publish_par_error(resp_pub, req.req_id, req.trace_id, req.seq_id, reason)
+}
+
+fn publish_par_error(
+    resp_pub: &mut RingPublisher,
+    req_id: u64,
+    trace_id: u64,
+    seq_id: u32,
+    reason: &[u8],
+) -> Result<(), isize> {
     let mut resp = LlmResponse {
-        req_id: req.req_id,
-        trace_id: req.trace_id,
-        seq_id: req.seq_id,
+        req_id,
+        trace_id,
+        seq_id,
         tokens_generated: 0,
         prefill_ns: 0,
         decode_ns: 0,
@@ -915,7 +925,7 @@ fn reply_par_error(
     resp.text[..n].copy_from_slice(&reason[..n]);
     let mut raw = [0u8; LlmResponse::BYTES];
     resp.to_bytes(&mut raw).map_err(|_| 10isize)?;
-    publish_par(resp_pub, &raw, req.req_id)
+    publish_par(resp_pub, &raw, req_id)
 }
 
 /// Refuse one request whose prompt does not fit, using the same reply text as
@@ -1157,7 +1167,24 @@ fn sample_par(
     resp_pub: &mut RingPublisher,
     seq_len: usize,
 ) -> Result<bool, isize> {
-    let id = argmax(scratch.logits).map_err(|_| 9isize)? as u32;
+    let id = match argmax(scratch.logits) {
+        Ok(id) => id as u32,
+        Err(Error::NonFiniteLogits) => {
+            // Earlier valid chunks may already be visible. End only this
+            // request, before advancing its token count or publishing DONE.
+            publish_par_error(
+                resp_pub,
+                seq.req_id,
+                seq.trace_id,
+                seq.seq_id,
+                b"Invalid model output.",
+            )?;
+            seq.cancel();
+            batch.complete(slot);
+            return Ok(false);
+        }
+        Err(_) => return Err(9),
+    };
     let eos = if seq.flags & REQ_FLAG_STOP_ON_EOS != 0 {
         aios_gguf::Tokenizer::new(&loaded.gguf)
             .ok()

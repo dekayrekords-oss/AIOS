@@ -12,7 +12,7 @@ echo "7dbe5ba167c91a0e825e5b4247a27100a18b1ed4223878f854e9904c5574b500  tests/ro
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
 echo "72798301090adff6856bf574032e9ed511439a13c44ade7b6107c3c6ff65eb17  admit.rs" | sha256sum --check
 echo "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f  disk.py" | sha256sum --check
-echo "21af9c87806934ac3b2c398afb50443a090b3490cf949baead834588b775cee4  revision-f/source/sdk/m2_gguf/src/model.rs" | sha256sum --check
+echo "409e3bddd98628a4264a2b6cd75c08bc750d6e3b576303f06f2e8446ac30c3e2  revision-f/source/sdk/m2_gguf/src/model.rs" | sha256sum --check
 target=$(sha256sum revision-f/source/user/m2_llm_worker/src/main.rs | cut -d' ' -f1)
 grep -Fx "$target  revision-f/source/user/m2_llm_worker/src/main.rs" inputs.sha256
 python3 -I -B disk.py "$target"
