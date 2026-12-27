@@ -48,11 +48,12 @@ fn poll() { thread::sleep(Duration::from_micros(180)); }
 // all readers poll, nobody registers a blocking wait.
 struct Topic(std::ptr::NonNull<u8>);
 impl Topic {
-    const LAYOUT: std::alloc::Layout =
-        std::alloc::Layout::from_size_align(8192, 4096).unwrap();
+    fn layout() -> std::alloc::Layout {
+        std::alloc::Layout::from_size_align(8192, 4096).unwrap()
+    }
     fn new(schema: u64, age: u64) -> Self {
         let mem = Self(std::ptr::NonNull::new(
-            unsafe { std::alloc::alloc_zeroed(Self::LAYOUT) }).unwrap());
+            unsafe { std::alloc::alloc_zeroed(Self::layout()) }).unwrap());
         let cfg = Config::latest(schema,1,128).with_max_age_ns(age);
         unsafe { Region::init(mem.0.as_ptr(), 8192, cfg) }.unwrap();
         mem
@@ -60,7 +61,7 @@ impl Topic {
     fn addr(&self) -> usize { self.0.as_ptr() as usize }
 }
 impl Drop for Topic {
-    fn drop(&mut self) { unsafe { std::alloc::dealloc(self.0.as_ptr(),Self::LAYOUT); } }
+    fn drop(&mut self) { unsafe { std::alloc::dealloc(self.0.as_ptr(),Self::layout()); } }
 }
 unsafe fn attach(addr: usize) -> Region {
     unsafe { Region::attach(addr as *mut u8, 8192, Kind::Latest) }.unwrap()

@@ -134,7 +134,7 @@ case "$1" in
         ;;
     concurrent)
         summary "Concurrent controller, two Latest topics, independent observer, vision and dense CPU inference."
-        echo "9e44e5510db732719a7ea95c6264e0d97700ef3751b12b4e5556624a5379dcc8  parallel.rs" | sha256sum --check --quiet
+        echo "3c82b5f78eb53cb2b0a0362f5e76b3ea880b2fc046c2263a6d27d89f393a3cae  parallel.rs" | sha256sum --check --quiet
         train
         compile_libs
         "${r[@]}" --test -Dwarnings parallel.rs \
@@ -147,7 +147,7 @@ case "$1" in
             grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;' "$out/trial-$trial.log"
             grep -E '^(GRID |POLICY |STOP |PROGRESS |CROSSCHECK )' "$out/trial-$trial.log" >> "$GITHUB_STEP_SUMMARY"
         done
-        echo "9e44e5510db732719a7ea95c6264e0d97700ef3751b12b4e5556624a5379dcc8  parallel.rs" | sha256sum --check --quiet
+        echo "3c82b5f78eb53cb2b0a0362f5e76b3ea880b2fc046c2263a6d27d89f393a3cae  parallel.rs" | sha256sum --check --quiet
         ;;
     *) exit 2 ;;
 esac
