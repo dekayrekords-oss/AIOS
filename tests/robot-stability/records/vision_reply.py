@@ -707,8 +707,16 @@ class LocalModel:
             raise failures[0]
 
     def reset(self):
-        self.retire('new_chat')
-        self.history.clear();self._facts.clear()
+        try:
+            self.retire('new_chat')
+        finally:
+            self.history.clear()
+            self._facts.clear()
+
+    def begin_context(self):
+        # Keep an unused warm worker only if it has no conversation state.
+        if not (self.fresh and not self.history and not self._facts and not self.staged):
+            self.reset()
 
     def release_if_idle(self):
         if self.child and not self.staged and time.monotonic()-self.since>=self.idle_seconds:
@@ -720,7 +728,7 @@ class LocalModel:
             if stop.is_set() or cancel():raise Cancelled()
             if time.monotonic()-start>65:raise Failed('Local model timed out. Try a shorter question.')
         try:
-            if reset and not (self.fresh and not self.history and not self.staged):self.reset()
+            if reset:self.begin_context()
             guard()
             insist(not self.staged)
             self.want=False
@@ -1045,6 +1053,9 @@ class Bridge:
                 rec.setdefault('visible_prefixes',[]).append(prefix)
                 self.progress=(seq,q,prefix)
         try:
+            # N1 starts a new conversation even when its first sensor read
+            # fails or its camera preview is canceled before generation.
+            if reset:self.model.begin_context()
             question=q
             obs=alongside=None
             visual=self.eyes['interested'](q)
@@ -1077,7 +1088,7 @@ class Bridge:
                     end=time.monotonic_ns()
                     rec.update(previews=1,sensor_receipt_ns=end-received,preview_start_ns=submitted-received,
                                sensor_transfer_ns=end-submitted,first_visible_s=round((end-received)/1e9,5))
-            answer=self.model.generate(reset,question,self.stop,rec,lambda: bool(select.select([self.from_guest],[],[],0)[0]),
+            answer=self.model.generate(False,question,self.stop,rec,lambda: bool(select.select([self.from_guest],[],[],0)[0]),
                                        publish if not seen and (not obs or alongside) else None,immediate if obs else None,
                                        None if alongside else obs,eye_sample=seen,**({'alongside':alongside} if alongside else {}))
             if seen:
