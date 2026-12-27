@@ -1,0 +1,305 @@
+"""Regression witness for the synthetic guest only. No photo or model service."""
+import binascii
+import collections
+import hashlib
+import json
+import re
+import struct
+
+MS = 10**6
+TTL = 90*MS
+PERIOD = 33333333
+WORDS = 96*64
+partial = False
+def signed(v):return v-(1<<64) if v>=(1<<63) else v
+def sha(x):return hashlib.sha256(x).hexdigest()
+def read(p):assert not p.is_symlink();return p.read_bytes()
+def crc(b):assert binascii.crc_hqx(b[:-2],65535)==int.from_bytes(b[-2:],'little')
+def parse(raw):
+ cursor=0
+ while cursor<len(raw):
+  if partial and len(raw)-cursor<6:break
+  assert raw[cursor:cursor+4]==b'EYE1',cursor
+  kind=chr(raw[cursor+4]);count=raw[cursor+5]
+  assert count==dict(A=6,C=5,R=23,P=5,Z=8)[kind]
+  after=cursor+8*(1+count)
+  if partial and after>len(raw):break
+  assert after<=len(raw)
+  crc(raw[cursor:after])
+  yield kind,struct.unpack_from('<%dQ'%count,raw,cursor+6)
+  cursor=after
+
+names=['Clear belt','Lucky cat','Red car','Toy truck','Green frog','Glue bottle','Wood house','Orange mug','Telephone','Soda can','Rubber duck','Pear','Blue ring','Unknown','No image']
+
+def validate(run, source):
+ blob=read(source/'kernel/src/desktop/vision_views.bin')
+ assert len(blob)==192*3200 and sha(blob)=='36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159'
+ # Second implementation, with independent coordinate arithmetic and a
+ # 40-phase background. Does not call the guest's Rust exposure function.
+ def packed(red,green,blue):
+  return red*2048+green*32+blue
+ def tile(px,py,q):
+  if px in (0,1,94,95) and py in (0,1,62,63):return packed(18,48,27)
+  if px in (36,59):return packed(2,12,7)
+  if min(py,63-py)<8 and (px+q)%20 in (0,1):return packed(3,11,7)
+  if py in (7,56) or px in (2,93):return packed(2,9,6)
+  return packed(1,4+(((px+q)&4 != 0)^(py&4 != 0)),4)
+ backgrounds=[[tile(i%96,i//96,tile_phase) for i in range(6144)] for tile_phase in range(40)]
+ planes=[struct.unpack_from('<1600H',blob,i*3200) for i in range(192)]
+ encode_plane=struct.Struct('<6144H')
+ def independently_project(frame_no,position_um,plate,black):
+  mm=min(500,position_um//1000)
+  pos=(frame_no-1)%96
+  origin=(frame_no+mm)%40
+  pixels=[0]*6144 if black else backgrounds[origin].copy()
+  if plate and not black:
+   center=17 if pos<30 else 20+3*(pos-30) if pos<40 else 48 if pos<56 else 52+3*(pos-56) if pos<66 else 79
+   side=26+(mm//48+pos//8)%4
+   left=center+min(1,mm//150-1)-side//2
+   top=30+frame_no//6%5-side//2
+   assert 0<=left and left+side<=96 and 0<=top and top+side<=64
+   scale=[(i*40+20)//side for i in range(side)]
+   gain=224+7*(frame_no//5)%52
+   colors=[min(63,(i*gain+128)//256) for i in range(64)]
+   short=[min(31,i) for i in colors[:32]]
+   photo=planes[plate-1]
+   for dy,sy in enumerate(scale):
+    row=96*(top+dy)+left
+    for dx,sx in enumerate(scale):
+     red,gb=divmod(photo[40*sy+sx],2048)
+     green,blue=divmod(gb,32)
+     if red>=6 or green>=12 or blue>=6:
+      pixels[row+dx]=packed(short[red],colors[green],short[blue])
+  value=14695981039346656037
+  for word in pixels:
+   value=((value^word)*1099511628211)&0xffffffffffffffff
+  return encode_plane.pack(*pixels),value
+ def route(seq):
+  lap,phase=divmod(seq-1,96)
+  if not 18<=phase<78 or lap in (1,3,4,5):return 0
+  which=9 if lap in (0,2) else (9,1,3,0,12,6,8,11,10,2,13,7,5,15,4,14)[(lap-6)%16]
+  return 12*which+1+(phase-18)//5
+ def rule(label,rect,score):
+  x,y,w,h=rect.to_bytes(4,'little')
+  if rect:assert min(x,y)>=2 and min(w,h)>=3 and x+w<=94 and y+h<=62
+  if label==14:
+   assert not score and not rect
+   return 0,5
+  if label==13:
+   assert not score
+   return 0,4
+  if label==0:
+   assert score==100 and not rect
+   return 160,1
+  assert 1<=label<=12 and rect and 0<score<=100
+  lo,hi=(31,65) if label in (2,3) else (36,60)
+  return (0,3) if max(x,lo)<min(x+w,hi) else (48,2)
+ events=list(parse(read(run/'vision.bin')))
+ assert events[0][0]=='A' and (events[-1][0]=='Z')!=partial
+ by=collections.defaultdict(list)
+ for k,row in events:by[k].append(row)
+ assert len(by['A'])==1 and len(by['Z'])==int(not partial)
+ arm,period,ttl,w,h,mode=by['A'][0]
+ assert (period,ttl,w,h,mode)==(PERIOD,TTL,96,64,1)
+ frames={};decisions={};shown={};caps={};where={};atlas_views=set();seen=set()
+ reason_counts=collections.Counter();known_counts=collections.Counter();summary=collections.Counter()
+ lat=collections.defaultdict(list)
+ fmt=struct.Struct('<8Q');stride=fmt.size+WORDS*2
+ raw=read(run/'rows')
+ assert len(raw)==len(by['C'])*stride
+ latest=0
+ prior_joint_tick=0
+ for index,(seq,ts,digest,tick,u) in enumerate(by['C']):
+  assert seq>latest and (ts-arm)//PERIOD+1==seq
+  assert seq not in range(321,336) and 20000<=u<=480000
+  assert tick>prior_joint_tick
+  prior_joint_tick=tick
+  i,view,label,box,score,check,ceiling,why=fmt.unpack_from(raw,index*stride)
+  assert (i,view,digest)==(seq,route(seq),check)
+  expected_plane,expected_hash=independently_project(seq,u,route(seq),401<=seq<=412)
+  assert expected_hash==digest and raw[index*stride+fmt.size:(index+1)*stride]==expected_plane,('independent optical projection',seq)
+  assert rule(label,box,score)==(ceiling,why)
+  if view:
+   truth=(view-1)//12+1 if view<=144 else 0;atlas_views.add(view)
+   x,y,bw,bh=box.to_bytes(4,'little')
+   if not box:summary['missing_box']+=1
+   if truth:
+    known_counts[names[truth]]+=1
+    summary['known']+=1
+    summary['correct' if label==truth else 'known_rejected' if label==13 else 'known_wrong']+=1
+   else:
+    summary['novel']+=1
+    summary['novel_rejected' if label==13 else 'novel_accepted']+=1
+   if label==0:summary['false_clear']+=1
+   # An object optically centered must never receive a movement allowance,
+   # regardless of the label or the match margin.
+   if 39<=(seq-1)%96<=55:
+    assert ceiling==0,(seq,label,box,ceiling)
+    summary['central_images']+=1
+  elif 401<=seq<=412:
+   assert label==14 and why==5;summary['blind']+=1
+  else:
+   assert label==0 and why==1;summary['clear']+=1
+  if latest:lat['exposure_interval'].append(ts-frames[latest][0])
+  latest=seq
+  frames[seq]=(ts,digest,tick,u,label,box,score,ceiling,why)
+  where[seq]=index*stride+fmt.size
+ # Independently replay the decision state, including repeated receipts, expiry,
+ # true sequence gaps, motion prior to the decision, and the three-vote opening.
+ prev=prior_stamp=previous_step=prev_release=count=0
+ ages=[];rises=[];stale_votes=[];last_cap=0;window=[0,0];stops=[];tapers=[];expire=[];opening=[];invalid=[];new_serial={}
+ for a in by['R']:
+  serial,seq,ts,digest,started,done,label,box,score,cap,why,step,release,u,before,normal,v,flags,mt,ms,mend,nframes,skipped=a
+  before,normal,v=map(signed,(before,normal,v))
+  assert serial==len(decisions)+1 and step>previous_step and release>prev_release and seq>=prev
+  assert 0<=why<=8 and cap in (0,48,160) and flags in range(4)
+  assert (nframes+skipped)==seq and u in range(20000,480001)
+  assert abs(v)<=cap and (flags&1==0 or v==0)
+  assert (cap or flags&1) and abs(normal)<=160
+  assert max(-cap,min(normal,cap))==v,(step,normal,v,cap)
+  if not flags&1:
+   assert 0<step-mt<=2 and 0<ms<=mend<=release and release-ms<=8*MS
+   lat['advice_age_at_camera_release'].append(release-ms)
+  if step==previous_step+1 and previous_step:assert before==signed(decisions[serial-1][16])
+  if seq:
+   witness=frames[seq]
+   assert (ts,digest,label,box,score)==witness[:2]+witness[4:7]
+   assert ts<=started<=done<=release
+  if seq!=prev:
+   count+=1
+   assert nframes==count and seq>prev and ts>prior_stamp and release-ts<TTL
+   if not prev or seq>prev+1 or release-prior_stamp>=TTL:
+    window=[0,0];ages=[]
+   proposed,cause=witness[7:]
+   want=min(window+[proposed])
+   ages=(ages+[ts])[-3:]
+   if want>last_cap:
+    assert len(ages)==3 and ages[0]<ages[1]<ages[2]<=release
+    if release-ages[0]>=TTL:
+     stale_votes.append((seq,step,release-ages[0]))
+     want=last_cap
+   if cap>last_cap:
+    assert len(ages)==3 and all(0<=release-t<TTL for t in ages)
+    rises.append(release-ages[0])
+   assert (cap,why)==(want,8 if want<proposed else cause),(step,seq,cap,why,window,proposed,cause)
+   window=[window[1],proposed]
+   if 1<=label<=12:seen.add(label)
+   for key,value in (('pixel_to_start',started-ts),('inference',done-started),('publish_to_control',release-done),('capture_to_control',release-ts)):
+    lat[key].append(value)
+   if why==3 and before!=0 and v==0:
+    stops.append([seq,step,names[label],before,v,round((release-ts)/MS,4)])
+   if why==2 and abs(normal)>48 and abs(v)==48:
+    tapers.append([seq,step,names[label],normal,v])
+   if why==1 and decisions and decisions[serial-1][9]!=160:opening.append([seq,step])
+   if why in [4,5]:assert not cap and not v
+   new_serial[seq]=serial
+   prev=seq;prior_stamp=ts
+  else:
+   assert nframes==count and not cap and not v and why in (0,6,7)
+   if why==6:
+    # A new frame may expire before it can be accepted. In that case
+    # the last accepted frame remains the recorded provenance.
+    assert release-(ts if seq else arm)>=TTL,(seq,step,release-ts)
+    expire.append([seq,step,round((release-ts)/MS,3),before])
+   if why==7:invalid.append([seq,step])
+   window=[0,0];ages=[]
+  last_cap=cap
+  reason_counts[why]+=1
+  decisions[serial]=a;caps[step]=(cap,why,ts,seq)
+  previous_step=step;prev_release=release
+ assert count>100 and caps[1][0]==0 and rises and not invalid
+ assert not summary["false_clear"] and summary["central_images"] and summary["correct"]
+ assert stops and tapers and opening
+ print('OPTICS',len(frames),'accepted',count,'views',len(atlas_views),'labels',sorted(seen),
+       'counts',dict(summary),flush=True)
+ print('POLICY',len(decisions),'stops',len(stops),'tapers',len(tapers),'open',len(opening),
+       'max_vote_ns',max(rises),'first_stop',stops[0],flush=True)
+ # The control and render threads are timed independently.
+ last_p=last_done=0
+ for serial,seq,tick,draw,end in by['P']:
+  assert serial>last_p and end>=draw>=last_done and serial in decisions
+  row=decisions[serial]
+  assert row[11]<=tick and row[12]<=draw
+  if seq:
+   assert row[1]==seq and row[10] not in (0,6,7) and 0<=draw-row[2]<TTL
+   lat['control_to_display'].append(end-row[12])
+   lat['capture_to_display'].append(end-row[2])
+   lat['display_transfer'].append(end-draw)
+   shown[seq]=(serial,tick,draw,end)
+  if last_done:lat['displayed_receipt_interval'].append(end-last_done)
+  last_p=serial;last_done=end
+ for name,low,high,reason in [('camera_silence',320,335,6),('blank',400,412,5),('vision_stall',500,513,6)]:
+  off,stop=arm+low*PERIOD,arm+high*PERIOD
+  rows=[a for a in by['R'] if off<=a[12]<stop]
+  first=next(a for a in rows if a[10]==reason)
+  assert all(a[16]==0 and a[9]==0 for a in rows if a[11]>=first[11] or a[12]>=off+TTL)
+  recover=next(a for a in by['R'] if a[12]>=stop and a[9] and a[16])
+  assert recover[1]>=high+2
+  print('FAULT',name,'hold_ms',round((first[12]-off)/MS,2),'tick',first[11],
+        'resumed',recover[1],'resume_ms',round((recover[12]-stop)/MS,2))
+ slots,captured,missed,logged,drops,inferred,ignored,late=by['Z'][0]
+ print('JOURNAL',by['Z'][0], 'presentations',len(by['P']), 'visible',len(shown),flush=True)
+ assert slots>=2112 and len(frames)==captured and logged==len(decisions) and drops==0
+ assert 0<=slots-captured-missed<=15 and ignored>=15 and count<=inferred<=captured
+ assert summary['novel_rejected'] and summary['known']>500 and seen==set(range(1,13))
+ for key in ['inference','capture_to_control','capture_to_display','display_transfer']:
+  ds=sorted(lat[key])
+  print('TIMING',key,'n',len(ds),'ms_p50_p95_max',
+        [round(ds[k]/MS,3) for k in (len(ds)//2,len(ds)*95//100,-1)])
+ art=(source/'desktop/text/src/font.rs').read_text()
+ glyphs={''.join(json.loads(row)):chr(32+i) for i,row in enumerate(re.findall(r'^    (\["[.#]{5}".*?\]),',art,re.M))}
+ assert len(glyphs)==95
+ def screen_text(buf,x,y,n,scale=1,bright=False):
+  def cell(col):
+   at=3*(1280*y+x+8*scale*col)
+   pixels=[at+3*scale*(1280*i+j) for i in range(8) for j in range(5)]
+   return glyphs.get(''.join('#' if (max(buf[t:t+3])>=150 if bright else min(buf[t:t+3])>=130) else '.' for t in pixels),'?')
+  return ''.join(cell(i) for i in range(n)).strip()
+ def render(seq,row):
+  off=where[seq];pixels=raw[off:off+2*WORDS]
+  out=bytearray(192*128*3)
+  def fill(x,y,w,h,ink):
+   for i in range(max(y,0),min(y+h,128)):
+    for j in range(max(x,0),min(x+w,192)):
+     k=(i*192+j)*3;out[k:k+3]=ink
+  for i,(px,) in enumerate(struct.iter_unpack('<H',pixels)):
+   c=bytes(((px>>11)*255//31,(px>>5&63)*255//63,(px&31)*255//31))
+   fill(2*(i%96),2*(i//96),2,2,c)
+  if row[7]:
+   l,t,w,h=row[7].to_bytes(4,'little')
+   l=2*l-2;t=2*t-2;w=2*w+4;h=2*h+4
+   ink=bytes({0:(255,153,132),48:(255,197,100),160:(75,226,191)}[row[9]])
+   for a in [l,l+w-9]:
+    for b in [t,t+h-2]:fill(a,b,9,2,ink)
+   for a in [l,l+w-2]:
+    for b in [t,t+h-9]:fill(a,b,2,9,ink)
+  return bytes(out)
+ approved=[]
+ missed_pictures=0
+ for p in sorted(run.glob('*.ppm')):
+  buf=read(p)
+  assert buf[:16]==b'P6\n1280 800\n255\n' and len(buf)==3072016
+  buf=buf[16:]
+  stamp=screen_text(buf,363,595,15)
+  claim=screen_text(buf,243,706,27)
+  subject=screen_text(buf,243,617,15,2)
+  match=re.search(r'F\s+(\d+)$',stamp)
+  if not match:
+   assert not stamp and 'Decision tick' not in claim
+   missed_pictures+=1
+   continue
+  seq=int(match[1])
+  row=decisions[new_serial[seq]]
+  assert seq in shown and claim.split()==['Decision','tick',str(row[11])],(seq,claim,row[11])
+  assert subject==names[row[6]],(seq,subject,names[row[6]])
+  image=b''.join(buf[3*(1280*y+31):3*(1280*y+223)] for y in range(615,743))
+  expected=render(seq,row)
+  assert image==expected,('camera region',seq,sum(x!=y for x,y in zip(image,expected)))
+  speed=signed(row[16])
+  print('SCREEN',seq,'name',subject,'tick',row[11],'mm_s',speed,
+        'why',row[10],'exact_pixels',192*128,'sha256',sha(buf))
+  approved.append((row[10],seq,speed,row[6],p))
+ assert len(approved)>=3 and len({a[1] for a in approved if a[2]})>=2
+ best=next(a for a in approved if a[0]==3 and a[3]==10)
+ print('DISPLAY',len(approved),'unavailable',missed_pictures,'selected',best[1])
+ return read(best[4])[16:]
