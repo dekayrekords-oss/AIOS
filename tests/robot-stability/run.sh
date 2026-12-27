@@ -185,6 +185,15 @@ case "$1" in
         sha256sum --check --quiet pairs.sha256
         summary "PAIRED_OK. Repeated fit matched. Only generated targets were used."
         ;;
+    receipt-age)
+        sha256sum --check --quiet age.sha256
+        "${r[@]}" -Dwarnings --test age_driver.rs -o "$out/age_test"
+        timeout 90 "$out/age_test" --test-threads=1 --exact exposure_time_at_the_instant_of_relaxation --nocapture | tee "$out/age.log"
+        grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$out/age.log"
+        grep -E '^(CLOCK |AGE )' "$out/age.log" >> "$GITHUB_STEP_SUMMARY"
+        sha256sum --check --quiet age.sha256
+        summary "AGE_OK. All cases agree with the independent controller clock."
+        ;;
     *) exit 2 ;;
 esac
 check_inputs
