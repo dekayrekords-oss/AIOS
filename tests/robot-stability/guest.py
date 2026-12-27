@@ -30,14 +30,14 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "cc75c08809655a53acdade689390c53fa78f70d778acc36a3ecf0fb5da31bcc8",
-    "from-fat.efi": "cc75c08809655a53acdade689390c53fa78f70d778acc36a3ecf0fb5da31bcc8",
-    "base.img": "4315283c2cdb5191c4d4208a4c59e8eb448503458597aeec25f82db2ec1ce7d0"
+    "aios-kernel.efi": "8da6e58b39778fcdacec5842652f408d1598c814e116bbd8bd86428ebd7722a1",
+    "from-fat.efi": "8da6e58b39778fcdacec5842652f408d1598c814e116bbd8bd86428ebd7722a1",
+    "base.img": "682394d0c7fc432a15d034bdb0172b83ce9dfb6b7415ef695c1a966c107a73ce"
 }
 SOURCE = {
     "observer.py": "82900464ee0432222f1fe50875f020077b82506bfd8c9ee75ba433fbbb332d25",
-    "runner.py": "53ec975c6ed327f1edc7a1fb72c016fca47d1eb2017ea15d9b4e72f465603532",
-    "witness.py": "1e8b06f32e139c610b75cdc75d96948ff8668b0af7b78e5c35aa56b436411b01",
+    "runner.py": "3a6c72d1700b2751827cb3cc65c692d46362dbf1ce7ebb5d37e091af0ebe216e",
+    "witness.py": "ba61a27c216e12dc2b4e790714e5470ca84f28a90fc1116b8aea797edc5acc06",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
 FAILED = (b"[ONBOARD] refused:", b"[ONBOARD] abort:", b"[ONBOARD] closed clean=false",
@@ -178,7 +178,7 @@ def retire(run):
 def exercise(run, vm, observer_tap, verify):
     vm.start()
     targets = iter([24, 42, 49, 71, 114, 150, 216, 235, 242, 270, 298, 327, 364, 406,
-                    439, 508, 560, 620, 695, 827, 914, 1000, 1180, 1370, 1540, 1906, 2060])
+                    439, 508, 560, 620, 624, 629, 695, 827, 914, 1000, 1180, 1370, 1540, 1906, 2060])
     target = next(targets)
     ending = None
     shots = seq = report = 0

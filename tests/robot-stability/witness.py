@@ -274,12 +274,38 @@ def validate(run, source):
    for a in [l,l+w-2]:
     for b in [t,t+h-9]:fill(a,b,2,9,ink)
   return bytes(out)
+ letters={char:pattern for pattern,char in glyphs.items()}
+ def assistant_row(buf,x,y,step,text,ink,slots):
+  back={43:(38,108,196),97:(16,24,35),181:(16,24,35),727:(20,33,48)}[y]
+  assert len(text)<=slots
+  for k,char in enumerate(text.ljust(slots)):
+   fg=ink
+   if y==727 and k>=len(text):
+    char='-';fg=(80,108,134)
+   mask=letters[char]
+   for r in range(16):
+    p=3*(1280*(y+r)+x+step*k)
+    row=bytes(b for bit in mask[5*(r//2):5*(r//2+1)] for b in (fg if bit=='#' else back)*2)
+    assert buf[p:p+30]==row, ("contact glyph",x,y,k,r,repr(char))
+ def contact(buf):
+  assistant_row(buf,519,43,16,"Assistant  /  Local chat",(244,246,250),40)
+  assistant_row(buf,531,97,13,"  Ask a question",(120,220,255),55)
+  top=buf[3*(1280*181+531):3*(1280*197+531)]
+  if bytes((255,215,125)*2) in top:
+   assistant_row(buf,531,181,13,"  Checking the local chat connection...",(255,215,125),55)
+   assistant_row(buf,531,727,13,"  Checking local link...",(255,215,125),55)
+   return "checking"
+  assistant_row(buf,531,181,13,"  No local reply. Check the chat service.",(255,145,135),55)
+  assistant_row(buf,531,727,13,"  No reply. Reopen to start a fresh chat.",(255,145,135),55)
+  return "offline"
+ states=[]
  approved=[]
  missed_pictures=0
  for p in sorted(run.glob('*.ppm')):
   buf=read(p)
   assert buf[:16]==b'P6\n1280 800\n255\n' and len(buf)==3072016
   buf=buf[16:]
+  states.append(contact(buf))
   stamp=screen_text(buf,363,595,15)
   claim=screen_text(buf,243,706,27)
   subject=screen_text(buf,243,617,15,2)
@@ -300,6 +326,8 @@ def validate(run, source):
         'why',row[10],'exact_pixels',192*128,'sha256',sha(buf))
   approved.append((row[10],seq,speed,row[6],p))
  assert len(approved)>=3 and len({a[1] for a in approved if a[2]})>=2
- best=next(a for a in approved if a[0]==3 and a[3]==10)
+ assert states==sorted(states) and states.count("checking")>=3 and states.count("offline")>=3
+ print("CONTACT_PIXELS checking",states.count("checking"),"no_answer",states.count("offline"),"false_ready=0")
+ best=next(a for a in approved if a[0]==3 and a[3]==10 and a[1]>580)
  print('DISPLAY',len(approved),'unavailable',missed_pictures,'selected',best[1])
  return read(best[4])[16:]
