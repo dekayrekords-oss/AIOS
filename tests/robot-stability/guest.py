@@ -32,9 +32,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "7526c56f10d21f728b0faeff3f498a75c94697312ebfa699c5f416d3e90b84ad",
-    "from-fat.efi": "7526c56f10d21f728b0faeff3f498a75c94697312ebfa699c5f416d3e90b84ad",
-    "base.img": "b835fea6d211c84ed3975fde3c38ab4d9463e069db5a83fb2da3004afda4a5b9"
+    "aios-kernel.efi": "509ebe6f98bbb9eb132bdba1e860581f464685509d22ca559c947c37df158ac5",
+    "from-fat.efi": "509ebe6f98bbb9eb132bdba1e860581f464685509d22ca559c947c37df158ac5",
+    "base.img": "ca09f27ae929105e708492da0f69c42c8ffabd9b212df3c8b4249210f990e811"
 }
 SOURCE = {
     "probe.py": "828111aa942139efeba180d1b34adfb72892d13a7655f79753b16e32b46350e3",
@@ -42,8 +42,8 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "82900464ee0432222f1fe50875f020077b82506bfd8c9ee75ba433fbbb332d25",
-    "runner.py": "98bbb3299c39de842d30c0ed010deffc60a009f5d15dde88f7444a6d571940e8",
-    "witness.py": "12f059d5358eb79cd5e8872c918e06a85dca25c694bbc98f664883480e831828",
+    "runner.py": "39d66828badd25bea6b3b46a1b94058ba3d9df1d45fd65462fbdc69c6f1866fe",
+    "witness.py": "ee366b121936e2160b5cd50375c57517b9a955f06dcc449f2cfa624735bb2863",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
 FAILED = (b"[ONBOARD] refused:", b"[ONBOARD] abort:", b"[ONBOARD] closed clean=false",
@@ -191,6 +191,7 @@ def exercise(run, vm, observer_tap, verify, chat):
                     1763, 1780, 1810, 1830, 1850, 1943, 1947, 1953, 1960, 1980, 1989, 1994, 1997, 2060]
     windows = [(28,315), (322,350), (382,530), (560,629), (677,708), (805,880),
                (955,1000), (1100,1250), (1370,1470), (1615,1690), (1763,1850), (1943,2112)]
+    original.extend([696,697,698,699,700,1464,1465,1466,1467,1468,1511,1512,1513,1514,1515,1516])
     targets = iter(sorted(set(original).union(*(range(a,b,11) for a,b in windows))))
     target = next(targets)
     ending = None

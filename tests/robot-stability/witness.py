@@ -71,6 +71,16 @@ def validate(run, source, answers, joints):
      green,blue=divmod(gb,32)
      if red>=6 or green>=12 or blue>=6:
       pixels[row+dx]=packed(short[red],colors[green],short[blue])
+  # Derive the test changes independently from camera pixel coordinates.
+  if 696<=frame_no<=698:
+   for y in range(20,26):pixels[y*96+64]=0
+  elif 744<=frame_no<=746:
+   for y in range(30,35):pixels[y*96+31]=packed(1,9,7)
+  elif frame_no in (1464,1465,1466,1512,1513,1514):
+   addr=28*96+(31 if frame_no>=1512 else 64)
+   before=pixels[addr]
+   assert before in (packed(1,4,4),packed(1,5,4))
+   pixels[addr]=packed(1,5 if before==packed(1,4,4) else 4,4)
   value=14695981039346656037
   for word in pixels:
    value=((value^word)*1099511628211)&0xffffffffffffffff
@@ -211,6 +221,36 @@ def validate(run, source, answers, joints):
  assert count>100 and caps[1][0]==0 and rises and not invalid
  assert not summary["false_clear"] and summary["central_images"] and summary["correct"]
  assert stops and tapers and opening
+ # Four independent lab stimuli. The only altered product input is the camera.
+ markers={s+i:s for s in (696,744,1464,1512) for i in range(3)}
+ marked_views=collections.Counter()
+ stops_checked=running_before=0
+ for first in (696,744,1464,1512):
+  car=2 if first<1000 else 3
+  edge=64 if first in (696,1464) else 31
+  items=[frames[t] for t in range(first,first+3)]
+  for item in items:
+   assert item[4]==13 and item[5] and item[6:]==(0,0,4),(first,item)
+   x,_,width,_=item[5].to_bytes(4,'little')
+   assert (x+width<=31 if edge==64 else x>=65),(first,x,width)
+  points=[decisions[new_serial[t]] for t in range(first,first+3) if t in new_serial]
+  assert len(points)>=2 and all(r[6]==13 and r[9:11]==(0,4) and r[16]==0 for r in points),(first,points)
+  prior=[r for r in by['R'] if first-4<=r[1]<first and r[6]==car and r[9:11]==(48,2)]
+  assert prior,(first,'no prior permit')
+  start=points[0]
+  back=next(r for r in by['R'] if r[1]>=first+3 and r[9]>0)
+  assert first+5<=back[1]<=first+6 and back[6]==car and back[9:11]==(48,2),(first,back)
+  for sid in range(back[1]-2,back[1]+1):
+   vote=decisions[new_serial[sid]]
+   assert vote[6]==car and back[12]-vote[2]<TTL
+  assert all(not r[9] and not r[16] for r in by['R'] if start[11]<=r[11]<back[11])
+  assert all(joints[t][2]==0 for t in range(start[11],back[11]))
+  stops_checked+=back[11]-start[11]
+  running_before+=int(bool(start[14]))
+  print('MARGIN_FAULT',first,'label',car,'column',edge,'accepted',len(points),
+        'before_mm_s',signed(start[14]),'release',start[11],'response_ms',round((start[12]-start[2])/MS,3),
+        'stopped_samples',back[11]-start[11],'fresh_permit',back[1],flush=True)
+ assert running_before>=2
  print('OPTICS',len(frames),'accepted',count,'views',len(atlas_views),'labels',sorted(seen),
        'counts',dict(summary),flush=True)
  print('POLICY',len(decisions),'stops',len(stops),'tapers',len(tapers),'open',len(opening),
@@ -446,6 +486,9 @@ def validate(run, source, answers, joints):
   image=b''.join(buf[3*(1280*y+31):3*(1280*y+223)] for y in range(615,743))
   expected=render(seq,row)
   assert image==expected,('camera region',seq,sum(x!=y for x,y in zip(image,expected)))
+  if seq in markers:
+   assert subject=='Unknown' and state=='HOLD' and v==0,(target,seq,state,v)
+   marked_views[markers[seq]]+=1
   speed=signed(row[16])
   print('SCREEN',seq,'name',subject,'tick',row[11],'mm_s',speed,
         'why',row[10],'exact_pixels',192*128,'sha256',sha(buf))
@@ -461,5 +504,9 @@ def validate(run, source, answers, joints):
        "rejected_mutations",controls,"mismatches=0")
  print("CONTACT_PIXELS",dict(freq),"all_transcripts_verified=1")
  best=next(a for a in approved if a[1]>1930 and a[2]!=0 and 0<a[3]<=12)
+ assert marked_views[696] and (marked_views[1464] or marked_views[1512]),marked_views
+ print('MARGIN_SCREEN',dict(marked_views),'running_before',running_before,'held_ticks',stops_checked,'verified=1')
+ # Require an ordinary recovered screen above, and export an actual marked exposure.
+ best=next(a for a in approved if a[1] in markers and a[1]>1400)
  print('DISPLAY',len(approved),'unavailable',missed_pictures,'selected',best[1])
  return read(best[4])[16:]
