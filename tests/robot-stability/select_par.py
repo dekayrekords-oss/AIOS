@@ -22,7 +22,7 @@ parts += [through("struct Loaded<'a> {", "fn load_model("),
           through("fn admit_par(", "fn sample_par(")]
 data = "\n\n".join(parts)+"\n"
 for sig in ("fn load_model(", "fn sample_par(", "fn finish_par(", "fn admit_par(",
-            "fn publish_par(", "fn reply_par_error(", "fn cancel(", "fn carve_kv("):
+            "fn publish_par(", "fn reply_par_error(", "fn cancel(", "fn carve_kv<'a>("):
     assert data.count(sig)==1, sig
 with (root/"sample_body.rs").open("x") as out:
     out.write(data)
