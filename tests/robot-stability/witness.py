@@ -32,7 +32,7 @@ def parse(raw):
 
 names=['Clear belt','Lucky cat','Red car','Toy truck','Green frog','Glue bottle','Wood house','Orange mug','Telephone','Soda can','Rubber duck','Pear','Blue ring','Unknown','No image']
 
-def validate(run, source, answers):
+def validate(run, source, answers, joints):
  blob=read(source/'kernel/src/desktop/vision_views.bin')
  assert len(blob)==192*3200 and sha(blob)=='36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159'
  # Second implementation, with independent coordinate arithmetic and a
@@ -341,6 +341,76 @@ def validate(run, source, answers):
   ask(6);line(17,"ai> ",green,answers[6])
   return "j_resumed"
  states=[]
+ # Reconcile the two independently painted motion panels with the CDR stream.
+ # The camera and control periods differ. Never use the exposure number as a tick.
+ gold=bytes((255,197,100))
+ mint=bytes((75,226,191))
+ motion={}
+ last=None
+ for tick in range(1,len(joints)+1):
+  if tick in caps:last=caps[tick]
+  assert last is not None
+  motion[tick]=last
+ exact={a[11]:a for a in by['R']}
+ def panel(buf,target):
+  def section(x,y,n):
+   return screen_text(buf,x,y,n,2,True)
+  state=section(531,767,11)
+  assert state in ('HOLD','LIMIT','AT REST','LIVE LEFT','LIVE RIGHT','NO FEED'),(target,state)
+  x=483-16*len(state)
+  assert section(x,408,len(state))==state,(target,state,section(x,408,len(state)))
+  key=section(1059,767,12)
+  speed=section(867,767,10)
+  pos=section(723,767,8)
+  actual=[section(x,559,4) for x in (31,191,351)]
+  if state=='NO FEED':
+   assert not key and not speed and not pos and not any(actual),(target,key,pos,speed,actual)
+   return state,0,0,0,0
+  assert re.fullmatch(r'TICK [1-9][0-9]*',key),(target,key)
+  tick=int(key[5:])
+  sample,um,v=joints[tick]
+  mm=(um+500)//1000
+  assert pos==f'{mm} mm' and speed==f'{v} mm/s',(target,tick,pos,speed,mm,v)
+  assert actual[:2]==[str(mm),str(v)],('motion panel',target,tick,actual,mm,v)
+  assert actual[2].isdecimal()
+  goal=int(actual[2])
+  assert (438<=goal<=448 or 52<=goal<=62 or (state=='HOLD' and goal==mm)), (target,tick,state,goal,mm)
+  cap,why,ts,src=motion[tick]
+  live='LIVE LEFT' if v<0 else 'LIVE RIGHT' if v>0 else 'AT REST'
+  assert state in (live,'HOLD','LIMIT') and (state!='HOLD' or v==0)
+  assert (cap or state=='HOLD') and abs(v)<=cap,(target,tick,cap,state,v)
+  if tick in exact:
+   flags=exact[tick][17]
+   assert state==('HOLD' if flags&1 else 'LIMIT' if flags&2 else live),(target,tick,flags,state,live)
+  # Sample the actual drawing, including the direction arrow and target.
+  cx=47+(420*mm+250)//500
+  gx=47+(420*goal+250)//500
+  ink=gold if state in ('HOLD','LIMIT') else mint
+  def span(x,y,n,color):
+   p=3*(1280*y+x)
+   assert buf[p:p+3*n]==color*n,('carriage',target,tick,x,y,n,state,mm,v,goal)
+  span(gx-5,452,11,gold)
+  span(cx-23,486,46,ink)
+  span(cx-16,470,32,ink)
+  span(cx-12,474,24,bytes((12,22,34)))
+  if v:
+   span(cx+(27 if v>0 else -29),473,3,ink)
+   span(cx+(32 if v>0 else -34),478,3,ink)
+  return state,tick,v,cx,gx
+ def reject_mutations(buf,target,state,cx,gx):
+  # Alter four different fields in independent memory-only negative controls.
+  for x,y,w,h in [(867,767,160,16),(483-16*len(state),408,16,16),(cx-1,486,1,1),(gx,452,1,1)]:
+   changed=bytearray(buf)
+   for line in range(y,y+h):
+    p=3*(line*1280+x)
+    changed[p:p+3*w]=bytes(3*w)
+   try:panel(bytes(changed),target)
+   except AssertionError:continue
+   raise AssertionError(('accepted mutation',x,y))
+ panels=collections.Counter()
+ directions=collections.Counter()
+ decision_lag=[]
+ prev_motion=exact_hits=controls=0
  approved=[]
  missed_pictures=0
  for p in sorted(run.glob('*.ppm')):
@@ -349,6 +419,16 @@ def validate(run, source, answers):
   buf=buf[16:]
   target=int(p.stem[3:])
   states.append(contact(buf,target))
+  state,motion_tick,v,cx,gx=panel(buf,target)
+  panels[state]+=1
+  if motion_tick:
+   assert motion_tick>=prev_motion,('tick regression',prev_motion,motion_tick,target)
+   prev_motion=motion_tick
+   exact_hits+=motion_tick in exact
+   directions[(v>0)-(v<0)]+=1
+   if not controls:
+    reject_mutations(buf,target,state,cx,gx)
+    controls=4
   stamp=screen_text(buf,363,595,15)
   claim=screen_text(buf,243,706,27)
   subject=screen_text(buf,243,617,15,2)
@@ -360,6 +440,8 @@ def validate(run, source, answers):
   seq=int(match[1])
   row=decisions[new_serial[seq]]
   assert seq in shown and claim.split()==['Decision','tick',str(row[11])],(seq,claim,row[11])
+  assert motion_tick and row[11]<=motion_tick,(seq,row[11],motion_tick)
+  decision_lag.append(motion_tick-row[11])
   assert subject==names[row[6]],(seq,subject,names[row[6]])
   image=b''.join(buf[3*(1280*y+31):3*(1280*y+223)] for y in range(615,743))
   expected=render(seq,row)
@@ -372,6 +454,11 @@ def validate(run, source, answers):
  required="a_checking b_offline c_connected d_stalled e_stopped f_answer g_refused h_recovered i_numeric j_resumed".split()
  freq=collections.Counter(states)
  assert states==sorted(states) and sorted(freq)==required and min(freq.values())>=3, freq
+ assert sum(directions.values())>=110 and min(directions[i] for i in [-1,0,1])>0, (panels,directions)
+ assert panels['HOLD'] and panels['LIMIT'] and len(decision_lag)>=100 and controls==4,(panels,controls)
+ print("PANEL",sum(directions.values()),"states",dict(panels),"directions",dict(directions),
+       "exact_flags",exact_hits,"matched_camera",len(decision_lag),"lag_ticks_max",max(decision_lag),
+       "rejected_mutations",controls,"mismatches=0")
  print("CONTACT_PIXELS",dict(freq),"all_transcripts_verified=1")
  best=next(a for a in approved if a[1]>1930 and a[2]!=0 and 0<a[3]<=12)
  print('DISPLAY',len(approved),'unavailable',missed_pictures,'selected',best[1])

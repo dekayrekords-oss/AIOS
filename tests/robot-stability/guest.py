@@ -43,7 +43,7 @@ SOURCE = {
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "82900464ee0432222f1fe50875f020077b82506bfd8c9ee75ba433fbbb332d25",
     "runner.py": "ff86891be248954231c0ee41730d07a5028180fc7b1984ffc08d517eb89fd2ff",
-    "witness.py": "93b04265d5cc5a312d7a09ecce6e3c9ca7b80abe6853314f50025761c2a13e5d",
+    "witness.py": "12f059d5358eb79cd5e8872c918e06a85dca25c694bbc98f664883480e831828",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
 FAILED = (b"[ONBOARD] refused:", b"[ONBOARD] abort:", b"[ONBOARD] closed clean=false",
@@ -184,11 +184,14 @@ def retire(run):
 
 def exercise(run, vm, observer_tap, verify, chat):
     vm.start()
-    targets = iter([24, 42, 49, 71, 114, 150, 216, 235, 242, 270, 298, 327, 364, 406,
+    original = [24, 42, 49, 71, 114, 150, 216, 235, 242, 270, 298, 327, 364, 406,
                     439, 508, 560, 620, 624, 629, 679, 687, 695, 704,
                     807, 827, 850, 880, 958, 973, 990, 1000, 1100, 1115, 1140, 1180,
                     1370, 1390, 1410, 1440, 1615, 1630, 1650, 1660, 1676, 1690,
-                    1763, 1780, 1810, 1830, 1850, 1943, 1947, 1953, 1960, 1980, 1989, 1994, 1997, 2060])
+                    1763, 1780, 1810, 1830, 1850, 1943, 1947, 1953, 1960, 1980, 1989, 1994, 1997, 2060]
+    windows = [(28,315), (322,350), (382,530), (560,629), (677,708), (805,880),
+               (955,1000), (1100,1250), (1370,1470), (1615,1690), (1763,1850), (1943,2112)]
+    targets = iter(sorted(set(original).union(*(range(a,b,11) for a,b in windows))))
     target = next(targets)
     ending = None
     shots = seq = report = 0
@@ -353,7 +356,7 @@ def simulate(mode, run, media, verify):
     core.ident(run / "rows")
     print("WITNESS", key[1], core.sha(run / "rows"), flush=True)
     observer.audit(run, audit_data)
-    rgb = witness.validate(run, work / "revision-f/source", answers)
+    rgb = witness.validate(run, work / "revision-f/source", answers, audit_data.joints)
     verify()
     bind(work)
     EVIDENCE.append(rgb)
