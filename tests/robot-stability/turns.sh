@@ -2,17 +2,69 @@
 set -euo pipefail
 umask 077
 case "${1-}" in
-  checked|optimized) ;;
+  checked|optimized|library|kernel) ;;
   *) exit 1 ;;
 esac
 test "$#" -eq 1
 cd "$GITHUB_WORKSPACE"
 echo "7dbe5ba167c91a0e825e5b4247a27100a18b1ed4223878f854e9904c5574b500  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the reviewed and pinned preparation only. No old suites run.
-source <(sed -n '1,46p' tests/robot-stability/run.sh)
+source <(sed -n '1,51p' tests/robot-stability/run.sh)
 echo "ce866738ee1b0fb4a452d89e0049376529162d2481a8032b535f71106fa9786d  turns.rs" | sha256sum --check
-echo "2dc22cd43283831df4e61b014d67eb2583a41478fdbedb14a5bf0ac80375aab2  select_worker.py" | sha256sum --check
+echo "0efc241c3ddfdce6f993b9633835e00c0c403424536a817aee42207644b91b79  select_worker.py" | sha256sum --check
 sha256sum turns.rs select_worker.py
+echo "afc8c7f828fb06efdd21bac0bfddc6cde6e417d95649fad25fb3cad03c28b835  revision-f/source/user/m2_llm_worker/src/main.rs" | sha256sum --check
+sha256sum revision-f/source/user/m2_llm_worker/src/main.rs
+if [[ "$1" == "kernel" ]]; then
+        summary "Compile-only Linux cross-build with synthetic camera inputs."
+        train
+        (
+            cd "$source_dir"
+            mapfile -t names < <(find kernel/embedded -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+            test "${#names[@]}" = 34
+            packages=()
+            for name in "${names[@]}"; do
+                [[ "$name" =~ ^[a-z0-9_]+$ ]]
+                if [[ "$name" = imgfilter_sse2 ]]; then continue; fi
+                test -f "user/$name/Cargo.toml"
+                packages+=(-p "$name")
+            done
+            test "${#packages[@]}" = 66
+            cmp kernel/embedded/imgfilter_sse2 "$GITHUB_WORKSPACE/kernel/embedded/imgfilter_sse2"
+            # Cargo resolves only dependencies pinned by the public lockfile.
+            cargo fetch --locked --target x86_64-unknown-none --target x86_64-unknown-uefi
+            CARGO_BUILD_RUSTFLAGS="-C panic=abort -C relocation-model=static -C opt-level=3 --remap-path-prefix=$PWD=/aios" \
+                cargo build --locked --offline --release --target x86_64-unknown-none "${packages[@]}"
+            for name in "${names[@]}"; do
+                if [[ "$name" = imgfilter_sse2 ]]; then continue; fi
+                binary="$CARGO_TARGET_DIR/x86_64-unknown-none/release/$name"
+                test -s "$binary"
+                cp "$binary" "kernel/embedded/$name"
+                cmp "$binary" "kernel/embedded/$name"
+            done
+            summary "33 programs rebuilt. The public baseline supplies the separate SSE2 fixture."
+            cargo build --locked --offline --release --target x86_64-unknown-uefi -p aios-kernel 2>&1 | tee "$out/kernel.log"
+            image="$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/aios-kernel.efi"
+            test -s "$image"
+            "${r[@]}" --test .github/host/embedded_inventory.rs -o "$out/inventory_tests"
+            suite inventory_tests 8
+            "${r[@]}" .github/host/embedded_inventory.rs -o "$out/inventory"
+            "$out/inventory" --image "$image" | tee "$out/inventory.log"
+            grep -E '^EMBED_VERIFIED programs=34 image_bytes=[1-9][0-9]+$' "$out/inventory.log" >> "$GITHUB_STEP_SUMMARY"
+            echo "afc8c7f828fb06efdd21bac0bfddc6cde6e417d95649fad25fb3cad03c28b835  user/m2_llm_worker/src/main.rs" | sha256sum --check
+            cmp kernel/embedded/m2_llm_worker "$CARGO_TARGET_DIR/x86_64-unknown-none/release/m2_llm_worker"
+            sha256sum kernel/embedded/m2_llm_worker "$image" | tee -a "$GITHUB_STEP_SUMMARY"
+        )
+elif [[ "$1" == "library" ]]; then
+    "${r[@]}" --test -Dwarnings "$source_dir/sdk/m2_gguf/src/lib.rs" -o "$out/gguf"
+    "$out/gguf" --test-threads=1 | tee "$out/gguf.log"
+    grep -E '^test result: ok\. [1-9][0-9]+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$out/gguf.log" >> "$GITHUB_STEP_SUMMARY"
+fi
+if [[ "$1" == "library" || "$1" == "kernel" ]]; then
+    check_inputs
+    echo "752 inputs verified after $1"
+    exit 0
+fi
 python3 -I -B select_worker.py
 sha256sum selected_worker.rs > "$out/proof.sha256"
 if [[ "$1" == "checked" ]]; then
@@ -33,3 +85,4 @@ grep -E '^NATIVE ' "$out/results" >> "$GITHUB_STEP_SUMMARY"
 test "$status" = 0
 grep -Fx 'M2_VERIFIED' "$out/results"
 grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$out/results"
+grep -Fx 'NATIVE pairs=1120 completed=1120 stranded=0 old_overflow=240 prefill=0 decode=0 partial=0 recovered=240 second_changed=0' "$out/results"

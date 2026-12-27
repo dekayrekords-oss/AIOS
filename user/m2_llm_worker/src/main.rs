@@ -1713,8 +1713,8 @@ fn par_verify(data_h: u64, tail_h: u64, expected: u64) -> isize {
 ///
 /// Zone 1 (pinned) is prefilled exactly once, from the `now` snapshot (or the
 /// empty-context slot when no snapshot has been published yet). Each turn
-/// trickle-prefills only newly arrived `aios/context/deltas` records into
-/// zone 2 (delta), resets zone 3 (ephemeral), then decodes one request. The
+/// resets zone 3 (ephemeral), trickle-prefills only newly arrived
+/// `aios/context/deltas` records into zone 2, then decodes one request. The
 /// metric region receives, per turn, the FNV hash of the generated token
 /// ids plus the pinned/delta forward counts, the post-setup discovery count
 /// (the loop opens nothing, so it must stay zero), and torn-record count.
@@ -1938,6 +1938,10 @@ fn live(
             return 12;
         };
 
+        // Attention counts all three zones, including during delta prefill.
+        // Retire the previous prompt and decode before the first new delta.
+        kv.zone_reset(Zone::Ephemeral);
+
         // 2) Drain deltas published for this turn. The drain breaks on Empty,
         // which is correct: deltas arrive before their turn's request, and
         // serve2 waits for the prior turn's metric word before publishing the
@@ -1976,7 +1980,6 @@ fn live(
                 }
             }
         }
-        kv.zone_reset(Zone::Ephemeral);
 
         let prefill_start = clock_ns();
         let mut prompt_ids = [0u32; 48];
