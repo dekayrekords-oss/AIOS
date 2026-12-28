@@ -4347,6 +4347,7 @@ fn lab_irq_refresh(sg:&mut SchedGuard, tid:u16) {
 
 static LAB_RETURNS: LabWord = LabWord::new(0);
 static LAB_SWITCHES: LabWord = LabWord::new(0);
+static BSP_READ_WAITS: LabWord = LabWord::new(0);
 static WAIT_HZ: LabWord = LabWord::new(0);
 static WAIT_TOTAL: LabWord = LabWord::new(0);
 static WAIT_LONG: LabWord = LabWord::new(0);
@@ -4374,6 +4375,7 @@ fn lab_keep_running(cpu: usize, isolation: u32, affinity: u32, assigned: u16, ow
 fn lab_begin_waits() {
     LAB_RETURNS.store(0, Ordering::Relaxed);
     LAB_SWITCHES.store(0, Ordering::Relaxed);
+    BSP_READ_WAITS.store(0, Ordering::Relaxed);
     WAIT_HZ.store(crate::arch::x86_64::apic::tsc_hz(), Ordering::Relaxed);
     WAIT_TOTAL.store(0, Ordering::Relaxed);
     WAIT_LONG.store(0, Ordering::Relaxed);
@@ -4413,6 +4415,32 @@ fn lab_report_waits() {
                 WAIT_START[i].load(Ordering::Relaxed), span, WAIT_OWNER[i].load(Ordering::Relaxed));
         }
     }
+}
+
+// The virtual lab keeps the supervisor awake. PAUSE on x86 TCG exits
+// translated execution, so a long string of hints can repeatedly queue
+// the desktop behind the emulated devices. Bound a quiet read loop by
+// both the unmodified local tick and a small, independent iteration cap.
+// This budget is an idle hint only. It cannot authorize a control window.
+fn lab_bsp_budget(cpu:usize, workers:u32, isolated:u32, active:u32,
+                  owner:u32, hz:u64) -> u64 {
+    if cpu == 0 && workers == LAB_WORKERS && isolated == 2 && active == 1 &&
+        owner != u32::MAX && (100_000_000..=10_000_000_000).contains(&hz) {
+        hz / 50_000
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+fn lab_bsp_poll(budget:u64, tick:u64, mut ticks:impl FnMut()->u64,
+                mut counter:impl FnMut()->u64) -> bool {
+    if budget == 0 { return false; }
+    let start=counter();
+    for _ in 0..256 {
+        if ticks()!=tick || counter().wrapping_sub(start)>=budget { break; }
+    }
+    true
 }
 
 fn lab_idle_allowed(
@@ -4529,6 +4557,9 @@ impl LabIdle {
             crate::kprintln!("[ONBOARD] startup resumed2={} resumed3={}", warmup[0], warmup[1]);
             lab_report_waits();
             if servo {
+                crate::kprintln!("[ONBOARD] bsp_reads={} disabled={}",
+                    BSP_READ_WAITS.load(Ordering::Relaxed),
+                    WAIT_ACTIVE.load(Ordering::Acquire)==0 && LAB_IDLE.load(Ordering::Acquire)==0);
                 crate::kprintln!("[ONBOARD] solo_irq saved={} disabled={}",
                     LAB_IRQ_SAVED.load(Ordering::Relaxed),
                     LAB_IRQ_OWNER.load(Ordering::SeqCst)==u32::MAX);
@@ -4636,10 +4667,25 @@ fn idle_spin() {
         if tick_now() >= deadline {
             break;
         }
-        for _ in 0..IDLE_PAUSES {
-            // SAFETY: `pause` is interruptible, which is the point.
-            unsafe {
-                core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
+        // No lock is held. IF remains set for timer and reschedule IPIs.
+        // Nothing consumes a reschedule request outside the queue check.
+        let quiet = if cpu==0 && mask==LAB_WORKERS {
+            let budget = lab_bsp_budget(cpu,mask,rt_isolated_cpus(),
+                WAIT_ACTIVE.load(Ordering::Acquire),LAB_IRQ_OWNER.load(Ordering::SeqCst),
+                WAIT_HZ.load(Ordering::Relaxed));
+            let slot=percpu::cpu_slot(cpu);
+            lab_bsp_poll(budget,before,|| slot.ticks(),crate::arch::x86_64::apic::rdtsc)
+        } else { false };
+        if quiet {
+            // The supervisor alone writes the count during this session.
+            BSP_READ_WAITS.store(BSP_READ_WAITS.load(Ordering::Relaxed).saturating_add(1),
+                                 Ordering::Relaxed);
+        } else {
+            for _ in 0..IDLE_PAUSES {
+                // SAFETY: `pause` is interruptible, which is the point.
+                unsafe {
+                    core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
+                }
             }
         }
         rounds += 1;

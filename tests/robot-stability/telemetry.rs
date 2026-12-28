@@ -41,6 +41,44 @@ fn wait_only_after_a_successful_exposure_and_away_from_the_next_boundary() {
 }
 
 #[test]
+fn read_only_supervisor_budget_is_exclusive_and_bounded() {
+    let mut total=0;
+    for cpu in [0usize,1,2,3,4,usize::MAX] {
+        for workers in [0u32,4,12,u32::MAX] {
+            for rt in [0u32,1,2,u32::MAX] {
+                for arm in [0u32,1,2] {
+                    for owner in [0u32,1,8,u32::MAX] {
+                        for hz in [0u64,99_999_999,100_000_000,1_000_000_000,2_666_666_667,
+                                   10_000_000_000,10_000_000_001,u64::MAX] {
+                            let ok=(cpu,workers,rt,arm)==(0,12,2,1) && owner<u32::MAX
+                                && hz>=100_000_000 && hz<=10_000_000_000;
+                            let expected=if ok { (hz as u128*20/1_000_000) as u64 } else { 0 };
+                            assert_eq!(lab_bsp_budget(cpu,workers,rt,arm,owner,hz),expected);
+                            total+=1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(total,9216);
+    assert!(!lab_bsp_poll(0,9,|| panic!(),|| panic!()));
+    for (tick_at,delta,want_ticks,want_reads) in [
+        (1,0u64,1,1), (4,0,4,4), (257,0,256,257), (257,20,1,2),
+        (257,19,2,3), (257,1,20,21), (257,u64::MAX,1,2), (20,1,20,20),
+    ] {
+        let (mut n,mut m)=(0,0);
+        assert!(lab_bsp_poll(20,9,|| { n+=1; if n>=tick_at {10} else {9} },|| {
+            let t=400u64.wrapping_add(delta.wrapping_mul(m));
+            m+=1;
+            t
+        }));
+        assert_eq!((n,m),(want_ticks,want_reads));
+    }
+    println!("BSP_READ gates={} budgets=9",total);
+}
+
+#[test]
 fn idle_is_exclusive_to_supervised_live_worker_aps() {
     let mut checks = 0;
     for cpu in [0usize, 1, 2, 3, 4, usize::MAX] {
