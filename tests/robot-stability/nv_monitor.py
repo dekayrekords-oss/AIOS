@@ -773,6 +773,43 @@ def sole_controls():
     print("SOLE_HOME valid=12 refused=336",flush=True)
 
 
+def keep_camera(lanes,services,engine,current):
+    # Validate the original role relationship, without installing the
+    # alternate camera placement. All four CPU affinities must match.
+    desk,home,model,cam=lanes
+    need(sole_start((desk,home|cam,model,cam),services,engine)==lanes
+         and len(home)==len(cam)==1 and home.isdisjoint(cam)
+         and set.union(*lanes)==set(range(4)) and current==lanes,
+         "vCPU mask changed before arm")
+    return lanes
+
+
+def retained_controls():
+    import itertools
+    ok=bad=0
+    for a,b,c,d in itertools.permutations(range(4)):
+        if 0 not in (a,b):
+            continue
+        lanes=({a},{c},{b},{d})
+        need(keep_camera(lanes,{a,b},{b},lanes)==lanes,
+             "camera must stay on its own logical CPU")
+        ok+=1
+        for i in range(4):
+            for mask in (set(),{a},{b},{c},{d},{4},{a,b},{c,d}):
+                if mask==lanes[i]:
+                    continue
+                wrong=tuple(mask if j==i else lane for j,lane in enumerate(lanes))
+                for planned in (lanes,wrong):
+                    try:
+                        keep_camera(planned,{a,b},{b},wrong)
+                    except RuntimeError:
+                        bad+=1
+                    else:
+                        raise AssertionError("changed role admitted")
+    need((ok,bad)==(12,672),"unchanged vCPU plan coverage")
+    print("KEEP_CAMERA valid=12 refused=672",flush=True)
+
+
 def camera_loaded(log):
     stamp=rb"\[ONBOARD\] loaded_ms=\[Some\((\d+)\), Some\((\d+)\), Some\((\d+)\)\]"
     found=re.findall(stamp,log)
@@ -882,6 +919,7 @@ def workers():
     controller_core_tests()
     handoff_controls()
     sole_controls()
+    retained_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
     time.sleep(12)
@@ -1077,25 +1115,24 @@ class Placement:
         print("CPU_MAP guest", [sorted(x) for x in self.lanes],
               "shared",sorted(self.shared),flush=True)
 
-    def release_camera(self, feed, loaded):
-        # Relocate the already running camera once, never the controller.
-        # No receipt is allowed on the wire before this move is complete.
-        plan=sole_handoff(self.lanes,self.shared,self.io)
-        tid,key=next((t,k) for t,(n,k) in self.tasks.items() if n==3)
-        def check(mask):
-            need(os.path.samestat(key,self.owned(tid)) and os.sched_getaffinity(tid)==mask
-                 and os.fstat(feed.fileno()).st_size==0 and not self.released,
-                 "missed pre-arm camera boundary")
-        check(self.lanes[3])
-        os.sched_setaffinity(tid,plan[3])
-        check(plan[3])
-        need(self.io==plan[2] and self.lanes[1].isdisjoint(self.io|self.shared) and
-             plan[1]==self.lanes[1] and set.union(*plan)==set(range(4))-self.lanes[3],
-             "controller must retain a separate core")
-        print("VACATED_SIBLING",next(iter(self.lanes[3])),flush=True)
-        self.lanes=plan
+    def confirm_camera(self, feed, loaded):
+        # Camera keeps the sibling. The main loop and observer continue
+        # to use the service core only. This is still a pre-arm barrier.
+        def pending():
+            need(self.child.poll() is None and not self.released and
+                 os.fstat(feed.fileno()).st_size==0,"missed pre-arm boundary")
+        pending()
+        masks={}
+        for tid,(lane,anchor) in self.tasks.items():
+            need(os.path.samestat(anchor,self.owned(tid)) and lane not in masks,
+                 "invalid vCPU at arm")
+            masks[lane]=os.sched_getaffinity(tid)
+            need(os.path.samestat(anchor,self.owned(tid)),"changed vCPU at arm")
+        need(set(masks)==set(range(4)),"worker count at arm")
+        plan=keep_camera(self.lanes,self.shared,self.io,tuple(masks[i] for i in range(4)))
+        pending()
         self.released=True
-        print("CAMERA_HANDOFF",loaded,"prearm_bytes",0,
+        print("CAMERA_CONFIRMED",loaded,"prearm_bytes",0,
               "steady",[sorted(x) for x in plan],flush=True)
 
     def snapshot(self):
@@ -1797,7 +1834,7 @@ def exercise(run, vm, verify):
             if not vm.cpu_policy.released:
                 loaded=camera_loaded(log)
                 if loaded is not None:
-                    vm.cpu_policy.release_camera(stream,loaded)
+                    vm.cpu_policy.confirm_camera(stream,loaded)
             if b"[DESKTOP] boot screen=" in log:
                 need(b"[SERVO] khz-v1 duration_ms=10000 simulated_only=true" in log, "profile")
             if capture.result is None:
