@@ -306,6 +306,49 @@ def balanced_services(allowed, layout, scores):
     return mask, lanes
 
 
+def control_pair(allowed, layout, services, lanes):
+    # On a dual-core SMT runner the camera and controller already own the
+    # two logical CPUs of one physical core. Let Linux run the controller
+    # on the other sibling as well. No other masks or guest CPUs move.
+    mask=set(allowed)
+    need(set(layout)==mask and len(lanes)==4 and all(len(s)==1 and s<=mask for s in lanes)
+         and len(set.union(*lanes))==4, "four distinct original masks")
+    desktop,ctrl,model,vision=lanes
+    home,=ctrl
+    siblings={n for n in mask if layout[n]==layout[home]}
+    need(0 not in siblings and services==mask-siblings and (desktop|model)<=services,
+         "controller excluded from all services")
+    if len(mask)!=4 or len(services)!=2 or len(siblings)!=2 or not vision<=siblings:
+        return lanes
+    return desktop,siblings,model,vision
+
+
+def pair_controls():
+    import itertools
+    n=0
+    for cores in ((0,1,0,1),(0,0,1,1),(0,1,1,0),(0,1,2,3)):
+        for perm in itertools.permutations(range(4)):
+            topology={a:(0,k) for a,k in enumerate(cores)}
+            scores={a:(j,1,1) for j,a in enumerate(perm)}
+            shared,lanes=balanced_services(set(topology),topology,scores)
+            revised=control_pair(set(topology),topology,shared,lanes)
+            assert revised[0]==lanes[0] and revised[2:]==lanes[2:]
+            assert revised[1]==(lanes[1] if len(set(cores))==4 else lanes[1]|lanes[3])
+            assert revised[1].isdisjoint(shared|{0})
+            n+=1
+    sides={0:(0,0),1:(0,0),2:(0,1),3:(0,1)}
+    for service,pins in [({0,1,2},({0},{2},{1},{3})),({0,1},({0},{2},{1},{2})),
+                         ({0,1},({0},{2},{3},{1})),({2,3},({2},{1},{3},{0})),
+                         ({0,1},({0},{2,3},{1},{3})),({0,1},({0},{2},{1},{4}))]:
+        try:
+            control_pair(set(sides),sides,service,pins)
+        except RuntimeError:
+            continue
+        raise AssertionError("unsafe placement")
+    assert n==96
+    print("CONTROL_PAIR tested=96 rejected=6",flush=True)
+
+
 def servo_placement_controls():
     import itertools
     count = 0
@@ -345,6 +388,7 @@ def workers():
     before = os.sched_getaffinity(0)
     layout = core_layout(before)
     servo_placement_controls()
+    pair_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
     time.sleep(1)
@@ -356,8 +400,9 @@ def workers():
     ctrl, = lanes[1]
     need(shared and all(layout[c] != layout[ctrl] for c in shared),
          "auxiliary work on controller core")
+    lanes = control_pair(before,layout,shared,lanes)
     print("OBSERVER_MASK physical_core_excluded=true ram_prefaulted=true planned",
-          sorted(shared), "dedicated",ctrl, flush=True)
+          sorted(shared), "servo",sorted(lanes[1]), "camera",sorted(lanes[3]), flush=True)
     print("CONTROL_AFFINITY avoid_cpu0=true checked_layouts=96", flush=True)
     pressure = job_pressure()
     try:
