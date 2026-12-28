@@ -724,6 +724,55 @@ def handoff_layout(lanes,services,engine):
     return desk,pair,model,set(services)
 
 
+def sole_start(pair_plan,services,engine):
+    desk,pair,model,cam=pair_plan
+    handoff_layout(pair_plan,services,engine)
+    home=pair-cam
+    need(len(home)==1 and cam.isdisjoint(home) and
+         pair==home|cam and len(home|services|cam)==4,"missing fixed home")
+    return desk,home,model,cam
+
+
+def sole_handoff(lanes,services,engine):
+    desk,home,model,cam=lanes
+    need(len(home)==1 and len(cam)==1 and home.isdisjoint(cam),"distinct home")
+    pair=(desk,home|cam,model,cam)
+    need(sole_start(pair,services,engine)==lanes,"fixed home changed")
+    post=handoff_layout(pair,services,engine)
+    plan=(desk,home,model,post[3])
+    need(set.union(*plan)==set(range(4))-cam and
+         home.isdisjoint(services) and cam.isdisjoint(services),
+         "sibling must be vacated")
+    return plan
+
+
+def sole_controls():
+    import itertools
+    ok=bad=0
+    for a,b,c,d in itertools.permutations(range(4)):
+        if 0 not in (a,b):
+            continue
+        service={a,b}
+        lanes=sole_start(({a},{c,d},{b},{d}),service,{b})
+        need(lanes==({a},{c},{b},{d}) and
+             sole_handoff(lanes,service,{b})==({a},{c},{b},service),
+             "unmoved home")
+        ok+=1
+        for i in range(4):
+            for mask in (set(),{a},{b},{c},{d},{4},{a,b},{c,d}):
+                if mask==lanes[i]:
+                    continue
+                wrong=tuple(mask if j==i else lane for j,lane in enumerate(lanes))
+                try:
+                    sole_handoff(wrong,service,{b})
+                except RuntimeError:
+                    bad+=1
+                else:
+                    raise AssertionError("unsafe fixed home")
+    need((ok,bad)==(12,336),"fixed placement coverage")
+    print("SOLE_HOME valid=12 refused=336",flush=True)
+
+
 def camera_loaded(log):
     stamp=rb"\[ONBOARD\] loaded_ms=\[Some\((\d+)\), Some\((\d+)\), Some\((\d+)\)\]"
     found=re.findall(stamp,log)
@@ -832,6 +881,7 @@ def workers():
     engine_controls()
     controller_core_tests()
     handoff_controls()
+    sole_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
     time.sleep(12)
@@ -848,6 +898,8 @@ def workers():
     need(shared and all(layout[c] != layout[ctrl] for c in shared),
          "auxiliary work on controller core")
     lanes,io=controller_core(before,layout,shared,lanes)
+    lanes=sole_start(lanes,shared,io)
+    need(lanes[1]=={ctrl},"surveyed home")
     need(io==lanes[2] and io.isdisjoint(lanes[0]|lanes[1]) and
          io|lanes[0]==shared, "unexpected service pairing")
     print("SERVICE_PAIR desktop",next(iter(lanes[0])),"model_io",next(iter(io)),flush=True)
@@ -1007,9 +1059,9 @@ class Placement:
         for tid, (n,key) in self.tasks.items():
             need(os.path.samestat(key,self.owned(tid)), "changed vCPU")
             if n==1:
-                home=self.lanes[1]-self.lanes[3]
-                need(len(home)==1 and home<self.lanes[1] and self.io==self.lanes[2]
-                     and self.lanes[1].isdisjoint(self.shared|self.io),"control home")
+                home=self.lanes[1]
+                need(sole_handoff(self.lanes,self.shared,self.io)[1]==home and
+                     home.isdisjoint(self.shared|self.io|self.lanes[3]),"control home")
                 os.sched_setaffinity(tid,home)
                 need(os.path.samestat(key,self.owned(tid)) and os.sched_getaffinity(tid)==home,
                      "controller bootstrap placement")
@@ -1028,7 +1080,7 @@ class Placement:
     def release_camera(self, feed, loaded):
         # Relocate the already running camera once, never the controller.
         # No receipt is allowed on the wire before this move is complete.
-        plan=handoff_layout(self.lanes,self.shared,self.io)
+        plan=sole_handoff(self.lanes,self.shared,self.io)
         tid,key=next((t,k) for t,(n,k) in self.tasks.items() if n==3)
         def check(mask):
             need(os.path.samestat(key,self.owned(tid)) and os.sched_getaffinity(tid)==mask
@@ -1038,7 +1090,9 @@ class Placement:
         os.sched_setaffinity(tid,plan[3])
         check(plan[3])
         need(self.io==plan[2] and self.lanes[1].isdisjoint(self.io|self.shared) and
-             set.union(*plan)==set(range(4)), "controller must retain a separate core")
+             plan[1]==self.lanes[1] and set.union(*plan)==set(range(4))-self.lanes[3],
+             "controller must retain a separate core")
+        print("VACATED_SIBLING",next(iter(self.lanes[3])),flush=True)
         self.lanes=plan
         self.released=True
         print("CAMERA_HANDOFF",loaded,"prearm_bytes",0,
