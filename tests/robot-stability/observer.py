@@ -462,6 +462,9 @@ class Tap:
         if span > self.diag[0]:
             cpu, wait = self.pressure()
             self.diag = span, nonce, cpu-previous[0], wait-previous[1]
+            if span >= 40_000_000:
+                print("POLL_DELAY at", time.monotonic_ns(), "span_ns", span,
+                      "credit",nonce,"thread_ns",cpu-previous[0],"ready_ns",wait-previous[1],flush=True)
 
     def append(self, rows):
         for tick, ns, msg in rows:

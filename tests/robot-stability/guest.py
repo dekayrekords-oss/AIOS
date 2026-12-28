@@ -39,12 +39,12 @@ PINS = {
     "base.img": "ff6e9caa816c81436a7c19b99038204ff64c40ce38e0eb93b3141d3a2e62a2ff"
 }
 SOURCE = {
-    "display.py": "a8f742034859e1a3d2a1fd19026ec3261a25ee9657f9434268e0c259d4ead2b5",
+    "display.py": "3bf7801e9b418b20b2217ce4e01b426dbf77b2691eb9305697b127a60d73d12e",
     "probe.py": "03bad089f00240fcd13c6fda6afe2c000899ac487159a648ee50734efd8b4a4e",
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
-    "observer.py": "3231d3f9fc8dabf74ee61d6e910b1c697d8791caa44ce9158a3a42e76d8d3dba",
+    "observer.py": "c4713eef2c7e2dcd9220f182e24fbee5c1ddf433c23ebdaa13156bc51fbd7024",
     "runner.py": "820a960c45250f2b3b9b773587bf9e1b5275cd14a96b86ffa608e63a1ff6d996",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
@@ -371,6 +371,7 @@ def operate(run, media, verify, built):
                     print("SERIAL", re.sub(rb"[^a-zA-Z0-9 ,_:.=/%()\[\]-]", b" ", row[:230]).decode())
         need(rc == 0 and quit_ack and not txt, "clean QMP retirement")
         retire(run)
+        reader.save()
         chat.verify(observer_tap.joints)
         return observer_tap, chat.answers
 

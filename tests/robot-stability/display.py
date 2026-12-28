@@ -9,6 +9,8 @@ import time
 from gi.repository import Gio, GLib
 
 import collections
+import fcntl
+import stat
 import hashlib
 from pathlib import Path
 import select
@@ -198,7 +200,22 @@ JOB = struct.Struct("<IIQ")
 DONE = struct.Struct("<IIQQ32s")
 
 
-def serve(peer, link):
+FRAME = 16 + WIDTH * HEIGHT * 3
+SHAPE = fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK
+FROZEN = SHAPE | fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SEAL
+
+
+def bank(fd, access, seals):
+    st = os.fstat(fd)
+    core.need(stat.S_ISREG(st.st_mode) and st.st_nlink == 0 and st.st_uid == os.getuid()
+              and stat.S_IMODE(st.st_mode) == 0o600 and st.st_size == 171 * FRAME
+              and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == access
+              and fcntl.fcntl(fd, fcntl.F_GET_SEALS) == seals, "frame bank")
+    return st
+
+
+def serve(peer, link, writer):
+    bank(writer, os.O_WRONLY, SHAPE)
     base = Path.cwd()
     identity = core.ident(base, 0o700, True)
     link.settimeout(8)
@@ -234,9 +251,12 @@ def serve(peer, link):
                     break
                 image = ppm(raw, WIDTH, HEIGHT)
                 core.need(identity == core.ident(base, 0o700, True), "capture owner")
-                core.put(path, image)
+                core.need(len(image) == FRAME and feed.captured < 171 and
+                          os.pwrite(writer, image, FRAME * feed.captured) == FRAME, "frame write")
                 stamp = time.monotonic_ns()
                 core.need(begin < end <= stamp < begin+400_000_000, "image storage deadline")
+                if stamp-begin >= 80_000_000:
+                    print("SCREEN_DELAY target",t,"request",begin,"received",end,"stored",stamp,flush=True)
                 link.sendall(DONE.pack(t,s,begin,end,hashlib.sha256(image).digest()))
                 feed.frames.append((t,s,begin,end))
                 feed.captured += 1
@@ -246,7 +266,8 @@ def serve(peer, link):
 
 
 class Reader:
-    def __init__(self, link, proc, root):
+    def __init__(self, link, proc, root, mem):
+        self.mem, self.receipts = mem, []
         self.link, self.proc, self.root = link, proc, root
         self.captured = 0
         self.queue = collections.deque()
@@ -274,11 +295,9 @@ class Reader:
             key,path = self.queue.popleft()
             core.need((t,s,begin)==key and begin<end<=time.monotonic_ns()<begin+400_000_000,
                       "display order or timeout")
-            before = core.ident(path)
-            core.need(path.stat().st_size==3072016, "image length")
-            image = path.read_bytes()
-            core.need(core.ident(path)==before and hashlib.sha256(image).digest()==digest,
-                      "image bytes")
+            image = os.pread(self.mem, FRAME, self.captured*FRAME)
+            core.need(len(image)==FRAME and hashlib.sha256(image).digest()==digest, "image bytes")
+            self.receipts.append((path,digest))
             chat.picture(image,s)
             self.captured += 1
         if self.queue:
@@ -290,19 +309,39 @@ class Reader:
         self.link.sendall(b"finish")
         core.need(self.link.recv(128)==b"closed", "display retirement")
         core.need(self.proc.wait(timeout=4)==0, "display exit")
+        fcntl.fcntl(self.mem, fcntl.F_ADD_SEALS, FROZEN)
+        bank(self.mem, os.O_RDWR, FROZEN)
         self.done = True
+
+    def save(self):
+        core.need(self.done and len(self.receipts)==171, "frame bank incomplete")
+        bank(self.mem, os.O_RDWR, FROZEN)
+        for i,(p,digest) in enumerate(self.receipts):
+            image = os.pread(self.mem, FRAME, i*FRAME)
+            core.need(len(image)==FRAME and hashlib.sha256(image).digest()==digest, "saved bytes")
+            core.put(p, image)
+        print("SCREEN_STORED sealed=171 rechecked=171", flush=True)
 
 
 @contextlib.contextmanager
 def reader(run, env, channel):
     parent, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    with parent, worker:
-        fds = (channel.fileno(), worker.fileno())
+    with parent, worker, contextlib.ExitStack() as stack:
+        mem = os.memfd_create("planes", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
+        stack.callback(os.close, mem)
+        os.fchmod(mem, 0o600)
+        os.posix_fallocate(mem,0,171*FRAME)
+        fcntl.fcntl(mem, fcntl.F_ADD_SEALS, SHAPE)
+        out = os.open("/proc/self/fd/%d" % mem, os.O_WRONLY | os.O_CLOEXEC)
+        stack.callback(os.close, out)
+        core.need(os.path.samestat(bank(mem, os.O_RDWR, SHAPE), bank(out, os.O_WRONLY, SHAPE)),
+                  "frame descriptor mapping")
+        fds = (channel.fileno(), worker.fileno(), out)
         core.need(min(fds)>2 and fds[0]!=fds[1] and os.getuid()!=0, "screen descriptors")
         child = sp.Popen([sys.executable,"-I","-B","-u",str(Path(__file__).resolve()),
                           "--scanout", *map(str,fds)], cwd=run, env=env,
                          pass_fds=fds, stdin=sp.DEVNULL, close_fds=True, start_new_session=True)
-        obj = Reader(parent, child, run)
+        obj = Reader(parent, child, run, mem)
         handle = None
         try:
             handle = os.pidfd_open(child.pid)
@@ -316,7 +355,6 @@ def reader(run, env, channel):
                 parent.settimeout(.2)
                 with contextlib.suppress(OSError):
                     parent.sendall(b"abort")
-            parent.close()
             try:
                 rc = child.wait(timeout=5)
             except sp.TimeoutExpired:
@@ -333,9 +371,9 @@ def reader(run, env, channel):
 
 if __name__ == "__main__":
     core.need(sys.flags.isolated and sys.dont_write_bytecode and __debug__ and os.getuid()!=0
-              and len(sys.argv)==4 and sys.argv[1]=="--scanout", "private reader only")
+              and len(sys.argv)==5 and sys.argv[1]=="--scanout", "private reader only")
     os.umask(0o077)
     with socket.socket(fileno=int(sys.argv[2])) as peer, socket.socket(fileno=int(sys.argv[3])) as link:
         core.need(peer.family==link.family==socket.AF_UNIX and peer.getpeername()==link.getpeername()==""
                   and peer.type==socket.SOCK_STREAM and link.type==socket.SOCK_SEQPACKET, "peers")
-        serve(peer,link)
+        serve(peer,link,int(sys.argv[4]))
