@@ -34,9 +34,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "1db1703ca20a7ec9dbf1f08e1083db5293731a5e5957d269e059d378357baaaf",
-    "from-fat.efi": "1db1703ca20a7ec9dbf1f08e1083db5293731a5e5957d269e059d378357baaaf",
-    "base.img": "0f4f88681f137ef6d2497dd75ae9add5320d0030e3227e9fdbdb2b5c6dfdeaba"
+    "aios-kernel.efi": "be5d58ac6b4cd3168bc19659d05e7c375c4dd72a0cae33bd65cc7795b375245d",
+    "from-fat.efi": "be5d58ac6b4cd3168bc19659d05e7c375c4dd72a0cae33bd65cc7795b375245d",
+    "base.img": "b43cb5fd1da0a1ac15953fa4d684037376a19488f2a7e61a32aacfe82a01f044"
 }
 SOURCE = {
     "display.py": "3bf7801e9b418b20b2217ce4e01b426dbf77b2691eb9305697b127a60d73d12e",
@@ -347,6 +347,15 @@ def retire(run):
     need(len(resumed) == 1 and raw.count(b"[ONBOARD] idle ") == 1 and
          b"[ONBOARD] worker " not in raw, "worker resumes and AP wake")
     print("WORKER_IDLE model", int(resumed[0][0]), "vision", int(resumed[0][1]), "restored", 1)
+    counts = re.findall(rb"\[ONBOARD\] sched hz=(\d+) samples=(\d+) slow=(\d+)", raw)
+    events = re.findall(rb"\[ONBOARD\] wait start=(\d+) span=(\d+) owner=(\d+)", raw)
+    need(len(counts) == raw.count(b"[ONBOARD] sched ") == 1, "scheduler counters")
+    hz, samples, slow = map(int, counts[0])
+    need(hz >= 1000 and samples > 0 and slow <= samples and
+         len(events) == raw.count(b"[ONBOARD] wait ") == min(16, slow) and
+         all(int(start) > 0 and int(span) >= hz // 1000 and int(owner) in (0, 1, 2, 3, 65535)
+             for start, span, owner in events), "scheduler accounting")
+    print("SCHED_SAMPLE", hz, samples, slow, len(events))
     pairs = re.findall(rb"\[ONBOARD\] reaped lane=(\d) pid=\d+ rc=0 mask=(\d+) last=(\d+) moves=0 ", raw)
     need(sorted(pairs) == [(b"0", b"2", b"1"), (b"1", b"4", b"2"), (b"2", b"8", b"3")], "lane retirement")
     flips = [(int(n), int(page)) for n, page in re.findall(rb"\[SCANOUT\] flip=(\d+) page=(\d+)", raw)]
