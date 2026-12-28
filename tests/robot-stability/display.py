@@ -8,6 +8,16 @@ import time
 
 from gi.repository import Gio, GLib
 
+import collections
+import hashlib
+from pathlib import Path
+import select
+import signal
+import struct
+import subprocess as sp
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner as core
 
 ROOT = "/org/qemu/Display1"
@@ -74,7 +84,7 @@ def open_peer(endpoint, delayed=False):
     return client
 
 
-class Reader:
+class Feed:
     def __init__(self, channel):
         self.channel = channel
         self.started = threading.Event()
@@ -169,24 +179,6 @@ class Reader:
             core.need(not self.thread.is_alive(), "scanout reader did not stop")
             self.thread = None
 
-    def request(self, target, seq, path):
-        self.check()
-        self.pending.put_nowait((target, seq, path, time.monotonic_ns()))
-
-    def drain(self, chat):
-        self.check()
-        while True:
-            try:
-                (t, s, p, begin), end, raw = self.completed.get_nowait()
-            except queue.Empty:
-                return
-            # Never write a reconstructed or cached region in place of a frame.
-            image = ppm(raw, WIDTH, HEIGHT)
-            chat.picture(image, s)
-            core.put(p, image)
-            self.frames.append((t, s, begin, end))
-            self.captured += 1
-
     def finish(self):
         self.check()
         core.need(len(self.frames) == self.captured == 171 and self.full >= 171
@@ -199,3 +191,151 @@ class Reader:
               "max_ns",ns[-1],"over_period",sum(d>=4_000_000 for d in ns),flush=True)
         print("SCANOUT_COUNTS whole", self.full, "partial", self.damage,
               "captured", self.captured, flush=True)
+
+# Only numeric frame jobs and receipts flow over this private, ordered link.
+# The display process never gets a descriptor for QMP, model, disks or ROS.
+JOB = struct.Struct("<IIQ")
+DONE = struct.Struct("<IIQQ32s")
+
+
+def serve(peer, link):
+    base = Path.cwd()
+    identity = core.ident(base, 0o700, True)
+    link.settimeout(8)
+    if link.recv(32) != b"connect":
+        return
+    feed = Feed(peer)
+    last = 0
+    deadline = time.monotonic()+212
+    try:
+        feed.start()
+        link.sendall(b"ready")
+        while time.monotonic() < deadline:
+            feed.check()
+            if select.select([link], [], [], .003 if last != feed.captured else .1)[0]:
+                msg = link.recv(64)
+                if not msg or msg == b"abort":
+                    return
+                if msg == b"finish":
+                    feed.finish()
+                    core.need(identity == core.ident(base, 0o700, True), "output directory")
+                    link.sendall(b"closed")
+                    return
+                target, seq, ask = JOB.unpack(msg)
+                core.need(24 <= target <= seq < 2118 and last < 171 and
+                          0 <= time.monotonic_ns()-ask < 400_000_000, "late display request")
+                path = base / ("sim%04d.ppm" % target)
+                feed.pending.put_nowait((target, seq, path, ask))
+                last += 1
+            while True:
+                try:
+                    (t, s, path, begin), end, raw = feed.completed.get_nowait()
+                except queue.Empty:
+                    break
+                image = ppm(raw, WIDTH, HEIGHT)
+                core.need(identity == core.ident(base, 0o700, True), "capture owner")
+                core.put(path, image)
+                stamp = time.monotonic_ns()
+                core.need(begin < end <= stamp < begin+400_000_000, "image storage deadline")
+                link.sendall(DONE.pack(t,s,begin,end,hashlib.sha256(image).digest()))
+                feed.frames.append((t,s,begin,end))
+                feed.captured += 1
+        raise RuntimeError("display lifetime")
+    finally:
+        feed.close()
+
+
+class Reader:
+    def __init__(self, link, proc, root):
+        self.link, self.proc, self.root = link, proc, root
+        self.captured = 0
+        self.queue = collections.deque()
+        self.done = False
+
+    def start(self):
+        self.link.settimeout(7)
+        self.link.sendall(b"connect")
+        core.need(self.link.recv(100)==b"ready", "display startup")
+        self.link.setblocking(False)
+
+    def request(self, target, seq, path):
+        core.need(len(self.queue)<4 and path==self.root/("sim%04d.ppm" % target),
+                  "frame backlog")
+        key = target,seq,time.monotonic_ns()
+        self.link.sendall(JOB.pack(*key))
+        self.queue.append((key,path))
+
+    def drain(self, chat):
+        core.need(self.proc.poll() is None, "scanout reader failed")
+        while select.select([self.link], [], [], 0)[0]:
+            reply = self.link.recv(128)
+            core.need(len(reply)==DONE.size and self.queue, "frame receipt")
+            t,s,begin,end,digest = DONE.unpack(reply)
+            key,path = self.queue.popleft()
+            core.need((t,s,begin)==key and begin<end<=time.monotonic_ns()<begin+400_000_000,
+                      "display order or timeout")
+            before = core.ident(path)
+            core.need(path.stat().st_size==3072016, "image length")
+            image = path.read_bytes()
+            core.need(core.ident(path)==before and hashlib.sha256(image).digest()==digest,
+                      "image bytes")
+            chat.picture(image,s)
+            self.captured += 1
+        if self.queue:
+            core.need(time.monotonic_ns()-self.queue[0][0][2] < 400_000_000, "display behind")
+
+    def finish(self):
+        core.need(self.captured == 171 and not self.queue, "whole scanout count")
+        self.link.settimeout(4)
+        self.link.sendall(b"finish")
+        core.need(self.link.recv(128)==b"closed", "display retirement")
+        core.need(self.proc.wait(timeout=4)==0, "display exit")
+        self.done = True
+
+
+@contextlib.contextmanager
+def reader(run, env, channel):
+    parent, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with parent, worker:
+        fds = (channel.fileno(), worker.fileno())
+        core.need(min(fds)>2 and fds[0]!=fds[1] and os.getuid()!=0, "screen descriptors")
+        child = sp.Popen([sys.executable,"-I","-B","-u",str(Path(__file__).resolve()),
+                          "--scanout", *map(str,fds)], cwd=run, env=env,
+                         pass_fds=fds, stdin=sp.DEVNULL, close_fds=True, start_new_session=True)
+        obj = Reader(parent, child, run)
+        handle = None
+        try:
+            handle = os.pidfd_open(child.pid)
+            core.need(os.path.samefile("/proc/%d/exe"%child.pid, sys.executable), "screen executable")
+            worker.close()
+            channel.close()
+            yield obj
+        finally:
+            worker.close()
+            if child.poll() is None:
+                parent.settimeout(.2)
+                with contextlib.suppress(OSError):
+                    parent.sendall(b"abort")
+            parent.close()
+            try:
+                rc = child.wait(timeout=5)
+            except sp.TimeoutExpired:
+                core.need(handle is not None,"missing display pidfd")
+                signal.pidfd_send_signal(handle,signal.SIGKILL)
+                rc = child.wait(timeout=3)
+            finally:
+                if handle is not None:
+                    os.close(handle)
+            print("SCREEN_REAP status",rc,"complete",int(obj.done),flush=True)
+            if sys.exc_info()[0] is None:
+                core.need(rc == 0 and obj.done, "scanout worker was not successful")
+
+
+if __name__ == "__main__":
+    core.need(sys.flags.isolated and sys.dont_write_bytecode and __debug__ and os.getuid()!=0
+              and len(sys.argv)==4 and sys.argv[1]=="--scanout", "private reader only")
+    os.umask(0o077)
+    with socket.socket(fileno=int(sys.argv[2])) as peer, socket.socket(fileno=int(sys.argv[3])) as link:
+        core.need(peer.family==link.family==socket.AF_UNIX and peer.getpeername()==link.getpeername()==""
+                  and peer.type==socket.SOCK_STREAM and link.type==socket.SOCK_SEQPACKET, "peers")
+        serve(peer,link)

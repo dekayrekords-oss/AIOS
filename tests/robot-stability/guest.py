@@ -39,12 +39,12 @@ PINS = {
     "base.img": "ff6e9caa816c81436a7c19b99038204ff64c40ce38e0eb93b3141d3a2e62a2ff"
 }
 SOURCE = {
-    "display.py": "c4197cb139034f75e6348dcc6ca77b23ff1c7495d7696501f48ff962b4f0e4d8",
+    "display.py": "a8f742034859e1a3d2a1fd19026ec3261a25ee9657f9434268e0c259d4ead2b5",
     "probe.py": "03bad089f00240fcd13c6fda6afe2c000899ac487159a648ee50734efd8b4a4e",
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
-    "observer.py": "5c94d2721dc3813c30c73b34f1263379be68f8a2328130e0f367f9f5727ec052",
+    "observer.py": "3231d3f9fc8dabf74ee61d6e910b1c697d8791caa44ce9158a3a42e76d8d3dba",
     "runner.py": "820a960c45250f2b3b9b773587bf9e1b5275cd14a96b86ffa608e63a1ff6d996",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
@@ -305,7 +305,7 @@ def operate(run, media, verify, built):
         chat.probe=stack.enter_context(probe.start(run,env,built))
         media.check(False)
         verify()
-        core.census("launch", run, 3072)
+        core.census("screen-worker", run, 3072)
         verify()
         channel, control = socket.socketpair(socket.AF_UNIX)
         stack.enter_context(channel)
@@ -314,6 +314,9 @@ def operate(run, media, verify, built):
         pixels, peer = socket.socketpair(socket.AF_UNIX)
         stack.enter_context(pixels)
         stack.enter_context(peer)
+        reader = stack.enter_context(display.reader(run, env, pixels))
+        core.census("launch", run, 3072)
+        verify()
         inherited = tuple(f for f, _, _ in media.fds) + (control.fileno(),)
         need(min(inherited)>2 and len(inherited)==len(set(inherited)), "monitor descriptor")
         launch = options(media, control.fileno())
@@ -330,8 +333,7 @@ def operate(run, media, verify, built):
             need(os.path.samefile("/proc/%d/exe" % child.pid, core.EMULATOR), "owned process")
             control.close()
             vm.display_peer = peer
-            vm.display = display.Reader(pixels)
-            stack.callback(vm.display.close)
+            vm.display = reader
             exercise(run, vm, observer_tap, verify, chat)
             vm.display.finish()
         finally:

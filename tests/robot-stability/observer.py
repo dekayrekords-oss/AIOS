@@ -445,10 +445,23 @@ class Tap:
         assert not self.thread.is_alive() and self.final == len(self.joints)
 
     def pump(self):
+        self.diag = (0, 0, 0, 0)
         try:
-            self.read()
+            with open("/proc/thread-self/schedstat", "rb", buffering=0) as s:
+                self.sched = s
+                self.read()
         except BaseException as e:
             self.error = e
+        finally:
+            print("POLL_MAX span_ns %d credit %d thread_ns %d ready_ns %d" % self.diag, flush=True)
+
+    def pressure(self):
+        return tuple(map(int, os.pread(self.sched.fileno(), 128, 0).split()[:2]))
+
+    def timing_sample(self, span, nonce, previous):
+        if span > self.diag[0]:
+            cpu, wait = self.pressure()
+            self.diag = span, nonce, cpu-previous[0], wait-previous[1]
 
     def append(self, rows):
         for tick, ns, msg in rows:
@@ -482,6 +495,7 @@ class Tap:
         last_tick = 0
         waits = []
         timing = FrameClock()
+        pressure = self.pressure()
         while not self.abort.is_set():
             now = time.monotonic_ns()
             widest = max(widest, now - poll_at)
@@ -499,12 +513,14 @@ class Tap:
                 nonce += 1
                 waiting = nonce
                 asked = cursor
+                pressure = self.pressure()
                 msg = request(0, waiting, asked, True, True)
                 assert os.write(self.tx, msg) == len(msg)
                 this_gap = 0
                 issued = now
             if not final and waiting:
                 if now-issued >= 120*MS:
+                    self.timing_sample(this_gap, waiting, pressure)
                     timing.stalled(trace, issued, now, waiting, cursor)
                     timing.report()
                 assert now-issued < 120*MS, ("credit timeout", waiting, head, "elapsed_us", (now-issued)//1000, "partial", len(trace), "marks", self.clock.count, "received", traffic, "poll_gap_ns", this_gap, "global_gap_ns", widest, "peak_reply_ns", max_reply)
@@ -583,6 +599,7 @@ class Tap:
                 elapsed = received-issued
                 sensor = current["sent"]-current["sample"]
                 gap = max(this_gap, read_at-poll_at)
+                self.timing_sample(gap, current["nonce"], pressure)
                 if elapsed > max_reply:
                     max_reply, last_tick = elapsed, current["tick"]
                 max_read = max(max_read, read_at-issued)
