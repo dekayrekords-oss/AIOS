@@ -405,10 +405,143 @@ def live_controls():
     print("LIVE_CONTROLS capacity", DEEP_DEPTH, "refusals", 8, flush=True)
 
 
+class DispatchTrace:
+    """Read schedstat only for our QMP-selected controller and its own VM main thread."""
+    def __init__(self, child):
+        self.child = child
+        self.stop = threading.Event()
+        self.snapshots = []
+        self.thread = self.error = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.thread is not None:
+            self.stop.set()
+            self.thread.join(2)
+            assert not self.thread.is_alive()
+            if self.error is not None:
+                raise RuntimeError("controller timing sampler failed") from self.error
+
+    def begin(self, cpus):
+        assert self.thread is None and self.child.poll() is None
+        tasks = {c["cpu-index"]: c["thread-id"] for c in cpus}
+        assert sorted(tasks) == [0, 1, 2, 3] and len(set(tasks.values())) == 4
+        pid, tid = self.child.pid, tasks[1]
+        root = "/proc/%d/task/" % pid
+        for t in tasks.values():
+            assert type(t) is int and t > 0 and t != pid
+            with open(root+str(t)+"/status") as f:
+                fields = dict(s.rstrip().split(":", 1) for s in f if s.startswith(("Tgid:","Pid:","Uid:")))
+            assert int(fields["Tgid"]) == pid and int(fields["Pid"]) == t
+            assert int(fields["Uid"].split()[0]) == os.getuid()
+        print("DISPATCH_HOST allowed", sorted(os.sched_getaffinity(0)),
+              "workers", [sorted(os.sched_getaffinity(tasks[i])) for i in range(4)], flush=True)
+        self.thread = threading.Thread(target=self.run, args=(root+str(tid)+"/schedstat",
+                                                              root+str(pid)+"/schedstat"),
+                                       name="controller-times", daemon=True)
+        self.thread.start()
+
+
+    def run(self, filename, monitor):
+        try:
+            with (open(filename, "rb", buffering=0) as stream,
+                  open(monitor, "rb", buffering=0) as main):
+                while not self.stop.is_set():
+                    begin = time.monotonic_ns()
+                    data = os.pread(stream.fileno(), 160, 0)
+                    io = os.pread(main.fileno(), 160, 0)
+                    end = time.monotonic_ns()
+                    used, waited, slices = map(int, data.split())
+                    bus, queue, turns = map(int, io.split())
+                    self.snapshots.append(((begin+end)//2, used, waited, slices,
+                                           bus, queue, turns, end-begin))
+                    assert len(self.snapshots) < 225000
+                    self.stop.wait(.001)
+        except BaseException as exc:
+            self.error = exc
+
+    def summarize(self, pairs, origin, joints, bins):
+        from bisect import bisect_left, bisect_right
+        from statistics import median
+        samples = self.snapshots
+        assert len(samples)>100 and len(pairs)>200 and not self.thread.is_alive()
+        assert all(t[0]>s[0] and t[1]>=s[1] and t[2]>=s[2] and t[3]>=s[3]
+                   for s,t in zip(samples, samples[1:]))
+        # At each echoed nonce the guest pack lies between host write and
+        # first byte. Estimate relative clock rate from far-apart narrow pairs.
+        assert all(a<=b for g,a,b in pairs)
+        def narrow(group):
+            return min(group, key=lambda row: row[2]-row[1])
+        def mid(pair):
+            return (pair[1]+pair[2])//2
+        step = len(pairs)//20
+        anchors = [narrow(pairs[i*step:(i+1)*step]) for i in range(20)]
+        rate = median((mid(b)-mid(a))/(b[0]-a[0])
+                      for i,a in enumerate(anchors) for b in anchors[i+10:])
+        assert .90 < rate < 1.10
+        guest = [p[0] for p in pairs]
+        assert guest == sorted(guest)
+        def estimate(tick):
+            at = bisect_left(guest, tick)
+            recent = pairs[max(0,at-65):at+65]
+            low = max(i+round((tick-g)*rate) for g,i,r in recent)
+            high = min(r+round((tick-g)*rate) for g,i,r in recent)
+            # This is a correlation aid only. Never alter the raw guest clock.
+            return (low+high)//2, high-low
+        stamps = [v[0] for v in samples]
+        left = max(0,bisect_left(stamps,estimate(origin)[0])-1)
+        right = min(len(samples)-1,bisect_left(stamps,estimate(joints[len(bins)][0])[0]))
+        region = samples[left:right+1]
+        waits = [b[2]-a[2] for a,b in zip(region,region[1:])]
+        probes = [b[0]-a[0] for a,b in zip(region,region[1:])]
+        print("DISPATCH_SUMMARY probes",len(probes),"run_ms", (region[-1][1]-region[0][1])//MS,
+              "ready_wait_ms",(region[-1][2]-region[0][2])//MS,"slices",region[-1][3]-region[0][3],
+              "max_wait_us",max(waits)//1000,"max_probe_us",max(probes)//1000,
+              "clock_ppm",round((rate-1)*1000000),flush=True)
+        print("DISPATCH_TAIL ge_us", [500,1000,2000,3000,4000,5000],
+              "wait", [sum(t>=v*1000 for t in waits) for v in (500,1000,2000,3000,4000,5000)],
+              "probe_gap", [sum(t>=v*1000 for t in probes) for v in (500,1000,2000,3000,4000,5000)],
+              flush=True)
+        # Host CPU counters support diagnosis only. Time waiting on the
+        # run queue is reported separately from time actually executing.
+        # No guest timestamp is synthesized from this alignment.
+        gaps = []
+        for n, (prev, curr) in enumerate(zip([-1]+bins, bins), 1):
+            due = origin + (prev+1)*4*MS
+            observed = joints[n][0]
+            delay = observed-due
+            if delay >= 2*MS or n % 89 == 0:
+                at, width = estimate(due)
+                # Include one scheduler sample on either side, as run-queue
+                # time is updated when the thread gets CPU time again.
+                i=max(0, bisect_right(stamps,at-1*MS)-1)
+                j=min(len(stamps)-1,bisect_left(stamps,at+round(max(4*MS,delay)*rate)+MS))
+                first,last=samples[i],samples[j]
+                gaps.append((delay,n,curr-prev-1,width,last[0]-first[0],
+                             last[1]-first[1],last[2]-first[2],last[3]-first[3],
+                             last[4]-first[4],last[5]-first[5],last[6]-first[6],
+                             max(x[7] for x in samples[i:j+1]),
+                             max((y-x for x,y in zip(stamps[i:j],stamps[i+1:j+1])), default=0)))
+        assert sum(x[2] for x in gaps)==bins[-1]+1-len(bins)
+        for name,subset in (("ordinary",[v for v in gaps if v[0]<2*MS]),
+                            ("tail",[v for v in gaps if 2*MS<=v[0]<4*MS]),
+                            ("missed",[v for v in gaps if v[2]])):
+            print("DISPATCH_BUCKET", name,"events", len(subset),"ready_ge_1_2_4ms",
+                  [sum(x[6]>=k*MS for x in subset) for k in (1,2,4)],
+                  "io_ge_1_2_4ms",[sum(x[9]>=k*MS for x in subset) for k in (1,2,4)],
+                  flush=True)
+        print("DISPATCH_COLUMNS late_ns tick missed uncertainty_ns span_ns run_ns ready_ns turns io_run_ns io_ready_ns io_turns read_ns widest_ns",flush=True)
+        for row in sorted(gaps,reverse=True)[:24]:
+            print("DISPATCH_ROW", *row,flush=True)
+
+
 class Tap:
     def __init__(self, tx, rx):
         self.tx, self.rx = tx, rx
         self.starting = False
+        self.alignment = []
         self.halt = threading.Event()
         self.delay_tail = threading.Event()
         self.abort = threading.Event()
@@ -542,6 +675,7 @@ class Tap:
                     break
                 assert block, "invalid record"
                 received = time.monotonic_ns()
+                first_byte = timing.first
                 timing.complete(block, issued, received, head, cursor)
                 if block[:4] == PRESENT:
                     assert self.clock.receive(block, received)
@@ -599,6 +733,7 @@ class Tap:
                     self.live.publish(current, cursor, issued)
                     print("CREDIT_INFLIGHT nonce", current["nonce"], "us", (received-issued)//1000, flush=True)
                     continue   # suffix includes everything after the same cursor
+                self.alignment.append((current["sent"], issued, first_byte))
                 elapsed = received-issued
                 sensor = current["sent"]-current["sample"]
                 gap = max(this_gap, read_at-poll_at)
@@ -758,6 +893,7 @@ def audit(run, tap):
     print("SLOTS measured", n, "scheduled", bins[-1]+1, "missed", missed,
           "max_consecutive", max(gaps), "duplicates=0", flush=True)
     release_report(tap,log,origin,bins,missed)
+    tap.dispatch.summarize(tap.alignment,origin,joints,bins)
     stamp = age = 0
     for seq, exposure, digest, source, u in events["C"]:
         measured, position, v = joints[source]

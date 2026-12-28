@@ -34,9 +34,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "1b17d859d06ada81cd1caa2cdf617b85f015375a985ed883ba43e79b34ac9f40",
-    "from-fat.efi": "1b17d859d06ada81cd1caa2cdf617b85f015375a985ed883ba43e79b34ac9f40",
-    "base.img": "8f8ae1210e870ea662fca494ca833d351cc747ddc24bd4d365c58cc1a03dc99a"
+    "aios-kernel.efi": "1db1703ca20a7ec9dbf1f08e1083db5293731a5e5957d269e059d378357baaaf",
+    "from-fat.efi": "1db1703ca20a7ec9dbf1f08e1083db5293731a5e5957d269e059d378357baaaf",
+    "base.img": "0f4f88681f137ef6d2497dd75ae9add5320d0030e3227e9fdbdb2b5c6dfdeaba"
 }
 SOURCE = {
     "display.py": "3bf7801e9b418b20b2217ce4e01b426dbf77b2691eb9305697b127a60d73d12e",
@@ -44,7 +44,7 @@ SOURCE = {
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
-    "observer.py": "c4713eef2c7e2dcd9220f182e24fbee5c1ddf433c23ebdaa13156bc51fbd7024",
+    "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
     "runner.py": "672f16ee211c79a885912c139e6d69fbad1b8ef13429223489ea63c7c57c22fb",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
@@ -265,6 +265,7 @@ class Monitor:
         need(len({c["thread-id"] for c in cpus}) == 4, "MTTCG workers")
         print("TCG virtual_cpus=4 threads=4 network=none COM2=GGUF_fixture", flush=True)
         self.cpu_policy.set(cpus)
+        self.dispatch.begin(cpus)
         with self.display_peer as peer:
             self.command("getfd", screen=peer, fdname="screen")
             self.command("add_client", protocol="@dbus-display", fdname="screen")
@@ -449,8 +450,10 @@ def operate(run, media, verify, built, masks):
             vm.display_peer = peer
             vm.display = reader
             try:
-                exercise(run, vm, observer_tap, verify, chat)
-                vm.display.finish()
+                with observer.DispatchTrace(child) as trace:
+                    vm.dispatch = observer_tap.dispatch = trace
+                    exercise(run, vm, observer_tap, verify, chat)
+                    vm.display.finish()
             finally:
                 if hasattr(vm.cpu_policy, "before") and child.poll() is None:
                     vm.cpu_policy.report()
