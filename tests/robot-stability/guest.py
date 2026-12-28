@@ -102,16 +102,47 @@ def options(media, monitor):
             "-drive", "if=none,id=blkro,file=/dev/fdset/5,format=raw,readonly=on"]
 
 
-def placement(allowed):
+def core_layout(allowed):
+    cores = {}
+    for n in sorted(allowed):
+        p = Path("/sys/devices/system/cpu/cpu%d/topology" % n)
+        pkg = int((p/"physical_package_id").read_text())
+        cid = int((p/"core_id").read_text())
+        peers = (p/"thread_siblings_list").read_text().strip()
+        need(pkg >= 0 and cid >= 0 and re.fullmatch(r"[0-9,-]{1,192}",peers), "processor topology")
+        cores[n] = (pkg,cid)
+        print("CPU_CORE logical", n, "package",pkg, "core",cid, "peers",peers,flush=True)
+    return cores
+
+
+def job_pressure():
+    path=Path("/sys/fs/cgroup/cpu.stat")
+    if not path.is_file():
+        return None
+    stat = dict(row.split() for row in path.read_text().splitlines())
+    return tuple(int(stat[k]) for k in ("nr_periods","nr_throttled","throttled_usec")) if "nr_throttled" in stat else None
+
+
+def placement(allowed, layout=None):
     mask = set(allowed)
     need(len(mask) >= 4 and all(type(v) is int and v >= 0 for v in mask),
          "four permitted logical CPUs required")
     # Four independent TCG workers. Do not place our TCG I/O, display
     # listener or protocol peers on either the controller or desktop CPU.
     allowed = sorted(mask)
-    desktop, ctrl = allowed[1], allowed[-1]
+    if layout is None:
+        layout = {n:(0,n) for n in allowed}
+    need(set(layout)==mask, "incomplete core list")
+    ctrl = allowed[-1]
+    # Separate the two busy loops. If there are just two SMT cores, put
+    # the sensor that sleeps between exposures beside the controller.
+    desktop = max(allowed[:-1],key=lambda v:(layout[v]!=layout[ctrl],v))
     services = mask - {desktop, ctrl}
-    return services, ({desktop}, {ctrl}, {max(services)}, {min(services)})
+    busy = {layout[desktop],layout[ctrl]}
+    model = max(services,key=lambda v:(layout[v] not in busy,layout[v]!=layout[ctrl],-v))
+    vision = max(services-{model},key=lambda v:(layout[v] not in busy|{layout[model]},
+                                              layout[v]!=layout[model],layout[v]==layout[ctrl],v))
+    return services, ({desktop}, {ctrl}, {model}, {vision})
 
 
 def placement_controls():
@@ -126,13 +157,31 @@ def placement_controls():
         except RuntimeError:
             continue
         raise AssertionError("invalid CPU selection accepted")
+    for ids in ((0,1,0,1), (0,0,1,1), (2,3,3,2), (0,1,2,3), (0,1,2,3,0,1,2,3)):
+        mask = set(range(len(ids)))
+        shared, lanes = placement(mask, {n:(0,v) for n,v in enumerate(ids)})
+        assert len(set.union(*lanes))==4 and shared.isdisjoint(lanes[0]|lanes[1])
+        a,b,c,d=[ids[next(iter(lane))] for lane in lanes]
+        assert a!=b and c!=d
+        if len(set(ids))==2:
+            assert b==d and a==c
+        else:
+            assert len({a,b,c,d})==4
+    try:
+        placement({0,1,2,3},{0:(0,1)})
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("incomplete topology")
+    print("LAYOUT_CONTROLS passed=5 refused=1", flush=True)
     print("ISOLATION_CONTROLS verified=3 refused=6", flush=True)
 
 
 @contextlib.contextmanager
 def workers():
     before = os.sched_getaffinity(0)
-    shared, lanes = placement(before)
+    shared, lanes = placement(before, core_layout(before))
+    pressure = job_pressure()
     try:
         os.sched_setaffinity(0, shared)
         need(os.sched_getaffinity(0)==shared, "harness placement")
@@ -141,6 +190,9 @@ def workers():
         os.sched_setaffinity(0, before)
         need(os.sched_getaffinity(0)==before, "harness placement restore")
         print("ISOLATION_RESTORED",sorted(before),flush=True)
+        after = job_pressure()
+        if pressure is not None and after is not None:
+            print("JOB_PRESSURE periods_throttled_usec", [b-a for a,b in zip(pressure,after)],flush=True)
 
 
 class Placement:
