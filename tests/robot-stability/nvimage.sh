@@ -13,6 +13,6 @@ cd "${directories[0]}"
 test -f base.img && test ! -L base.img && test "$(stat -c %s base.img)" = 50331648
 test -f from-fat.efi && test ! -L from-fat.efi
 cmp from-fat.efi cargo/x86_64-unknown-uefi/release/aios-kernel.efi
-echo "c68d5d46d10abd2613c85af0dad9d390b4b6caf1c48041c037209b8aa14ae6f7  base.img" | sha256sum --check
-echo "4a6371a2f03a5c23cca58f7c7d716468910786aa399307950481bd985b6762c4  from-fat.efi" | sha256sum --check
-echo "4a6371a2f03a5c23cca58f7c7d716468910786aa399307950481bd985b6762c4  cargo/x86_64-unknown-uefi/release/aios-kernel.efi" | sha256sum --check
+echo "e27d869835d6c12a702edcbd77b1a3174ada292ff7281586753eeee7669ddfe1  base.img" | sha256sum --check
+echo "2299939c84865a26a69b74a489b315ceaa1b50544fffc063301a6936580d5fef  from-fat.efi" | sha256sum --check
+echo "2299939c84865a26a69b74a489b315ceaa1b50544fffc063301a6936580d5fef  cargo/x86_64-unknown-uefi/release/aios-kernel.efi" | sha256sum --check
