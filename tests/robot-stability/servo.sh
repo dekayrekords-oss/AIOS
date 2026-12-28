@@ -7,7 +7,13 @@ case "${1-}" in
 esac
 profile=()
 mode=()
-if [[ "$#" == 2 && "$1" == servo && "$2" == minute ]]; then
+if [[ "$#" == 2 && "$1" == servo && "$2" == watch ]]; then
+    profile=(--cfg servo_minute --cfg servo_complete --cfg servo_watch)
+    mode=(complete)
+elif [[ "$#" == 2 && "$1" == servo && "$2" == longwatch ]]; then
+    profile=(--cfg servo_soak --cfg servo_complete --cfg servo_watch)
+    mode=(soak)
+elif [[ "$#" == 2 && "$1" == servo && "$2" == minute ]]; then
     profile=(--cfg servo_minute)
     mode=(minute)
 elif [[ "$#" == 2 && "$1" == servo && ( "$2" == complete || "$2" == pair ) ]]; then
@@ -24,9 +30,9 @@ echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/ro
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
 echo "54c327d0630ca7aed0836d059025b8373659ffad114e4b747d44bc09d5254b50  servo.rs" | sha256sum --check
 echo "75d6d62f0d935a934a24d2d640df580f85051e19c275e830e79c8d6362fba4a1  servo_infer.rs" | sha256sum --check
-echo "26b8553293eba368fcbdc40fdef31fd59c5163063269e5e19220b0e297425c41  servo_host.rs" | sha256sum --check
+echo "4e70a97a2b15a0a56f6a14ddfae936cb65a685854b903b66b74625eeec0929b8  servo_host.rs" | sha256sum --check
 echo "19f385f8e68a4c324e27d8c1a48e617a319b71060de8e83e8395a4c73668e2d0  servo_check.py" | sha256sum --check
-echo "318b00c5c830657ea0040ff1db3bf7159ca9e9ca17727ee0f5ef71945cd094ad  servo_lanes.py" | sha256sum --check
+echo "c087a3bf5c47a139ed7f0fa8232459368a39de72854f71d87171b5166aa5eac1  servo_lanes.py" | sha256sum --check
 echo "bfc8aea0fefbb5ad606176168686aacea173a619c48d6bc77fa7ea431a64ca4c  fixtures.py" | sha256sum --check
 echo "2e1f30b8d14557f2a8c6911ff9bc87a82982ef0afaccffec722b1745b31fdf26  revision-f/checks/check.rs" | sha256sum --check
 echo "98fd0c3348b84151601e04b9302858ded74301ee9ff3b76a359c8d7333bd6041  $source_dir/sdk/m1_infer/weights.bin" | sha256sum --check
@@ -43,6 +49,11 @@ check_inputs
     cd "$out"
     lanes=("${mode[@]}")
     if [[ "${2-}" == pair ]]; then lanes=(pair); fi
+    if [[ "${2-}" == watch || "${2-}" == longwatch ]]; then
+        lanes=("$2")
+        echo "WATCH_SETTLE seconds=36 before_survey=true"
+        sleep 36
+    fi
     python3 -I -B "$work/servo_lanes.py" "$out/servo" "${lanes[@]}"
     protected=(servo-{control,window,eyes,brain}.bin)
     if [[ "${mode[0]-}" == complete || "${mode[0]-}" == soak ]]; then

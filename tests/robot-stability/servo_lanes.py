@@ -104,11 +104,19 @@ def paired_controls():
 
 
 def main():
-    need(len(sys.argv)==2 or (len(sys.argv)==3 and sys.argv[2] in ("minute","complete","soak","pair")), "profile")
+    need(len(sys.argv)==2 or (len(sys.argv)==3 and sys.argv[2] in ("minute","complete","soak","pair","watch","longwatch")), "profile")
     allowed = os.sched_getaffinity(0)
     need(len(allowed)>=3 and max(allowed)<1024, "three permitted vCPUs required")
     layout = core_layout(allowed)
     scores = lane_survey(allowed)
+    if sys.argv[2:] in (["watch"],["longwatch"]):
+        paired_controls()
+        home,model,vision,spare=paired(layout,scores)
+        print("SERVO_AFFINITY",home,model,vision,flush=True)
+        print("WATCH_CPU",home,"model",model,"camera",vision,"unused",spare,flush=True)
+        subprocess.run([sys.argv[1],str(home),str(model),str(vision)],
+                       check=True,timeout=335 if sys.argv[2:]==["longwatch"] else 85)
+        return
     if sys.argv[2:]==["pair"]:
         paired_controls()
         home,model,vision,reserve=paired(layout,scores)

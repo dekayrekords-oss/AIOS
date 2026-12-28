@@ -147,25 +147,97 @@ fn save<const N:usize>(name:&str,rows:&[[u64;N]]) {
     f.flush().unwrap();
 }
 
-fn brain(clock:&Clock,cpu:usize,topic:&ResultPage,reply:&ResultPage)->Vec<[u64;10]> {
+// Both workers already consult the same monotonic clock. Keep private,
+// prefaulted interval records. No per-cycle diagnostic syscall, shared
+// atomics, console output or second producer of JointState messages.
+const OBSERVATION_NS:u64=250_000;
+struct Watch {
+    start:u64, previous:u64, longest:u64, count:usize, wide:usize,
+    intervals:Vec<[u64;3]>,
+}
+impl Watch {
+    fn prepare()->Self {
+        Self{start:0,previous:0,longest:0,count:0,wide:0,
+            intervals:ready_rows(if cfg!(servo_watch){4096}else{0})}
+    }
+    fn arm(&mut self,epoch:u64) { self.start=epoch;self.previous=epoch; }
+    #[inline(always)]
+    fn mark(&mut self,now:u64,work:bool) {
+        if !cfg!(servo_watch) || now<self.start {return;}
+        let delta=now.checked_sub(self.previous).expect("monotonic worker");
+        self.longest=self.longest.max(delta);
+        self.count+=1;
+        if delta>=OBSERVATION_NS {
+            if let Some(row)=self.intervals.get_mut(self.wide) {
+                *row=[self.previous-self.start,now-self.start,work as u64];
+            }
+            self.wide+=1;
+        }
+        self.previous=now;
+    }
+    #[inline]
+    fn wait(&mut self,c:&Clock,due:u64)->u64 {
+        if !cfg!(servo_watch) {return c.wait(due);}
+        loop {
+            let now=c.now();
+            self.mark(now,false);
+            if now>=due {return now;}
+            std::hint::spin_loop();
+        }
+    }
+    fn finish(&self,name:&str) {
+        if !cfg!(servo_watch) {return;}
+        assert!(self.count>0 && self.previous>=self.start+DURATION);
+        println!("OBSERVED {} {} {} {} {}",name,self.count,self.previous-self.start,self.longest,self.wide);
+        for &[left,right,work] in self.intervals.iter().take(self.wide) {
+            println!("OBS_GAP {} {} {} {}",name,left,right,work);
+        }
+        // Truncation cannot produce a positive result.
+        assert!(self.wide<=self.intervals.len());
+    }
+}
+fn watch_controls() {
+    if !cfg!(servo_watch) {return;}
+    let mut w=Watch::prepare();
+    w.arm(100);
+    w.mark(99,false);
+    w.mark(100,false);
+    w.mark(100+OBSERVATION_NS-1,true);
+    w.mark(100+2*OBSERVATION_NS-1,false);
+    w.mark(100+3*OBSERVATION_NS,true);
+    assert_eq!((w.count,w.wide,w.longest),(4,2,OBSERVATION_NS+1));
+    assert_eq!(w.intervals[0],[OBSERVATION_NS-1,2*OBSERVATION_NS-1,0]);
+    assert_eq!(w.intervals[1],[2*OBSERVATION_NS-1,3*OBSERVATION_NS,1]);
+    println!("OBS_CONTROLS valid=4 gaps=2 threshold_ns={}",OBSERVATION_NS);
+}
+
+fn brain(clock:&Clock,cpu:usize,topic:&ResultPage,reply:&ResultPage)->(Vec<[u64;10]>,Watch) {
     pin(cpu);
     let mut model = Inference::new();
     std::hint::black_box(model.propose(1,(1,1,130_000,0)));
     let mut rows = ready_rows::<10>(WINDOWS);
     let mut used = 0usize;
     let mut last = 0;
+    let mut watch=Watch::prepare();
     let start = clock.start();
+    watch.arm(start);
     let end = start+DURATION;
-    clock.wait(start);
+    watch.wait(clock,start);
+    let mut busy=false;
     loop {
         let t = clock.now();
+        watch.mark(t,busy);
+        busy=false;
         if t >= end { break; }
         if let Some(m) = topic.read().filter(|r|r[0]>last) {
             let state = observation(m).unwrap();
             let begun=clock.now();
+            watch.mark(begun,true);
+            busy=true;
             last = state.0;
             let (mut a,y) = model.propose(used as u64+1,state);
             a.finished = clock.now();
+            watch.mark(a.finished,true);
             reply.publish(&pack(a));
             rows[used]=[a.seq,last,a.sensed,begun,a.finished,a.offset as u64,
                         y[0] as u64,y[1] as u64,y[2] as u64,y[3] as u64];
@@ -173,7 +245,7 @@ fn brain(clock:&Clock,cpu:usize,topic:&ResultPage,reply:&ResultPage)->Vec<[u64;1
         } else { std::hint::spin_loop(); }
     }
     rows.truncate(used);
-    rows
+    (rows,watch)
 }
 
 fn eyes(clock:&Clock,cpu:usize,topic:&ResultPage,camera:&Camera,view:&ResultPage)->Vec<Words> {
@@ -394,6 +466,7 @@ fn main() {
         return;
     }
     boundary_checks();
+    watch_controls();
     let lanes: Vec<_>=std::env::args().skip(1).map(|s|s.parse::<usize>().unwrap()).collect();
     assert!(lanes.len()==3 || lanes.len()==4);
     for (i,&v) in lanes.iter().enumerate() { assert!(v<1024 && !lanes[..i].contains(&v)); }
@@ -402,10 +475,11 @@ fn main() {
     let (mut a,mut b,mut c,mut d)=(Ram::new(),Ram::new(),Ram::new(),Ram::new());
     let (camera,topic,reply,view)=(a.camera(),b.page(),c.page(),d.page());
     let mut trace = ready_rows::<19>(WINDOWS);
+    let mut sensor=Watch::prepare();
     let mut timing=pair.map(|_|ready_rows::<4>(WINDOWS));
     #[cfg(servo_complete)]
     let mut reports = ready_rows::<7>(WINDOWS);
-    let (start,inference,objects) = thread::scope(|scope| {
+    let (start,(inference,model_sensor),objects) = thread::scope(|scope| {
         #[cfg(servo_complete)]
         let mut bank = Ram::new();
         #[cfg(servo_complete)]
@@ -426,11 +500,12 @@ fn main() {
         let arm=clock.now()+120_000_000;
         let end=arm+DURATION;
         let mut ctrl = Controller::new(arm);
+        sensor.arm(arm);
         clock.epoch.store(arm,Ordering::Release);
         let mut due=arm;
         let mut n=0usize;
         while due<end {
-            let wake=clock.wait(due);
+            let wake=sensor.wait(clock,due);
             if wake>=end { break; }
             if let Some(log)=&mut timing { log[n]=probe_cpu(clock); }
             let edge=Release::at(due,wake).unwrap();
@@ -444,6 +519,7 @@ fn main() {
                 reports[n] = confirm(&mut ctrl,topic,sent,decide,page,history);
             }
             let done=clock.now();
+            sensor.mark(done,true);
             let data=&ctrl.rail.data;
             let actual=topic.read().and_then(observation).unwrap();
             assert_eq!(actual,(data[0],decide,data[2],data[3] as i64));
@@ -454,12 +530,15 @@ fn main() {
             n+=1;
             due=edge.next_ns;
         }
+        if cfg!(servo_watch) {sensor.wait(clock,end);}
         trace.truncate(n);
         (arm,model.join().unwrap(),vision.join().unwrap())
     });
     if let (Some(other),Some(log))=(pair,timing) {
         summarize_cpu(&log[..trace.len()],&trace,lanes[0],other);
     }
+    sensor.finish("control");
+    model_sensor.finish("inference");
     save("servo-window.bin",&[[start,PERIOD_NS,WINDOWS as u64]]);
     save("servo-control.bin",&trace);
     #[cfg(servo_complete)]
