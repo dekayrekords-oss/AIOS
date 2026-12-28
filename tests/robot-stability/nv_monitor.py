@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "e81ca5436ae7d5839eef7f611bb913bcaadf51f6e63b5af30604c61829b25cd6",
-    "from-fat.efi": "e81ca5436ae7d5839eef7f611bb913bcaadf51f6e63b5af30604c61829b25cd6",
-    "base.img": "01a5bcd7e592fee595a1acb21e925591a78b2f0241b92acc061232ba8528211a"
+    "aios-kernel.efi": "88c30bb53e088d475ee31f10e4ce1003142ce338b0b956e4c37aa9ca418ed5f4",
+    "from-fat.efi": "88c30bb53e088d475ee31f10e4ce1003142ce338b0b956e4c37aa9ca418ed5f4",
+    "base.img": "0d15f665ff9128f1fafad899621d8785e3c0d1934b992a7acdc594a8cd45aa95"
 }
 SOURCE = {
     "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
@@ -1236,6 +1236,36 @@ def timer_controls():
     print("PHASE_CONTROLS valid=4 refused=%d"%len(bad),flush=True)
 
 
+def work_counts(raw,snapshot):
+    rows=re.findall(rb"^\[SERVO\] hint_work="+rb"(\d{1,20})"+rb" (\d{1,20})"*5+rb"\r?$",raw,re.M)
+    need(raw.count(b"[SERVO] hint_work=")==len(rows)==1,"hint totals")
+    a,b,c,d,e,f=fields=tuple(map(int,rows[0]))
+    hints,extra=snapshot
+    need(0<a<=c<=b<=128*a and b<=16*c and 0<d<=f<=e<=128*d and e<=4*f and
+         max(fields)<2**64 and a+d>=hints and b+e-a-d>=extra,
+         "invalid hint counts")
+    return fields
+
+
+def hint_controls():
+    def encoded(row):
+        return b"[SERVO] hint_work="+b" ".join(str(x).encode() for x in row)+b"\r\n"
+    good=encoded([2,32,2,1,4,1])
+    need(work_counts(good,(3,33))==(2,32,2,1,4,1),"positive hint sample")
+    test=[(good,(4,33)),(good,(3,34)),(b"",(1,1)),(good*2,(1,1)),(b"x"+good,(1,1))]
+    for row in [[2,32,1,1,4,1],[2,33,2,1,4,1],[2,32,2,1,5,1],[2,32,2,0,0,0],
+                [2,32,33,1,4,1],[1,129,10,1,4,1],[2,32,2,1,4,5],[0,0,0,1,4,1],
+                [1,16,1,1,129,33],[2,32,2,2,4,1],[2**64,2**64,2**64,1,4,1]]:
+        test.append((encoded(row),(0,0)))
+    for raw,snapshot in test:
+        try:
+            work_counts(raw,snapshot)
+        except RuntimeError:
+            continue
+        raise AssertionError("invalid hint receipt")
+    print("HINT_CONTROLS valid=1 refused=%d"%len(test),flush=True)
+
+
 def exit_receipts(raw,intervals):
     stamped=[line for line in raw.splitlines() if line.startswith((b"[TIMER] ",b"[TIMER_EXIT] "))]
     need(len(stamped)==1+2*len(intervals) and stamped[0].startswith(b"[TIMER] count=")
@@ -1600,6 +1630,7 @@ def retired(run):
     need(0<frame<=301 and 100_000_000<=rate<=10_000_000_000 and 0<hints<=calls
          and 127*caps<=extra<=127*hints,"controller timing bounds")
     print("POLL_SNAPSHOT",frame,rate,calls,hints,extra,caps,flush=True)
+    print("HINT_WORK",*work_counts(raw,(hints,extra)),flush=True)
     startup = re.findall(rb"\[ONBOARD\] startup resumed2=([1-9]\d*) resumed3=([1-9]\d*)", raw)
     loaded = re.findall(rb"\[ONBOARD\] loaded_ms=\[Some\((\d+)\), Some\((\d+)\), Some\((\d+)\)\]", raw)
     need(len(startup) == raw.count(b"[ONBOARD] startup ") == 1 and
@@ -2624,6 +2655,7 @@ def simulate(mode, run, media, verify):
     edge_controls()
     timer_controls()
     exit_controls()
+    hint_controls()
     reserve_controls()
     with workers() as masks:
         EVIDENCE.append(operate(run, media, verify, masks))
