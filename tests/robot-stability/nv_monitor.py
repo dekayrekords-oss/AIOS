@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "dd211dbc9bcaad628d266bb508b3a90501f08cd10595618561cc1951ef3bf9c5",
-    "from-fat.efi": "dd211dbc9bcaad628d266bb508b3a90501f08cd10595618561cc1951ef3bf9c5",
-    "base.img": "f5768abfee177a25b6105c11fcbcff588a3a1dd508a1db4ab701d18c78f0b61d"
+    "aios-kernel.efi": "4a6371a2f03a5c23cca58f7c7d716468910786aa399307950481bd985b6762c4",
+    "from-fat.efi": "4a6371a2f03a5c23cca58f7c7d716468910786aa399307950481bd985b6762c4",
+    "base.img": "c68d5d46d10abd2613c85af0dad9d390b4b6caf1c48041c037209b8aa14ae6f7"
 }
 SOURCE = {
     "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
@@ -815,7 +815,7 @@ class Capture:
 
     def picture(self, image, seq):
         need(self.result is None and seq >= 120 and image.startswith(b"P6\n1280 800\n255\n"),
-             "one full, deferred image")
+             "one full, live image")
         self.result = (hashlib.sha256(image).hexdigest(), seq)
 
 
@@ -838,7 +838,7 @@ def exercise(run, vm, verify):
             faults(log)
             if b"[DESKTOP] boot screen=" in log:
                 need(b"[SERVO] khz-v1 duration_ms=10000 simulated_only=true" in log, "profile")
-            if capture_mark is None:
+            if capture.result is None:
                 buf += stream.read(65536)
                 while len(buf) >= 6:
                     need(buf[:4] == b"EYE1", "stream tag")
@@ -852,32 +852,32 @@ def exercise(run, vm, verify):
                         need(chunk[5] == 2 and seq == 0, "duplicate live camera marker")
                         seq = int.from_bytes(chunk[6:14],"little")
                         capture_mark = time.monotonic_ns()
-                        need(120 <= seq < 240 and not buf and stream.tell() == 80 and
-                             os.fstat(stream.fileno()).st_size == 80 and CLOSED not in log,
-                             "live marker must precede trace")
-                        print("NV_ARM_ONLY marker=%d bytes=80 before_drain=true" % seq)
-                    else:
-                        need(chunk[4:5] == b"A" and chunk[5] == 6 and not seq, "live marker missing")
-            if CLOSED in log and b"[ONBOARD] idle " in log:
-                # No scanout listener while the simulated control loop is live.
-                # The request key identifies the original L marker, not a frame.
-                size = os.fstat(stream.fileno()).st_size
-                need(80 < size <= 3*1024*1024 and capture_mark is not None, "trace not drained")
-                if not requested:
-                    target = run/"sim0120.ppm"
-                    need(not os.path.lexists(target) and capture.result is None, "fresh screen request")
-                    vm.display.request(120,seq,target)
-                    requested = True
+                    elif not requested:
+                        need(chunk[4:5] == b"A" and chunk[5] == 6 and not seq, "late screen request")
                 vm.display.drain(capture)
                 if capture.result is not None:
-                    need(capture.result[1] == seq and os.fstat(stream.fileno()).st_size == size,
-                         "deferred readback identity")
-                    print("NV_DEFERRED_CAPTURE marker=%d bytes=%d closed=true idle=true" % (seq,size))
-                    vm.frame = capture.result
-                    vm.observations = (capture_mark,samples)
-                    verify()
-                    return
-            time.sleep(.003 if requested else .04)
+                    # The entire camera backlog is still private to the live guest.
+                    # Only the six-word arm and two-word marker may be on the wire.
+                    live_bytes = os.fstat(stream.fileno()).st_size
+                    need(requested and capture.result[1] == seq and not buf and
+                         live_bytes == (1+6+1+2)*8 and CLOSED not in log,
+                         "display readback must precede camera and controller drain")
+                    print("NV_LIVE_CAPTURE marker=%d bytes=%d before_drain=true" % (seq,live_bytes))
+                # This host delay is a photograph hint only. The telemetry,
+                # image and its printed stamps determine the actual frame.
+                if (not requested and seq >= 120 and capture_mark is not None
+                        and time.monotonic_ns()-capture_mark >= 3_200_000_000):
+                    target = run/"sim0120.ppm"
+                    need(not os.path.lexists(target) and seq<240, "fresh screen request")
+                    vm.display.request(120,seq,target)
+                    requested = True
+            if CLOSED in log and b"[ONBOARD] idle " in log:
+                need(capture.result is not None, "missing display frame")
+                vm.frame = capture.result
+                vm.observations = (capture_mark,samples)
+                verify()
+                return
+            time.sleep(.003 if requested and capture.result is None else .04)
     raise RuntimeError("no retirement before deadline")
 
 
@@ -1028,7 +1028,7 @@ def operate(run, media, verify, masks):
         try:
             confirm_view(run,vm.observations)
         except (ValueError,RuntimeError) as exc:
-            print("DEFERRED_REFUSED",str(exc)[:120])
+            print("TARGET_REFUSED",str(exc)[:120])
             DISPLAY_EVIDENCE.append(False)
         else:
             DISPLAY_EVIDENCE.append(True)
@@ -1301,6 +1301,95 @@ def input_controls():
     print("READ_TIE rejected=1",flush=True)
 
 
+def poll_times(log, arm, rows, show=True):
+    # Reconstruct the original release grid from the previous decision.
+    # A delayed wake or read cannot advance its own nominal due.
+    seals = re.findall(rb"\[SERVO\] polled=(\d+) retained=(\d+)\r?(?=\n)",log)
+    need(seals==[(str(len(rows)).encode(),b"7")] and log.count(b"[SERVO] polled=")==1 and
+         len(rows)>=7,"missing polling seal")
+    fmt=rb"\[POLL\]"+rb" (\d+)"*16+rb"\r?(?=\n)"
+    actual=[tuple(map(int,m)) for m in re.findall(fmt,log)]
+    need(len(actual)==log.count(b"[POLL]")==7,"poll record count")
+    expected,prior_end=[],[]
+    due=arm
+    for i,(tick,wake,now,sent,end,*_) in enumerate(rows,1):
+        need(tick==i and 0<due<=wake<=now<=sent<=end and
+             (not prior_end or prior_end[-1]<=wake),"invalid scheduled wake")
+        pair=(wake-due,tick,due,wake)
+        if len(expected)<7:
+            expected.append(pair)
+        else:
+            j=min(range(7),key=lambda n:expected[n][0])
+            if pair[0]>expected[j][0]:
+                expected[j]=pair
+        due=arm+((now-arm)//1_000_000+1)*1_000_000
+        prior_end.append(end)
+    for i,item in enumerate(actual):
+        slot,tick,due,wake,done,first,n,a,t,b,c,d,slow,gap,total,jump=item
+        need(slot==i and max(item)<2**64 and
+             (wake-due,tick,due,wake)==expected[i],"misranked polling trace")
+        prev=prior_end[tick-2] if tick>1 else 0
+        need((done==0)==(tick==1) and done<=first and 0<first<=c<=d and n>0
+             and d-c<=slow<=total<=d-first and gap<=d-first-total
+             and total<=n*slow and d-first-total<=(n-1)*gap and
+             jump<=wake-prev,"polling duration")
+        if n==1:
+            need((a,t,b,first,gap,total,slow,jump)==
+                 (0,0,0,c,0,d-c,d-c,wake-prev if prev else 0),"one probe")
+        else:
+            need(first<=a<=b<=c and 0<t<due and prev<=t and c-b<=gap
+                 and b-a<=slow and t+jump>=wake and total>=(d-c)+(b-a)
+                 and (n!=2 or (first==a and gap==c-b and slow==max(d-c,b-a)
+                      and total==d-c+b-a and jump==max(wake-t,t-prev if prev else 0))),
+                 "invalid boundary probes")
+    if show:
+        print("POLL_CHECK samples",len(rows),"retained",len(actual))
+        for v in actual:
+            print("POLL_TSC",*v)
+    return actual
+
+
+def poll_controls():
+    arm=1_000_000
+    rows=[]
+    trace=[]
+    for tick in range(1,10):
+        due=tick*1_000_000
+        wake=due+10
+        rows.append((tick,wake,wake+10,wake+40,wake+50))
+        first=tick*4_000_000
+        done=first-400 if tick>1 else 0
+        if tick==1:
+            trace.append([0,tick,due,wake,0,first,1,0,0,0,first,first+20,20,0,20,0])
+        else:
+            trace.append([tick-1,tick,due,wake,done,first,2,first,due-90,first+10,
+                          first+50,first+70,20,40,30,999850])
+    def pack(items):
+        return b"[SERVO] polled=9 retained=7\r\n"+b"".join(
+            ("[POLL] "+" ".join(map(str,v))+"\r\n").encode() for v in items)
+    good=pack(trace[:7])
+    poll_times(good,arm,rows,False)
+    bad=[good+good,pack(trace[:6]),pack(trace[:8]),good.replace(b"polled=9",b"polled=8"),
+         good.replace(b"[POLL]",b"[POLLX]",1),good.replace(b"retained=7",b"retained=8")]
+    for tick,column,value in [(0,4,1),(0,6,0),(0,7,1),(0,14,21),(1,0,5),(1,1,8),(1,2,10),
+                              (1,3,0),(1,4,0),(1,5,0),(1,7,2),(1,8,2_000_000),
+                              (1,9,0),(1,10,1),(1,11,1<<64),(1,12,19),(1,13,39),
+                              (1,14,31),(1,15,999849)]:
+        changed=[v.copy() for v in trace[:7]]
+        changed[tick][column]=value
+        bad.append(pack(changed))
+    swapped=[v.copy() for v in trace[:7]]
+    swapped[1][1:],swapped[4][1:]=swapped[4][1:],swapped[1][1:]
+    bad.append(pack(swapped))
+    for forged in bad:
+        try:
+            poll_times(forged,arm,rows,False)
+        except RuntimeError:
+            continue
+        raise RuntimeError("accepted an altered polling trace")
+    print("POLL_CONTROLS good=1 refused=%d"%len(bad),flush=True)
+
+
 def check_servo(run, log):
     source = run / "vision.bin"
     need(0 < source.stat().st_size <= 3*1024*1024, "bounded trace")
@@ -1394,7 +1483,14 @@ def check_servo(run, log):
     for off in range(0,len(frozen),3000):
         print("EYE_CHUNK",off,frozen[off:off+3000])
     input_times(log,ctrl)
-    return not missed and not late
+    poll_times(log,arm,ctrl)
+    # All 300 intervals must return a classification to the controller.
+    # Exposure 301 is the terminal sample, with no further release due.
+    covered = (list(shots)==list(range(1,302)) and confirmed==set(range(1,301))
+               and len(r["R"])==301 and tuple(r["Z"][0])==(301,301,0,301,0,300,0,0))
+    neural = tuple(m[2:12])==(25,25,25,25,25,25,14,25,25,25) and m[0]==239
+    print("FULL_WORKLOAD exposures_and_labels",covered,"neural_cadence",neural,flush=True)
+    return not missed and not late and covered and neural
 
 
 def digest(raw):
@@ -1412,10 +1508,35 @@ def confirm_view(run, observations):
     print("CONTROL_HOST",len(samples),digest(evidence),len(buf))
     for offset in range(0,len(buf),3000):
         print("CONTROL_TRACE",offset,buf[offset:offset+3000])
+    work=Path((run.parent/"location").read_text().strip())
+    font_source=(work/"revision-f/source/desktop/text/src/font.rs").read_text()
+    need(digest(font_source.encode())=="57ee272738e2c117457ce099d39197aef523a6ffd1181ab49d90574be5576136",
+         "source font identity")
+    font={chr(32+i):"".join(json.loads(row)) for i,row in
+          enumerate(re.findall(r'^    (\["[.#]{5}".*?\]),',font_source,re.M))}
     grid={k:[list(row) for row in values] for k,values in unpack((run/"vision.bin").read_bytes()).items()}
-    report=check_exposure_set(grid)
+    report=visible_camera((run/"sim0120.ppm").read_bytes()[16:],grid,font,True)
+    report.update(check_exposure_set(grid))
     need(report["recognized"]>0 and report["slow"] and report["blocking"],"no reaction")
-    print("DEFERRED_PROOF",json.dumps(report,sort_keys=True))
+    original=(run/"sim0120.ppm").read_bytes()[16:]
+    # Deliberately corrupt only in-memory copies. The transport digest
+    # has already passed, so these exercise the semantic checks.
+    for col,line in [(31,615),(222,742),(243,617),(254,652),(243,706),(459,595),
+                     (191,559),(31,559),(531,767),(1139,767),(243,729),(243,683)]:
+        bad=bytearray(original)
+        bad[(line*1280+col)*3]^=128
+        try:
+            visible_camera(bad,grid,font,True)
+        except (ValueError,RuntimeError):
+            continue
+        raise RuntimeError("bad camera evidence accepted")
+    try:
+        visible_camera(original,grid,font,False)
+    except (ValueError,RuntimeError):
+        report["negative_controls"]=13
+    else:
+        raise RuntimeError("target misread as clear")
+    print("TARGET_PROOF",json.dumps(report,sort_keys=True))
 
 
 # Independent reference for the published synthetic targets and belt.
@@ -1595,6 +1716,7 @@ def simulate(mode, run, media, verify):
     audit_controls()
     camera_controls()
     input_controls()
+    poll_controls()
     reserve_controls()
     with workers() as masks:
         EVIDENCE.append(operate(run, media, verify, masks))
@@ -1607,6 +1729,6 @@ if __name__ == "__main__":
         core.main(simulate)
     finally:
         print("LOCK_ABSENT", not os.path.lexists(core.LOCK), flush=True)
-    need(EVIDENCE == [True] and not os.path.lexists(core.LOCK), "guest absolute 1 ms windows missed or late")
+    need(EVIDENCE == [True] and not os.path.lexists(core.LOCK), "guest deadline or full concurrent workload check failed")
     need(DISPLAY_EVIDENCE == [True], "missing or mismatched display proof")
     print("GUEST_SERVO_PASS windows=10000 period_ns=1000000 missed=0 late=0 synthetic_only=true")
