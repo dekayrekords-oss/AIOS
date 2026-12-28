@@ -78,6 +78,7 @@ def options(media, monitor):
             "-mon", "chardev=control,mode=control", "-serial", "file:serial.log",
             "-rtc", "base=utc,clock=host", "-no-reboot", "-no-shutdown", "-nic", "none",
             "-fw_cfg", "name=opt/aios.boot,string=desktop",
+            "-fw_cfg", "name=opt/aios.assistant,string=local-v1",
             "-fw_cfg", "name=opt/aios.servo,string=khz-v1",
             "-chardev", "pipe,id=chatpeer,path=chat", "-serial", "chardev:chatpeer",
             "-fw_cfg", "name=opt/aios.motion,string=sim-v1",
@@ -570,6 +571,8 @@ def exercise(run, vm, verify):
         need(path.stat().st_size < 2**20, "bounded serial")
         raw = path.read_bytes()
         faults(raw)
+        if b"[DESKTOP] boot screen=" in raw:
+            need(b"[SERVO] khz-v1 duration_ms=10000 simulated_only=true" in raw, "missing explicit servo profile")
         if CLOSED in raw and b"[ONBOARD] idle " in raw:
             verify()
             return
