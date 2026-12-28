@@ -14,6 +14,95 @@ include!(env!("AFFINITY_SOURCE"));
 #[path = "revision-f/source/kernel/src/desktop/scanout.rs"]
 pub mod boot_pages;
 
+// Compare the actual two walkers against the same fresh, aligned backing.
+// This module stands in only for the PMM. All four levels are compared,
+// including directory flags and bytes in untouched holes after refusal.
+pub mod mm {
+    use std::cell::Cell;
+    pub const PAGES: usize = 24;
+    #[repr(C,align(4096))]
+    pub struct Slot(pub [u64;512]);
+    pub struct Frame { pub start:u64 }
+    thread_local! {
+        static SPAN:Cell<(usize,usize,usize)> = const { Cell::new((0,0,0)) };
+    }
+    pub fn reset(p:&mut [Slot], limit:usize) {
+        assert!(limit<=p.len() && limit>=1);
+        for x in p.iter_mut() { x.0.fill(0); }
+        SPAN.set((p.as_mut_ptr() as usize,1,limit));
+    }
+    pub fn alloc_frame() -> Option<Frame> {
+        let (start,i,limit)=SPAN.get();
+        if start==0 || i>=limit {return None;}
+        SPAN.set((start,i+1,limit));
+        Some(Frame{start:(start+i*4096) as u64})
+    }
+    pub fn finish() -> usize { SPAN.replace((0,0,0)).1 }
+}
+
+#[test]
+fn fresh_supervisor_mirrors_match_original_per_page_and_refuse_in_place() {
+    use mirror_pages::{PAGE_SIZE as P,flags::{PRESENT as R,WRITABLE as W,NXE as N,USER}};
+    let mut pool:Vec<_>=(0..mm::PAGES).map(|_|mm::Slot([0;512])).collect();
+    assert_eq!(core::mem::size_of::<mm::Slot>(),4096);
+    let root=pool.as_mut_ptr() as u64;
+    assert_eq!(mirror_pages::entry_addr(root),root);
+    let run=|pool:&mut [mm::Slot],s:u64,n:u64,limit:usize,batched:bool| {
+        mm::reset(pool,limit);
+        let root=pool.as_mut_ptr() as u64;
+        let mut done=0;
+        let mut result=Ok(());
+        // Same supervisor passes, a sparse extent and a remapped subset.
+        for (base,count,a) in [(s,n,R|W),(s+(n+2)*P,2,R|W),(s,n,R|W|N),
+            (s,1,R),(s+(n-1)*P,1,R|N),(s+(n+2)*P,2,R|W|N)] {
+            result=if batched {
+                // SAFETY: private aligned mock frames. No concurrent aliases.
+                unsafe{mirror_pages::map_unpublished_mirror(root,base,count,a)}
+            } else {
+                (0..count).try_for_each(|i| {
+                    let v=base+i*P;
+                    mirror_pages::map_page(root,v,v,a & !USER)
+                })
+            };
+            if result.is_err() {break;}
+            done+=1;
+        }
+        let used=mm::finish();
+        let bytes:Vec<_>=pool.iter().flat_map(|slot|slot.0.iter().copied()).collect();
+        (result,done,used,bytes)
+    };
+    let (mut good,mut denied)=(0,0);
+    for bound in [1u64<<21,1<<30,1<<39] {
+        for offset in [0,1,2,33,510,511] {
+            let base=bound-offset*P;
+            for n in [1,2,5,511,512,513,1025] {
+                let want=run(&mut pool,base,n,mm::PAGES,false);
+                assert_eq!(want.0,Ok(()));assert_eq!(want.1,6);
+                let got=run(&mut pool,base,n,mm::PAGES,true);
+                assert!(got==want,"extent {base} {n}");
+                good+=1;
+                for limit in 1..want.2 {
+                    let x=run(&mut pool,base,n,limit,false);
+                    let y=run(&mut pool,base,n,limit,true);
+                    assert!(x==y && x.0.is_err() && x.2==limit);
+                    denied+=1;
+                }
+            }
+        }
+    }
+    assert_eq!(good,126);assert!(denied>=378);
+    let bad=[(0,0,1,R),(root+1,0,1,R),(root,1,1,R),(root,0,0,R),
+        (root,0,1,W),(root,0,1,R|USER),(root,0,1,R|128),(root,0,u64::MAX,R),
+        (root,u64::MAX-P+1,1,R),(root,(1u64<<47)-P,2,R)];
+    for (ptr,s,n,a) in bad {
+        mm::reset(&mut pool,mm::PAGES);
+        assert!(unsafe{mirror_pages::map_unpublished_mirror(ptr,s,n,a)}.is_err());
+        assert_eq!(mm::finish(),1);
+        assert!(pool.iter().all(|z|z.0.iter().all(|&v|v==0)));
+    }
+    println!("MIRROR sparse={good} refused=10 allocation_failures={denied}");
+}
+
 #[test]
 fn full_quantum_requires_the_only_eligible_controller_and_no_request() {
     use sched_model::SchedClass::{Normal,Rt};

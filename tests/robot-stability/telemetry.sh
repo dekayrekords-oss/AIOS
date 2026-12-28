@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "1fd04871256236d437ec2c4f7ad2f5c649d4d059b9295b661091dc7c2c4c7164  telemetry.rs" | sha256sum --check
+echo "136c875a8f07a0471f0d0b6ff4bc8e528b683ecbc35cd6ed74d9e89d655520ab  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -193,6 +193,23 @@ assert src.index("v.feed.announce(")<src.index("self.receipt=Some(note);")<src.i
 device=Path("revision-f/source/kernel/src/desktop/scanout_device.rs").read_text()
 assert device.count("self.seed = super::super::robot_port::servo();")==1
 assert device.index("LOCKED.try_lock()?.submit(")<device.index("SEEDED.store(true,")<device.index("SEEDED.swap(false,")
+vm=Path("revision-f/source/kernel/src/mm/vmm.rs").read_text()
+space=Path("revision-f/source/kernel/src/mm/address_space.rs").read_text()
+def one_fn(name):
+    assert vm.count("\n"+name+"(")==1,name
+    at=vm.index("\n"+name+"(")+1
+    return vm[at:vm.index("\n}",at)+2]+"\n"
+builder=space[space.index('pub fn new_user('):space.index('// Map linear framebuffer')]
+assert space.count("vmm::map_unpublished_mirror(")==1 and builder.count("mirror(r.start, ")==4
+assert builder.count("space.destroy();")==4 and ".map_kernel_shared(" not in builder
+assert "vmm::map_unpublished_mirror(space.root.start, start, pages, attrs)" in builder
+assert "vmm::map_page(self.root.start, v, p, attrs & !flags::USER)" in space
+assert vm.count("fn map_unpublished_mirror(")==1 and vm.count("fn map_page(")==1
+code+="\npub mod mirror_pages {\n"+vm[vm.index("pub const PAGE_SIZE:"):vm.index("/// Size of the region each entry")]
+for name in ["pub fn entry_with_addr","unsafe fn entry_load","unsafe fn entry_store","fn get_or_create",
+             "pub fn map_page","pub(super) unsafe fn map_unpublished_mirror"]:
+    code+=one_fn(name)
+code+="}\n"
 with Path(os.environ["AFFINITY_SOURCE"]).open("x") as f:
     f.write(code)
 print("WIRE_SOURCE",hashlib.sha256(code.encode()).hexdigest())
@@ -211,6 +228,7 @@ grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
 grep -Fq "CAMERA_ARM sequences=16" "$out/wire.log"
 grep -Fq "ARM_REPORT modes=32 deferred=1" "$out/wire.log"
 grep -Fq "RESELECT states=262144 eligible=1 boundaries=11" "$out/wire.log"
+grep -Fq "MIRROR sparse=126 refused=10 allocation_failures=" "$out/wire.log"
 grep -Fq "SEED comparison=192 short=3 foreign=6 modes=2" "$out/wire.log"
 grep -Fq "IRQ_RETAIN cases=91 capacity=2048 report=64" "$out/wire.log"
 grep -Fq "IRQ_PHASE rows=64 observed=129 rejected=5" "$out/wire.log"

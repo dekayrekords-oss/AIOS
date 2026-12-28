@@ -236,7 +236,7 @@ aa0f505ed5afe8aeac0d1646925c7819cef24fff282986bf20ec504d80258c3f  revision-f/sou
 53e8f82e0597b11e38977ca0cd16853dd4353f0c497ba20e077e41668a58f038  revision-f/source/kernel/src/m3_test.rs
 26ced7039d2dfd49eba1e9e6dd456fd3f2b5588e22605cfdf2bac84f30e16af8  revision-f/source/kernel/src/main.rs
 1a37b26f7a81798bc714af60fc9df46dd788859a5c446674633ececc769549c3  revision-f/source/kernel/src/memory.rs
-b2cb648124e23b257ef6b10be1c9ccc734a9377c13d03408eaf7fb6917dddaff  revision-f/source/kernel/src/mm/address_space.rs
+3453a1dd07c4d962befdcb003b371bcae18076b3d3902216daac430ac9b7a144  revision-f/source/kernel/src/mm/address_space.rs
 d3a78cff9886a3ba88aa0177e2e85ed5fc28f17c354c90e1fcf303ad046c2803  revision-f/source/kernel/src/mm/audit.rs
 2871fb93d884aceeb0525c054e5f6c125401055d9eb4ecaf5b9a1d1f6962bd9f  revision-f/source/kernel/src/mm/enforce.rs
 5a3055d172e88735b3d313c1bf1d0716033fee430dab0a066f3402caf01111d6  revision-f/source/kernel/src/mm/heap.rs
@@ -250,7 +250,7 @@ d56f98084b3ad3d76ed970f044ef59d9e0e376799b8c399890853f173ce1c8df  revision-f/sou
 5cde555106e225d350ce33724ea11c35fd2bb73576c8e65ddea3d0378d4ba3c8  revision-f/source/kernel/src/mm/shootdown_rt.rs
 0ac63dd9746eb6f50bc3e25a746a73aa00417957fc4eed6702f86f76c4ef9c22  revision-f/source/kernel/src/mm/stack.rs
 2e2ff45c18f1dae3322604949d755f12b9ee5da42079ee57e3caa1ad7bed7021  revision-f/source/kernel/src/mm/usercopy.rs
-85aef3d6b1eaa8d666f12485f7a15b6344beb43c73c4ce4a11bdd4330de2478b  revision-f/source/kernel/src/mm/vmm.rs
+c56f97685b44d2d57598636940b0c5e4816398abb5d3e47ca8e9b976e116e9c1  revision-f/source/kernel/src/mm/vmm.rs
 a461e24e4e649c34c0cd784d4aa454884c55e92e9cc74022ac374fb50976938d  revision-f/source/kernel/src/msix.rs
 1b1985393a90ca26cd95e6e84883b357dae88a69362f5fef93e42643a7926073  revision-f/source/kernel/src/multicore_test.rs
 300300379abe376a3d53b2ba86a7f5e626e8b1fd1a98a069aa236100c4435498  revision-f/source/kernel/src/networking/mod.rs
