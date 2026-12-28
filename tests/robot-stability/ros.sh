@@ -5,7 +5,7 @@ test "$#" = 1 && test "$1" = simulation
 cd "$GITHUB_WORKSPACE"
 echo "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3  tests/robot-stability/replay.rs" | sha256sum --check
 echo "12f059d5358eb79cd5e8872c918e06a85dca25c694bbc98f664883480e831828  tests/robot-stability/witness.py" | sha256sum --check
-echo "f660071154783ee8978a63807337a55833aea98d054778e028c334edc4becae4  tests/robot-stability/guest.py" | sha256sum --check
+echo "556938c346a681d31c2d0e7984245a3c4b57c6de3fd75a068bb39267bc43a118  tests/robot-stability/guest.py" | sha256sum --check
 echo "92552753ea206ebe9453c649233eadf64d272b0f4738103dc66049ef10abd6bd  tests/robot-stability/runner.py" | sha256sum --check
 echo "05e966d30f37ecd2e540ae7e02306ec1026135b85851c3d1e606b30db50006c6  tests/robot-stability/observer.py" | sha256sum --check
 echo "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124  tests/robot-stability/recovery.py" | sha256sum --check
