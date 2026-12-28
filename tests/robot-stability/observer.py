@@ -175,6 +175,7 @@ class PresentationClock:
 
 
 def controls():
+    clock_controls()
     # Reject a corrupt suffix without consuming the next valid record.
     sample = struct.pack('<QIH', 4000000, 250000 | (160 << 19), 0)
     good = request(255, 17, 0, True, True)
@@ -199,6 +200,121 @@ def controls():
         trace.extend(pkt[i:])
         assert take_record(trace, True) == pkt and not trace
     print("ROS_CONTROLS crc=32 partial=32 stale=1 cursor=1 nonce=1 invalid_cdr=1", flush=True)
+
+
+class FrameClock:
+    """Timestamp only the bytes belonging to one record, excluding prior P19 marks."""
+
+    def __init__(self):
+        self.first = self.last = self.gap = self.at = self.reads = 0
+        self.frames = collections.defaultdict(list)
+        self.previous = self.previous_sent = 0
+        self.marks = 0
+
+    def incoming(self, pending, now):
+        if not pending:
+            self.first = now
+            self.gap = self.at = self.reads = 0
+        else:
+            assert self.first and self.last <= now
+            if now - self.last > self.gap:
+                self.gap = now - self.last
+                self.at = pending
+        self.last = now
+        self.reads += 1
+
+    def complete(self, block, issue, received, head, cursor):
+        # A second record in the same pipe read starts at this same timestamp.
+        if block[:4] == PRESENT:
+            self.marks += 1
+        elif block[:4] == DEEP_STREAM:
+            assert issue <= self.first <= self.last <= received
+            tick, sample, sent = struct.unpack_from("<IQQ", block, 4)
+            nonce = int.from_bytes(block[88:91], "little")
+            history, behind = block[96:98]
+            total = received - issue
+            start, drain, parse_ns = self.first - issue, self.last - self.first, received - self.last
+            assert total == start + drain + parse_ns and burst_size(history) == len(block)
+            row = (total, start, drain, parse_ns, self.gap, self.reads, behind)
+            self.frames[len(block)].append(row)
+            if total >= 65*MS:
+                print("CREDIT_SLOW", "nonce", nonce, "tick", tick, "advance", tick-head,
+                      "size", len(block), "behind", behind, "through", cursor, "reads", self.reads,
+                      "us", total//1000, "first", start//1000, "drain", drain//1000,
+                      "parse", parse_ns//1000, "gap", self.gap//1000, "at", self.at,
+                      "sample_to_pack", (sent-sample)//1000,
+                      "pack_interval", (sent-self.previous_sent)//1000 if self.previous_sent else 0,
+                      "marks", self.marks, flush=True)
+            self.previous, self.previous_sent = nonce, sent
+            self.marks = 0
+        self.incoming(0, self.last)
+
+    def stalled(self, trace, issued, now, waiting, cursor):
+        size = age = tick = behind = 0
+        reply = trace[:4] == DEEP_STREAM
+        if reply and len(trace) >= 98:
+            size = burst_size(trace[96])
+            behind = trace[97]
+            tick, sample, sent = struct.unpack_from("<IQQ", trace, 4)
+            age = (sent-sample)//1000
+        print("CREDIT_TIMEOUT", "nonce", waiting, "last", self.previous, "through", cursor,
+              "bytes", len(trace), "expected", size, "tick", tick, "behind", behind,
+              "us", (now-issued)//1000, "sample_to_pack", age,
+              "first", (self.first-issued)//1000 if reply else -1,
+              "drain_so_far", (self.last-self.first)//1000 if reply else -1,
+              "quiet", (now-self.last)//1000 if reply else -1,
+              "gap", self.gap//1000 if reply else -1, "at", self.at if reply else -1,
+              "reads", self.reads if reply else 0, "marks", self.marks, flush=True)
+
+    def report(self):
+        for length, rows in sorted(self.frames.items()):
+            # First five columns are nanoseconds. Last two are counts.
+            values = []
+            for k, col in enumerate(zip(*rows)):
+                v = sorted(col)
+                div = 1000 if k < 5 else 1
+                values.append([v[i]//div for i in (len(v)//2, len(v)*95//100, -1)])
+            print("CREDIT_PROFILE", "size", length, "n", len(rows),
+                  "us_total_start_drain_parse_gap_reads_behind", values, flush=True)
+
+
+def clock_controls():
+    # Read boundaries may cross records. A mark is never a response byte.
+    count = 0
+    for history in range(11):
+        size = burst_size(history)
+        header = bytearray(size-2)
+        header[:4] = DEEP_STREAM
+        struct.pack_into("<IQQ", header, 4, 102, 400, 450)
+        header[88] = 9
+        header[96:98] = bytes([history, history])
+        def pack(data):
+            return bytes(data) + struct.pack("<H", binascii.crc_hqx(data, 65535))
+        mark = pack(PRESENT+bytes(10))
+        burst = pack(header)
+        stream = mark+burst+mark
+        for boundary in range(1, len(stream)):
+            timing = FrameClock()
+            trace = bytearray()
+            complete = []
+            for when, chunk in ((100, stream[:boundary]), (150, stream[boundary:])):
+                timing.incoming(len(trace), when)
+                trace.extend(chunk)
+                while True:
+                    block = take_record(trace, True)
+                    if block is None:
+                        break
+                    assert block
+                    timing.complete(block, 50, when+5, 100, 97)
+                    complete.append(block)
+            assert not trace and complete == [mark, burst, mark]
+            first = 100 if boundary > 16 else 150
+            last = 150 if boundary < 16+size else 100
+            assert timing.frames == {size: [(last-45, first-50, last-first, 5, last-first,
+                                            1+int(first != last), history)]}
+            assert timing.previous == 9 and timing.marks == 1
+            count += 1
+    print("CREDIT_CLOCK_SPLITS", count, flush=True)
 
 
 class Tap:
@@ -267,6 +383,7 @@ class Tap:
         widest = this_gap = max_read = max_parse = max_reply = max_sensor = 0
         last_tick = 0
         waits = []
+        timing = FrameClock()
         while not self.abort.is_set():
             now = time.monotonic_ns()
             widest = max(widest, now - poll_at)
@@ -288,6 +405,9 @@ class Tap:
                 this_gap = 0
                 issued = now
             if not final and waiting:
+                if now-issued >= 120*MS:
+                    timing.stalled(trace, issued, now, waiting, cursor)
+                    timing.report()
                 assert now-issued < 120*MS, ("credit timeout", waiting, head, "elapsed_us", (now-issued)//1000, "partial", len(trace), "marks", self.clock.count, "received", traffic, "poll_gap_ns", this_gap, "global_gap_ns", widest, "peak_reply_ns", max_reply)
             wait = .003 if waiting or final else min(.003, max(0, (due-now)/S))
             if not select.select([self.rx], [], [], wait)[0]:
@@ -295,6 +415,8 @@ class Tap:
             piece = os.read(self.rx, 4096)
             read_at = time.monotonic_ns()
             traffic += len(piece)
+            if piece:
+                timing.incoming(len(trace), read_at)
             trace.extend(piece)
             while True:
                 block = take_record(trace, True)
@@ -302,6 +424,7 @@ class Tap:
                     break
                 assert block, "invalid record"
                 received = time.monotonic_ns()
+                timing.complete(block, issued, received, head, cursor)
                 if block[:4] == PRESENT:
                     assert self.clock.receive(block, received)
                     continue
@@ -316,6 +439,7 @@ class Tap:
                     assert bursts > 200 and self.clock.count > 12
                     assert head_end and 60 <= head_end-lag <= 110 and joined >= head_end
                     waits.sort()
+                    timing.report()
                     print("TELEMETRY_TIMING", "replies", len(waits), "highest_at", last_tick,
                           "p95_ns", waits[95*len(waits)//100], "max_ns", max_reply,
                           "host_gap_ns", widest, "issue_to_read_ns", max_read,
