@@ -698,7 +698,9 @@ def controller_core(mask,layout,shared,lanes):
          and len(vision)==1 and pair-vision==home[1]
          and len(desk)==len(model)==1 and len(pair)==2 and desk|model==shared
          and pair.isdisjoint(shared),"unverified controller core")
-    return (desk,pair,model,vision),set(desk)
+    # Let the boot CPU load all workers without also hosting the
+    # event loop. The latter still stays on the single service core.
+    return (desk,pair,model,vision),set(model)
 
 
 def last_cpu(record,tid,allowed):
@@ -716,8 +718,8 @@ def last_cpu(record,tid,allowed):
 
 def handoff_layout(lanes,services,engine):
     desk,pair,model,cam=lanes
-    need(len(services)==2 and 0 in services and desk==engine and len(engine)==1
-         and len(model)==1 and desk|model==services and pair==set(range(4))-services
+    need(len(services)==2 and 0 in services and model==engine and len(engine)==1
+         and len(desk)==1 and desk.isdisjoint(engine) and desk|model==services and pair==set(range(4))-services
          and len(cam)==1 and cam<pair, "camera handoff plan")
     return desk,pair,model,set(services)
 
@@ -735,13 +737,20 @@ def camera_loaded(log):
 
 def handoff_controls():
     import itertools
-    ok=bad=0
+    ok=bad=foreign=0
     for a,b,c,d in itertools.permutations(range(4)):
         if 0 not in {a,b}:
             continue
         lanes=({a},{c,d},{b},{d})
         service={a,b}
-        plan=handoff_layout(lanes,service,{a})
+        plan=handoff_layout(lanes,service,{b})
+        for denied in (set(), {a}, {c}, {d}, {a,b}, {b,c}, {4}):
+            try:
+                handoff_layout(lanes,service,denied)
+            except RuntimeError:
+                foreign+=1
+            else:
+                raise AssertionError("invalid service placement accepted")
         need(plan[:3]==lanes[:3] and plan[3]==service and
              lanes[3]=={d} and plan[3].isdisjoint(plan[1]),"camera isolation")
         ok+=1
@@ -749,7 +758,7 @@ def handoff_controls():
             wrong=list(lanes)
             wrong[i]=wrong[(i+1)%4]
             try:
-                handoff_layout(wrong,service,{a})
+                handoff_layout(wrong,service,{b})
             except RuntimeError:
                 bad+=1
             else:
@@ -766,6 +775,8 @@ def handoff_controls():
             pass
         else:
             raise AssertionError("unsafe camera transition")
+    need(foreign==84, "service mask coverage")
+    print("MODEL_IO controls=84 handoff=12",flush=True)
     print("HANDOFF_CONTROLS valid=12 refused=48 parse=6",flush=True)
 
 
@@ -780,7 +791,7 @@ def controller_core_tests():
             lanes,io=controller_core(set(layout),layout,shared,base)
             assert lanes[1]=={i for i in layout if shape[i]!=shape[0]}
             assert lanes[3]==base[3] and len(lanes[3])==1 and lanes[3]<lanes[1]
-            assert lanes[1]-lanes[3]==base[1] and io==lanes[0] and lanes[0]|lanes[2]==shared
+            assert lanes[1]-lanes[3]==base[1] and io==lanes[2] and io.isdisjoint(lanes[0]) and lanes[0]|lanes[2]==shared
             ok+=1
             for i in range(4):
                 shifted=list(base)
@@ -837,6 +848,9 @@ def workers():
     need(shared and all(layout[c] != layout[ctrl] for c in shared),
          "auxiliary work on controller core")
     lanes,io=controller_core(before,layout,shared,lanes)
+    need(io==lanes[2] and io.isdisjoint(lanes[0]|lanes[1]) and
+         io|lanes[0]==shared, "unexpected service pairing")
+    print("SERVICE_PAIR desktop",next(iter(lanes[0])),"model_io",next(iter(io)),flush=True)
     print("CAM_LANES",ctrl,"control",sorted(lanes[1]),"services",sorted(shared),flush=True)
     print("OBSERVER_MASK physical_core_excluded=true ram_prefaulted=true planned",
           sorted(shared), "servo",sorted(lanes[1]), "camera",sorted(lanes[3]), flush=True)
@@ -994,7 +1008,7 @@ class Placement:
             need(os.path.samestat(key,self.owned(tid)), "changed vCPU")
             if n==1:
                 home=self.lanes[1]-self.lanes[3]
-                need(len(home)==1 and home<self.lanes[1] and self.io==self.lanes[0]
+                need(len(home)==1 and home<self.lanes[1] and self.io==self.lanes[2]
                      and self.lanes[1].isdisjoint(self.shared|self.io),"control home")
                 os.sched_setaffinity(tid,home)
                 need(os.path.samestat(key,self.owned(tid)) and os.sched_getaffinity(tid)==home,
@@ -1023,7 +1037,7 @@ class Placement:
         check(self.lanes[3])
         os.sched_setaffinity(tid,plan[3])
         check(plan[3])
-        need(self.io==plan[0] and self.lanes[1].isdisjoint(self.io|self.shared) and
+        need(self.io==plan[2] and self.lanes[1].isdisjoint(self.io|self.shared) and
              set.union(*plan)==set(range(4)), "controller must retain a separate core")
         self.lanes=plan
         self.released=True
