@@ -56,6 +56,32 @@ fn servo_probe_group(groups:u64, left:u64, hz:u64) -> u64 {
     groups.saturating_add(stride).min(128)
 }
 
+// Only space optional counter reads in waits which start at least two
+// complete 128 us hints before the release. The lease is still checked
+// sixteen times per group. Near release keep the original probe cadence.
+fn distant_hint(remaining: u64, hz: u64) -> bool {
+    remaining >= 256_000 && (100_000_000..=10_000_000_000).contains(&hz)
+}
+
+#[inline(always)]
+fn next_hint_group(far: bool, groups: u64, left: u64, hz: u64) -> u64 {
+    if !far || !(100_000_000..=10_000_000_000).contains(&hz) {
+        return servo_probe_group(groups, left, hz);
+    }
+    let stride = if left >= (hz * 64).div_ceil(1_000_000) {
+        16
+    } else if left >= (hz * 32).div_ceil(1_000_000) {
+        8
+    } else if left >= (hz * 16).div_ceil(1_000_000) {
+        4
+    } else if left >= (hz * 8).div_ceil(1_000_000) {
+        2
+    } else {
+        1
+    };
+    groups.saturating_add(stride).min(128)
+}
+
 fn poll_again(start: u64, counter: u64, cycles: u64, groups: u64) -> bool {
     groups < 128 && counter >= start && counter - start < cycles
 }
@@ -343,7 +369,9 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
                 last=[a,t,b];
                 let cycles=servo_wait_cycles(polls[0],due-t);
                 let mut groups=0;
-                let mut probe=servo_probe_group(0,cycles,polls[0]);
+                let far=distant_hint(due-t,polls[0]);
+                let mut reads=0;
+                let mut probe=next_hint_group(far,0,cycles,polls[0]);
                 loop {
                     for _ in 0..16 {
                         if !lease.live(t) { break 'ticks; }
@@ -351,10 +379,12 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
                     groups+=1;
                     if groups<probe { continue; }
                     let counter=userlib::rdtsc();
+                    reads+=1;
                     if !poll_again(start,counter,cycles,groups) { break; }
                     // poll_again proves a forward, strictly in-budget sample.
-                    probe=servo_probe_group(groups,cycles-(counter-start),polls[0]);
+                    probe=next_hint_group(far,groups,cycles-(counter-start),polls[0]);
                 }
+                peaks.note_wait(far,groups,reads);
                 polls[2]=polls[2].saturating_add(u64::from(cycles!=0));
                 polls[3]=polls[3].saturating_add(groups-1);
                 polls[4]=polls[4].saturating_add(u64::from(groups==128));

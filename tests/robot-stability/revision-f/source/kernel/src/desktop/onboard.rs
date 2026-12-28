@@ -1023,6 +1023,9 @@ impl Lab {
                         }
                         if let Some(count)=log.reads() {
                             crate::kprintln!("[SERVO] sampled={} retained={}",count,super::slide_page::READ_PEAKS);
+                            if let Some([a,b,c,d,e,f])=log.hint_totals() {
+                                crate::kprintln!("[SERVO] hint_work={} {} {} {} {} {}",a,b,c,d,e,f);
+                            }
                             for i in 0..super::slide_page::READ_PEAKS {
                                 if let Some(values)=log.peak(i) {
                                     crate::kprintln!("[ACQUIRE] {} {} {} {} {} {} {} {}",

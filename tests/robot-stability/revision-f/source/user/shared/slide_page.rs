@@ -42,7 +42,8 @@ const _: () = assert!(core::mem::size_of::<ModelStats>() <= 512
 // with the same page grant. Only this simulated profile maps ServoLog.
 pub const READ_PEAKS: usize = 16;
 #[repr(C)]
-pub struct ServoLog([Page<15>; SERVO_COUNT], [Page<7>; READ_PEAKS], Page<1>);
+// Keep the original count at word zero and use the six spare seal words.
+pub struct ServoLog([Page<15>; SERVO_COUNT], [Page<7>; READ_PEAKS], Page<7>);
 const _: () = assert!(core::mem::size_of::<Page<15>>() == 128
     && core::mem::size_of::<Page<7>>() == 64
     && core::mem::offset_of!(ServoLog, 1) == 1_280_000
@@ -52,6 +53,7 @@ const _: () = assert!(core::mem::size_of::<Page<15>>() == 128
 #[cfg(not(target_os = "uefi"))]
 #[derive(Default)]
 pub struct ReadPeaks {
+    wait: [u64; 6],
     elapsed: [u64; READ_PEAKS],
     tick: u64,
     minimum: usize,
@@ -99,10 +101,20 @@ impl ReadPeaks {
         Some(())
     }
 
+    // One completed wait contributes to exactly one three-word subtotal.
+    // All accumulation stays in this writer until the existing final seal.
+    pub fn note_wait(&mut self, far: bool, groups: u64, reads: u64) {
+        let i = if far { 0 } else { 3 };
+        self.wait[i] = self.wait[i].saturating_add(1);
+        self.wait[i+1] = self.wait[i+1].saturating_add(groups);
+        self.wait[i+2] = self.wait[i+2].saturating_add(reads);
+    }
+
     // If any sample was invalid the sequence cannot advance past that
     // gap. The observer rejects a short count. Control keeps running.
     pub fn seal(&self, log: &ServoLog) {
-        log.2.publish(&[self.tick]);
+        let [a,b,c,d,e,f] = self.wait;
+        log.2.publish(&[self.tick,a,b,c,d,e,f]);
     }
 }
 
@@ -273,6 +285,11 @@ impl ServoLog {
 
     #[cfg(any(target_os = "uefi",test))]
     pub fn reads(&self) -> Option<u64> { self.2.read().map(|v| v[0]) }
+    #[cfg(any(target_os = "uefi",test))]
+    pub fn hint_totals(&self) -> Option<[u64;6]> {
+        let [_,a,b,c,d,e,f] = self.2.read()?;
+        Some([a,b,c,d,e,f])
+    }
     #[cfg(any(target_os = "uefi",test))]
     pub fn peak(&self,i:usize) -> Option<[u64;7]> { self.1.get(i)?.read() }
 

@@ -1463,6 +1463,65 @@ fn trace_batch_refuses_damage_without_partial_writes() {
 }
 
 #[test]
+fn distant_probes_preserve_every_lease_visit_and_short_wait() {
+    let mut trials = 0;
+    for rate in [0u64, 99_999_999, 100_000_000, 2_699_998_371,
+                 10_000_000_000, 10_000_000_001, u64::MAX] {
+        let good = (100_000_000..=10_000_000_000).contains(&rate);
+        for remaining in [0, 255_999, 256_000, 256_001, u64::MAX] {
+            assert_eq!(distant_hint(remaining, rate), good && remaining >= 256_000);
+        }
+        for groups in 0..=128u64 {
+            for us in [0u128, 1, 7, 8, 16, 31, 32, 47, 48, 63, 64, 96, 128] {
+                let middle = (u128::from(rate) * us / 1_000_000) as u64;
+                for left in [middle.saturating_sub(1), middle, middle+1] {
+                    let micros = if good { u128::from(left)*1_000_000 / u128::from(rate) } else { 0 };
+                    for far in [true, false] {
+                        let width = if far && good {
+                            match micros { 0..=7=>1, 8..=15=>2, 16..=31=>4, 32..=63=>8, _=>16 }
+                        } else {
+                            match micros { 0..=47=>1, 48..=95=>2, _=>4 }
+                        };
+                        let want = (groups+width).min(128);
+                        assert_eq!(next_hint_group(far,groups,left,rate), want);
+                        trials+=1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(trials, 70_434);
+    assert_eq!(next_hint_group(true,u64::MAX,u64::MAX,100_000_000),128);
+    let mut totals = [0;2];
+    for far in [false,true] {
+        for cut in 0..=2048 {
+            let (mut seen, mut groups, mut reads) = (0,0,0);
+            let mut probe=next_hint_group(far,0,128000,1_000_000_000);
+            'hint: loop {
+                for _ in 0..16 {
+                    if seen==cut { break 'hint; }
+                    seen+=1;
+                }
+                groups+=1;
+                if groups<probe { continue; }
+                reads+=1;
+                let stamp=groups*1000;
+                if !poll_again(0,stamp,128000,groups) { break; }
+                probe=next_hint_group(far,groups,128000-stamp,1_000_000_000);
+            }
+            assert_eq!(seen,cut);
+            assert!(groups<=128 && reads<=groups);
+            if cut==2048 {
+                assert_eq!(groups,128);
+                totals[usize::from(far)]=reads;
+            }
+        }
+    }
+    assert!(totals[1]*2 < totals[0]);
+    println!("HINT_GROUP boundaries={trials} revocations=4098 max_groups=128");
+}
+
+#[test]
 fn exact_read_indices_when_replacing_one_of_several_minima() {
     use slide_page::{ReadPeaks, ServoLog, READ_PEAKS, SERVO_COUNT, SERVO_PAGES};
     // Measured nanosecond costs. In particular, tick 42 replaces a
@@ -1502,8 +1561,14 @@ fn exact_read_indices_when_replacing_one_of_several_minima() {
         }
     }
     assert!(changed>9000);
+    assert_eq!(log.hint_totals(),None);
+    actual.note_wait(true,128,20);
+    actual.note_wait(false,32,18);
+    actual.note_wait(true,48,6);
+    assert_eq!(log.hint_totals(),None);
     actual.seal(log);
     assert_eq!(log.reads(),Some(10000));
+    assert_eq!(log.hint_totals(),Some([2,176,26,1,32,18]));
     println!("READ_EXACT samples=10000 prefix=46 tie=3,13");
 }
 

@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "8cdac1d33207f2de4afda7458ffdd1744eb7e51fb63244f00d85de6001654fd0  telemetry.rs" | sha256sum --check
+echo "f220d99ebf31c32570bb9b4ef4f987391c7ec15eacb816869ebb9e8fdc57c813  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -132,7 +132,9 @@ lab=ctrl[ctrl.index("if lease.servo()"):ctrl.index("'run: loop {")]
 assert lab.index("let (end,sent,stages)=publish_step(") < lab.index("due=edge.next_ns;") < lab.index("peaks.note(") < lab.index("peaks.seal(") < lab.index("tx.socket.close()")
 assert lab.count("peaks.note(")==1 and "kprintln!" not in lab
 assert lab.index("let start=userlib::rdtsc()")<lab.index("let t=clock_ns()")<lab.index("if !lease.live(t)")<lab.index("if t>=due")<lab.index("servo_wait_cycles(polls[0],due-t)")<lab.index("for _ in 0..16")<lab.rindex("if !lease.live(t)")<lab.index("if !poll_again(")<lab.index("let mut marks")
-assert lab.index("let mut probe=servo_probe_group(0,cycles,polls[0]);") < lab.index("for _ in 0..16") < lab.rindex("if !lease.live(t)") < lab.index("groups+=1;") < lab.index("if groups<probe { continue; }") < lab.index("let counter=userlib::rdtsc();") < lab.index("if !poll_again(") < lab.index("probe=servo_probe_group(groups,cycles-(counter-start),polls[0]);")
+assert lab.index("let far=distant_hint(due-t,polls[0]);") < lab.index("let mut probe=next_hint_group(far,0,cycles,polls[0]);") < lab.index("for _ in 0..16") < lab.rindex("if !lease.live(t)") < lab.index("groups+=1;") < lab.index("if groups<probe { continue; }") < lab.index("let counter=userlib::rdtsc();") < lab.index("if !poll_again(") < lab.index("probe=next_hint_group(far,groups,cycles-(counter-start),polls[0]);") < lab.index("peaks.note_wait(far,groups,reads);")
+assert lab.index("let counter=userlib::rdtsc();") < lab.index("reads+=1;") < lab.index("if !poll_again(")
+assert src.index("log.reads()") < src.index("log.hint_totals()") < src.index("[SERVO] hint_work=") < src.index("log.peak(i)")
 assert lab.index("let a=read_stamp();") < lab.index("let t=clock_ns();") < lab.index("let b=read_stamp();")
 assert lab.index("if !lease.live(t)") < lab.index("if t>=due") < lab.index("let reserve=reserve_due(wake,due)")
 assert lab.index("let (end,sent,stages)=publish_step(") < lab.index("let after=read_stamp();") < lab.index("rank.note(") < lab.index("rank.seal(") < lab.index("tx.socket.close()")
@@ -201,7 +203,7 @@ assert "if !lease.live(check)" in model and "if !fresh(sensed, finished, if fast
 assert "progress[8 + bin(finished - sensed)] += 1;" in model
 assert "model_wait combined={}" in src
 assert ctrl.count("if controller_can_sleep(")==1 and "vision, lease.lab, polls[0], watch.allow_timer(now), pace.can_park(due - now)," in ctrl
-for signature in ["fn reserve_due(", "fn optional_advice<", "fn diagnostic_flags(", "fn controller_can_sleep(", "fn poll_wait_cycles(", "fn servo_wait_cycles(", "fn servo_probe_group(", "fn poll_ratio(", "fn poll_again("]:
+for signature in ["fn reserve_due(", "fn optional_advice<", "fn diagnostic_flags(", "fn controller_can_sleep(", "fn poll_wait_cycles(", "fn servo_wait_cycles(", "fn servo_probe_group(", "fn distant_hint(", "fn next_hint_group(", "fn poll_ratio(", "fn poll_again("]:
     assert ctrl.count(signature)==1
     ix=ctrl.index(signature)
     code+=ctrl[ix:ctrl.index("\n}",ix)+2]+"\n"
@@ -317,6 +319,7 @@ grep -Fq "WIRE_RANK cases=1024" "$out/wire.log"
 grep -Fq "WIRE_EXPOSURE windows=2130 cases=191700" "$out/wire.log"
 grep -Eq 'test result: ok. [1-9][0-9]+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$out/wire.log"
 grep -Fq 'split_telemetry_orders_marks_at_packet_edges_with_four_fifos_only ... ok' "$out/wire.log"
+grep -Fq 'HINT_GROUP boundaries=70434 revocations=4098 max_groups=128' "$out/wire.log"
 grep -Fq 'WIRE_TURN combinations=5460' "$out/wire.log"
 grep -Fq 'WIRE_COST modeled_before_ms=125 modeled_after_ms=100' "$out/wire.log"
 grep -Fq 'WIRE_LEGACY interrupted=13 invalid=13 unsafe_releases=0' "$out/wire.log"
