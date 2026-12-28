@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "aacc6f574a307bdc18526abdc8f8769b913098e7f23a3d1bf7cdc18c50b723d5  telemetry.rs" | sha256sum --check
+echo "27f36312db2687f8b54d7972d076b4a1705a58f6beebbc9105a6ae23321a6fca  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -50,7 +50,7 @@ wait=proc[proc.index("fn idle_spin() {"):]
 wait=wait[:wait.index("\n}")]
 assert wait.index('asm!("cli"') < wait.index("let runnable =") < wait.index("runq_has_runnable_for") < wait.index("if !runnable && tick_now() == before") < wait.index('asm!("sti", "hlt"') < wait.index("LAB_RESUMES")
 assert "self.limits[2] != 0 && self.sight.is_some()" in src
-assert src.index("origin.checked_add(3000 * MS)") < src.index("LabIdle::start(origin)") < src.index("let (ctrl, _)") < src.index("idle.arm(start)") < src.index("self.limits[0] = start + 20 * MS")
+assert src.index("clock().checked_add(3000 * MS)") < src.index("LabIdle::start(clock())") < src.index("let (ctrl, _)") < src.index("idle.arm(start)") < src.index("self.limits[0] = start + 20 * MS")
 assert src.count("self.check_loading()?;")==3
 assert proc.index("let Some(resumed) = lab_loaded") < proc.index("self.initial = current;") < proc.index("WAIT_ACTIVE.store(1,")
 assert "self.idle.take()" in src and "!idle.healthy(now)" in src and "!idle.finish()" in src

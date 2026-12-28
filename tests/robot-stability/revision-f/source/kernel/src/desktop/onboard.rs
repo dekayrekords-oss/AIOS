@@ -333,11 +333,10 @@ impl Pair {
     fn start(&mut self) -> Result<(), &'static str> {
         // Loading ELFs is outside the control epoch. All workers initially
         // receive an unarmed lease and must acknowledge their mappings.
-        let origin = clock();
-        self.limits[1] = origin.checked_add(3000 * MS).ok_or("startup overflow")?;
+        self.limits[1] = clock().checked_add(3000 * MS).ok_or("startup overflow")?;
         self.publish_window();
         if self.limits[2] != 0 && self.sight.is_some() {
-            self.idle = Some(proc::LabIdle::start(origin).ok_or("worker idle refused")?);
+            self.idle = Some(proc::LabIdle::start(clock()).ok_or("worker idle refused")?);
         }
         let (ctrl, _) = if let Some(v) = &self.sight {
             proc::spawn_with_grants_affinity_and_class(
