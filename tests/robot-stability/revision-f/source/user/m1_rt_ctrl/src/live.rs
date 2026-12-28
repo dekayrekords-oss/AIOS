@@ -40,15 +40,35 @@ fn controller_can_sleep(vision: bool, lab: bool, rate: u64, retry: bool, slack: 
     retry && slack && !(vision && lab && (100_000_000..=10_000_000_000).contains(&rate))
 }
 
+// x86-64 guarantees SSE2/LFENCE. Keep both the compiler and this vCPU
+// from moving a sampled read across the counter. No frequency conversion
+// or release decisions are made from the profiler values.
+#[inline(always)]
+fn read_stamp() -> u64 {
+    let (lo,hi): (u32,u32);
+    // SAFETY: same unprivileged TSC as userlib::rdtsc. No address or
+    // privileged register is accessed. Use a memory clobber on purpose.
+    unsafe {
+        core::arch::asm!("lfence", "rdtsc", "lfence",
+            out("eax") lo, out("edx") hi, options(nostack, preserves_flags));
+    }
+    (u64::from(hi)<<32) | u64::from(lo)
+}
+
 // The remote pages are read-only. Preflight can exercise the same
 // acquire path while the model is still waiting for the common arm.
 #[inline(never)]
 fn receive_step(v: &crate::vision::Input<'_>, rx: &aios_bus::sys::LatestSubscriber,
-    wake:u64, buf:&mut [u8;40])
+    wake:u64, buf:&mut [u8;40], marks:&mut [u64;4])
     -> Result<(Option<[u64;12]>,Option<aios_bus::SampleInfo>,u64),isize> {
+    let start=read_stamp();
     let sample=v.observation();
+    let vision=read_stamp();
     let next=bus::newest(rx,wake,buf)?;
-    Ok((sample,next,clock_ns()))
+    let advice=read_stamp();
+    let now=clock_ns();
+    *marks=[start,vision,advice,read_stamp()];
+    Ok((sample,next,now))
 }
 
 // Keep one machine-code path for startup verification and real releases.
@@ -115,7 +135,8 @@ fn preflight(input: &crate::vision::Input<'_>, rx:&aios_bus::sys::LatestSubscrib
         // Distinct, previously zeroed, 64-byte aligned storage per write.
         let row=unsafe { Page::<15>::mapped(emit.as_mut_ptr() as usize,128) }.ok_or(58isize)?;
         let wake=clock_ns();
-        let (_, seen, now)=receive_step(input,rx,wake,&mut buf)?;
+        let mut scratch=[0;4];
+        let (_, seen, now)=receive_step(input,rx,wake,&mut buf,&mut scratch)?;
         if start==0 || wake<previous || now<wake || seen.is_some() { return Err(63); }
         let tick=index as u64+1;
         if tick>1 {
@@ -198,6 +219,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
         let mut due=lease.arm;
         let mut skipped=0;
         let mut overrun=false;
+        let mut peaks=crate::slide_page::ReadPeaks::default();
         'ticks: while due<lease.end {
             let wake=loop {
                 let start=userlib::rdtsc();
@@ -216,7 +238,8 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
                     if !poll_again(start,userlib::rdtsc(),cycles,groups) { break; }
                 }
             };
-            let (sample,next,now)=receive_step(v,&rx,wake,&mut buf)?;
+            let mut marks=[0;4];
+            let (sample,next,now)=receive_step(v,&rx,wake,&mut buf,&mut marks)?;
             if !lease.live(now) { break; }
             if now<wake { return Err(49); }
             // Start is the actual decision instant. If taking the sensor
@@ -233,7 +256,9 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
                 sample,wake,now,skipped,polls,edge.skipped+u64::from(overrun))?;
             overrun=end>=edge.next_ns;
             due=edge.next_ns;
+            let _=peaks.note(log,rail.tick,wake,now,marks);
         }
+        peaks.seal(log);
         tx.socket.close();
         return Ok(());
     }

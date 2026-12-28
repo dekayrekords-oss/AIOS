@@ -147,7 +147,7 @@ b0c8a5015cd34fd6755c0c6d818777ae613162655bb406cd5d46bce35e012a99  revision-f/sou
 6c72d0bf8f25821725c9c37a487ac22584de82cfb75ff6941f856714c000903c  revision-f/source/kernel/src/desktop/local_wire.rs
 33c8ffca2256c97f58cebca95de250789e8f3875766d48ac1ed574c2f986b544  revision-f/source/kernel/src/desktop/look.rs
 14a46dab6667a4b04ece94ad3e0f718fe7c02db460b45aa6a702adbe382a4f49  revision-f/source/kernel/src/desktop/mod.rs
-48c7264566606aaac26e0981ad372aebad610834621d8110795ddc71175dfb86  revision-f/source/kernel/src/desktop/onboard.rs
+66f56dc2f712169e3e3d4d1923b6dc6845389b84ce3f3129202118626ac2f09b  revision-f/source/kernel/src/desktop/onboard.rs
 8aec1b7e5cfee8ee71983b1dd1fe220f1907eb9cbb1f28dfd389a54c60bcf4d3  revision-f/source/kernel/src/desktop/onboard_wire.rs
 34ab038ec10994f4215dd56b400962af5e93474ee7d7577c2ce05505c9070141  revision-f/source/kernel/src/desktop/pmm_pixels.rs
 febd6a4918c29fff94a245b6ab4b98c4328f82e8336ccc9c0ba7834cc2dc4f07  revision-f/source/kernel/src/desktop/robot_packet.rs
@@ -698,7 +698,7 @@ c8950f8439c142fa7576e3d81a97fcde57477019d69b1c4e4cfdf666cf47f27e  revision-f/sou
 94efb1595b31bbb6feb018b60e216eb99c58002267aa1d7219f7269eca8a8665  revision-f/source/user/m1_ai_worker/src/vision.rs
 4c2a6de56f794c0a730da7d6ed27c8fc3da4e6bcd546e891b36ad8c83aa3d12c  revision-f/source/user/m1_rt_ctrl/Cargo.toml
 22d2902cf360da6e9d879d5351b0a272fcf3b1d9ffb6ca3861612fb405a631f0  revision-f/source/user/m1_rt_ctrl/build.rs
-c960f80198c16535feafec0fb5a72407021d60264a62b2b57ffa4c21d1347235  revision-f/source/user/m1_rt_ctrl/src/live.rs
+21da06591c3a4f626de50d7fd3311b850643892bb97d19ecf8d8dee915fee084  revision-f/source/user/m1_rt_ctrl/src/live.rs
 e55b052d11ceb97213897ba8ddabfbc1dfd7e827a49e3a8b538fe0e6e54a31cb  revision-f/source/user/m1_rt_ctrl/src/main.rs
 3cfca89f765866e4f5db9f00adda5ea87037a91cb23e4ca0e391e1d43acd1af7  revision-f/source/user/m1_rt_ctrl/src/timing.rs
 41cb8afad789a39b5959fcaad750f1f615b6b444604fbfd4e92fd9730f870160  revision-f/source/user/m1_rt_ctrl/src/trace.rs
@@ -725,7 +725,7 @@ da437f0d6de41c54875caa0628eae554c9bda42986afa0f885dfe8c87a66866b  revision-f/sou
 be47ad99e765a5456239eb0a8f0e8bfb235fd32bbb3b5aa042d49c194ca8324c  revision-f/source/user/shared/slide_bus.rs
 1df0d6ec4c98e703113dafd404c0216482fcbd4b273341147db23fec6640a6c0  revision-f/source/user/shared/slide_cdr.rs
 f1a3f934d0aca318c246bbfc5af2d9ff09502d678d30003e38834cde6a2e9fd0  revision-f/source/user/shared/slide_control.rs
-3ce28918cfcf7ae6972ec649e8cc6046f06a3f9e33d63ffe1bb0ce29477b3ed4  revision-f/source/user/shared/slide_page.rs
+fe8a37cb938a72465b102aab9f65076305349b1803b6fd2292e8b628853d2a3b  revision-f/source/user/shared/slide_page.rs
 91bc968889d1a7e178ba3118acef130c9fff3b89cdfb710f1a6c2d705999e6a9  revision-f/source/user/shared/user.ld
 a2222b60cb48acc22ad91e2cfc6feb479715965f017b7cd7bf87f278fd1ef24d  revision-f/source/user/shared/vision_pixels.rs
 df81b64837530a24e97e5f0b91e2f6fc2fbab6fc17aa0e1e18a78adf9ceb90ee  revision-f/source/user/shared/vision_policy.rs

@@ -929,6 +929,17 @@ impl Lab {
                         }
                         trace(b'X',&[dumped]);
                         crate::kprintln!("[SERVO] drained={} after_reap=true",dumped);
+                        // The measured interval has ended and the three writers
+                        // are reaped. Do not emit from an IRQ or a live worker.
+                        if let Some(count)=log.reads() {
+                            crate::kprintln!("[SERVO] sampled={} retained={}",count,super::slide_page::READ_PEAKS);
+                            for i in 0..super::slide_page::READ_PEAKS {
+                                if let Some(values)=log.peak(i) {
+                                    crate::kprintln!("[ACQUIRE] {} {} {} {} {} {} {} {}",
+                                        i,values[0],values[1],values[2],values[3],values[4],values[5],values[6]);
+                                }
+                            }
+                        }
                     }
                 }
             }

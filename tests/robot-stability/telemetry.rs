@@ -781,3 +781,105 @@ fn trace_batch_refuses_damage_without_partial_writes() {
     assert_eq!(guard,[19;255]);
     println!("WIRE_BATCH_REFUSAL shapes=6 short=192 full=1 oversized=1");
 }
+
+#[test]
+fn slow_reads_preserve_the_old_grant_and_each_release() {
+    use slide_page::{ReadPeaks, ServoLog, READ_PEAKS, SERVO_COUNT, SERVO_PAGES};
+    #[derive(Clone)]
+    #[repr(C,align(4096))]
+    struct Aligned([u8;4096]);
+    assert_eq!(SERVO_PAGES,314);
+    let mut storage=vec![Aligned([0;4096]);SERVO_PAGES as usize];
+    let len=storage.len()*4096;
+    let base=storage.as_mut_ptr() as usize;
+    let end=core::mem::size_of::<ServoLog>()%4096;
+    assert_eq!(end,3136);
+    storage[0].0.fill(0xab);
+    storage.last_mut().unwrap().0[end..].fill(0xcd);
+    // Neither invalid extent may produce a reference.
+    unsafe {
+        assert!(ServoLog::mapped(base+1,len).is_none());
+        assert!(ServoLog::mapped(base,len-1).is_none());
+        assert!(ServoLog::mapped(base,len+1).is_none());
+        assert!(ServoLog::mapped(0,len).is_none());
+        assert!(ServoLog::mapped(usize::MAX&!4095,len).is_none());
+    }
+    {
+        // SAFETY: allocated aligned zeroed atomic backing with no other access.
+        let log=unsafe {ServoLog::mapped(base,len)}.unwrap();
+        assert_eq!(log.reads(),None);
+        assert_eq!(log.peak(0),None);
+        assert!(log.output(0).is_none() && log.output(10_001).is_none());
+        let mut top=ReadPeaks::default();
+        let mut want=Vec::new();
+        for tick in 1..=SERVO_COUNT as u64 {
+            let wake=10_000_000+tick*2_000_000;
+            let cost=match tick {
+                1..=32=>0,
+                1000..=1040=>900_000, // equal and a partially displaced tie
+                3072|4096|8192|10_000=>1_261_212,
+                _=>(tick*7919)%890_003,
+            };
+            let now=wake+cost;
+            let k=tick*6_000_000;
+            let row=log.output(tick).unwrap();
+            let mut data=[0;15];
+            data[..3].copy_from_slice(&[tick,wake,now]);
+            ServoLog::put(row,tick,&data).unwrap();
+            top.note(log,tick,wake,now,[k,k+2,k+9,k+cost+10]).unwrap();
+            assert_eq!(log.row(tick as usize-1),Some(data));
+            want.push(cost);
+        }
+        assert!(top.note(log,10_001,1,1,[1;4]).is_none());
+        assert_eq!(log.reads(),None);
+        top.seal(log);
+        assert_eq!(log.reads(),Some(SERVO_COUNT as u64));
+        let mut actual=Vec::new();
+        let mut seq=std::collections::BTreeSet::new();
+        for i in 0..READ_PEAKS {
+            let [tick,wake,now,a,b,c,d]=log.peak(i).unwrap();
+            assert_eq!(&log.row(tick as usize-1).unwrap()[..3],&[tick,wake,now]);
+            assert!(seq.insert(tick));
+            assert_eq!((a,b-a,c-b,d-c),(tick*6_000_000,2,7,now-wake+1));
+            actual.push(now-wake);
+        }
+        assert_eq!(log.peak(READ_PEAKS),None);
+        actual.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(actual,&want[SERVO_COUNT-READ_PEAKS..]);
+        assert!(seq.contains(&10_000));
+        assert!(log.row(SERVO_COUNT).is_none());
+    }
+    assert_eq!(storage[0].0,[0xab;4096]);
+    assert!(storage.last().unwrap().0[end..].iter().all(|v|*v==0xcd));
+    println!("READ_PEAKS windows=10000 kept=16 pages=314 mapping_rejections=5");
+}
+
+#[test]
+fn invalid_samples_leave_a_visible_gap_without_overwriting_valid_data() {
+    use slide_page::{ReadPeaks, ServoLog, SERVO_PAGES};
+    #[derive(Clone)]
+    #[repr(C,align(4096))]
+    struct Frame([u8;4096]);
+    let mut memory=vec![Frame([0;4096]);SERVO_PAGES as usize];
+    let base=memory.as_mut_ptr() as usize;
+    // SAFETY: exact aligned, contiguous zeroed backing, sole writer.
+    let log=unsafe {ServoLog::mapped(base,memory.len()*4096)}.unwrap();
+    let mut top=ReadPeaks::default();
+    assert_eq!(top.note(log,1,12,34,[10;4]),Some(()));
+    let original=log.peak(0);
+    for (tick,wake,now,marks) in [
+        (0,13,34,[1;4]),(1,13,34,[1;4]),(3,13,34,[1;4]),
+        (2,0,12,[1;4]),(2,14,13,[1;4]),(2,14,14,[0,1,2,3]),
+        (2,13,14,[4,3,4,5]),(2,13,14,[3,4,3,5]),(2,13,14,[2,3,4,3]),
+    ] {
+        assert_eq!(top.note(log,tick,wake,now,marks),None);
+        assert_eq!(log.peak(0),original);
+        assert_eq!(log.peak(1),None);
+    }
+    top.seal(log);
+    assert_eq!(log.reads(),Some(1));
+    assert_eq!(original,Some([1,12,34,10,10,10,10]));
+    assert_eq!(memory[0].0,[0;4096]);
+    println!("READ_PEAK_REFUSALS rejected=9 sealed=1");
+}

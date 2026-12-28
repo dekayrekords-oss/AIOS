@@ -37,11 +37,72 @@ pub type NetworkCounts = Page<16>;
 const _: () = assert!(core::mem::size_of::<ModelStats>() <= 512
     && 512 + core::mem::size_of::<NetworkCounts>() <= 4096);
 
+// The original 10,000 records occupy 312.5 pages. Record the slow reads
+// in the otherwise unused final 2048 bytes, at the same base and
+// with the same page grant. Only this simulated profile maps ServoLog.
+pub const READ_PEAKS: usize = 16;
 #[repr(C)]
-pub struct ServoLog([Page<15>; SERVO_COUNT]);
+pub struct ServoLog([Page<15>; SERVO_COUNT], [Page<7>; READ_PEAKS], Page<1>);
+const _: () = assert!(core::mem::size_of::<Page<15>>() == 128
+    && core::mem::size_of::<Page<7>>() == 64
+    && core::mem::offset_of!(ServoLog, 1) == 1_280_000
+    && core::mem::size_of::<ServoLog>() == 1_281_088
+    && SERVO_PAGES == 314);
+
+#[cfg(not(target_os = "uefi"))]
+#[derive(Default)]
+pub struct ReadPeaks {
+    elapsed: [u64; READ_PEAKS],
+    tick: u64,
+    minimum: usize,
+}
+
+#[cfg(not(target_os = "uefi"))]
+impl ReadPeaks {
+    // The timer is diagnostic only. Track the longest real acquisition
+    // intervals, not the longest translated TSC component. No sorting,
+    // dynamic storage, wall clock reads or retry paths in the controller.
+    pub fn note(&mut self, log: &ServoLog, tick: u64, wake: u64, now: u64,
+                marks: [u64;4]) -> Option<()> {
+        let elapsed = now.checked_sub(wake)?;
+        if tick != self.tick + 1 || tick > SERVO_COUNT as u64 || wake == 0 ||
+            marks[0] == 0 || marks[0] > marks[1] || marks[1] > marks[2] || marks[2] > marks[3] {
+            return None;
+        }
+        self.tick = tick;
+        let i = if tick <= READ_PEAKS as u64 {
+            tick as usize - 1
+        } else if elapsed > self.elapsed[self.minimum] {
+            self.minimum
+        } else {
+            return Some(());
+        };
+        self.elapsed[i] = elapsed;
+        log.1[i].publish(&[tick,wake,now,marks[0],marks[1],marks[2],marks[3]]);
+        if tick <= READ_PEAKS as u64 {
+            if elapsed < self.elapsed[self.minimum] { self.minimum = i; }
+        } else {
+            for j in 0..READ_PEAKS {
+                if self.elapsed[j] < self.elapsed[self.minimum] { self.minimum = j; }
+            }
+        }
+        Some(())
+    }
+
+    // If any sample was invalid the sequence cannot advance past that
+    // gap. The observer rejects a short count. Control keeps running.
+    pub fn seal(&self, log: &ServoLog) {
+        log.2.publish(&[self.tick]);
+    }
+}
 pub const SERVO_PAGES:u64 = 1 + (core::mem::size_of::<ServoLog>() as u64).div_ceil(4096);
 const _: () = assert!(SERVO_PAGES <= 1024);
 impl ServoLog {
+    #[cfg(any(target_os = "uefi",test))]
+    pub fn reads(&self) -> Option<u64> { self.2.read().map(|v| v[0]) }
+    #[cfg(any(target_os = "uefi",test))]
+    pub fn peak(&self,i:usize) -> Option<[u64;7]> { self.1.get(i)?.read() }
+
     /// # Safety
     /// Only an owned contiguous zero-filled RW report backing of the exact
     /// size is valid. Never alias the first 4096 bytes (Report + History).

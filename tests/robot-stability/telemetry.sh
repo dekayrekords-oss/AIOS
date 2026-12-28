@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "587ea18c3dc1cb6f96d58c0e82378b8cfeb974a3714c693da2bf5e4ce9275580  telemetry.rs" | sha256sum --check
+echo "e4ba132771c8fe64d968312d4501d21f11a41677bc25a227825778b737311fb7  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -89,6 +89,15 @@ ordinary=ctrl[ctrl.index("'run: loop {"):]
 assert ordinary.index("let sensed = input") < ordinary.index("let now = if vision") < ordinary.index("grid.release_after_sample") < ordinary.index("history.record(") < ordinary.index("source.note_delay(") < ordinary.index("watch.published(")
 assert ctrl.index("preflight(input.as_ref()") < ctrl.index("bus::Lease::open(") < ctrl.index("if lease.servo()")
 assert ctrl.index("let (sample,next,now)=receive_step") < ctrl.index("Release::at(due,now)") < ctrl.index("let end=publish_step(")
+sample=ctrl[ctrl.index("fn receive_step("):]
+sample=sample[:sample.index("\n}")]
+assert sample.count("read_stamp()")==4
+assert sample.index("let start=read_stamp()") < sample.index("v.observation()") < sample.index("let vision=read_stamp()") < sample.index("bus::newest(")
+assert sample.index("bus::newest(") < sample.index("let advice=read_stamp()") < sample.index("let now=clock_ns()") < sample.index("*marks=[start,vision,advice,read_stamp()]")
+lab=ctrl[ctrl.index("if lease.servo()"):ctrl.index("'run: loop {")]
+assert lab.index("let end=publish_step(") < lab.index("due=edge.next_ns;") < lab.index("peaks.note(") < lab.index("peaks.seal(") < lab.index("tx.socket.close()")
+assert lab.count("peaks.note(")==1 and "kprintln!" not in lab
+assert src.index("pair.live.iter().all(Option::is_none)") < src.index("trace(b'X',") < src.index("log.reads()") < src.index("log.peak(i)") < src.index("[ACQUIRE]")
 assert "seen.is_some()" in ctrl and "let mut shadow=" in ctrl and "r[6]!=0" in ctrl
 model=Path("revision-f/source/user/m1_ai_worker/src/live.rs").read_text()
 assert model.count("fn model_wait_ticks(")==1
@@ -119,6 +128,8 @@ print("WIRE_SOURCE",hashlib.sha256(code.encode()).hexdigest())
 PY
 rustc --edition=2021 --test -Dwarnings "${flags[@]}" telemetry.rs -o "$out/wire"
 "$out/wire" --nocapture --test-threads=1 | tee "$out/wire.log"
+grep -Fq 'READ_PEAKS windows=10000 kept=16 pages=314 mapping_rejections=5' "$out/wire.log"
+grep -Fq 'READ_PEAK_REFUSALS rejected=9 sealed=1' "$out/wire.log"
 grep -Fq 'WIRE_BATCH rows=903 bytes=86688 marker=120' "$out/wire.log"
 grep -Fq 'WIRE_BATCH_REFUSAL shapes=6 short=192 full=1 oversized=1' "$out/wire.log"
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
