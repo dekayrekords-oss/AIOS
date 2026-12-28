@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 // One-way telemetry in the explicit QEMU profile. No receiver, instruction,
 // host-buffer mapping or physical device. Never used by an AP or IRQ.
-fn trace(kind: u8, values: &[u64]) {
+pub(super) fn trace(kind: u8, values: &[u64]) {
     if values.len() > WIDTH {
         return;
     }

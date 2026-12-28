@@ -118,6 +118,9 @@ impl Lease {
             lab: lab == 1,
         })
     }
+    pub fn servo(&self) -> bool {
+        self.lab && self.end.checked_sub(self.arm)==Some(crate::slide_page::SERVO_NS)
+    }
     pub fn live(&self, now: u64) -> bool {
         now > 0
             && now < self.end

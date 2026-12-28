@@ -29,6 +29,16 @@ pub(super) fn profile(port: &mut impl FwCfgPort) -> u8 {
 pub(super) fn onboard() -> u8 {
     ONBOARD.load(Ordering::Acquire)
 }
+static SERVO: AtomicBool = AtomicBool::new(false);
+pub(super) fn servo() -> bool {
+    SERVO.load(Ordering::Acquire)
+}
+pub(super) fn wants_servo(port: &mut impl FwCfgPort) -> bool {
+    let Some(file) = find_file(port, "opt/aios.servo") else { return false; };
+    if !matches!(file.size, 6 | 7) || file.select > u16::MAX as u32 { return false; }
+    port.select(file.select as u16);
+    b"khz-v1".iter().all(|&b| port.read_byte() == b) && (file.size == 6 || port.read_byte() == 0)
+}
 static VISION: AtomicBool = AtomicBool::new(false);
 pub(super) fn vision() -> bool {
     VISION.load(Ordering::Acquire)
@@ -64,6 +74,10 @@ pub(super) fn configure(port: &mut impl FwCfgPort) {
         ONBOARD.store(mode, Ordering::Release);
         if mode != 0 && wants_vision(port) {
             VISION.store(true, Ordering::Release);
+            if mode==1 && wants_servo(port) {
+                SERVO.store(true, Ordering::Release);
+                crate::kprintln!("[SERVO] khz-v1 duration_ms=10000 simulated_only=true");
+            }
             #[cfg(target_arch = "x86_64")]
             super::compositor::scanout_device::configure(port);
             crate::kprintln!("[VISION] rgb-v1 selected, virtual camera only");

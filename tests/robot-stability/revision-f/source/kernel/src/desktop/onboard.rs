@@ -216,11 +216,22 @@ impl Pair {
         let scheduler_start = sched_sample();
         let sensor = Region::new(2)?;
         let advice = Region::new(2)?;
-        let report_reg = Region::new(1)?;
+        let fast = super::robot_port::servo();
+        if fast && !(lab && vision) { return Err("invalid servo profile"); }
+        let report_pages = if fast { super::slide_page::SERVO_PAGES } else { 1 };
+        let report_reg = Region::new(report_pages)?;
         let control = Region::new(1)?;
         let model_reg = Region::new(1)?;
         let model_report = model_reg.single()?;
-        let report = report_reg.single()?;
+        let report = if fast {
+            let p=shm::phys_base(report_reg.0).ok_or("servo backing")? as usize;
+            // This region is retained by Pair. No part is mapped to the AI worker.
+            if shm::page_count(report_reg.0)!=Some(report_pages) ||
+                unsafe { super::slide_page::ServoLog::mapped(p,report_pages as usize*4096) }.is_none() {
+                return Err("invalid servo backing");
+            }
+            p
+        } else { report_reg.single()? };
         let lease = control.single()?;
         // These are disjoint zeroed normal-memory allocations. The two
         // report pages and the lease stay mapped until both tasks are gone.
@@ -553,7 +564,9 @@ impl Pair {
                 return false;
             };
             let start = clock();
-            let span = if self.limits[2] != 0 {
+            let span = if super::robot_port::servo() {
+                super::slide_page::SERVO_NS
+            } else if self.limits[2] != 0 {
                 180_000 * MS
             } else {
                 7_200_000 * MS
@@ -891,6 +904,30 @@ impl Lab {
                         self.end_feed.capture(c, tick, history)
                     }
                 });
+            if super::robot_port::servo() && ok && pair.init.is_none() &&
+                pair.live.iter().all(Option::is_none) {
+                // The producers have retired. All three handles are still held.
+                // No per-release I/O is performed by the controller.
+                use super::{slide_page::{NetworkCounts,ServoLog,SERVO_COUNT,SERVO_PAGES},vision_feed::trace};
+                if shm::page_count(pair._report.0)==Some(SERVO_PAGES) &&
+                    shm::phys_base(pair._report.0)==Some(pair.report as u64) &&
+                    shm::page_count(pair._model.0)==Some(1) &&
+                    shm::phys_base(pair._model.0)==Some(pair.model_report as u64) {
+                    if let (Some(log),Some(counts))=unsafe {
+                        (ServoLog::mapped(pair.report,SERVO_PAGES as usize*4096),
+                         NetworkCounts::mapped(pair.model_report+512,4096-512))
+                    } {
+                        trace(b'B',&[pair.limits[0],pair.limits[1],MS,SERVO_COUNT as u64]);
+                        if let Some(values)=counts.read() { trace(b'N',&values); }
+                        let mut dumped=0;
+                        for i in 0..SERVO_COUNT {
+                            if let Some(values)=log.row(i) { trace(b'K',&values); dumped+=1; }
+                        }
+                        trace(b'X',&[dumped]);
+                        crate::kprintln!("[SERVO] drained={} after_reap=true",dumped);
+                    }
+                }
+            }
             self.pair = None;
             let released = owned
                 .iter()

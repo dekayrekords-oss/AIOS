@@ -17,6 +17,8 @@
 //! The scheduler class is chosen by the spawner. This binary does not select one.
 
 mod live;
+#[path = "../../../../../servo_infer.rs"]
+mod servo_infer;
 #[path = "../../shared/slide_bus.rs"]
 pub mod slide_bus;
 #[path = "../../shared/slide_cdr.rs"]

@@ -28,6 +28,40 @@ pub fn usable_at(source: u64, stamp: u64, step: u64, now: u64) -> bool {
 pub const READY: u64 = 0x5245_4144_5931;
 // Tail counters 112..127 fit exactly below the independent history.
 pub const REPORT_WORDS: usize = 127;
+
+// Separate bounded QEMU experiment. A 1 ms slot at every point in
+// [arm,arm+10s), counted even if the process did not get CPU time.
+pub const SERVO_COUNT: usize = 10_000;
+pub const SERVO_NS: u64 = SERVO_COUNT as u64 * MS;
+pub type NetworkCounts = Page<16>;
+const _: () = assert!(core::mem::size_of::<ModelStats>() <= 512
+    && 512 + core::mem::size_of::<NetworkCounts>() <= 4096);
+
+#[repr(C)]
+pub struct ServoLog([Page<15>; SERVO_COUNT]);
+pub const SERVO_PAGES:u64 = 1 + (core::mem::size_of::<ServoLog>() as u64).div_ceil(4096);
+const _: () = assert!(SERVO_PAGES <= 1024);
+impl ServoLog {
+    /// # Safety
+    /// Only an owned contiguous zero-filled RW report backing of the exact
+    /// size is valid. Never alias the first 4096 bytes (Report + History).
+    /// One publisher, immutable readers after retirement. Caller holds the
+    /// mapping for at least the borrow lifetime.
+    pub unsafe fn mapped<'a>(base: usize, len: usize) -> Option<&'a Self> {
+        if base==0 || base%4096 != 0 || len!=4096*SERVO_PAGES as usize { return None; }
+        base.checked_add(len)?;
+        Some(unsafe { &*((base+4096) as *const Self) })
+    }
+
+    pub fn put(&self, tick:u64, data:&[u64;15])->Option<()> {
+        let i=usize::try_from(tick.checked_sub(1)?).ok()?;
+        let row=self.0.get(i)?;
+        if data[0]!=tick || row.revision.load(Relaxed)!=0 { return None; }
+        row.publish(data);
+        Some(())
+    }
+    pub fn row(&self,i:usize)->Option<[u64;15]> { self.0.get(i)?.read() }
+}
 // The first 24 counters keep their layout. The trailing four occupy
 // existing cache-line padding and describe model empty-queue waits.
 pub type ModelStats = Page<28>;

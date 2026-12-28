@@ -45,7 +45,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "5d13c5a8be8872f3b7477c36f1095eaebdb444713b06d2079167461c838f3519",
+    "runner.py": "e33e18482d8cb8efa55a1fc2a589d7a8944d87a3af9a670b6852e05209b98159",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -206,12 +206,18 @@ def survey_controls():
             assert lanes[1]=={c} and lanes[0]=={d}
             assert set.union(*lanes)==cpus and shared==cpus-{c,d}
             assert all(len(lane)==1 for lane in lanes)
+            shared, lanes = placement(cpus, {cpu:(0,ids[cpu]) for cpu in cpus}, rank, True)
+            c = next(cpu for cpu in order if cpu != 0)
+            d = next(cpu for cpu in order if ids[cpu] != ids[c])
+            assert lanes[1]=={c} and lanes[0]=={d}
+            assert set.union(*lanes)==cpus and shared==cpus-{c,d}
+            assert all(len(lane)==1 for lane in lanes)
             n += 1
     assert n == 96
     print("SURVEY_CONTROLS layouts=96 malformed=6 reversed=3", flush=True)
 
 
-def placement(allowed, layout=None, scores=None):
+def placement(allowed, layout=None, scores=None, reserve_boot=False):
     mask = set(allowed)
     need(len(mask) >= 4 and all(type(v) is int and v >= 0 for v in mask),
          "four permitted logical CPUs required")
@@ -225,7 +231,10 @@ def placement(allowed, layout=None, scores=None):
         scores = {cpu:(0,0,0) for cpu in mask}
     need(set(scores)==mask, "incomplete CPU survey")
     cost = lambda cpu: (scores[cpu], -cpu)
-    ctrl = min(allowed,key=cost)
+    # A short quiet preflight does not exclude later housekeeping on
+    # Linux's boot CPU. Keep that CPU eligible for the other three lanes.
+    eligible = (mask-{0}) if reserve_boot else mask
+    ctrl = min(eligible,key=cost)
     # Separate the two busy loops. If there are just two SMT cores, put
     # the sensor that sleeps between exposures beside the controller.
     desktop = min(mask-{ctrl},key=lambda cpu:(layout[cpu]==layout[ctrl],cost(cpu)))
@@ -273,7 +282,9 @@ def placement_controls():
 def workers():
     before = os.sched_getaffinity(0)
     layout = core_layout(before)
-    shared, lanes = placement(before, layout, lane_survey(before))
+    shared, lanes = placement(before, layout, lane_survey(before), True)
+    need(0 not in lanes[1], "boot CPU isolation")
+    print("CONTROL_AFFINITY avoid_cpu0=true checked_layouts=96", flush=True)
     pressure = job_pressure()
     try:
         os.sched_setaffinity(0, shared)

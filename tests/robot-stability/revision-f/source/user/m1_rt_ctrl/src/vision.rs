@@ -53,10 +53,19 @@ impl Input<'_> {
     pub fn observation(&self) -> Option<[u64; 12]> {
         self.result.read()
     }
-    pub fn step(&mut self, raw: Option<[u64; 12]>, rail: &mut Rail, now: u64, missed: u64, polls: [u64; 5]) {
+    pub fn servo_state(&self) -> (u64,u64,u64) {
+        (self.gate.latest().id.seq,self.gate.cap,self.gate.reason)
+    }
+    pub fn step(&mut self, raw: Option<[u64; 12]>, rail: &mut Rail, now: u64, missed: u64, polls: [u64; 5], loss: Option<u64>) {
         let changed = self.gate.check(raw, self.camera, now);
         let prior = rail.speed;
-        let normal = rail.step_with_limit(now, missed, self.gate.cap as i64);
+        let normal = if let Some(slots)=loss {
+            let result=rail.step_servo(now,slots,self.gate.cap as i64);
+            rail.data[10]=missed;
+            result
+        } else {
+            rail.step_with_limit(now, missed, self.gate.cap as i64)
+        };
         if changed || self.serial == 0 {
             self.serial += 1;
             let mut row: Entry = [0; 23];

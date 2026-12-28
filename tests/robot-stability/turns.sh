@@ -17,7 +17,7 @@ echo "ef004c1fc1179b8a83f72f3377cb0906070d2dd8aa5e812f691a96f40897fa59  revision
 sha256sum revision-f/source/user/m2_llm_worker/src/main.rs
 if [[ "$1" == "kernel" ]]; then
         summary "Compile-only Linux cross-build with synthetic camera inputs."
-        train
+        echo "75d6d62f0d935a934a24d2d640df580f85051e19c275e830e79c8d6362fba4a1  servo_infer.rs" | sha256sum --check; train
         (
             cd "$source_dir"
             mapfile -t names < <(find kernel/embedded -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)

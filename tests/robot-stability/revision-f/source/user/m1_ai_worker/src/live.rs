@@ -49,6 +49,17 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
     let mut progress = [0u64; 28];
     progress[0] = READY;
     let lease = bus::Lease::open(window, || page.publish(&progress))?;
+    let fast=lease.servo();
+    let mut inference=crate::servo_infer::Inference::new();
+    let mut counts=[0u64;16];
+    let extra=if fast {
+        // ModelStats occupies only the first 256 bytes. Region and grant
+        // remain unchanged. This task is the only writer of the suffix.
+        let base=(map.base() as usize).checked_add(512).ok_or(47isize)?;
+        let len=map.mapped_len().checked_sub(512).ok_or(47isize)?;
+        Some(unsafe { crate::slide_page::NetworkCounts::mapped(base,len) }.ok_or(47isize)?)
+    } else { None };
+    let mut due=lease.arm;
     let window = Window::new(lease.lab, lease.arm);
     let mut schedule = PollCadence::new(lease.arm);
     let mut seen = 0;
@@ -71,6 +82,15 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
         // validated below. A hint cannot authorize an inference.
         let hint = rx.region().notify();
         if rx.latest_seq() <= seen {
+            // The servo has a new decision every millisecond. Do not
+            // predict its next sample with the ordinary 4 ms schedule.
+            if fast {
+                for _ in 0..64 {
+                    if rx.region().notify() != hint { break; }
+                }
+                progress[3]+=1;
+                continue;
+            }
             if schedule.park(now) {
                 let (begin, ticks) = if let Some(stamp) = first_empty.take() {
                     let check = clock_ns();
@@ -131,11 +151,30 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
         if !fresh(sensed, started, SENSOR_TTL) || !window.permits(sensed, started) {
             continue;
         }
-        let offset = m.infer(seen, p, v);
+        // Every state gets the braking model. Also run the 256 x 1024 x 4
+        // int8 network at 25 Hz on fresh CDR input. Network predictions
+        // never grant actuator access or override the per-step CBF.
+        let offset = if let Some(log)=extra.filter(|_|started>=due) {
+            let (proposal,y)=inference.propose(count+1,(seen,sensed,p,v));
+            let when=clock_ns();
+            if !lease.live(when) || when<started { break; }
+            due=started+(40*MS-(started-lease.arm)%(40*MS));
+            counts[0]+=1;
+            counts[1]=counts[1].max(when-started);
+            let second=(when-lease.arm)/(1000*MS);
+            if second<10 { counts[2+second as usize]+=1; }
+            counts[12]=counts[12].rotate_left(7)^(y[0] as u64)^seen;
+            counts[13]+=u64::from(when-sensed<=2*MS);
+            counts[14]=seen;
+            counts[15]=when;
+            log.publish(&counts);
+            proposal.offset
+        } else { m.infer(seen,p,v) };
         let finished = clock_ns();
         // Inference itself may cross the start of the injection. No advice
         // sequence is allocated until both freshness and this fence pass.
-        if !fresh(sensed, finished, SENSOR_TTL) || !window.permits(sensed, finished) {
+        if !fresh(sensed, finished, if fast { 2 * MS } else { SENSOR_TTL })
+            || !window.permits(sensed, finished) || (fast && !lease.live(finished)) {
             continue;
         }
         count += 1;

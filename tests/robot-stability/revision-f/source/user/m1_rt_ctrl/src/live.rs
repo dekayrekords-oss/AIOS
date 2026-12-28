@@ -89,6 +89,68 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         polls[0] = poll_ratio(counter, clock_ns());
     }
+    if lease.servo() {
+        use crate::{slide_page::{ServoLog,MS},timing::{Release,PERIOD_NS}};
+        const _: () = assert!(PERIOD_NS==MS);
+        // This grant has an integral page-aligned recording area after the
+        // existing report. No other writer and no I/O from this loop.
+        let log=unsafe { ServoLog::mapped(map.base() as usize,map.mapped_len()) }.ok_or(47isize)?;
+        let v=input.as_mut().ok_or(48isize)?;
+        let mut due=lease.arm;
+        let mut skipped=0;
+        let mut overrun=false;
+        'ticks: while due<lease.end {
+            let wake=loop {
+                let start=userlib::rdtsc();
+                let t=clock_ns();
+                if !lease.live(t) { break 'ticks; }
+                if t>=due { break t; }
+                let cycles=poll_wait_cycles(polls[0],due-t);
+                let mut groups=0;
+                loop {
+                    for _ in 0..16 {
+                        if !lease.live(t) { break 'ticks; }
+                    }
+                    groups+=1;
+                    if !poll_again(start,userlib::rdtsc(),cycles,groups) { break; }
+                }
+            };
+            let sample=v.observation();
+            let next=bus::newest(&rx,wake,&mut buf)?;
+            let now=clock_ns();
+            if !lease.live(now) { break; }
+            if now<wake { return Err(49); }
+            // Start is the actual decision instant. If taking the sensor
+            // snapshot crosses a release boundary, that window was lost.
+            let edge=Release::at(due,now).ok_or(50isize)?;
+            skipped+=edge.skipped;
+            if let Some(i)=next {
+                let a=Advice::parse(&buf);
+                if i.trace_id!=a.tick || i.stamp_ns!=a.sensed || i.seq!=a.seq { return Err(38); }
+                rail.accept_servo(a,now);
+            }
+            v.step(sample,&mut rail,now,skipped,polls,Some(edge.skipped+u64::from(overrun)));
+            let wire=slide_cdr::encode(now,rail.um as u64,rail.speed).ok_or(39isize)?;
+            if tx.socket.publish_polled(&wire,now,rail.tick)!=Ok(rail.tick) { return Err(40); }
+            let sent=clock_ns();
+            if sent<now { return Err(51); }
+            history.record(rail.tick,now,rail.um as u64,rail.speed,&wire);
+            for (slot,src) in rail.data[16..26].iter_mut().zip(wire.chunks_exact(8)) {
+                *slot=u64::from_le_bytes(core::array::from_fn(|i|src[i]));
+            }
+            rail.data[29]=rail.data[29].max(sent-now);
+            page.publish(&rail.data);
+            let end=clock_ns();
+            let (frame,cap,why)=v.servo_state();
+            let d=&rail.data;
+            log.put(rail.tick,&[rail.tick,wake,now,sent,end,d[2],d[3],d[5],d[6],d[7],d[8],d[9],
+                            frame,cap|(why<<16),crate::slide_page::cdr_check(&wire) as u64]).ok_or(52isize)?;
+            overrun=end>=edge.next_ns;
+            due=edge.next_ns;
+        }
+        tx.socket.close();
+        return Ok(());
+    }
     'run: loop {
         let start = if polls[0] != 0 { userlib::rdtsc() } else { 0 };
         let now = clock_ns();
@@ -162,7 +224,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
             rail.accept(a, now);
         }
         if let Some(v) = input.as_mut() {
-            v.step(sensed, &mut rail, now, grid.missed, polls);
+            v.step(sensed, &mut rail, now, grid.missed, polls, None);
         } else {
             rail.step(now, grid.missed);
         }
