@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "3df1edec670b8befae4f406c5f7d41282a63a81b9cecddbe8582cdeb6a7ec184",
+    "runner.py": "f81fab91b2da1a2a964ad2aec08536d91a09152a82bd652937ec64db2a9d68b5",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -323,6 +323,48 @@ def control_pair(allowed, layout, services, lanes):
     return desktop,siblings,model,vision
 
 
+def separate_camera(allowed, layout, services, lanes):
+    # Require a complete two-core SMT layout and the original four
+    # different pins. The controller keeps the same choice of siblings.
+    # Run all other guest work on the service core, including vision.
+    desktop,control,model,camera=control_pair(allowed,layout,services,lanes)
+    need(len(allowed)==4 and 0 in services and len(services)==len(control)==2
+         and desktop|model==services and camera<=control
+         and control.isdisjoint(services) and services|control==set(allowed)
+         and len({layout[c] for c in control})==len({layout[c] for c in services})==1,
+         "dedicated servo requires two complete cores")
+    return desktop,control,model,set(services)
+
+
+def separate_camera_controls():
+    import itertools
+    cases=0
+    for ids in ((0,1,0,1),(0,0,1,1),(0,1,1,0)):
+        layout={cpu:(0,core) for cpu,core in enumerate(ids)}
+        for order in itertools.permutations(range(4)):
+            scores={cpu:(j,1,1) for j,cpu in enumerate(order)}
+            shared,base=balanced_services(set(layout),layout,scores)
+            plan=separate_camera(set(layout),layout,shared,base)
+            assert plan[:3]==control_pair(set(layout),layout,shared,base)[:3]
+            assert plan[3]=={c for c in range(4) if ids[c]==ids[0]}==shared
+            assert not plan[1] & (plan[0]|plan[2]|plan[3]|shared)
+            cases+=1
+    rejects=0
+    for cores,services,mask in [
+            ((0,1,2,3),{0,1,3},({0},{2},{1},{3})),
+            ((0,0,1,1),{0,1},({0},{2},{1},{2})),
+            ((0,0,1,1),{0,1,2},({0},{2},{1},{3})),
+            ((0,0,1,1),{2,3},({2},{1},{3},{0})),
+            ((0,0,1,2),{0,1},({0},{2},{1},{3})),
+            ((0,1,2,2),{0,1},({0},{2},{1},{3}))]:
+        try:
+            separate_camera({0,1,2,3},dict(enumerate(cores)),services,mask)
+        except RuntimeError:
+            rejects+=1
+    need((cases,rejects)==(72,6),"camera separation controls")
+    print("CONTROL_ONLY tested=72 refused=6",flush=True)
+
+
 def pair_controls():
     import itertools
     n=0
@@ -389,6 +431,7 @@ def workers():
     layout = core_layout(before)
     servo_placement_controls()
     pair_controls()
+    separate_camera_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
     time.sleep(1)
@@ -400,7 +443,7 @@ def workers():
     ctrl, = lanes[1]
     need(shared and all(layout[c] != layout[ctrl] for c in shared),
          "auxiliary work on controller core")
-    lanes = control_pair(before,layout,shared,lanes)
+    lanes = separate_camera(before,layout,shared,lanes)
     print("OBSERVER_MASK physical_core_excluded=true ram_prefaulted=true planned",
           sorted(shared), "servo",sorted(lanes[1]), "camera",sorted(lanes[3]), flush=True)
     print("CONTROL_AFFINITY avoid_cpu0=true checked_layouts=96", flush=True)
@@ -1093,6 +1136,11 @@ def check_servo(run, log):
     need(ctrl and r["X"] == [(len(ctrl),)] and
          log.count(b"[SERVO] drained=%d after_reap=true" % len(ctrl)) == 1, "reaped report")
     windows, missed, late, report, peak = verdict(arm, ctrl)
+    # Postmortem only. Include the first row and the final observation.
+    for phase, col in (("receive",2),("decide_publish",3),("report",4)):
+        spans=sorted(row[col]-row[col-1] for row in ctrl)
+        print("SERVO_PHASE",phase,"count",len(spans),"p99_ns",spans[(99*len(spans)-1)//100],
+              "max_ns",spans[-1],"over_100us",sum(n>100_000 for n in spans))
     buf = base64.b64encode(zlib.compress(report,9)).decode("ascii")
     print("SERVO_GRID epoch_ns",arm,"period_ns",period,"windows",count,
           "issued",len(ctrl),"missed",len(missed),"late",len(late),
