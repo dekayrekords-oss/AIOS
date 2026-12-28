@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "40c7a1b0634bee462bbec3dc5d446ceb8ad5a17b19bc8591c6fc895c5a187df2  telemetry.rs" | sha256sum --check
+echo "4bc4f066036b74edc391749b6b211eaa2072f194a6fb727bfd78823956a67ae6  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -43,6 +43,24 @@ for token in ["const LAB_WORKERS: u32 = ", "fn lab_idle_allowed(", "fn lab_ticks
     i=proc.index(token)
     j=proc.index(";",i)+1 if token.startswith("const ") else proc.index("\n}",i)+2
     code+="\n"+proc[i:j]+"\n"
+code+="\nuse core::sync::atomic::{AtomicU32,Ordering};\n"
+for token in ["static LAB_IRQ_OWNER:", "fn lab_irq_revoke(", "fn lab_irq_admit(", "fn lab_irq_skip("]:
+    assert proc.count(token)==1
+    i=proc.index(token)
+    j=proc.index(";",i)+1 if token.startswith("static ") else proc.index("\n}",i)+2
+    code+=proc[i:j]+"\n"
+for change in ["t.kill_requested = true;", "t.resident_hold_cpu = match cpu {", "t.sched_class = class;", "let was_resident = t.run_cpu;", "RT_ISOLATED_CPUS.store(0,", "RT_ISOLATED_CPUS.store(mask,"]:
+    assert proc.count(change)==1 and proc[:proc.index(change)].rstrip().endswith("lab_irq_revoke();")
+for change in ["sched().current = tid;", "sched().current = IDLE_TID;"]:
+    assert proc.count(change)==1 and proc[:proc.index(change)].rstrip().endswith("if this_cpu()==1 { lab_irq_revoke(); }")
+assert proc.count("t.affinity = mask;")==2
+assert proc.count("t.sched_class =")==2 and "t.sched_class = sched_model::SchedClass::Normal;" in proc
+assert "p.present && p.sched_class.is_rt()" in proc
+assert "t.affinity,t.assigned_cpu,t.run_cpu,t.kill_requested,t.resident_hold_cpu,peer" in proc
+assert "(!super::robot_port::servo() || idle.enable_servo_irq())" in src
+irq=proc[proc.index("pub fn irq_preempt("):]
+assert irq.index("lab_irq_skip(")<irq.index("let mut sg = lock_sched()")<irq.index("lab_irq_refresh(&mut sg,current)")<irq.index("sched_model::preemption_decision_with_class(")
+assert proc.index("LAB_IRQ_OWNER.swap(u32::MAX")<proc.index("WAIT_ACTIVE.store(0,")
 vision=Path("revision-f/source/user/m1_ai_worker/src/vision.rs").read_text()
 wire=Path("revision-f/source/user/shared/vision_wire.rs").read_text()
 assert "sleep_ticks(camera_wait_ticks(lease.lab, lease.arm, ns, observed, published))" in vision
@@ -67,13 +85,17 @@ assert deferred.index("sched_model::deferred_switch_allowed") < deferred.index("
 assert "other.present" in deferred and "cpu_admits_class(other.affinity, 1, other.sched_class, isolated)" in deferred
 assert "LAB_IDLE.load(Ordering::Acquire) != LAB_WORKERS" in deferred and "current.kill_requested" in deferred
 ctrl=Path("revision-f/source/user/m1_rt_ctrl/src/live.rs").read_text()
-assert ctrl.index("let sensed = input") < ctrl.index("let now = if vision") < ctrl.index("grid.release_after_sample") < ctrl.index("history.record(") < ctrl.index("source.note_delay(") < ctrl.index("watch.published(")
+ordinary=ctrl[ctrl.index("'run: loop {"):]
+assert ordinary.index("let sensed = input") < ordinary.index("let now = if vision") < ordinary.index("grid.release_after_sample") < ordinary.index("history.record(") < ordinary.index("source.note_delay(") < ordinary.index("watch.published(")
+assert ctrl.index("preflight(input.as_ref()") < ctrl.index("bus::Lease::open(") < ctrl.index("if lease.servo()")
+assert ctrl.index("let (sample,next,now)=receive_step") < ctrl.index("Release::at(due,now)") < ctrl.index("let end=publish_step(")
+assert "seen.is_some()" in ctrl and "let mut shadow=" in ctrl and "r[6]!=0" in ctrl
 model=Path("revision-f/source/user/m1_ai_worker/src/live.rs").read_text()
 assert model.count("fn model_wait_ticks(")==1
 ix=model.index("fn model_wait_ticks(")
 code+=model[ix:model.index("\n}",ix)+2]+"\n"
 assert model.index("if rx.latest_seq() <= seen") < model.index("if schedule.park(now)") < model.index("first_empty.take()") < model.index("if rx.latest_seq() > seen || !schedule.park(check)") < model.index("sleep_ticks(ticks)") < model.index("schedule.resumed(begin, end)") < model.index("schedule.consumed(sensed)") < model.index("first_empty = Some(sensed)")
-assert "if !lease.live(check)" in model and "if !fresh(sensed, finished, SENSOR_TTL) || !window.permits(sensed, finished)" in model
+assert "if !lease.live(check)" in model and "if !fresh(sensed, finished, if fast { 2 * MS } else { SENSOR_TTL }) || !window.permits(sensed, finished) || (fast && !lease.live(finished))" in " ".join(model.split())
 assert "progress[8 + bin(finished - sensed)] += 1;" in model
 assert "model_wait combined={}" in src
 assert ctrl.count("if controller_can_sleep(")==1 and "vision, lease.lab, polls[0], watch.allow_timer(now), pace.can_park(due - now)," in ctrl
@@ -97,6 +119,8 @@ grep -Fq "WIRE_BUDGET rates=80 windows=90 probes=7200 snapshots=2048" "$out/wire
 grep -Fq "WIRE_MODEL_WAIT cases=30996 boundaries=8" "$out/wire.log"
 grep -Fq "WIRE_DRAIN cases=315 busy=210 refused=10786" "$out/wire.log"
 grep -Fq "WIRE_RETURN cases=4096 kept=3" "$out/wire.log"
+grep -Fq "WIRE_SOLO admission=768 context=258 scheduler=3072" "$out/wire.log"
+grep -Fq "WIRE_SOLO_REVOKE states=5 teardown=2" "$out/wire.log"
 grep -Fq "WIRE_PHASE journal=16 writes=2048 bytes=3200" "$out/wire.log"
 grep -Fq "WIRE_LOAD cases=2401" "$out/wire.log"
 grep -Fq "WIRE_RANK cases=1024" "$out/wire.log"

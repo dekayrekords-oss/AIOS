@@ -944,6 +944,7 @@ fn thread_cpu_allowed(t: &Thread, cpu: usize) -> bool {
 /// masks leaving no CPU for `Normal` / `BestEffort` work.
 pub fn set_rt_isolated_cpus(mask: u32) -> bool {
     if mask == 0 {
+        lab_irq_revoke();
         RT_ISOLATED_CPUS.store(0, Ordering::SeqCst);
         return true;
     }
@@ -967,6 +968,7 @@ pub fn set_rt_isolated_cpus(mask: u32) -> bool {
 
     let nudge_mask = {
         let mut sg = lock_sched();
+        lab_irq_revoke();
         RT_ISOLATED_CPUS.store(mask, Ordering::SeqCst);
         for tid in 1..MAX_THREADS {
             let need_requeue = {
@@ -2703,10 +2705,27 @@ pub fn irq_preempt(frame: &crate::arch::x86_64::apic::IrqFrame) {
     let in_syscall = cpu.in_syscall();
     let current = sched().current;
 
+    // Timer billing and EOI have already run. Before expiry this is
+    // SliceLeft. At expiry switch_worthwhile(false, false) is also false.
+    // Leave all syscall debt, pending IPIs, accounting and timer state alone.
+    let proof=LAB_IRQ_OWNER.load(Ordering::SeqCst);
+    if proof==u32::from(current) && current!=IDLE_TID &&
+        lab_irq_skip(proof,current,this_cpu(),from_user,in_syscall,
+            WAIT_ACTIVE.load(Ordering::Acquire),LAB_IDLE.load(Ordering::Acquire),
+            rt_isolated_cpus()) {
+        LAB_IRQ_SAVED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
     let (state, start_tick, higher_class_ready, held) = if current == IDLE_TID {
         (None, 0, false, false)
     } else {
         let mut sg = lock_sched();
+        if proof==0 && from_user && !in_syscall && this_cpu()==1 &&
+            rt_isolated_cpus()==2 && WAIT_ACTIVE.load(Ordering::Acquire)==1 &&
+            LAB_IDLE.load(Ordering::Acquire)==LAB_WORKERS {
+            lab_irq_refresh(&mut sg,current);
+        }
         let (state, start_tick, cur_class, held) = {
             let t = &threads(&mut sg)[current as usize];
             // Record *before* deciding, from this one read, so the bucket totals can
@@ -2957,6 +2976,7 @@ pub fn set_resident_hold(pid: u16, cpu: Option<usize>) -> bool {
     let mut sg = lock_sched();
     for t in threads(&mut sg).iter_mut().skip(1) {
         if t.present && t.pid == pid {
+            lab_irq_revoke();
             t.resident_hold_cpu = match cpu {
                 Some(c) if c < NO_CPU as usize => c as u16,
                 Some(_) => return false,
@@ -3391,12 +3411,14 @@ pub fn blocked_threads() -> usize {
 
 /// Make `tid` the executing CPU's current thread. Lock must be held.
 fn set_current(sg: &mut SchedGuard, tid: u16) {
+    if this_cpu()==1 { lab_irq_revoke(); }
     sched().current = tid;
     percpu::current_mut().current_thread = Some(thread_id_pack_locked(sg, tid));
 }
 
 /// Record that the executing CPU has nothing resident. Lock must be held.
 fn set_current_idle() {
+    if this_cpu()==1 { lab_irq_revoke(); }
     sched().current = IDLE_TID;
     percpu::current_mut().current_thread = None;
 }
@@ -4029,6 +4051,7 @@ pub fn terminate(pid: u16, code: i64) -> bool {
                 return false;
             }
             if t.run_cpu != NO_CPU {
+                lab_irq_revoke();
                 t.kill_requested = true;
                 t.kill_code = code;
                 percpu::cpu_slot(t.run_cpu as usize).request_reschedule();
@@ -4277,6 +4300,51 @@ static LAB_RESUMES: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 use core::sync::atomic::AtomicU64 as LabWord;
 
 static WAIT_ACTIVE: AtomicU32 = AtomicU32::new(0);
+
+// Only the virtual servo experiment may cache a negative scheduling decision.
+// MAX is off, 0 requires a new locked inspection and any other value is a
+// currently resident TID on CPU 1. Nothing here can choose or wake a task.
+static LAB_IRQ_OWNER: AtomicU32 = AtomicU32::new(u32::MAX);
+static LAB_IRQ_SAVED: LabWord = LabWord::new(0);
+
+fn lab_irq_revoke() {
+    let seen = LAB_IRQ_OWNER.load(Ordering::SeqCst);
+    if seen != 0 && seen != u32::MAX {
+        // Never turn a concurrently disarmed experiment back on.
+        let _ = LAB_IRQ_OWNER.compare_exchange(seen, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+// Future scheduling classes must be considered explicitly. RT is currently
+// highest, so no sleeper can be woken by expire_higher_class_sleepers(Rt).
+fn lab_irq_admit(tid:u16, running:bool, class:sched_model::SchedClass, affinity:u32,
+                 assigned:u16, resident:u16, kill:bool, hold:u16, peer:bool) -> bool {
+    let rt = match class {
+        sched_model::SchedClass::Rt => true,
+        sched_model::SchedClass::Normal | sched_model::SchedClass::BestEffort => false,
+    };
+    tid != sched_model::IDLE_TID && running && rt && affinity==2 && assigned==1 &&
+        resident==1 && !kill && hold==u16::MAX && !peer
+}
+
+fn lab_irq_skip(owner:u32, tid:u16, cpu:usize, user:bool, syscall:bool,
+                enabled:u32, workers:u32, isolated:u32) -> bool {
+    tid!=sched_model::IDLE_TID && owner==u32::from(tid) && cpu==1 && user &&
+        !syscall && enabled==1 && workers==LAB_WORKERS && isolated==2
+}
+
+fn lab_irq_refresh(sg:&mut SchedGuard, tid:u16) {
+    let table=threads(sg);
+    let t=&table[tid as usize];
+    // Count even blocked and sleeping RT peers on other runqueues.
+    let peer=table.iter().enumerate().any(|(id,p)| id!=tid as usize &&
+        id!=IDLE_TID as usize && p.present && p.sched_class.is_rt());
+    if lab_irq_admit(tid,t.present && t.state==ThreadState::Running,t.sched_class,
+                     t.affinity,t.assigned_cpu,t.run_cpu,t.kill_requested,t.resident_hold_cpu,peer) {
+        let _ = LAB_IRQ_OWNER.compare_exchange(0,u32::from(tid),Ordering::SeqCst,Ordering::SeqCst);
+    }
+}
+
 static LAB_RETURNS: LabWord = LabWord::new(0);
 static LAB_SWITCHES: LabWord = LabWord::new(0);
 static WAIT_HZ: LabWord = LabWord::new(0);
@@ -4414,6 +4482,15 @@ impl LabIdle {
         true
     }
 
+    pub(crate) fn enable_servo_irq(&self) -> bool {
+        if !self.active || self.warmup.is_none() || WAIT_ACTIVE.load(Ordering::Acquire)!=1 ||
+            LAB_IDLE.load(Ordering::Acquire)!=LAB_WORKERS || rt_isolated_cpus()!=2 {
+            return false;
+        }
+        LAB_IRQ_SAVED.store(0, Ordering::Relaxed);
+        LAB_IRQ_OWNER.compare_exchange(u32::MAX,0,Ordering::SeqCst,Ordering::SeqCst).is_ok()
+    }
+
     pub(crate) fn healthy(&mut self, now: u64) -> bool {
         if !self.active || LAB_IDLE.load(Ordering::Acquire) != LAB_WORKERS || now < self.checked {
             return false;
@@ -4436,6 +4513,7 @@ impl LabIdle {
         self.active = false;
         // Disable new waits first. If a worker has passed its last check with
         // IF clear, the IPI will be pending when STI/HLT reenables interrupts.
+        let servo=LAB_IRQ_OWNER.swap(u32::MAX,Ordering::SeqCst)!=u32::MAX;
         WAIT_ACTIVE.store(0, Ordering::Release);
         let owned = LAB_IDLE.swap(0, Ordering::AcqRel) == LAB_WORKERS;
         let wake2 = crate::arch::x86_64::smp::reschedule(2);
@@ -4450,6 +4528,11 @@ impl LabIdle {
         if let Some(warmup) = self.warmup {
             crate::kprintln!("[ONBOARD] startup resumed2={} resumed3={}", warmup[0], warmup[1]);
             lab_report_waits();
+            if servo {
+                crate::kprintln!("[ONBOARD] solo_irq saved={} disabled={}",
+                    LAB_IRQ_SAVED.load(Ordering::Relaxed),
+                    LAB_IRQ_OWNER.load(Ordering::SeqCst)==u32::MAX);
+            }
         }
         owned && wake2 && wake3
     }
@@ -5870,6 +5953,7 @@ fn spawn_with_grants_affinity(
                 if let Some(mask) = affinity {
                     t.affinity = mask;
                 }
+                lab_irq_revoke();
                 t.sched_class = class;
                 t.user_rsp = rsp_init;
                 t.argc = argc;
@@ -6004,6 +6088,7 @@ pub fn set_affinity(pid: u16, mask: u32) -> bool {
             if !t.present || t.state.is_dead() {
                 return false;
             }
+            lab_irq_revoke();
             let was_resident = t.run_cpu;
             t.affinity = mask;
             was_resident

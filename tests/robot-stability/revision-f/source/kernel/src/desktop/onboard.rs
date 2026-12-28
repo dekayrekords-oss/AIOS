@@ -580,7 +580,8 @@ impl Pair {
                 return false;
             };
             if self.limits[2] != 0 && self.sight.is_some() {
-                if !self.idle.as_mut().is_some_and(|idle| idle.arm(start)) {
+                if !self.idle.as_mut().is_some_and(|idle| idle.arm(start)
+                    && (!super::robot_port::servo() || idle.enable_servo_irq())) {
                     self.bad = true;
                     self.revoke();
                     crate::kprintln!("[ONBOARD] worker idle refused");

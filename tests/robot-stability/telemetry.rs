@@ -642,3 +642,77 @@ fn resident_wait_is_only_for_a_calibrated_virtual_camera_lease() {
     assert_eq!((cases, preserved, resident), (112, 100, 12));
     println!("WIRE_RESIDENT cases=112 preserved=100 active=12");
 }
+
+#[path = "revision-f/source/kernel/src/sched_model.rs"]
+pub mod sched_model;
+
+#[test]
+fn isolated_irq_result_matches_full_scheduler() {
+    use sched_model::{SchedClass::*,ThreadState::Running,PreemptBlock::SliceLeft};
+    let mut admitted=0;
+    for class in [BestEffort,Normal,Rt] {
+        for mask in 0u32..256 {
+            let b=|bit:u32| mask & (1u32<<bit)!=0;
+            let ok=lab_irq_admit(if b(0){0}else{3}, !b(1), class,
+                if b(2){3}else{2}, if b(3){0}else{1}, if b(4){2}else{1},
+                b(5), if b(6){1}else{u16::MAX},b(7));
+            assert_eq!(ok,mask==0 && class==Rt);
+            admitted+=usize::from(ok);
+        }
+    }
+    let mut skips=0;
+    for mask in 0u32..256 {
+        let b=|bit:u32| mask & (1u32<<bit)!=0;
+        let ok=lab_irq_skip(if b(0){1}else{3},if b(1){0}else{3},if b(2){3}else{1},
+            !b(3),b(4),if b(5){0}else{1},if b(6){8}else{12},if b(7){0}else{2});
+        assert_eq!(ok,mask==0);
+        skips+=usize::from(ok);
+    }
+    assert!(!lab_irq_skip(0,0,1,true,false,1,12,2));
+    assert!(!lab_irq_skip(u32::MAX,u16::MAX,1,true,false,1,12,2));
+    assert_eq!((admitted,skips),(1,1));
+    let mut cases=0;
+    for start in [0,17,u64::MAX-32,u64::MAX] {
+        for age in 0..=255 {
+            let now=start.wrapping_add(age);
+            for other in [None,Some(Normal),Some(BestEffort)] {
+                let urgent=sched_model::class_preempt_needed(Rt,other);
+                let decision=sched_model::preemption_decision_with_class(
+                    false,true,3,Some(Running),start,now,urgent);
+                assert!(!urgent);
+                match decision {
+                    Err(SliceLeft)=>assert!(age<sched_model::SLICE_TICKS),
+                    Ok(())=>{
+                        assert!(age>=sched_model::SLICE_TICKS);
+                        assert!(!sched_model::switch_worthwhile_for_class(Rt,other,false));
+                        assert!(sched_model::switch_worthwhile_for_class(Rt,other,true));
+                        assert!(sched_model::switch_worthwhile_for_class(Rt,Some(Rt),false));
+                    }
+                    _=>panic!("unexpected ordinary scheduler state"),
+                }
+                cases+=1;
+            }
+        }
+    }
+    assert_eq!(cases,3072);
+    println!("WIRE_SOLO admission=768 context=258 scheduler={cases}");
+}
+
+#[test]
+fn invalidation_is_idempotent_and_cannot_rearm() {
+    use core::sync::atomic::Ordering::SeqCst;
+    for old in [0,1,7,65535,u32::MAX] {
+        LAB_IRQ_OWNER.store(old,SeqCst);
+        lab_irq_revoke();
+        lab_irq_revoke();
+        assert_eq!(LAB_IRQ_OWNER.load(SeqCst),if old==u32::MAX{u32::MAX}else{0});
+    }
+    // In-flight renewals and revocations both lose to teardown.
+    for old in [0,3] {
+        LAB_IRQ_OWNER.store(old,SeqCst);
+        LAB_IRQ_OWNER.swap(u32::MAX,SeqCst);
+        let new=if old==0{3}else{0};
+        assert_eq!(LAB_IRQ_OWNER.compare_exchange(old,new,SeqCst,SeqCst),Err(u32::MAX));
+    }
+    println!("WIRE_SOLO_REVOKE states=5 teardown=2");
+}
