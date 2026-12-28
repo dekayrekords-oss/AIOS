@@ -29,9 +29,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "ca7641d257bbab711df7242bd6e8a03408974c895e9963013bd2e696a24dd17c",
-    "from-fat.efi": "ca7641d257bbab711df7242bd6e8a03408974c895e9963013bd2e696a24dd17c",
-    "base.img": "38238a72c96c264f6821080a58c599b709ba87016ca0648d46241925d49a6101"
+    "aios-kernel.efi": "1a0ddaf68918d2f72da4f6b38e39676a0f2a081e20a566ac32de1f3be5a4dc24",
+    "from-fat.efi": "1a0ddaf68918d2f72da4f6b38e39676a0f2a081e20a566ac32de1f3be5a4dc24",
+    "base.img": "e6c0d38f5bb87fb309889efce66f7e85e13efb6fa173554c69cc45f8b4d094cd"
 }
 SOURCE = {
     "display.py": "3bf7801e9b418b20b2217ce4e01b426dbf77b2691eb9305697b127a60d73d12e",
