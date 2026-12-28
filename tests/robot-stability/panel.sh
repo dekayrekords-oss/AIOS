@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 case "${1-}" in
-  bgr|rgb|bgra) ;;
+  bgr|rgb|bgra|servo-profile) ;;
   *) exit 1 ;;
 esac
 test "$#" -eq 1
@@ -23,6 +23,14 @@ compile_libs
     --extern aios_bus="$out/libaios_bus.rlib" --extern m1_infer="$out/libm1_infer.rlib" \
     --extern aios_text_render="$out/libaios_text_render.rlib" \
     --extern aios_ps2kbd="$out/libaios_ps2kbd.rlib" -o "$out/panel"
+if [[ "$1" == servo-profile ]]; then
+  timeout 20 "$out/panel" --test-threads=1 --exact servo_capture_requires_exact_opt_in_and_preserves_default | tee "$out/profile.log"
+  grep -Fx 'test servo_capture_requires_exact_opt_in_and_preserves_default ... ok' "$out/profile.log"
+  grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;' "$out/profile.log"
+  check_inputs
+  echo "752 inputs verified after $1"
+  exit 0
+fi
 export FORMAT="$1"
 timeout 85 "$out/panel" --test-threads=1 --exact end_to_end::frames_survive_worker_and_page_loss --nocapture | tee "$out/panel.log"
 grep -Fx 'PANEL_VERIFIED' "$out/panel.log"

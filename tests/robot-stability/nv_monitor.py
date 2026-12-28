@@ -30,9 +30,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "c1a30b1da9773f1766157a81dedfff49afe87daaddbbc4b764fb06818c3facc4",
-    "from-fat.efi": "c1a30b1da9773f1766157a81dedfff49afe87daaddbbc4b764fb06818c3facc4",
-    "base.img": "a1665b31e3b335766a69c05d8ad6607c929101c849ed34dc5adddbcc1ab3bbb8"
+    "aios-kernel.efi": "ca7641d257bbab711df7242bd6e8a03408974c895e9963013bd2e696a24dd17c",
+    "from-fat.efi": "ca7641d257bbab711df7242bd6e8a03408974c895e9963013bd2e696a24dd17c",
+    "base.img": "38238a72c96c264f6821080a58c599b709ba87016ca0648d46241925d49a6101"
 }
 SOURCE = {
     "nv_capture.py": "49ead5468035386a6a9be3e9bb7879374f6d492a60bab9be07342c8dfe1c9b6c",
@@ -74,7 +74,7 @@ def bind(work):
 
 def options(media, monitor):
     return [str(core.EMULATOR), "-no-user-config", "-machine", "pc", "-accel", "tcg,thread=multi",
-            "-S", "-m", "1024", "-mem-prealloc", "-smp", "4", "-display", "dbus,p2p=on,gl=off", "-vga", "std",
+            "-S", "-m", "1024", "-smp", "4", "-display", "dbus,p2p=on,gl=off", "-vga", "std",
             "-monitor", "none",
             "-chardev", f"socket,id=control,fd={monitor},server=off",
             "-mon", "chardev=control,mode=control", "-serial", "file:serial.log",
@@ -292,18 +292,6 @@ def servo_placement(allowed, layout, scores):
     return io,lanes
 
 
-def balanced_services(allowed, layout, scores):
-    # Never move a vCPU. Let the Linux scheduler choose the less loaded
-    # service sibling for emulator I/O and the display observer. No task
-    # outside this owned emulator and harness is pinned or reprioritized.
-    io, lanes = servo_placement(allowed, layout, scores)
-    controller, = lanes[1]
-    mask = {cpu for cpu in allowed if layout[cpu] != layout[controller]}
-    need(io <= mask and lanes[0] <= mask and lanes[2] <= mask
-         and mask.isdisjoint(lanes[1]) and len(mask) >= 2, "service core placement")
-    return mask, lanes
-
-
 def servo_placement_controls():
     import itertools
     count = 0
@@ -316,8 +304,6 @@ def servo_placement_controls():
             assert set((d,c,m,v))==set(layout)
             assert c==next(n for n in order if ids[n]!=ids[0])
             assert io=={n for n in (m,v) if ids[n]!=ids[c]}
-            services, fixed = balanced_services(set(layout),layout,rank)
-            assert fixed == lanes and services == {n for n in layout if ids[n]!=ids[c]}
             assert ids[d]!=ids[c] and ids[m]!=ids[c] and m in io
             if len(set(ids))==2:
                 assert ids[v]==ids[c] and ids[m]==ids[0] and io=={m}
@@ -346,10 +332,7 @@ def workers():
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
     time.sleep(1)
-    free = re.findall(r"^MemAvailable: +([0-9]+) kB$", Path("/proc/meminfo").read_text(), re.M)
-    need(len(free)==1 and int(free[0]) >= 3*1024*1024, "insufficient software runner memory")
-    shared, lanes = balanced_services(before, layout, lane_survey(before))
-    print("SERVICE_CPU",sorted(shared),"prealloc_mib",1024,"available_kib",free[0],flush=True)
+    shared, lanes = servo_placement(before, layout, lane_survey(before))
     need(0 not in lanes[1], "boot CPU isolation")
     print("CONTROL_AFFINITY avoid_cpu0=true checked_layouts=96", flush=True)
     pressure = job_pressure()
@@ -683,8 +666,11 @@ def exercise(run, vm, verify):
                     chunk, buf = buf[:length], buf[length:]
                     need(binascii.crc_hqx(chunk[:-2],65535) == int.from_bytes(chunk[-2:],"little"),
                          "stream CRC")
-                    if chunk[4:5] == b"C":
+                    if chunk[4:5] == b"L":
+                        need(chunk[5] == 2 and seq == 0, "duplicate live camera marker")
                         seq = int.from_bytes(chunk[6:14],"little")
+                    elif not requested:
+                        need(chunk[4:5] == b"A" and chunk[5] == 6 and not seq, "late screen request")
                 vm.display.drain(capture)
                 if not requested and seq >= 120:
                     target = run/"sim0120.ppm"
@@ -858,7 +844,7 @@ def wire_crc(ns, um, speed):
 
 
 def unpack(buf):
-    kinds = dict(A=6, C=5, R=23, P=5, Z=8, B=4, N=16, K=15, X=1)
+    kinds = dict(A=6, L=2, D=5, C=5, R=23, P=5, Z=8, B=4, N=16, K=15, X=1)
     rows = {k: [] for k in kinds}
     pos = 0
     order = []
@@ -872,9 +858,23 @@ def unpack(buf):
         order.append(k)
         rows[k].append(struct.unpack("<" + count*"Q", row[6:-2]))
         pos += size
-    need(all(len(rows[k]) == 1 for k in "AZBNX"), "trace singleton counts "+str({k:len(v) for k,v in rows.items()}))
+    need(all(len(rows[k]) == 1 for k in "ALDZBNX"), "trace singleton counts "+str({k:len(v) for k,v in rows.items()}))
     need(order[0] == "A" and "".join(order[order.index("B"):]) == "BN" + "K"*len(rows["K"]) + "X",
          "incomplete control drain")
+    need(order[:2] == ["A","L"], "missing live camera marker")
+    d = order.index("D")
+    need(all(k in ("C","R","P") for k in order[2:d]) and
+         order[d:d+3] == ["D","Z","B"], "interleaved camera drain")
+    start = sum(8*(1+kinds[k]) for k in order[:2])
+    length = sum(8*(1+kinds[k]) for k in order[2:d])
+    need(0 < length <= 256*1024, "camera buffer bound")
+    total = 0
+    for byte in buf[start:start+length]:
+        total = (((total << 7 | total >> 57) * 257) + byte) & 0xffffffffffffffff
+    marker = rows["L"][0]
+    first = next((row[:2] for row in rows["C"] if row[0] >= 120), None)
+    need(marker == first and 120 <= marker[0] < 240, "stale camera marker")
+    need(rows["D"] == [(d-2, length, 0, marker[0], total)], "camera drain count, loss or order")
     return rows
 
 
@@ -904,6 +904,51 @@ def verdict(epoch, rows):
     return windows, sorted(set(range(10_000))-set(windows)), slow, report, sorted(peak, reverse=True)
 
 
+def camera_controls():
+    def msg(k, *fields):
+        part = b"EYE1"+bytes([ord(k),len(fields)])+struct.pack("<"+"Q"*len(fields),*fields)
+        return part+struct.pack("<H",binascii.crc_hqx(part,65535))
+    a = msg("A", *range(6))
+    live = msg("L",120,301)
+    c = msg("C",119,300,1,2,3)
+    f = msg("C",120,301,2,3,4)
+    r = msg("R",*range(23))
+    p = msg("P",*range(5))
+    body = c+f+r+p
+    # Reference rotates with a quotient and remainder at the bit boundary.
+    acc = 0
+    for byte in body:
+        top, low = divmod(acc, 2**57)
+        acc = ((low*128+top)*257+byte) % 2**64
+    stats = (4,len(body),0,120,acc)
+    drain = msg("D",*stats)
+    z = msg("Z",*range(8))
+    end = msg("B",*range(4))+msg("N",*range(16))+msg("K",*range(15))+msg("X",1)
+    start = a+live
+    tail = drain+z+end
+    valid = start+body+tail
+    need(unpack(valid)["D"] == [stats], "valid capture refused")
+    bad = [
+        a+body+tail, start+live+body+tail, a+msg("L",121,301)+body+tail,
+        a+msg("L",120,300)+body+tail, a+c+live+f+r+p+tail,
+        start+body+z+end, start+body+drain+tail, start+body+z+drain+end,
+        start+c+f+p+r+tail, start+c+f+p+tail, start+body+p+tail,
+        start+body[:-1]+bytes([body[-1]^1])+tail, valid[:-1],
+        start+c+f+msg("K",*range(15))+p+tail,
+    ]
+    for i in range(len(stats)):
+        incorrect = list(stats)
+        incorrect[i] ^= 1
+        bad.append(start+body+msg("D",*incorrect)+z+end)
+    for i, test in enumerate(bad):
+        try:
+            unpack(test)
+        except RuntimeError:
+            continue
+        raise RuntimeError("invalid camera control passed "+str(i))
+    print("GUEST_BATCH_CONTROLS good=1 refused="+str(len(bad)))
+
+
 def audit_controls():
     def row(i, ns, end):
         return (i, ns, ns, ns+1, end)
@@ -927,6 +972,7 @@ def check_servo(run, log):
     source = run / "vision.bin"
     need(0 < source.stat().st_size <= 3*1024*1024, "bounded trace")
     r = unpack(source.read_bytes())
+    print("GUEST_BATCH records=%d bytes=%d rejected=%d marker=%d sum=%016x" % r["D"][0])
     arm, end, period, count = r["B"][0]
     need(arm > 0 and (end-arm, period, count) == (10**10, 1_000_000, 10_000), "contract")
     need(r["A"] == [(arm, 33_333_333, 90_000_000, 96, 64, 1)], "sensor contract")
@@ -1014,6 +1060,7 @@ def simulate(mode, run, media, verify):
     survey_controls()
     slice_controls()
     audit_controls()
+    camera_controls()
     with workers() as masks:
         EVIDENCE.append(operate(run, media, verify, masks))
     verify()
