@@ -107,7 +107,8 @@ fn brain(clock:&Clock,cpu:usize,topic:&ResultPage,reply:&ResultPage)->Vec<[u64;1
 
 fn eyes(clock:&Clock,cpu:usize,topic:&ResultPage,camera:&Camera,view:&ResultPage)->Vec<Words> {
     pin(cpu);
-    let mut rows = ready_rows::<12>(320);
+    // Reserve the possible partial final frame with 33,333,333ns periods.
+    let mut rows = ready_rows::<12>(1 + (DURATION/vision_wire::PERIOD) as usize);
     let mut img = [0;PIXELS];
     let mut buf = [0;PIXELS];
     vision_scene::snapshot(&mut img,19,130_000,false);

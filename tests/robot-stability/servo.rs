@@ -5,7 +5,9 @@ use crate::{
     slide_cdr, slide_control::{Advice, Rail}, slide_page::MS,
     timing::{Release, PERIOD_NS}, vision_policy::Gate, vision_wire::{Camera,ResultPage},
 };
-pub const WINDOWS: usize = 10_000;
+// Extra sustained public host profile. Keep the original 10s contract
+// for every ordinary run, using the same release and motion logic.
+pub const WINDOWS: usize = if cfg!(servo_minute) { 60_000 } else { 10_000 };
 pub const DURATION: u64 = PERIOD_NS * WINDOWS as u64;
 const _: () = assert!(PERIOD_NS == MS);
 pub type Words = [u64; 12];

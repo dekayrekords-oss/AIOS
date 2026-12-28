@@ -5,7 +5,10 @@ from collections import Counter
 import base64, hashlib, math, zlib
 
 PERIOD=1_000_000
-WINDOWS=10000
+import sys
+if sys.argv[1:] not in ([],["minute"]): raise ValueError("profile")
+SECONDS=60 if sys.argv[1:] else 10
+WINDOWS=SECONDS*1000
 
 def need(valid, message):
     if not valid: raise ValueError(message)
@@ -122,18 +125,26 @@ def analyze():
                  0<=now-seen<90_000_000 and reason in (1,2,8),"stale motion")
             ages.append(now-sensed)
             sources[seq]+=1
-    print("SERVO_OVERLAP neural_per_sec",*[neural[k] for k in range(10)],
-          "vision_per_sec",*[frames[k] for k in range(10)],
+    print("SERVO_OVERLAP neural_per_sec",*[neural[k] for k in range(SECONDS)],
+          "vision_per_sec",*[frames[k] for k in range(SECONDS)],
           "camera_while_moving",sum(moving.values()))
     print("SERVO_POLICY moving",len(ages),"accepted_moving",len(sources),
           "max_advice_age_ns",max(ages,default=0),"positions",len(set(x[6] for x in ctrl)),
           "reasons",sorted(Counter(x[17] for x in ctrl).items()),"max_pub_work_ns",max(r[3]-r[1] for r in ctrl))
-    need(all(neural[k]>100 and frames[k]>=15 for k in range(10)),"overlap per second")
+    need(all(neural[k]>100 and frames[k]>=15 for k in range(SECONDS)),"overlap per second")
+    if SECONDS==60:
+        print("MINUTE_MOTION",*[moving[k] for k in range(SECONDS)],flush=True)
+        need(sum(frames.values())==1800 and all(frames[k]>=29 for k in range(SECONDS)),
+             "full camera workload")
+        need(all(r[-1]==start+i*33_333_333 for i,r in enumerate(eyes)),
+             "camera skipped an exposure")
+        need(all(sum(moving[j] for j in range(k,k+10))>30 for k in range(0,60,10))
+             and len(ages)>9000 and len(sources)>4500,"motion during every block")
     need(len(set(s[6:] for s in net))>500 and len(set(r[2] for r in eyes))>20, "changing inference and pixels")
     need(len(ages)>1500 and len(sources)>750 and sum(moving.values())>30 and
          any(r[17]==3 and not r[7] for r in ctrl),"movement and obstacle controls")
     need(not missing and not late and len(ctrl)==count,"1 ms grid did not close")
-    print("SERVO_PASS 1000Hz windows=10000 missed=0 late=0 simulated_plant=true")
+    print(f"SERVO_PASS 1000Hz windows={count} missed=0 late=0 simulated_plant=true")
 
 if __name__=="__main__":
     cases()
