@@ -38,6 +38,24 @@ fn servo_wait_cycles(hz:u64, remaining:u64) -> u64 {
     hz * remaining.min(128_000) / 1_000_000_000
 }
 
+// In the software machine a counter read can serialize the virtual CPUs.
+// Only space out these optional hints far from the release. Every group
+// continues to inspect the lease 16 times. A delayed hint cannot release a
+// command. The next canonical clock check still makes that decision.
+#[inline(always)]
+fn servo_probe_group(groups:u64, left:u64, hz:u64) -> u64 {
+    let stride = if !(100_000_000..=10_000_000_000).contains(&hz) {
+        1
+    } else if left >= (hz * 96).div_ceil(1_000_000) {
+        4
+    } else if left >= (hz * 48).div_ceil(1_000_000) {
+        2
+    } else {
+        1
+    };
+    groups.saturating_add(stride).min(128)
+}
+
 fn poll_again(start: u64, counter: u64, cycles: u64, groups: u64) -> bool {
     groups < 128 && counter >= start && counter - start < cycles
 }
@@ -325,12 +343,17 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
                 last=[a,t,b];
                 let cycles=servo_wait_cycles(polls[0],due-t);
                 let mut groups=0;
+                let mut probe=servo_probe_group(0,cycles,polls[0]);
                 loop {
                     for _ in 0..16 {
                         if !lease.live(t) { break 'ticks; }
                     }
                     groups+=1;
-                    if !poll_again(start,userlib::rdtsc(),cycles,groups) { break; }
+                    if groups<probe { continue; }
+                    let counter=userlib::rdtsc();
+                    if !poll_again(start,counter,cycles,groups) { break; }
+                    // poll_again proves a forward, strictly in-budget sample.
+                    probe=servo_probe_group(groups,cycles-(counter-start),polls[0]);
                 }
                 polls[2]=polls[2].saturating_add(u64::from(cycles!=0));
                 polls[3]=polls[3].saturating_add(groups-1);

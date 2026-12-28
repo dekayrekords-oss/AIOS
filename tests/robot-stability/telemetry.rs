@@ -1287,6 +1287,52 @@ fn calibrated_servo_wait_never_passes_the_next_required_clock_check() {
 }
 
 #[test]
+fn virtual_counter_batching_is_bounded_and_rechecks_the_tail() {
+    let rates=[0,99_999_999,100_000_000,2_699_998_371,10_000_000_000,10_000_000_001,u64::MAX];
+    let mut cases=0;
+    for hz in rates {
+        for group in 0..=128u64 {
+            for us in [0u64,1,47,48,49,95,96,97,128] {
+                let center=(u128::from(hz)*u128::from(us)/1_000_000) as u64;
+                for left in [center.saturating_sub(1),center,center+1,u64::MAX] {
+                    let valid=(100_000_000..=10_000_000_000).contains(&hz);
+                    let quota=if valid {u128::from(left)*1_000_000/u128::from(hz)} else {0};
+                    let step=match quota {0..=47=>1,48..=95=>2,_=>4};
+                    assert_eq!(servo_probe_group(group,left,hz),(group+step).min(128));
+                    cases+=1;
+                }
+            }
+        }
+    }
+    assert_eq!(cases,32_508);
+    assert_eq!(servo_probe_group(u64::MAX,u64::MAX,1_000_000_000),128);
+    // One 1 us simulated group per turn with an independent lease visit
+    // before every load. Revoking at any load must preclude later loads.
+    for revoked in 0..=2048 {
+        let mut groups=0;
+        let mut probe=servo_probe_group(0,128_000,1_000_000_000);
+        let mut visits=0;
+        let mut reads=0;
+        'scan: loop {
+            for _ in 0..16 {
+                if visits==revoked { break 'scan; }
+                visits+=1;
+            }
+            groups+=1;
+            if groups<probe { continue; }
+            reads+=1;
+            let t=groups*1000;
+            if !poll_again(0,t,128_000,groups) { break; }
+            probe=servo_probe_group(groups,128_000-t,1_000_000_000);
+        }
+        assert_eq!(visits,revoked);
+        assert!(groups<=128 && reads<=groups);
+        if revoked==2048 { assert_eq!(groups,128); assert!(reads<85); }
+    }
+    println!("COUNTER_BUDGET boundaries=32508 revocations=2049 max_groups=128");
+}
+
+#[test]
 fn slow_reads_preserve_the_old_grant_and_each_release() {
     use slide_page::{ReadPeaks, ServoLog, READ_PEAKS, SERVO_COUNT, SERVO_PAGES};
     #[derive(Clone)]
