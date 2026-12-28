@@ -8,6 +8,59 @@ pub mod slide_cdr;
 #[path = "revision-f/source/user/shared/slide_page.rs"]
 pub mod slide_page;
 
+#[test]
+fn readiness_stays_in_the_original_loading_budget() {
+    let bound=7_000*MS;
+    let mut count=0;
+    for lab in [0,1] { for servo in [false,true] { for camera in [false,true] {
+        for (deadline,now,ok) in [
+            (bound,0,false),(bound,4_000*MS,false),(bound,6_000*MS-1,false),
+            (bound,6_000*MS,true),(bound,bound-1,true),(bound,bound,false),
+            (bound,bound+1,false),(bound,u64::MAX,false),(0,1,false),
+            (3_000*MS-1,2_500*MS,false),(u64::MAX,u64::MAX-1,true),
+            (u64::MAX,u64::MAX-1_000*MS-1,false),
+        ] {
+            assert_eq!(stage_open(lab,servo,camera,deadline,now),lab==0 || !servo || !camera || ok);
+            count+=1;
+        }
+    }}}
+    assert_eq!(count,96);
+    println!("STAGE_CLOCK cases={count}");
+}
+
+#[test]
+fn admission_does_not_seed_or_reuse_recorded_outputs() {
+    use slide_page::{ServoLog,PollLog,SERVO_PAGES,SERVO_COUNT,READ_PEAKS,POLL_PEAKS};
+    #[derive(Clone)]
+    #[repr(C,align(4096))]
+    struct Aligned([u8;4096]);
+    let mut storage=vec![Aligned([0;4096]);SERVO_PAGES as usize];
+    storage[0].0.fill(0x53);
+    let length=storage.len()*4096;
+    let check=|v:&mut [Aligned]| {
+        let base=v.as_mut_ptr() as usize;
+        // Borrow disjoint initialized regions only for this call.
+        let first=unsafe {ServoLog::mapped(base,length)}.unwrap();
+        let tail=unsafe {PollLog::mapped(base,length)}.unwrap();
+        first.virgin(tail)
+    };
+    assert!(check(&mut storage));
+    let reads=4096+SERVO_COUNT*128;
+    let suffix=4096+core::mem::size_of::<ServoLog>();
+    assert_eq!(suffix,reads+(READ_PEAKS+1)*64);
+    assert_eq!(length,suffix+POLL_PEAKS*128+64);
+    for (i,off) in [4096,reads-128,reads,reads+READ_PEAKS*64,
+                   suffix,suffix+(POLL_PEAKS-1)*128,suffix+POLL_PEAKS*128].into_iter().enumerate() {
+        storage[off/4096].0[off%4096]=1+(i%2) as u8;
+        assert!(!check(&mut storage));
+        storage[off/4096].0[off%4096]=0;
+        assert!(check(&mut storage));
+    }
+    assert!(storage[0].0.iter().all(|v| *v==0x53));
+    assert!(storage[1..].iter().all(|s|s.0.iter().all(|v|*v==0)));
+    println!("VIRGIN_BANK pages=313 rows=10000 branches=7");
+}
+
 use slide_page::MS;
 include!(env!("AFFINITY_SOURCE"));
 

@@ -18,8 +18,8 @@ ROOT = Path.cwd()
 TEST = ROOT / "tests/robot-stability"
 FIRMWARE = Path("/usr/share/OVMF")
 EMULATOR = Path("/usr/bin/qemu-system-x86_64")
-CATALOG = "fc8d97bc4c4a94b59fd0fc2746dd2e0d63909e52251b807e60e16606bd561b1b"
-BUILDER = "5098ccf975e46eb9a33ae3a47c754d8d6a11d7dd91d1dba19ed17473448e3e2e"
+CATALOG = "002b24c54d4eda8f526adff951fa6711ada15d74f4c5744eaae2ead8171c9574"
+BUILDER = "70f5d8050aa494ae86deb9acf927920ecd303244c3ea59daaefa18f643674b9b"
 SELF = Path(__file__).absolute()
 
 

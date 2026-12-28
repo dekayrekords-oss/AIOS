@@ -63,6 +63,21 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
     progress[0] = READY;
     let lease = bus::Lease::open(window, || page.publish(&progress))?;
     let fast=lease.servo();
+    // The ordinary brake model already has a startup test. Also exercise
+    // the full int8 path before the first scheduled observation. Never
+    // lend its scratch output, state, or timing credit to the live stream.
+    if fast {
+        let before=clock_ns();
+        if before>=lease.arm || !lease.live(before) { return Err(48); }
+        let mut scratch=crate::servo_infer::Inference::new();
+        let (trial,_)=core::hint::black_box(scratch.propose(1,(1,1,130_000,0)));
+        let after=clock_ns();
+        if after<before || after>=lease.arm || !lease.live(after) ||
+            (trial.seq,trial.tick,trial.sensed,trial.finished)!=(1,1,1,0) ||
+            !(0..=10).contains(&trial.offset) {
+            return Err(49);
+        }
+    }
     let mut inference=crate::servo_infer::Inference::new();
     let mut counts=[0u64;16];
     let extra=if fast {

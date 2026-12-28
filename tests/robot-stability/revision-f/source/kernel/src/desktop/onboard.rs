@@ -176,6 +176,7 @@ struct ArmReceipt {
     cpu:usize,
     reserved:u32,
     after:u64,
+    group_deadline:u64,
 }
 impl ArmReceipt {
     fn print(&self, retired:bool) {
@@ -187,9 +188,19 @@ impl ArmReceipt {
         crate::kprintln!("[ONBOARD] running screen={} ctrl_mask={} model_mask={} reserved={}",
             self.cpu,self.masks[0],self.masks[1],self.reserved);
         if retired {
+            crate::kprintln!("[ONBOARD] loading_deadline={}",self.group_deadline);
             crate::kprintln!("[ONBOARD] activation_done={} deferred=true",self.after);
         }
     }
+}
+
+// Only the automated desktop servo waits out the first two seconds
+// of its existing three-second loading budget. The clock starts at
+// worker launch, never on a "quiet" result. A slow launch gets no extra
+// time. Health, identity and cancellation checks run on every service.
+fn stage_open(lab:u64,servo:bool,camera:bool,deadline:u64,now:u64)->bool {
+    if lab!=1 || !servo || !camera { return true; }
+    deadline>=3_000*MS && now>0 && now<deadline && deadline-now<=1_000*MS
 }
 
 fn defer_arm_log(lab:u64,servo:bool,camera:bool,armed:bool)->bool {
@@ -611,6 +622,7 @@ impl Pair {
         }
         if !self.stopping
             && !self.masks_seen
+            && stage_open(self.limits[2],super::robot_port::servo(),self.sight.is_some(),self.limits[1],now)
             && self.masks == [2, 4]
             && self.sight.as_ref().map_or(true, Sight::ready)
             && self.stats().is_some_and(|r| r[31] == READY && r[0] == 0)
@@ -623,6 +635,7 @@ impl Pair {
                 self.revoke();
                 return false;
             };
+            let group_deadline=self.limits[1];
             let start = clock();
             let span = if super::robot_port::servo() {
                 super::slide_page::SERVO_NS
@@ -660,7 +673,7 @@ impl Pair {
             let note=ArmReceipt {
                 window:[self.limits[0],end], pids:[ctrl.pid,model.pid],
                 masks:self.masks, camera:self.sight.as_ref().map(|v| v.mask),
-                cpu:percpu::current_index(), reserved:proc::rt_isolated_cpus(), after:clock(),
+                cpu:percpu::current_index(), reserved:proc::rt_isolated_cpus(), after:clock(), group_deadline,
             };
             if defer_arm_log(self.limits[2],super::robot_port::servo(),note.camera.is_some(),self.masks_seen) {
                 self.receipt=Some(note);

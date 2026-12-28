@@ -258,6 +258,19 @@ pub fn rehearse_timing() -> Option<()> {
 pub const SERVO_PAGES:u64 = 1 + (core::mem::size_of::<ServoLog>() as u64).div_ceil(4096);
 const _: () = assert!(SERVO_PAGES <= 1024);
 impl ServoLog {
+    // After mapping, before READY, the single controller still owns every
+    // revision. A zero read() alone would also accept a busy writer. Test
+    // revision words directly so even an odd or already sealed row refuses
+    // readiness. This covers all 313 recording pages without writing them.
+    #[cfg(not(target_os = "uefi"))]
+    pub fn virgin(&self, polls:&PollLog) -> bool {
+        self.0.iter().all(|p|p.revision.load(Acquire)==0)
+            && self.1.iter().all(|p|p.revision.load(Acquire)==0)
+            && self.2.revision.load(Acquire)==0
+            && polls.0.iter().all(|p|p.revision.load(Acquire)==0)
+            && polls.1.revision.load(Acquire)==0
+    }
+
     #[cfg(any(target_os = "uefi",test))]
     pub fn reads(&self) -> Option<u64> { self.2.read().map(|v| v[0]) }
     #[cfg(any(target_os = "uefi",test))]

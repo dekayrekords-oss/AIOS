@@ -233,6 +233,13 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
     let history =
         unsafe { History::mapped(map.base() as usize, map.mapped_len()) }.ok_or(37isize)?;
     if vision && map.mapped_len()==4096*crate::slide_page::SERVO_PAGES as usize {
+        // The two log extents are disjoint from each other and from
+        // Report + History. Both stay borrowed under the same live map.
+        let base=map.base() as usize;
+        let len=map.mapped_len();
+        let book=unsafe {crate::slide_page::ServoLog::mapped(base,len)}.ok_or(47isize)?;
+        let polls=unsafe {crate::slide_page::PollLog::mapped(base,len)}.ok_or(47isize)?;
+        if !book.virgin(polls) { return Err(66); }
         preflight(input.as_ref().ok_or(62isize)?, &rx,None)?;
         crate::slide_page::rehearse_timing().ok_or(65isize)?;
     }

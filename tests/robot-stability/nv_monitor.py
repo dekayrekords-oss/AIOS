@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "644f0e92780b623e6a5ada683106a4961f16d6c177a2cd866c5e963a4295cab9",
+    "runner.py": "0dd91bfacd887a4939fc74db5397b373ee2b3e9314203941d750f7845cd1ae50",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -1066,6 +1066,15 @@ def retired(run):
          raw.index(b"[ONBOARD] idle ")<raw.rindex(b"[ONBOARD] reaped lane=")<
          raw.index(b"[ONBOARD] armed=")<raw.index(b"[ONBOARD] activation_done=")<
          raw.index(CLOSED),"activation timing or retirement")
+    match=re.findall(rb"\[ONBOARD\] loading_deadline=(\d+)\r?\n",raw)
+    need(len(match)==raw.count(b"[ONBOARD] loading_deadline=")==1 and
+         raw.index(b"[ONBOARD] armed=")<raw.index(b"[ONBOARD] loading_deadline=")<
+         raw.index(b"[ONBOARD] activation_done="),"retired readiness evidence")
+    bound=int(match[0])
+    issued=arm-20_000_000
+    need(bound>=3_000_000_000 and 0<bound-issued<=1_000_000_000 and
+         issued<=ready<arm,"startup budget")
+    print("BUDGET_CLOCK",bound-3_000_000_000,issued,bound,ready,arm,flush=True)
     print("BOOT_HANDOFF",arm,ready,until,arm-ready,flush=True)
     billing=re.findall(rb"\[ONBOARD\] in_place=(\d+) charged=(\d+) quantum=(\d+)\r?\n",raw)
     need(len(billing)==raw.count(b"[ONBOARD] in_place=")==1 and

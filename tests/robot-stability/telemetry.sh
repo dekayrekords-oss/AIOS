@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "5aa51791642825f96161fa83bf77e5d28f4c613b05778eb2586594fabbc3a74d  telemetry.rs" | sha256sum --check
+echo "083db69ab71c742ef495de102ee6c6a212096a14806cd0507b67e24cd1651f49  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -37,6 +37,10 @@ assert body.count("self.delivered += 1;")==2
 a=src.index("fn affinity_fault(")
 b=src.index("\n}",a)+2
 code=src[a:b]
+i=src.index("fn stage_open(")
+code+="\n"+src[i:src.index("\n}",i)+2]+"\n"
+activation=src[src.index("fn maintain("):]
+assert activation.index("if now >= self.limits[1]")<activation.index("if affinity_fault(")<activation.index("&& stage_open(")<activation.index("&& self.masks == [2, 4]")<activation.index("let group_deadline=self.limits[1];")<activation.index("start < self.limits[1]")<activation.index("self.limits[0] = start + 20 * MS;")
 proc=Path("revision-f/source/kernel/src/proc.rs").read_text()
 for token in ["const LAB_WORKERS: u32 = ", "fn lab_bsp_budget(", "fn lab_bsp_poll(", "fn lab_idle_allowed(", "fn lab_ticks_advanced(", "fn lab_wait_rank(", "fn lab_loaded(", "fn lab_keep_running("]:
     assert proc.count(token)==1
@@ -130,6 +134,10 @@ assert src.index("pair.live.iter().all(Option::is_none)") < src.index("trace(b'X
 assert "seen.is_some()" in ctrl and "let mut shadow=" in ctrl and "r[6]!=0" in ctrl
 model=Path("revision-f/source/user/m1_ai_worker/src/live.rs").read_text()
 assert model.count("fn model_wait_ticks(")==1
+assert ctrl.index("if !book.virgin(polls)")<ctrl.index("preflight(input.as_ref()")<ctrl.index("bus::Lease::open(")
+warm=model[model.index("let fast=lease.servo();"):model.index("let mut inference=")]
+assert warm.index("if fast {")<warm.index("before>=lease.arm")<warm.index("scratch.propose(")<warm.index("after>=lease.arm")
+assert "!lease.live(after)" in warm and "publish" not in warm and "counts[" not in warm
 begin=model.index("fn wait_notification(")
 code+=model[begin:model.index("\n}",begin)+2]+"\n"
 idle=model[model.index("if fast {",model.index("if rx.latest_seq() <= seen")):model.index("if schedule.park(now)")]
@@ -241,6 +249,8 @@ grep -Fq 'WIRE_BATCH rows=903 bytes=86688 marker=120' "$out/wire.log"
 grep -Fq 'WIRE_BATCH_REFUSAL shapes=6 short=192 full=1 oversized=1' "$out/wire.log"
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
 grep -Fq "CAMERA_ARM sequences=16" "$out/wire.log"
+grep -Fq "STAGE_CLOCK cases=96" "$out/wire.log"
+grep -Fq "VIRGIN_BANK pages=313 rows=10000 branches=7" "$out/wire.log"
 grep -Fq "ARM_REPORT modes=32 deferred=1" "$out/wire.log"
 grep -Fq "RESELECT states=262144 eligible=1 boundaries=11" "$out/wire.log"
 grep -Fq "MIRROR sparse=126 refused=10 allocation_failures=" "$out/wire.log"
