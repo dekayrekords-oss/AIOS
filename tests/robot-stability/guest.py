@@ -102,6 +102,114 @@ def options(media, monitor):
             "-drive", "if=none,id=blkro,file=/dev/fdset/5,format=raw,readonly=on"]
 
 
+def placement(allowed):
+    mask = set(allowed)
+    need(len(mask) >= 4 and all(type(v) is int and v >= 0 for v in mask),
+         "four permitted logical CPUs required")
+    # Four independent TCG workers. Do not place our TCG I/O, display
+    # listener or protocol peers on either the controller or desktop CPU.
+    allowed = sorted(mask)
+    desktop, ctrl = allowed[1], allowed[-1]
+    services = mask - {desktop, ctrl}
+    return services, ({desktop}, {ctrl}, {max(services)}, {min(services)})
+
+
+def placement_controls():
+    for mask in ({0,1,2,3}, {2,6,8,10}, {0,1,3,5,7,9,11,13}):
+        shared, lanes = placement(mask)
+        assert all(len(v)==1 for v in lanes) and len(set.union(*lanes))==4
+        assert not shared & (lanes[0]|lanes[1]) and lanes[2]|lanes[3] <= shared
+        assert shared | set.union(*lanes) == mask and lanes[1]=={max(mask)}
+    for mask in ([],[2],[0,1,2],[0,1,1,2],[0,1,2,-1],[0,1,2,None]):
+        try:
+            placement(mask)
+        except RuntimeError:
+            continue
+        raise AssertionError("invalid CPU selection accepted")
+    print("ISOLATION_CONTROLS verified=3 refused=6", flush=True)
+
+
+@contextlib.contextmanager
+def workers():
+    before = os.sched_getaffinity(0)
+    shared, lanes = placement(before)
+    try:
+        os.sched_setaffinity(0, shared)
+        need(os.sched_getaffinity(0)==shared, "harness placement")
+        yield shared, lanes
+    finally:
+        os.sched_setaffinity(0, before)
+        need(os.sched_getaffinity(0)==before, "harness placement restore")
+        print("ISOLATION_RESTORED",sorted(before),flush=True)
+
+
+class Placement:
+    def __init__(self, child, masks):
+        self.child = child
+        self.shared, self.lanes = masks
+        self.tasks = {}
+        self.base = Path("/proc",str(child.pid),"task")
+
+    def owned(self, tid):
+        p = self.base / str(tid)
+        need(self.child.poll() is None and type(tid) is int and tid>0
+             and tid != self.child.pid and os.getuid()!=0, "vCPU task")
+        key = p.stat()
+        values = dict(s.split(":",1) for s in (p/"status").read_text().splitlines()
+                      if s.startswith(("Tgid:", "Pid:", "Uid:")))
+        need(int(values["Tgid"])==self.child.pid and int(values["Pid"])==tid
+             and int(values["Uid"].split()[0])==os.getuid()
+             and self.child.poll() is None and os.path.samestat(key,p.stat()), "task owner")
+        return key
+
+    def set(self, cpus):
+        ids = {v["cpu-index"]:v["thread-id"] for v in cpus}
+        need(sorted(ids)==[0,1,2,3] and len(set(ids.values()))==4, "worker identity")
+        for n in range(4):
+            tid = ids[n]
+            key = self.owned(tid)
+            need(os.sched_getaffinity(tid)==self.shared, "inherited worker mask")
+            self.tasks[tid] = n,key
+        for tid, (n,key) in self.tasks.items():
+            need(os.path.samestat(key,self.owned(tid)), "changed vCPU")
+            os.sched_setaffinity(tid,self.lanes[n])
+            need(os.path.samestat(key,self.owned(tid)), "vCPU disappeared")
+        self.before = self.snapshot()
+        print("CPU_MAP guest", [sorted(x) for x in self.lanes],
+              "shared",sorted(self.shared),flush=True)
+
+    def snapshot(self):
+        need(self.child.poll() is None and os.sched_getaffinity(0)==self.shared,
+             "private processors")
+        stats = {}
+        for name in os.listdir(self.base):
+            tid = int(name)
+            try:
+                actual = os.sched_getaffinity(tid)
+            except ProcessLookupError:
+                need(tid not in self.tasks,"lost worker")
+                continue
+            if tid not in self.tasks:
+                need(actual and actual <= self.shared, "unexpected QEMU placement")
+                continue
+            n,key = self.tasks[tid]
+            need(os.path.samestat(key, self.owned(tid)) and actual==self.lanes[n],
+                 "worker placement changed")
+            info = (self.base/name/"schedstat").read_text()
+            stats[n] = list(map(int, info.split()))
+            need(len(stats[n])==3, "worker run counters")
+        need(sorted(stats)==[0,1,2,3], "worker census")
+        return stats
+
+    def report(self):
+        after = self.snapshot()
+        for n in range(4):
+            delta = [b-a for a,b in zip(self.before[n], after[n])]
+            need(delta[0]>0 and min(delta)>=0, "per-worker clock")
+            print("CPU_STATS vcpu",n,"run_ns",delta[0],"ready_ns",delta[1],
+                  "turns",delta[2],flush=True)
+
+
 class Monitor:
     def __init__(self, proc, channel):
         self.channel = channel
@@ -156,6 +264,7 @@ class Monitor:
         need(sorted(c["cpu-index"] for c in cpus) == list(range(4)), "cpu topology")
         need(len({c["thread-id"] for c in cpus}) == 4, "MTTCG workers")
         print("TCG virtual_cpus=4 threads=4 network=none COM2=GGUF_fixture", flush=True)
+        self.cpu_policy.set(cpus)
         with self.display_peer as peer:
             self.command("getfd", screen=peer, fdname="screen")
             self.command("add_client", protocol="@dbus-display", fdname="screen")
@@ -275,7 +384,7 @@ def exercise(run, vm, observer_tap, verify, chat):
             time.sleep(0.027 if not seq or target-seq > 3 else 0.012)
 
 
-def operate(run, media, verify, built):
+def operate(run, media, verify, built, masks):
     flags = os.O_NONBLOCK | os.O_RDWR | os.O_NOFOLLOW
     env = {"PATH": "/usr/bin:/bin", "HOME": str(run), "TMPDIR": str(run), "LC_ALL": "C", "TZ": "UTC"}
     with contextlib.ExitStack() as stack:
@@ -332,10 +441,15 @@ def operate(run, media, verify, built):
             stack.callback(os.close, handle)
             need(os.path.samefile("/proc/%d/exe" % child.pid, core.EMULATOR), "owned process")
             control.close()
+            vm.cpu_policy = Placement(child, masks)
             vm.display_peer = peer
             vm.display = reader
-            exercise(run, vm, observer_tap, verify, chat)
-            vm.display.finish()
+            try:
+                exercise(run, vm, observer_tap, verify, chat)
+                vm.display.finish()
+            finally:
+                if hasattr(vm.cpu_policy, "before") and child.poll() is None:
+                    vm.cpu_policy.report()
         finally:
             if child.poll() is None:
                 try:
@@ -392,7 +506,9 @@ def simulate(mode, run, media, verify):
     built=probe.prepare(work,run,bind,verify)
     display.controls()
     observer.grid_controls()
-    audit_data, answers = operate(run, media, verify, built)
+    placement_controls()
+    with workers() as masks:
+        audit_data, answers = operate(run, media, verify, built, masks)
     verify()
     core.census("replay", run, 3072)
     need(key == (core.ident(exe, 0o700), core.sha(exe)), "replay binary changed")
