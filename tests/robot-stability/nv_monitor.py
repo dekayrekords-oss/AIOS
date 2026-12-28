@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "44bad53177d3db80f3a35def1027b1763710aadc99d3b421e3b631472dd0754a",
-    "from-fat.efi": "44bad53177d3db80f3a35def1027b1763710aadc99d3b421e3b631472dd0754a",
-    "base.img": "c3afcd2082d5679e7177723c51f97b6c597742437488b477b271400a702aa7b3"
+    "aios-kernel.efi": "33cec36e6d3c4ca72a64450c1f787a2a003bdafc751374022997805ff9252b7e",
+    "from-fat.efi": "33cec36e6d3c4ca72a64450c1f787a2a003bdafc751374022997805ff9252b7e",
+    "base.img": "9e616b4129a41979609911ca5fce27b5d231e18dda65543e189f0ff739348662"
 }
 SOURCE = {
     "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
@@ -1236,6 +1236,45 @@ def timer_controls():
     print("PHASE_CONTROLS valid=4 refused=%d"%len(bad),flush=True)
 
 
+def exit_receipts(raw,intervals):
+    stamped=[line for line in raw.splitlines() if line.startswith((b"[TIMER] ",b"[TIMER_EXIT] "))]
+    need(len(stamped)==1+2*len(intervals) and stamped[0].startswith(b"[TIMER] count=")
+         and raw.count(b"[TIMER_EXIT]")==len(intervals),"timer return count")
+    prior=[]
+    for index,row in enumerate(intervals):
+        tag=stamped[1+2*index]
+        need(tag==b"[TIMER] "+b" ".join(str(x).encode("ascii") for x in row),"timer order")
+        m=re.fullmatch(rb"\[TIMER_EXIT\] (\d{1,2}) (\d{1,20}) (\d{1,20}) (\d{1,20})",stamped[2+2*index])
+        need(m is not None,"timer return format")
+        slot,num,origin,at=map(int,m.groups())
+        need((slot,num,origin)==row[:3] and (not at or (num>1 and origin<=at<=row[3])),
+             "unpaired timer return")
+        prior.append(at)
+    return prior
+
+
+def exit_controls():
+    raw=(b"[TIMER] count=45000 slow=2 invalid=0 off=true\r\n"
+         b"[TIMER] 0 1 10 10 11 600 1\r\n[TIMER_EXIT] 0 1 10 0\r\n"
+         b"[TIMER] 1 9 700 1250 1251 1252 0\r\n[TIMER_EXIT] 1 9 700 715\r\n")
+    spans=[(0,1,10,10,11,600,1),(1,9,700,1250,1251,1252,0)]
+    for n in (0,700,715,1250):
+        need(exit_receipts(raw.replace(b"715",str(n).encode("ascii")),spans)==[0,n],"timer tail accepted")
+    endings=[b"0 9 700 715",b"1 8 700 715",b"1 9 701 715",b"1 9 700 699",b"1 9 700 1251",
+             b"1 9 700 715 ",b"1 9 700 -1",b"1 9 700 999999999999999999999"]
+    invalid=[raw.replace(b"1 9 700 715",tag) for tag in endings]+[
+        raw.replace(b"0 1 10 0",b"0 1 10 10"),raw+raw,raw.split(b"[TIMER_EXIT] 1")[0],
+        raw.replace(b"1 9 700 1250",b"1 9 701 1250"),b"\n".join(reversed(raw.splitlines())),
+        raw+b"prefix[TIMER_EXIT] 1 9 700 715"]
+    for candidate in invalid:
+        try:
+            exit_receipts(candidate,spans)
+        except RuntimeError:
+            continue
+        raise RuntimeError("bad previous interrupt pairing")
+    print("TAIL_CONTROLS valid=4 refused=%d"%len(invalid),flush=True)
+
+
 def pit_record(raw):
     tags=(b"[SERVO] ref ",b"[SERVO] median ",b"[APIC] timer:",b"[ONBOARD] sched ")
     rows=[s for s in raw.splitlines() if s.startswith(tags)]
@@ -1542,6 +1581,7 @@ def retired(run):
          tuple(map(int,bank[0]))==(total,min(total,2048),len(intervals)),
          "retired timer coverage")
     print("IRQ_BANK",total,min(total,2048),len(intervals),flush=True)
+    print("IRQ_RETURNS",*exit_receipts(raw,intervals),flush=True)
     print("IRQ_TOTAL",count,total,len(intervals))
     for span in intervals:
         print("IRQ_INTERVAL",*span)
@@ -1822,7 +1862,7 @@ def operate(run, media, verify, masks):
             log = (run / "serial.log").read_bytes()
             for row in log.splitlines():
                 if row.startswith((b"[DESKTOP] boot screen=", b"[SERVO]", b"[APIC] timer:", b"[ONBOARD]", b"[VISION]", b"[PANIC]",
-                                   b"[FATAL]", b"[SCANOUT]", b"[TEST:FAIL]", b"[TIMER]", b"[TIMER_BANK]", b"[SYNC_MARKS]", b"[BOOT] ERROR")):
+                                   b"[FATAL]", b"[SCANOUT]", b"[TEST:FAIL]", b"[TIMER]", b"[TIMER_BANK]", b"[TIMER_EXIT]", b"[SYNC_MARKS]", b"[BOOT] ERROR")):
                     print("SERIAL", re.sub(rb"[^a-zA-Z0-9 ,_:.=/%()\[\]-]", b" ", row[:230]).decode())
         need(rc == 0 and quit_ack and not txt, "clean QMP retirement")
         log = retired(run)
@@ -2583,6 +2623,7 @@ def simulate(mode, run, media, verify):
     continuation_controls()
     edge_controls()
     timer_controls()
+    exit_controls()
     reserve_controls()
     with workers() as masks:
         EVIDENCE.append(operate(run, media, verify, masks))
