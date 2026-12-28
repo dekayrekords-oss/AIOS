@@ -9,6 +9,47 @@ pub mod slide_cdr;
 pub mod slide_page;
 
 #[test]
+fn model_nap_uses_real_slot_and_wakes_to_a_fresh_check() {
+    let mut eligible = 0;
+    let mut probes = 0;
+    for arm in [1, 6_318_053_930, u64::MAX - 10_000_000_000] {
+        for slot in [0, 1, 5999, 6000, 6449, 6450, 9999] {
+            let start = arm + slot * 1_000_000;
+            let edge = start + 1_000_000;
+            for lag in [0, 1, 199_999, 200_000, 200_001, 800_000, 999_999] {
+                let stamp = start + lag;
+                for elapsed in [0, 1, 100_000, 199_999, 200_000, 200_001, 999_999, 1_000_000] {
+                    let now = start + elapsed;
+                    for floor in [0, now, now.saturating_add(1)] {
+                        probes += 1;
+                        let want = lag <= elapsed && elapsed <= 200_000 && now >= floor;
+                        let got = servo_idle_edge(arm, stamp, now, floor);
+                        assert_eq!(got, want.then_some(edge));
+                        if let Some(deadline) = got {
+                            eligible += 1;
+                            assert_eq!(servo_resume(now, deadline - 1, deadline), (false, 0));
+                            for end in [now - 1, deadline, deadline.saturating_add(1)] {
+                                let (bad, until) = servo_resume(now, end, deadline);
+                                assert!(bad);
+                                assert_eq!(until, now.max(end).saturating_add(64_000_000));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (arm,stamp,at) in [(0,1,1), (110,109,110), (1,9,8),
+        (10,u64::MAX,u64::MAX), (u64::MAX-10,u64::MAX-10,u64::MAX)] {
+        assert_eq!(servo_idle_edge(arm, stamp, at, 0), None);
+    }
+    assert_eq!(servo_resume(9, u64::MAX, 10), (true, u64::MAX));
+    assert_eq!(probes, 3528);
+    assert_eq!(eligible, 504);
+    println!("MODEL_NAP probes={probes} eligible={eligible} boundaries=6");
+}
+
+#[test]
 fn readiness_stays_in_the_original_loading_budget() {
     let bound=7_000*MS;
     let mut count=0;

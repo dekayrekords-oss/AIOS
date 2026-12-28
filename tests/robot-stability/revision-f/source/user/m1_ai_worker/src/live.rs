@@ -30,6 +30,26 @@ fn model_wait_ticks(lab: bool, arm: u64, seen: u64, now: u64) -> u64 {
     (remaining.saturating_sub(2_000_000) / 200_000).clamp(1, 6)
 }
 
+// A completed CDR command owns one absolute slot. Never add 1 ms to a
+// delayed sensed stamp. At least 800 us must still remain before the
+// next possible slot. The two 200 us ticks are a scheduling hint only.
+fn servo_idle_edge(arm: u64, stamp: u64, now: u64, cooldown: u64) -> Option<u64> {
+    use crate::slide_page::MS;
+    if arm == 0 || stamp < arm || now < stamp || now < cooldown {
+        return None;
+    }
+    let edge = stamp.checked_add(MS - (stamp - arm) % MS)?;
+    (edge.checked_sub(now)? >= 800_000).then_some(edge)
+}
+
+fn servo_resume(begin: u64, end: u64, edge: u64) -> (bool, u64) {
+    if end < begin || end >= edge {
+        (true, begin.max(end).saturating_add(64_000_000))
+    } else {
+        (false, 0)
+    }
+}
+
 // Notifications only shorten an idle scan. Stay out of the scheduler
 // while there is no new CDR data. The caller rechecks clock, lease and
 // the injection window before reading any message, including on change.
@@ -92,6 +112,8 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
     let mut schedule = PollCadence::new(lease.arm);
     let mut seen = 0;
     let mut first_empty = None;
+    let mut nap_sample = None;
+    let mut cooldown = 0;
     let mut count = 0;
     loop {
         let now = clock_ns();
@@ -113,6 +135,35 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
             // The servo has a new decision every millisecond. Do not
             // predict its next sample with the ordinary 4 ms schedule.
             if fast {
+                // Spend this opportunity once, only after a validated
+                // reply to a real input. Even on a slow wake the next
+                // iteration starts at clock, lease and outage validation.
+                if let Some(stamp) = nap_sample.take() {
+                    if let Some(edge) = servo_idle_edge(lease.arm, stamp, now, cooldown) {
+                        let begin = clock_ns();
+                        if !lease.live(begin) { break; }
+                        if begin >= now && window.permits(stamp, begin)
+                            && servo_idle_edge(lease.arm, stamp, begin, cooldown) == Some(edge)
+                            && rx.latest_seq() == seen && rx.region().notify() == hint
+                        {
+                            sleep_ticks(2);
+                            let end = clock_ns();
+                            let (late, until) = servo_resume(begin, end, edge);
+                            cooldown = until;
+                            progress[2] += 1;
+                            progress[4] += late as u64;
+                            progress[24] += 1;
+                            progress[25] += 2;
+                            progress[26] += late as u64;
+                            progress[27] = progress[27].max(end.saturating_sub(begin));
+                            if end < begin || !lease.live(end) { break; }
+                            continue;
+                        }
+                        // Discard any stale snapshot. The outer loop
+                        // checks a new publication and the current time.
+                        continue;
+                    }
+                }
                 // A read of the notification word is enough to end this
                 // bounded idle scan. Do not enter the kernel every 64
                 // loads while this dedicated worker waits. Recheck the
@@ -170,6 +221,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
             return Err(42);
         }
         seen = i.seq;
+        if fast { nap_sample = None; }
         schedule.consumed(sensed);
         if lease.lab {
             first_empty = Some(sensed);
@@ -218,6 +270,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
         if tx.socket.publish_polled(&a.bytes(), sensed, seen) != Ok(count) {
             return Err(43);
         }
+        if fast { nap_sample = Some(sensed); }
         progress[1] = count;
         progress[6] = progress[6].max(finished - sensed);
         progress[7] = seen;

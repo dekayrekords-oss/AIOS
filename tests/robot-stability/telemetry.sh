@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "8cdac1d33207f2de4afda7458ffdd1744eb7e51fb63244f00d85de6001654fd0  telemetry.rs" | sha256sum --check
+echo "2f3eea1e336499fc01bff1b6c9ad9df2389322460499ac28910f8df1d7e7e5b5  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -155,7 +155,14 @@ begin=model.index("fn wait_notification(")
 code+=model[begin:model.index("\n}",begin)+2]+"\n"
 idle=model[model.index("if fast {",model.index("if rx.latest_seq() <= seen")):model.index("if schedule.park(now)")]
 assert "wait_notification(||rx.region().notify()!=hint, ||lease.live(now));" in idle
-assert idle.count("continue;")==1 and "clock_ns" not in idle and "sleep_ticks" not in idle
+for signature in ("fn servo_idle_edge(", "fn servo_resume("):
+    assert model.count(signature)==1
+    ix=model.index(signature)
+    code+=model[ix:model.index("\n}",ix)+2]+"\n"
+assert idle.count("continue;")==3 and idle.count("clock_ns()")==2 and idle.count("sleep_ticks(")==1
+assert idle.index("nap_sample.take()")<idle.index("let begin = clock_ns()")<idle.index("!lease.live(begin)")<idle.index("begin >= now && window.permits(stamp, begin)")<idle.index("servo_idle_edge(lease.arm, stamp, begin, cooldown) == Some(edge)")<idle.index("rx.latest_seq() == seen && rx.region().notify() == hint")<idle.index("sleep_ticks(2)")<idle.index("let end = clock_ns()")<idle.index("servo_resume(begin, end, edge)")<idle.index("end < begin || !lease.live(end)")<idle.index("continue;")<idle.index("wait_notification(")
+assert model.count("nap_sample = Some(sensed)")==1 and model.index("if tx.socket.publish_polled(")<model.index("if fast { nap_sample = Some(sensed); }")
+assert all(x not in idle for x in ("publish(", "infer(", "bus::newest(", "page.publish("))
 cycle=model[model.index("let mut seen = 0;"):]
 assert cycle.index("let now = clock_ns();")<cycle.index("if !lease.live(now)")<cycle.index("!window.permits(now, now)")<cycle.index("if rx.latest_seq() <= seen")<cycle.index("bus::newest(")
 start=src.index("fn closing_capture(")
@@ -317,6 +324,7 @@ grep -Fq "WIRE_RANK cases=1024" "$out/wire.log"
 grep -Fq "WIRE_EXPOSURE windows=2130 cases=191700" "$out/wire.log"
 grep -Eq 'test result: ok. [1-9][0-9]+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$out/wire.log"
 grep -Fq 'split_telemetry_orders_marks_at_packet_edges_with_four_fifos_only ... ok' "$out/wire.log"
+grep -Fq "MODEL_NAP probes=3528 eligible=504 boundaries=6" "$out/wire.log"
 grep -Fq 'WIRE_TURN combinations=5460' "$out/wire.log"
 grep -Fq 'WIRE_COST modeled_before_ms=125 modeled_after_ms=100' "$out/wire.log"
 grep -Fq 'WIRE_LEGACY interrupted=13 invalid=13 unsafe_releases=0' "$out/wire.log"
