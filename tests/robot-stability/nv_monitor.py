@@ -4,6 +4,7 @@ import binascii
 import contextlib
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -524,6 +525,22 @@ class Placement:
         need(sorted(stats)==[0,1,2,3], "worker census")
         return stats
 
+    def track_control(self, samples):
+        # Owned emulator only. Reuse an existing poll and never wake a guest.
+        now = time.monotonic_ns()
+        if samples and now-samples[-1][0] < 35_000_000:
+            return
+        need(len(samples) < 8192 and self.child.poll() is None, "observer bounds")
+        tid,key = next((t,k) for t,(n,k) in self.tasks.items() if n == 1)
+        base = self.base/str(tid)
+        need(os.path.samestat(key,base.stat()) and os.sched_getaffinity(tid)==self.lanes[1],
+             "pinned controller identity")
+        counters = tuple(int(x) for x in (base/"schedstat").read_text().split())
+        stamp = time.monotonic_ns()
+        need(os.path.samestat(key,base.stat()) and len(counters)==3 and min(counters)>=0
+             and stamp>=now, "control scheduler sample")
+        samples.append((now, stamp, *counters))
+
     def report(self):
         after = self.snapshot()
         for lane in (1,0,2,3):
@@ -664,6 +681,8 @@ class Capture:
 
 def exercise(run, vm, verify):
     vm.start()
+    samples = []
+    capture_mark = None
     capture = Capture()
     requested = False
     feed = run / "vision.bin"
@@ -672,6 +691,7 @@ def exercise(run, vm, verify):
         seq = 0
         while time.monotonic() + 7 < vm.until:
             need(vm.proc.poll() is None, "unexpected exit")
+            vm.cpu_policy.track_control(samples)
             port = run / "serial.log"
             need(port.stat().st_size < 2**20, "serial bounds")
             log = port.read_bytes()
@@ -691,6 +711,7 @@ def exercise(run, vm, verify):
                     if chunk[4:5] == b"L":
                         need(chunk[5] == 2 and seq == 0, "duplicate live camera marker")
                         seq = int.from_bytes(chunk[6:14],"little")
+                        capture_mark = time.monotonic_ns()
                     elif not requested:
                         need(chunk[4:5] == b"A" and chunk[5] == 6 and not seq, "late screen request")
                 vm.display.drain(capture)
@@ -702,7 +723,10 @@ def exercise(run, vm, verify):
                          live_bytes == (1+6+1+2)*8 and CLOSED not in log,
                          "display readback must precede camera and controller drain")
                     print("NV_LIVE_CAPTURE marker=%d bytes=%d before_drain=true" % (seq,live_bytes))
-                if not requested and seq >= 120:
+                # This host delay is a photograph hint only. The telemetry,
+                # image and its printed stamps determine the actual frame.
+                if (not requested and seq >= 120 and capture_mark is not None
+                        and time.monotonic_ns()-capture_mark >= 3_200_000_000):
                     target = run/"sim0120.ppm"
                     need(not os.path.lexists(target) and seq<240, "fresh screen request")
                     vm.display.request(120,seq,target)
@@ -710,6 +734,7 @@ def exercise(run, vm, verify):
             if CLOSED in log and b"[ONBOARD] idle " in log:
                 need(capture.result is not None, "missing display frame")
                 vm.frame = capture.result
+                vm.observations = (capture_mark,samples)
                 verify()
                 return
             time.sleep(.003 if requested and capture.result is None else .04)
@@ -754,7 +779,7 @@ def export_screen(vm, run):
     payload = zlib.compress(raw,9)
     need(len(payload)<=125000 and zlib.decompress(payload)==raw, "display size")
     encoded = base64.b64encode(payload).decode("ascii")
-    print("NV_SCREEN frame",vm.frame[1],"width",1280,"height",800,"full",True)
+    print("NV_SCREEN trigger",vm.frame[1],"width",1280,"height",800,"full",True)
     print("RGB_SHA",hashlib.sha256(raw).hexdigest(),len(encoded))
     for i in range(0,len(encoded),1800):
         print("RGB_TEST",i,encoded[i:i+1800])
@@ -857,7 +882,9 @@ def operate(run, media, verify, masks):
         need(rc == 0 and quit_ack and not txt, "clean QMP retirement")
         log = retired(run)
         export_screen(vm, run)
-        return check_servo(run, log)
+        gate = check_servo(run, log)
+        confirm_view(run,vm.observations)
+        return gate
 
 
 def wire_crc(ns, um, speed):
@@ -1084,6 +1111,195 @@ def check_servo(run, log):
     for off in range(0,len(frozen),3000):
         print("EYE_CHUNK",off,frozen[off:off+3000])
     return not missed and not late
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def confirm_view(run, observations):
+    mark,samples=observations
+    need(mark is not None and len(samples)>2, "observation missing")
+    # Offsets refer to the host's receipt of L. This does not assign a
+    # specific host wait, ready interval or CPU stall to a guest deadline.
+    evidence=json.dumps([(a-mark,b-mark,c,d,e) for a,b,c,d,e in samples],
+                        separators=(",",":")).encode("ascii")
+    buf=base64.b64encode(zlib.compress(evidence,9)).decode("ascii")
+    print("CONTROL_HOST",len(samples),digest(evidence),len(buf))
+    for offset in range(0,len(buf),3000):
+        print("CONTROL_TRACE",offset,buf[offset:offset+3000])
+    work=Path((run.parent/"location").read_text().strip())
+    font_source=(work/"revision-f/source/desktop/text/src/font.rs").read_text()
+    need(digest(font_source.encode())=="57ee272738e2c117457ce099d39197aef523a6ffd1181ab49d90574be5576136",
+         "source font identity")
+    font={chr(32+i):"".join(json.loads(row)) for i,row in
+          enumerate(re.findall(r'^    (\["[.#]{5}".*?\]),',font_source,re.M))}
+    grid={k:[list(row) for row in values] for k,values in unpack((run/"vision.bin").read_bytes()).items()}
+    report=visible_camera((run/"sim0120.ppm").read_bytes()[16:],grid,font,True)
+    report.update(check_exposure_set(grid))
+    need(report["recognized"]>0 and report["slow"] and report["blocking"],"no reaction")
+    print("TARGET_PROOF",json.dumps(report,sort_keys=True))
+
+
+# Independent reference for the published synthetic targets and belt.
+# No real camera or training material is needed for this replay.
+
+def synthetic_view(seq, micrometres):
+    need(1 <= seq <= 301 and 0 <= micrometres <= 500000, "exposure geometry")
+    millimetres = micrometres // 1000
+    shift = seq % 200 + millimetres
+    def belt(x, y):
+        if min(x,95-x,y,63-y)<2 and x not in range(2,94) and y not in range(2,62):
+            return 18*2048+48*32+27
+        if x in (36,59):
+            return 2*2048+12*32+7
+        if min(y,63-y)<8 and (x+shift)%20 < 2:
+            return 3*2048+11*32+7
+        if y in (7,56) or x in (2,93):
+            return 2*2048+9*32+6
+        return 2048+128+4+32*(((x+shift)//4 ^ (y//4)) & 1)
+    values = [belt(i%96,i//96) for i in range(6144)]
+    lap,step = divmod(seq-1,96)
+    present = lap in (0,2) and 18<=step<78
+    if present:
+        centre = 17 if step<30 else 17+3*(step-29) if step<40 else 48 if step<56 else 49+3*(step-55) if step<66 else 79
+        width = 26+(millimetres//48 + step//8)%4
+        x0 = centre + min(1,millimetres//150-1) - width//2
+        y0 = 30+(seq//6)%5 - width//2
+        gain = 224 + (7*(seq//5))%52
+        # The public fixture is cyan with a moving highlight. It occupies
+        # the class called "Soda can" in the UI, independent of predictions.
+        pose,qtr = divmod((step-18)//5,4)
+        theta = math.radians((25,55,27)[pose]+90*qtr)
+        hx,hy = (19+round(10*f(theta)) for f in (math.cos,math.sin))
+        axis = [(i*40+20)//width for i in range(width)]
+        for j,ty in enumerate(axis):
+            for i,tx in enumerate(axis):
+                dx,dy=abs(2*tx-39),abs(2*ty-39)
+                x,y=x0+i,y0+j
+                if dx>=34 or dy>=34 or dx+dy>58 or not (0<=x<96 and 0<=y<64):
+                    continue
+                shine = int((tx-hx)**2+(ty-hy)**2<12)
+                colors = (3+2*shine,26+4*shine,27+2*shine)
+                a,b,c = (min(top,(k*gain+128)//256) for k,top in zip(colors,(31,63,31)))
+                values[y*96+x] = 2048*a+32*b+c
+    checksum=14695981039346656037
+    for word in values:
+        checksum=((checksum^word)*1099511628211)&0xffffffffffffffff
+    return values,checksum,present
+
+def check_exposure_set(rows):
+    actual = {row[1]: row for row in rows["R"] if row[1] and row[6] in (0,10)}
+    total,matched,side,stop=0,0,0,0
+    for f,_,signature,_,um in rows["C"]:
+        values,checksum,on_belt=synthetic_view(f,um)
+        need(signature==checksum, "fixture mismatch at frame %d"%f)
+        total += int(on_belt)
+        if f in actual:
+            r=actual[f]
+            need(r[6]==(10 if on_belt else 0), "target class disagreement")
+            if on_belt:
+                xy=[(k%96,k//96) for k,w in enumerate(values)
+                    if w%32 >= 8 and 2<=k%96<94 and 2<=k//96<62]
+                u,v=zip(*xy)
+                want=bytes([min(u),min(v),max(u)-min(u)+1,max(v)-min(v)+1])
+                need(r[7].to_bytes(4,'little')==want,"foreground extent")
+                side+=int(r[9:11]==[48,2])
+                stop+=int(r[9:11]==[0,3])
+                matched+=1
+    return dict(verified=len(rows['C']),targets=total,recognized=matched,slow=side,blocking=stop)
+def camera_image(values,box,ink):
+    # Each RGB565 sample expands to a two by two tile. Outline only the
+    # four corners, following the specified 9 by 2 outside markers.
+    target=bytearray()
+    for y in range(64):
+        stripe=bytearray()
+        for p in values[96*y:96*(y+1)]:
+            stripe+=bytes([(p>>11)*255//31, (p//32%64)*255//63, (p%32)*255//31])*2
+        target+=stripe*2
+    if box:
+        x,y,w,h=box.to_bytes(4,'little')
+        for j in range(-2,2*h+2):
+            for i in range(-2,2*w+2):
+                a=min(i+2,2*w+1-i)
+                b=min(j+2,2*h+1-j)
+                if min(a,b)<2 and max(a,b)<9:
+                    at=3*((2*y+j)*192+2*x+i)
+                    target[at:at+3]=ink
+    return bytes(target)
+
+def visible_camera(raw, rows, font, target):
+    need(len(raw)==3072000 and len(font)==95,"display inputs")
+    bg=bytes([12,22,34])
+    panel=bytes([24,40,57])
+    text=bytes([232,243,253])
+    teal=bytes([75,226,191])
+    dim=bytes([160,181,203])
+    yellow=bytes([255,197,100])
+    def region(x,y,w,h):
+        return b"".join(raw[(i*1280+x)*3:(i*1280+x+w)*3] for i in range(y,y+h))
+    def match(x,y,wanted,ink,scale=1,background=bg):
+        out=bytearray()
+        for j in range(8):
+            stripe=bytearray()
+            for ch in wanted:
+                for pixel in font[ch][j*5:j*5+5]+"...":
+                    stripe+=(ink if pixel=="#" else background)*scale
+            out+=stripe*scale
+        return out==region(x,y,len(wanted)*8*scale,8*scale)
+    def number(x,y,digits,scale=1,back=bg):
+        chars=[]
+        for k in range(digits):
+            possible=[v for v in "0123456789" if match(x+k*8*scale,y,v,dim,scale,back)]
+            need(len(possible)==1,"screen digits at %d,%d"%(x+k*8*scale,y))
+            chars.extend(possible)
+        return int("".join(chars))
+    seq=number(459,595,3)
+    need(match(443,595,"F "+str(seq),dim),"camera stamp")
+    tick=number(1139,767,4,2,panel)
+    need(match(1059,767,"TICK "+str(tick),dim,2,panel),"control stamp")
+    need(1<=tick<=len(rows["K"]),"unknown tick")
+    live = rows["K"][tick-1]
+    need(live[0]==tick and live[12]==seq, "motion display frame identity")
+    speed=signed(live[6])
+    position=live[5]//1000
+    direction="LIVE LEFT" if speed<0 else "LIVE RIGHT"
+    need(speed and match(31,559,str(position),text,2) and
+            match(191,559,str(speed),teal,2) and match(483-16*len(direction),408,direction,teal,2),"motion panel")
+    need(match(531,767,direction,teal,2,panel) and
+            match(723,767,str(position)+" mm",text,2,panel) and
+            match(867,767,str(speed)+" mm/s",teal,2,panel),"live motion strip")
+    shot,=[c for c in rows["C"] if c[0]==seq]
+    readings=[r for r in rows["R"] if r[1]==seq and r[11]<=tick and r[2:4]==shot[1:3]
+              and match(243,706,"Decision tick  "+str(r[11]),dim)]
+    need(len(readings)==1, "decision tick")
+    r=readings[0]
+    need(any(p[:2]==[r[0],seq] and p[2]<=tick for p in rows["P"]), "unacknowledged image")
+    label,box,score,cap=r[6:10]
+    need(abs(speed)<=cap and live[2]-shot[1] in range(90000000),"expired or above limit")
+    if target:
+        need(211<=seq<=223 and label==10 and cap==48 and r[10]==2 and box and
+                rows["K"][shot[3]-1][6]!=0,"expected a moving off-axis target")
+    else:
+        need((label,box,score,cap)==(0,0,100,160),"expected clear belt")
+    ink=yellow if target else teal
+    name="Soda can" if target else "Clear belt"
+    need(match(243,617,name,text,2),"displayed class")
+    word="SLOW" if target else "OPEN"
+    need(match(254,652,word+"  /  "+str(cap)+" mm/s max",ink,1,panel),"displayed speed limit")
+    detail="Match margin   "+str(score)+"%" if target else "No object in view"
+    need(match(243,729,detail,dim),"recognition detail")
+    elapsed=(r[5]-r[4])//100000
+    age=[a for a in range(90) if match(243,683,
+        "AI  %d.%d ms   Age %d ms"%(elapsed//10,elapsed%10,a),text)]
+    need(len(age)==1 and abs((live[2]-shot[1])//1000000-age[0])<=2,"camera age")
+    values,check,visible=synthetic_view(seq,shot[4])
+    need(check==shot[2] and visible==target,"image provenance")
+    expected=camera_image(values,box,ink)
+    need(expected==region(31,615,192,128),"camera or corners")
+    return dict(frame=seq,tick=tick,decision=r[11],speed_mm_s=speed,position_mm=position,
+                ceiling_mm_s=cap,age_ms=age[0],name=name,margin=score,
+                image_pixels=24576,camera_sha256=digest(expected))
 
 
 def simulate(mode, run, media, verify):
