@@ -741,6 +741,15 @@ def shorter_slice(attr):
     return (*attr[:5], min(runtime, 250_000), *attr[6:])
 
 
+def fair_quantum(current, lane, leader):
+    # Keep the servo's inherited normal fair slice, including the check
+    # that the original policy, clamps and weight are ordinary. Do not
+    # request a longer quantum, different policy, or higher priority.
+    shared = shorter_slice(current)
+    need(type(leader) is bool and type(lane) is int and 0 <= lane < 4, "worker tag")
+    return current if not leader and lane == 1 else shared
+
+
 def slice_controls():
     good = (56, os.SCHED_OTHER, 0, 0, 0, 2800000, 0, 0, 0, 1024)
     cases = 0
@@ -748,6 +757,9 @@ def slice_controls():
         for nice in (-20,0,10,19):
             test = (*good[:3],nice,0,duration,*good[6:])
             want = shorter_slice(test)
+            assert fair_quantum(test, 1, False)==test
+            assert fair_quantum(test, 1, True)==want
+            assert all(fair_quantum(test, lane, False)==want for lane in (0,2,3))
             assert want[5] == min(250000,duration)
             assert test[:5]+test[6:] == want[:5]+want[6:]
             cases += 1
@@ -755,11 +767,18 @@ def slice_controls():
         bad = list(good)
         bad[i] = value
         try:
-            shorter_slice(tuple(bad))
+            fair_quantum(tuple(bad), 1, False)
         except RuntimeError:
             continue
         raise AssertionError("invalid scheduling input")
     assert cases == 16
+    for lane,leader in [(-1,False),(4,False),(True,False),(1,0)]:
+        try:
+            fair_quantum(good,lane,leader)
+        except RuntimeError:
+            continue
+        raise AssertionError("bad scheduler subject")
+    print("DEFAULT_CONTROLS verified=80 refused=14",flush=True)
     print("SLICE_CONTROLS verified=16 refused=10", flush=True)
 
 
@@ -826,7 +845,10 @@ class Placement:
         if start:
             current = get()
             print(prefix+"SLICE_OBSERVED", os.uname().release.split("-")[0], *current, flush=True)
-            self.scheduling[tid] = shorter_slice(current)
+            self.scheduling[tid] = fair_quantum(current, lane, leader)
+            if not leader and lane == 1:
+                need(current==self.scheduling[tid], "controller scheduling inherited")
+                print("CONTROL_INHERITED",current[5],"policy",current[1],flush=True)
             if current != self.scheduling[tid]:
                 raw = ct.create_string_buffer(record.pack(*self.scheduling[tid]), record.size)
                 identity()
@@ -890,10 +912,10 @@ class Placement:
         print("ENGINE_CENSUS",next(iter(self.io)),helpers,flush=True)
         return stats
 
-    def track_control(self, samples):
+    def track_control(self, samples, dense):
         # Owned emulator only. Reuse an existing poll and never wake a guest.
         now = time.monotonic_ns()
-        if samples and now-samples[-1][0] < 35_000_000:
+        if samples and now-samples[-1][0] < (5_000_000 if dense else 35_000_000):
             return
         need(len(samples) < 8192 and self.child.poll() is None, "observer bounds")
         tid,key = next((t,k) for t,(n,k) in self.tasks.items() if n == 1)
@@ -901,10 +923,15 @@ class Placement:
         need(os.path.samestat(key,base.stat()) and os.sched_getaffinity(tid)==self.lanes[1],
              "pinned controller identity")
         counters = tuple(int(x) for x in (base/"schedstat").read_text().split())
+        changes = dict(s.split(":",1) for s in (base/"status").read_text().splitlines()
+                       if s.startswith(("voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:")))
+        voluntary = int(changes["voluntary_ctxt_switches"])
+        involuntary = int(changes["nonvoluntary_ctxt_switches"])
+        need(min(voluntary,involuntary)>=0 and self.child.poll() is None, "switch counters")
         stamp = time.monotonic_ns()
         need(os.path.samestat(key,base.stat()) and len(counters)==3 and min(counters)>=0
              and stamp>=now, "control scheduler sample")
-        samples.append((now, stamp, *counters))
+        samples.append((now, stamp, *counters, voluntary, involuntary, int(dense)))
 
     def report(self):
         after = self.snapshot()
@@ -1143,6 +1170,7 @@ def exercise(run, vm, verify):
     vm.start()
     samples = []
     capture_mark = None
+    dense_until = None
     last_short = None
     request_time = submit_time = observed_time = None
     capture = Capture()
@@ -1153,7 +1181,8 @@ def exercise(run, vm, verify):
         seq = 0
         while time.monotonic() + 7 < vm.until:
             need(vm.proc.poll() is None, "unexpected exit")
-            vm.cpu_policy.track_control(samples)
+            dense = dense_until is not None and time.monotonic_ns() < dense_until
+            vm.cpu_policy.track_control(samples,dense)
             port = run / "serial.log"
             need(port.stat().st_size < 2**20, "serial bounds")
             log = port.read_bytes()
@@ -1177,6 +1206,8 @@ def exercise(run, vm, verify):
                         capture_mark = time.monotonic_ns()
                     elif not requested:
                         need(chunk[4:5] == b"A" and chunk[5] == 6 and not seq, "late screen request")
+                        need(dense_until is None, "second arm")
+                        dense_until=time.monotonic_ns()+11_000_000_000
                 if not seq and not buf:
                     last_short = reading
                 vm.display.drain(capture)
@@ -1209,7 +1240,7 @@ def exercise(run, vm, verify):
                 vm.observations = (capture_mark,samples)
                 verify()
                 return
-            time.sleep(.003 if requested and capture.result is None else .04)
+            time.sleep(.003 if requested and capture.result is None else .005 if dense else .04)
     raise RuntimeError("no retirement before deadline")
 
 
@@ -1897,7 +1928,11 @@ def confirm_view(run, observations):
     need(mark is not None and len(samples)>2, "observation missing")
     # Offsets refer to the host's receipt of L. This does not assign a
     # specific host wait, ready interval or CPU stall to a guest deadline.
-    evidence=json.dumps([(a-mark,b-mark,c,d,e) for a,b,c,d,e in samples],
+    need(any(row[7] for row in samples) and all(len(row)==8 for row in samples),
+         "missing scheduler samples")
+    print("HOST_SWITCHES samples",len(samples),"dense",sum(row[7] for row in samples),
+          "voluntary",samples[-1][5]-samples[0][5],"nonvoluntary",samples[-1][6]-samples[0][6],flush=True)
+    evidence=json.dumps([(a-mark,b-mark,*counts) for a,b,*counts in samples],
                         separators=(",",":")).encode("ascii")
     buf=base64.b64encode(zlib.compress(evidence,9)).decode("ascii")
     print("CONTROL_HOST",len(samples),digest(evidence),len(buf))
