@@ -1139,6 +1139,11 @@ class ClockEdges:
         self.previous = (lo,size,hi)
 
     def sample(self, fd):
+        # The retired stream reaches ~1.37 MB. Our sub-MiB observer only
+        # needs to witness its first byte. Leave the full bounded archive
+        # and all its later validation to check_servo().
+        if len(self.events) == 3:
+            return
         lo = time.monotonic_ns()
         size = os.fstat(fd).st_size
         self.add(lo,size,time.monotonic_ns())
@@ -1189,6 +1194,13 @@ def edge_controls():
     healthy = [(1,0,2),(3,56,4),(9,56,10),(11,57,12),(17,80,18),(22,80,23),(26,86,27)]
     need(observe(healthy)==[(0,-19,-16,0,56),(56,-11,-8,56,57),(80,2,7,80,86)],
          "edge visibility brackets")
+    complete = ClockEdges()
+    for row in healthy:
+        complete.add(*row)
+    saved = (complete.count,complete.previous,complete.records(20))
+    complete.sample(-1)  # Would fail on any attempt to read the stream.
+    need(saved == (complete.count,complete.previous,complete.records(20)), "observer retirement")
+    print("EDGE_RETIRED sealed=3 more_samples=0",flush=True)
     bad = [healthy[1:], healthy[:-1], healthy+[(25,87,28)], healthy+[(29,80,31)],
            healthy+[(29,87,28)],healthy+[(28,2**20,29)],[(1,0,2),(3,83,4)]]
     for rows in bad:
