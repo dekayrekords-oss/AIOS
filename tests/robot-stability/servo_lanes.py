@@ -71,7 +71,7 @@ def lane_survey(allowed):
 
 
 def main():
-    need(len(sys.argv)==2 or (len(sys.argv)==3 and sys.argv[2] in ("minute","complete")), "profile")
+    need(len(sys.argv)==2 or (len(sys.argv)==3 and sys.argv[2] in ("minute","complete","soak")), "profile")
     allowed = os.sched_getaffinity(0)
     need(len(allowed)>=3 and max(allowed)<1024, "three permitted vCPUs required")
     layout = core_layout(allowed)
@@ -80,6 +80,6 @@ def main():
     brain = min(allowed-{ctrl},key=lambda n:(layout[n]==layout[ctrl],scores[n],n))
     eyes = min(allowed-{ctrl,brain},key=lambda n:(layout[n]==layout[ctrl],layout[n]==layout[brain],scores[n],n))
     print("SERVO_AFFINITY",ctrl,brain,eyes,flush=True)
-    subprocess.run([sys.argv[1],str(ctrl),str(brain),str(eyes)],check=True,timeout=85 if len(sys.argv)==3 else 25)
+    subprocess.run([sys.argv[1],str(ctrl),str(brain),str(eyes)],check=True,timeout=335 if sys.argv[2:]==["soak"] else 85 if len(sys.argv)==3 else 25)
 
 if __name__=="__main__": main()

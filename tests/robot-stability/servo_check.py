@@ -6,8 +6,9 @@ import base64, hashlib, math, zlib
 
 PERIOD=1_000_000
 import sys
-if sys.argv[1:] not in ([],["minute"],["complete"]): raise ValueError("profile")
-SECONDS=60 if sys.argv[1:] else 10
+if sys.argv[1:] not in ([],["minute"],["complete"],["soak"]): raise ValueError("profile")
+SECONDS=300 if sys.argv[1:]==["soak"] else 60 if sys.argv[1:] else 10
+COMPLETE=sys.argv[1:] in (["complete"],["soak"])
 WINDOWS=SECONDS*1000
 
 def need(valid, message):
@@ -133,7 +134,7 @@ def analyze():
     print("SERVO_CLOCK",len(ctrl),hashlib.sha256(report).hexdigest(),len(buf))
     for n in range(0,len(buf),3000):
         print("SERVO_CHUNK",n,buf[n:n+3000])
-    if sys.argv[1:]==["complete"]:
+    if COMPLETE:
         report_cases()
         report_proof(ctrl,read("report",7),start)
     # Bind every output to its actual source sample, model and image.
@@ -183,15 +184,15 @@ def analyze():
           "max_advice_age_ns",max(ages,default=0),"positions",len(set(x[6] for x in ctrl)),
           "reasons",sorted(Counter(x[17] for x in ctrl).items()),"max_pub_work_ns",max(r[3]-r[1] for r in ctrl))
     need(all(neural[k]>100 and frames[k]>=15 for k in range(SECONDS)),"overlap per second")
-    if SECONDS==60:
+    if SECONDS>=60:
         print("MINUTE_MOTION",*[moving[k] for k in range(SECONDS)],flush=True)
-        need(sum(frames.values())==1800 and all(frames[k]>=29 for k in range(SECONDS)),
+        need(sum(frames.values())==30*SECONDS and all(frames[k]>=29 for k in range(SECONDS)),
              "full camera workload")
         need(all(r[-1]==start+i*33_333_333 for i,r in enumerate(eyes)),
              "camera skipped an exposure")
-        need(all(sum(moving[j] for j in range(k,k+10))>30 for k in range(0,60,10))
-             and len(ages)>9000 and len(sources)>4500,"motion during every block")
-    if sys.argv[1:]==["complete"]:
+        need(all(sum(moving[j] for j in range(k,k+10))>30 for k in range(0,SECONDS,10))
+             and len(ages)>150*SECONDS and len(sources)>75*SECONDS,"motion during every block")
+    if COMPLETE:
         need(all(frames[k]==30 and neural[k]==1000 for k in range(SECONDS)),
              "full per-second inference and vision workload")
     need(len(set(s[6:] for s in net))>500 and len(set(r[2] for r in eyes))>20, "changing inference and pixels")
