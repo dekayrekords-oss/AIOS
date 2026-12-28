@@ -612,3 +612,33 @@ fn counter_hint_only_postpones_probes_with_room_and_an_iteration_limit() {
     }
     println!("WIRE_BUDGET rates=80 windows=90 probes=7200 snapshots=2048");
 }
+
+#[test]
+fn resident_wait_is_only_for_a_calibrated_virtual_camera_lease() {
+    let mut cases = 0;
+    let mut resident = 0;
+    let mut preserved = 0;
+    for flags in 0..16 {
+        let vision = flags & 1 != 0;
+        let lab = flags & 2 != 0;
+        let retry = flags & 4 != 0;
+        let slack = flags & 8 != 0;
+        for (hz, usable) in [
+            (0u64, false), (99_999_999, false), (100_000_000, true),
+            (2_500_000_000, true), (10_000_000_000, true),
+            (10_000_000_001, false), (u64::MAX, false),
+        ] {
+            let park = controller_can_sleep(vision, lab, hz, retry, slack);
+            if (flags & 3) == 3 && usable {
+                assert!(!park);
+                resident += 1;
+            } else {
+                assert_eq!(park, (flags & 12) == 12);
+                preserved += 1;
+            }
+            cases += 1;
+        }
+    }
+    assert_eq!((cases, preserved, resident), (112, 100, 12));
+    println!("WIRE_RESIDENT cases=112 preserved=100 active=12");
+}

@@ -33,6 +33,13 @@ fn poll_again(start: u64, counter: u64, cycles: u64, groups: u64) -> bool {
     groups < 128 && counter >= start && counter - start < cycles
 }
 
+// Keep the already dedicated control lane busy only in a calibrated
+// virtual vision mission. Interrupts, kernel preemption and revocation
+// continue normally. Other clients use the established timer policy.
+fn controller_can_sleep(vision: bool, lab: bool, rate: u64, retry: bool, slack: bool) -> bool {
+    retry && slack && !(vision && lab && (100_000_000..=10_000_000_000).contains(&rate))
+}
+
 pub(super) fn init(argc: isize, argv: *const *const u8) -> Result<(), isize> {
     let [observation, advice] = bus::args(argc, argv)?;
     bus::initialize(observation, bus::CDR)?;
@@ -92,7 +99,9 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
         let due = grid.next;
         if now < due {
             previous_poll = now;
-            if watch.allow_timer(now) && pace.can_park(due - now) {
+            if controller_can_sleep(
+                vision, lease.lab, polls[0], watch.allow_timer(now), pace.can_park(due - now),
+            ) {
                 sleep_ticks(1);
                 let finish = clock_ns();
                 let delayed = finish.saturating_sub(now);

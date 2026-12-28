@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "cd529dd9b31cb5d7eee6d75cb270509600e03f77c344899905e8652a35ef354d  telemetry.rs" | sha256sum --check
+echo "40c7a1b0634bee462bbec3dc5d446ceb8ad5a17b19bc8591c6fc895c5a187df2  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -76,7 +76,8 @@ assert model.index("if rx.latest_seq() <= seen") < model.index("if schedule.park
 assert "if !lease.live(check)" in model and "if !fresh(sensed, finished, SENSOR_TTL) || !window.permits(sensed, finished)" in model
 assert "progress[8 + bin(finished - sensed)] += 1;" in model
 assert "model_wait combined={}" in src
-for signature in ["fn poll_wait_cycles(", "fn poll_ratio(", "fn poll_again("]:
+assert ctrl.count("if controller_can_sleep(")==1 and "vision, lease.lab, polls[0], watch.allow_timer(now), pace.can_park(due - now)," in ctrl
+for signature in ["fn controller_can_sleep(", "fn poll_wait_cycles(", "fn poll_ratio(", "fn poll_again("]:
     assert ctrl.count(signature)==1
     ix=ctrl.index(signature)
     code+=ctrl[ix:ctrl.index("\n}",ix)+2]+"\n"
@@ -91,6 +92,7 @@ rustc --edition=2021 --test -Dwarnings "${flags[@]}" telemetry.rs -o "$out/wire"
 "$out/wire" --nocapture --test-threads=1 | tee "$out/wire.log"
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
 grep -Fq "WIRE_IDLE checks=24576 supervision=26" "$out/wire.log"
+grep -Fq "WIRE_RESIDENT cases=112 preserved=100 active=12" "$out/wire.log"
 grep -Fq "WIRE_BUDGET rates=80 windows=90 probes=7200 snapshots=2048" "$out/wire.log"
 grep -Fq "WIRE_MODEL_WAIT cases=30996 boundaries=8" "$out/wire.log"
 grep -Fq "WIRE_DRAIN cases=315 busy=210 refused=10786" "$out/wire.log"
