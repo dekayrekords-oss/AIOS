@@ -646,8 +646,11 @@ def engine_mask(mask,layout,shared,lanes):
     need(len(desk)==len(ctrl)==len(model)==1 and desk|model==shared and
          not ctrl&shared and ctrl<=mask and vision==mask-shared-ctrl and
          shared=={i for i in mask if layout[i]==layout[0]},"engine isolation")
-    io=mask-shared-ctrl
-    need(len(io)==1 and io==vision and not io&ctrl,"engine sibling")
+    # A helper created by a desktop operation can inherit the BSP
+    # mask. Give early and late helpers that same singleton from
+    # the start, on the service core, outside the servo's SMT pair.
+    io=set(desk)
+    need(len(io)==1 and io<shared and not io&(ctrl|vision|model),"desktop engine")
     return io
 
 
@@ -660,7 +663,9 @@ def engine_controls():
         topology={i:(0,int(i in {c,d})) for i in mask}
         for x,y in ((a,b),(b,a)):
             plan=({x},{c},{y},{d})
-            assert engine_mask(mask,topology,{a,b},plan)=={d}
+            target=engine_mask(mask,topology,{a,b},plan)
+            assert target=={x} and target is not plan[0]
+            assert target.isdisjoint({y,c,d}) and topology[x]!=topology[c]
             good+=1
     base=({0},{2},{1},{3})
     layout={i:(0,i//2) for i in mask}
@@ -679,6 +684,7 @@ def engine_controls():
         raise AssertionError("accepted unsafe engine mask")
     assert (good,len(bad))==(12,14)
     print("ENGINE_LAYOUTS valid=12 refused=14",flush=True)
+    print("DESKTOP_ENGINE layouts=12 singleton=true servo_core=false",flush=True)
 
 
 def restore_observer(shared):
