@@ -12,6 +12,35 @@ use slide_page::MS;
 include!(env!("AFFINITY_SOURCE"));
 
 #[test]
+fn wait_only_after_a_successful_exposure_and_away_from_the_next_boundary() {
+    let arm = 230_301_010;
+    assert_eq!(PERIOD, 33_333_333);
+    let mut cases = 0;
+    for seq in 1..=2130 {
+        let start = arm + (seq - 1) * PERIOD;
+        let next = start + PERIOD;
+        for at in [start, start + PERIOD/2, next-10_000_001, next-10_000_000, next-1] {
+            for observed in [seq-1, seq, seq+1] {
+                for published in [0, seq, seq+1] {
+                    for lab in [false, true] {
+                        let should_rest = lab && observed == seq && published == seq && at+10_000_000 < next;
+                        let actual = camera_wait_ticks(lab, arm, at, observed, published);
+                        assert_eq!(actual, if should_rest { 8 } else { 1 });
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 191_700);
+    assert_eq!(camera_wait_ticks(true, 0, 0, 1, 1), 1);
+    assert_eq!(camera_wait_ticks(true, 7, 6, 1, 1), 1);
+    assert_eq!(camera_wait_ticks(true, 1, u64::MAX, u64::MAX, u64::MAX), 1);
+    assert_eq!(camera_wait_ticks(true, u64::MAX, u64::MAX, 0, 0), 1);
+    println!("WIRE_EXPOSURE windows=2130 cases={cases}");
+}
+
+#[test]
 fn idle_is_exclusive_to_supervised_live_worker_aps() {
     let mut checks = 0;
     for cpu in [0usize, 1, 2, 3, 4, usize::MAX] {

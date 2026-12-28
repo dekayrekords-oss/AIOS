@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "adc68352f52ddc559aed7a65990d4d2dde8c0344314d45b82e7948a8f7acbf3e  telemetry.rs" | sha256sum --check
+echo "aacc6f574a307bdc18526abdc8f8769b913098e7f23a3d1bf7cdc18c50b723d5  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -38,6 +38,14 @@ for token in ["const LAB_WORKERS: u32 = ", "fn lab_idle_allowed(", "fn lab_ticks
     i=proc.index(token)
     j=proc.index(";",i)+1 if token.startswith("const ") else proc.index("\n}",i)+2
     code+="\n"+proc[i:j]+"\n"
+vision=Path("revision-f/source/user/m1_ai_worker/src/vision.rs").read_text()
+wire=Path("revision-f/source/user/shared/vision_wire.rs").read_text()
+assert "sleep_ticks(camera_wait_ticks(lease.lab, lease.arm, ns, observed, published))" in vision
+assert "if pause || ns < lease.arm" in vision and "lease.live(ns)" in vision and "camera.confirms(id)" in vision
+assert "let seq = (now - self.armed_at) / PERIOD + 1;" in Path("revision-f/source/kernel/src/desktop/vision_feed.rs").read_text()
+i=vision.index("fn camera_wait_ticks(")
+assert "pub const PERIOD: u64 = 33_333_333;" in wire
+code+=vision[i:vision.index("\n}",i)+2]+"\n"
 wait=proc[proc.index("fn idle_spin() {"):]
 wait=wait[:wait.index("\n}")]
 assert wait.index('asm!("cli"') < wait.index("let runnable =") < wait.index("runq_has_runnable_for") < wait.index("if !runnable && tick_now() == before") < wait.index('asm!("sti", "hlt"') < wait.index("LAB_RESUMES")
@@ -53,6 +61,7 @@ rustc --edition=2021 --test -Dwarnings "${flags[@]}" telemetry.rs -o "$out/wire"
 "$out/wire" --nocapture --test-threads=1 | tee "$out/wire.log"
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
 grep -Fq "WIRE_IDLE checks=24576 supervision=26" "$out/wire.log"
+grep -Fq "WIRE_EXPOSURE windows=2130 cases=191700" "$out/wire.log"
 grep -Eq 'test result: ok. [1-9][0-9]+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$out/wire.log"
 grep -Fq 'split_telemetry_orders_marks_at_packet_edges_with_four_fifos_only ... ok' "$out/wire.log"
 grep -Fq 'WIRE_TURN combinations=5460' "$out/wire.log"
