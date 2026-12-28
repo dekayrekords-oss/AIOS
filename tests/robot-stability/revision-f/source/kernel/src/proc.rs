@@ -821,7 +821,17 @@ static SCHED_LOCK: crate::sync_diag::IrqDiagSpinLock<
 /// Acquire the scheduler lock. The guard restores this CPU's interrupt flag on
 /// drop.
 fn lock_sched() -> SchedGuard {
-    SCHED_LOCK.lock()
+    if LAB_IDLE.load(Ordering::Relaxed) != LAB_WORKERS || this_cpu() != 1 {
+        return SCHED_LOCK.lock();
+    }
+    let owner = SCHED_LOCK.diag().owner();
+    let start = crate::arch::x86_64::apic::rdtsc();
+    let guard = SCHED_LOCK.lock();
+    let end = crate::arch::x86_64::apic::rdtsc();
+    if LAB_IDLE.load(Ordering::Acquire) == LAB_WORKERS {
+        lab_record_wait(start, end, owner);
+    }
+    guard
 }
 
 /// The scheduler lock, for a module that must take it but is not `proc`.
@@ -4236,6 +4246,68 @@ const LAB_WORKERS: u32 = 0b1100;
 static LAB_IDLE: AtomicU32 = AtomicU32::new(0);
 static LAB_RESUMES: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
+// Record long scheduler acquisitions in the private lab without printing
+// during a release. CPU 1 is the only writer. Durations include any host
+// preemption in the interval. The owner is only a snapshot before acquisition.
+use core::sync::atomic::AtomicU64 as LabWord;
+
+static WAIT_HZ: LabWord = LabWord::new(0);
+static WAIT_TOTAL: LabWord = LabWord::new(0);
+static WAIT_LONG: LabWord = LabWord::new(0);
+static WAIT_OWNER: [LabWord; 16] = [const { LabWord::new(0) }; 16];
+static WAIT_START: [LabWord; 16] = [const { LabWord::new(0) }; 16];
+static WAIT_SPAN: [LabWord; 16] = [const { LabWord::new(0) }; 16];
+
+fn lab_wait_rank(spans: &[u64; 16], elapsed: u64) -> Option<usize> {
+    let mut slot = 0;
+    for i in 1..spans.len() {
+        if spans[i] < spans[slot] {
+            slot = i;
+        }
+    }
+    (elapsed > spans[slot]).then_some(slot)
+}
+
+fn lab_begin_waits() {
+    WAIT_HZ.store(crate::arch::x86_64::apic::tsc_hz(), Ordering::Relaxed);
+    WAIT_TOTAL.store(0, Ordering::Relaxed);
+    WAIT_LONG.store(0, Ordering::Relaxed);
+    for cell in &WAIT_SPAN {
+        cell.store(0, Ordering::Relaxed);
+    }
+}
+
+fn lab_record_wait(start: u64, end: u64, owner: u16) {
+    let delta = end.saturating_sub(start);
+    WAIT_TOTAL.store(WAIT_TOTAL.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
+    if delta < WAIT_HZ.load(Ordering::Relaxed) / 1000 {
+        return;
+    }
+    WAIT_LONG.store(WAIT_LONG.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
+    let lengths = core::array::from_fn(|i| WAIT_SPAN[i].load(Ordering::Relaxed));
+    if let Some(i) = lab_wait_rank(&lengths, delta) {
+        WAIT_OWNER[i].store(owner as u64, Ordering::Relaxed);
+        WAIT_START[i].store(start, Ordering::Relaxed);
+        WAIT_SPAN[i].store(delta, Ordering::Release);
+    }
+}
+
+fn lab_report_waits() {
+    // Drain any in-progress update before reading the controller counters.
+    // No temporary lock survives across serial output.
+    drop(SCHED_LOCK.lock());
+    crate::kprintln!("[ONBOARD] sched hz={} samples={} slow={}",
+        WAIT_HZ.load(Ordering::Relaxed), WAIT_TOTAL.load(Ordering::Relaxed),
+        WAIT_LONG.load(Ordering::Relaxed));
+    for (i, duration) in WAIT_SPAN.iter().enumerate() {
+        let span = duration.load(Ordering::Acquire);
+        if span != 0 {
+            crate::kprintln!("[ONBOARD] wait start={} span={} owner={}",
+                WAIT_START[i].load(Ordering::Relaxed), span, WAIT_OWNER[i].load(Ordering::Relaxed));
+        }
+    }
+}
+
 fn lab_idle_allowed(
     cpu: usize, flags: u64, mask: u32, rt: u32, scheduling: bool, timer: bool, ticks: u64,
 ) -> bool {
@@ -4273,6 +4345,11 @@ pub(crate) struct LabIdle {
 impl LabIdle {
     pub(crate) fn start(now: u64) -> Option<Self> {
         let ticks = lab_timer_sample()?;
+        // Only the BSP can enter this scope, with a single onboard Pair.
+        if LAB_IDLE.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        lab_begin_waits();
         let initial = core::array::from_fn(|i| LAB_RESUMES[i].load(Ordering::Acquire));
         LAB_IDLE.compare_exchange(0, LAB_WORKERS, Ordering::AcqRel, Ordering::Acquire).ok()?;
         Some(Self { active: true, checked: now, ticks, initial })
@@ -4310,6 +4387,7 @@ impl LabIdle {
             "[ONBOARD] idle resumed2={} resumed3={} restored={} ipi2={} ipi3={}",
             resumed[0], resumed[1], owned, wake2, wake3
         );
+        lab_report_waits();
         owned && wake2 && wake3
     }
 }

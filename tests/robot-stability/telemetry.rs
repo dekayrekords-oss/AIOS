@@ -342,3 +342,21 @@ fn new_result_is_coherent_under_three_independent_readers() {
     assert_eq!(bus.read(),Some(pattern(60_001)));
     println!("WIRE_SHARED writers=1 readers=3 updates=60000 probes=180000 torn=0");
 }
+
+#[test]
+fn wait_rank_retains_the_sixteen_longest_even_with_ties() {
+    let mut slots = [0u64; 16];
+    let mut reference = vec![0u64; 16];
+    for i in 0u64..1024 {
+        let dt = (i * 263) % 239;
+        if let Some(j) = lab_wait_rank(&slots, dt) { slots[j] = dt; }
+        reference.push(dt);
+        reference.sort_unstable_by(|a, b| b.cmp(a));
+        reference.truncate(16);
+        let mut snap = slots;
+        snap.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(&snap[..], reference.as_slice());
+    }
+    assert_eq!(lab_wait_rank(&[u64::MAX; 16], u64::MAX), None);
+    println!("WIRE_RANK cases=1024");
+}
