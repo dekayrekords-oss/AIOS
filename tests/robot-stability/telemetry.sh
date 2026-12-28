@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "4732eb487d1754180a19e2cd8086430c06d0619ebfe707186fe3fe81f95d8a29  telemetry.rs" | sha256sum --check
+echo "2a4428cde9199b311e49ad25fe5dfab7e7d70884f5d1d537e3b7de128fbf6a87  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -74,6 +74,7 @@ i=vision.index("fn camera_wait_ticks(")
 assert "pub const PERIOD: u64 = 33_333_333;" in wire
 code+=vision[i:vision.index("\n}",i)+2]+"\n"
 code+=vision[vision.index("// camera tail begin"):vision.index("// camera tail end")]+"\n"
+assert vision.index("let observed = camera.sequence()")<vision.index("match camera_rest(")<vision.index("CameraRest::Park(ticks) =>")<vision.index("match tail_wait(")
 assert vision.index("if !lease.live(ns)")<vision.index("let observed = camera.sequence()")<vision.index("match tail_wait(")<vision.index("CameraIdle::Revoked => break")<vision.index("sleep_ticks(camera_wait_ticks(")<vision.index("camera.newer(seen, &mut pixels)")<vision.index("!camera.confirms(id)")
 assert "||camera.sequence(),||lease.live(ns)" in vision
 wait=proc[proc.index("fn idle_spin() {"):]
@@ -292,6 +293,7 @@ grep -Fq 'POLL_REFUSALS invalid=19 duplicate=1 sealed=1' "$out/wire.log"
 grep -Fq 'SEND_AUDIT attempts=10000 invalid=7 first_tie=9' "$out/wire.log"
 grep -Fq 'FLIP_SLOTS indices=32 small=65536' "$out/wire.log"
 grep -Fq 'CAMERA_EDGE changing=2048 revoked=8 guards=7 cap=2048' "$out/wire.log"
+grep -Fq 'CAMERA_REST cases=119196 eligible=1204 revoked=1204 changed=2408 endpoints=6' "$out/wire.log"
 grep -Fq 'WIRE_REUSE words=65536 histories=10000' "$out/wire.log"
 grep -Fq 'READ_PEAKS windows=10000 kept=16 pages=314 mapping_rejections=5' "$out/wire.log"
 grep -Fq 'READ_PEAK_REFUSALS rejected=9 sealed=1' "$out/wire.log"

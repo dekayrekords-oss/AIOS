@@ -2141,6 +2141,53 @@ fn publication_receipt_keeps_first_longest_and_refuses_gaps() {
 }
 
 #[test]
+fn simulated_camera_only_rests_after_fresh_matching_publication() {
+    use CameraRest::*;
+    let base=7_000_000_000u64;
+    let mut cases=0;
+    let mut rests=0;
+    for id in 1..=301u64 {
+        let end=base+id*PERIOD;
+        for left in [PERIOD,PERIOD-1,10_000_001,10_000_000,9_999_999,6_000_000,
+                     5_000_001,5_000_000,4_999_999,1,0] {
+            let now=end-left;
+            for servo in [false,true] {
+                for lab in [false,true] {
+                    for observed in [id-1,id,id+1] {
+                        for done in [id-1,id,id+1] {
+                            let want=servo && lab && observed==id && done==id &&
+                                     now>=end-10_000_000 && now<end-5_000_000;
+                            let (mut leases,mut reads)=(0,0);
+                            let state=camera_rest(servo,lab,base,now,observed,done,
+                                ||{leases+=1;true},||{reads+=1;observed});
+                            if want {
+                                assert_eq!((state,leases,reads),(Park(4),1,1));
+                                assert_eq!(camera_rest(servo,lab,base,now,id,id,||false,||panic!()),Revoked);
+                                for changed in [id-1,id+1] {
+                                    assert_eq!(camera_rest(servo,lab,base,now,id,id,||true,||changed),Recheck);
+                                }
+                                rests+=1;
+                            } else {
+                                assert_eq!((state,leases,reads),(Existing,0,0));
+                            }
+                            cases+=1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (arm,now,observed) in [(0,PERIOD-7_000_000,1),(9,8,1),(1,u64::MAX,u64::MAX),
+                                (u64::MAX,u64::MAX,1),(1,PERIOD-7_000_000,0)] {
+        assert_eq!(camera_rest(true,true,arm,now,observed,observed,||panic!(),||panic!()),Existing);
+    }
+    let arm=u64::MAX-(PERIOD-7_000_000);
+    assert_eq!(camera_rest(true,true,arm,u64::MAX,1,1,||true,||1),Park(4));
+    assert_eq!((cases,rests),(119196,1204));
+    println!("CAMERA_REST cases=119196 eligible=1204 revoked=1204 changed=2408 endpoints=6");
+}
+
+#[test]
 fn fresh_camera_reads_are_bounded_and_recheck_the_lease() {
     use CameraIdle::*;
     let end=100+PERIOD;

@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "f69348bbc51074fe0be936d7b4e4f5fd150b9f9d7df81767205077d3a47a4afc",
+    "runner.py": "8e9c7e530f702ceb3c93f5aa64e847de2fae4cbc487acce1f2e22e1ff6df8ac9",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -689,8 +689,8 @@ def restore_observer(shared):
 
 def controller_core(mask,layout,shared,lanes):
     # Check the four original roles before assigning the two physical cores.
-    # The controller may move to the camera's logical CPU. Every other
-    # job thread stays off the primary, including the emulator I/O pool.
+    # The controller may move to the camera's logical CPU. Keep the
+    # emulator I/O pool and observer away from this pair.
     home=distinct_lanes(mask,layout,shared,lanes)
     desk,pair,model,vision=control_pair(mask,layout,shared,home)
     need(len(mask)==4 and mask==set(range(4)) and 0 in shared and pair==home[1]|home[3]
@@ -810,6 +810,57 @@ def retained_controls():
     print("KEEP_CAMERA valid=12 refused=672",flush=True)
 
 
+def paired_plan(lanes,services,engine,current,selected):
+    # Keep the camera fixed. No other emulator thread on the primary.
+    # Only the normal scheduler may place the controller on the sibling.
+    fixed=sole_start(lanes,services,engine)
+    keep_camera(fixed,services,engine,fixed)
+    need(lanes==current and len(lanes[1])==2 and lanes[3]<lanes[1] and
+         lanes[1].isdisjoint(services) and lanes[1]-lanes[3]==fixed[1]=={selected},
+         "invalid pair with fixed camera")
+    return lanes
+
+
+def sibling_list(mask):
+    if len(mask)==1:
+        return str(next(iter(mask)))
+    a,b=sorted(mask)
+    return f"{a}-{b}" if b==a+1 else f"{a},{b}"
+
+
+def core_totals(mask):
+    readings=host_counts(mask,Path("/proc/schedstat").read_text())
+    need(len(readings)==2, "two logical CPUs")
+    return tuple(map(sum,zip(*readings.values())))
+
+
+def paired_controls():
+    import itertools
+    need(sibling_list({2})=='2' and sibling_list({2,3})=='2-3' and sibling_list({1,3})=='1,3', 'CPU list encoding')
+    ok=bad=0
+    for a,b,c,d in itertools.permutations(range(4)):
+        if 0 not in (a,b):
+            continue
+        lanes=({a},{c,d},{b},{d})
+        need(paired_plan(lanes,{a,b},{b},lanes,c)==lanes,
+             "camera must stay on its own logical CPU")
+        ok+=1
+        for i in range(4):
+            for mask in (set(),{a},{b},{c},{d},{4},{a,b},{c,d}):
+                if mask==lanes[i]:
+                    continue
+                wrong=tuple(mask if j==i else lane for j,lane in enumerate(lanes))
+                for planned in (lanes,wrong):
+                    try:
+                        paired_plan(planned,{a,b},{b},wrong,c)
+                    except RuntimeError:
+                        bad+=1
+                    else:
+                        raise AssertionError("changed role admitted")
+    need((ok,bad)==(12,672),"unchanged vCPU plan coverage")
+    print("PAIR_COVER valid=12 refused=672",flush=True)
+
+
 def camera_loaded(log):
     stamp=rb"\[ONBOARD\] loaded_ms=\[Some\((\d+)\), Some\((\d+)\), Some\((\d+)\)\]"
     found=re.findall(stamp,log)
@@ -920,6 +971,8 @@ def workers():
     handoff_controls()
     sole_controls()
     retained_controls()
+    cohort_controls()
+    paired_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
     time.sleep(12)
@@ -936,8 +989,8 @@ def workers():
     need(shared and all(layout[c] != layout[ctrl] for c in shared),
          "auxiliary work on controller core")
     lanes,io=controller_core(before,layout,shared,lanes)
-    lanes=sole_start(lanes,shared,io)
-    need(lanes[1]=={ctrl},"surveyed home")
+    paired_plan(lanes,shared,io,lanes,ctrl)
+    need(lanes[1]-lanes[3]=={ctrl},"surveyed home")
     need(io==lanes[2] and io.isdisjoint(lanes[0]|lanes[1]) and
          io|lanes[0]==shared, "unexpected service pairing")
     print("SERVICE_PAIR desktop",next(iter(lanes[0])),"model_io",next(iter(io)),flush=True)
@@ -1009,12 +1062,42 @@ def slice_controls():
     print("SLICE_CONTROLS verified=16 refused=10", flush=True)
 
 
+def cohort_member(status, pid, tid, cpu, uid):
+    # Read the kernel's CPU list on the owned task path, not by global TID.
+    expected={"Tgid":str(pid), "Pid":str(tid), "Uid":" ".join([str(uid)]*4),
+              "Cpus_allowed_list":str(cpu)}
+    actual={}
+    for line in status.splitlines():
+        key,sep,raw=line.partition(":")
+        if key in expected:
+            need(sep and key not in actual, "duplicate cohort field")
+            actual[key]=" ".join(raw.split())
+    need(actual==expected, "owned cohort identity or affinity")
+
+
+def cohort_controls():
+    good="Tgid:\t71\nPid:\t73\nUid:\t44 44 44 44\nCpus_allowed_list:\t3\n"
+    cohort_member(good,71,73,3,44)
+    bad=[good+good,good.replace("71","72"),good.replace("73","72"),
+         good.replace("44 44","44 45"),good.replace("\t3","\t2"),
+         good.replace("\t3","\t2-3"),good.split("Cpus_allowed_list")[0]]
+    for x in bad:
+        try:
+            cohort_member(x,71,73,3,44)
+        except RuntimeError:
+            continue
+        raise RuntimeError("unexpected cohort admission")
+    print("COHORT_CONTROLS accepted 1 rejected",len(bad),flush=True)
+
+
 class Placement:
     def __init__(self, child, masks):
         self.child = child
         self.shared, self.lanes, self.io = masks
         self.tasks = {}
         self.residence = []
+        self.cohort = []
+        self.dense_count = 0
         self.released = False
         self.base = Path("/proc",str(child.pid),"task")
 
@@ -1097,13 +1180,14 @@ class Placement:
         for tid, (n,key) in self.tasks.items():
             need(os.path.samestat(key,self.owned(tid)), "changed vCPU")
             if n==1:
-                home=self.lanes[1]
-                need(sole_handoff(self.lanes,self.shared,self.io)[1]==home and
+                home=self.lanes[1]-self.lanes[3]
+                need(sole_start(self.lanes,self.shared,self.io)[1]==home and
                      home.isdisjoint(self.shared|self.io|self.lanes[3]),"control home")
                 os.sched_setaffinity(tid,home)
                 need(os.path.samestat(key,self.owned(tid)) and os.sched_getaffinity(tid)==home,
                      "controller bootstrap placement")
-                print("INITIAL_HOME",next(iter(home)),flush=True)
+                self.primary,=home
+                print("INITIAL_HOME",self.primary,flush=True)
             os.sched_setaffinity(tid,self.lanes[n])
             need(os.path.samestat(key,self.owned(tid)), "vCPU disappeared")
         self.leader_key = self.owned_leader()
@@ -1129,7 +1213,7 @@ class Placement:
             masks[lane]=os.sched_getaffinity(tid)
             need(os.path.samestat(anchor,self.owned(tid)),"changed vCPU at arm")
         need(set(masks)==set(range(4)),"worker count at arm")
-        plan=keep_camera(self.lanes,self.shared,self.io,tuple(masks[i] for i in range(4)))
+        plan=paired_plan(self.lanes,self.shared,self.io,tuple(masks[i] for i in range(4)),self.primary)
         pending()
         self.released=True
         print("CAMERA_CONFIRMED",loaded,"prearm_bytes",0,
@@ -1169,6 +1253,69 @@ class Placement:
         print("ENGINE_CENSUS",next(iter(self.io)),helpers,flush=True)
         return stats
 
+    def sample_members(self):
+        pid=self.child.pid
+        uid=os.getuid()
+        need(self.child.poll() is None and uid>0 and self.released and
+             os.sched_getaffinity(0)==self.shared and
+             self.lanes[1].isdisjoint(self.shared|self.io), "cohort context")
+        names=os.listdir(self.base)
+        need(5<=len(names)<=128, "owned thread count")
+        stable=set()
+        gone=0
+        for name in names:
+            tid=int(name)
+            base=self.base/name
+            anchor=None
+            mask=self.io
+            if tid in self.tasks:
+                lane,anchor=self.tasks[tid]
+                mask=self.lanes[lane]
+            elif tid==pid:
+                anchor=self.leader_key
+            cpu=sibling_list(mask)
+            try:
+                key=base.stat()
+                status=(base/"status").read_text()
+                after=base.stat()
+            except (FileNotFoundError,ProcessLookupError):
+                need(anchor is None, "missing fixed member")
+                gone+=1
+                continue
+            need(os.path.samestat(key,after) and (anchor is None or os.path.samestat(anchor,key)),
+                 "cohort membership changed")
+            cohort_member(status,pid,tid,cpu,uid)
+            stable.add(tid)
+        need(self.child.poll() is None and set(self.tasks)|{pid}<=stable and
+             len(stable)+gone==len(names), "incomplete cohort census")
+        return len(stable)-len(self.tasks),gone
+
+    def export_cohort(self):
+        rows=self.cohort
+        need(2<=len(rows)<=8192 and len(rows)==self.dense_count, "cohort count")
+        # Emit deltas from a common first observation, never task IDs,
+        # absolute clocks, CPU totals, names or any raw process records.
+        epoch=rows[0][5:8]
+        baseline=rows[0][14:17]
+        packed=[]
+        for i,(idx,t1,t2,t3,t4,*rest) in enumerate(rows):
+            need(i==0 or rows[i-1][0]+1==idx,"cohort gap")
+            a,b=rest[:3],rest[3:6]
+            need(all(0<=x<=y<=z for x,y,z in zip(epoch,a,b)), "processor totals")
+            if i:
+                need(all(x<=y for x,y in zip(rows[i-1][8:11],a)), "processor rewind")
+            sample=rest[9:12]
+            prior=rows[i-1][14:17] if i else baseline
+            need(len(sample)==3 and all(x<=y for x,y in zip(prior,sample)), "camera rewind")
+            packed.append((idx,t1,t2,t3,t4,*(x-y for x,y in zip(a+b,epoch*2)),*rest[6:9],
+                           *(x-y for x,y in zip(sample,baseline))))
+        print("COHORT_PAIR two_cpus=2 workers=2 stride=64",flush=True)
+        raw=json.dumps(packed,separators=(",",":")).encode("ascii")
+        buf=base64.b64encode(zlib.compress(raw,9)).decode("ascii")
+        print("COHORT_HOST",len(rows),digest(raw),len(buf))
+        for offset in range(0,len(buf),3000):
+            print("COHORT_TRACE",offset,buf[offset:offset+3000])
+
     def track_control(self, samples, dense):
         # Owned emulator only. Reuse an existing poll and never wake a guest.
         now = time.monotonic_ns()
@@ -1179,7 +1326,21 @@ class Placement:
         base = self.base/str(tid)
         need(os.path.samestat(key,base.stat()) and os.sched_getaffinity(tid)==self.lanes[1],
              "pinned controller identity")
+        if dense:
+            cam,cam_key=next((t,k) for t,(n,k) in self.tasks.items() if n==3)
+            peer=self.base/str(cam)
+            need(os.path.samestat(cam_key,peer.stat()),"camera scheduler identity")
+            start=time.monotonic_ns()
+            left=core_totals(self.lanes[1])
+            pre=time.monotonic_ns()
         counters = tuple(int(x) for x in (base/"schedstat").read_text().split())
+        if dense:
+            camera=tuple(int(x) for x in (peer/"schedstat").read_text().split())
+            post=time.monotonic_ns()
+            right=core_totals(self.lanes[1])
+            end=time.monotonic_ns()
+            need(len(camera)==3 and min(camera)>=0 and os.path.samestat(cam_key,peer.stat())
+                 and os.sched_getaffinity(cam)==self.lanes[3],"camera scheduler counters")
         changes = dict(s.split(":",1) for s in (base/"status").read_text().splitlines()
                        if s.startswith(("voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:")))
         voluntary = int(changes["voluntary_ctxt_switches"])
@@ -1192,9 +1353,18 @@ class Placement:
         need(len(self.residence)==len(samples),"controller sample alignment")
         samples.append((now, stamp, *counters, voluntary, involuntary, int(dense)))
         self.residence.append(cpu)
+        if dense:
+            need(now<=start<=pre<=post<=end<=stamp, "counter bracketing")
+            audit=time.monotonic_ns()
+            helpers,gone=self.sample_members() if self.dense_count%64==0 else (0,0)
+            cost=time.monotonic_ns()-audit
+            self.cohort.append((len(samples)-1,start-now,pre-now,post-now,end-now,
+                                *left,*right,helpers,gone,cost,*camera))
+            self.dense_count+=1
 
     def report(self):
         after = self.snapshot()
+        self.export_cohort()
         if self.released:
             print("STEADY_MAP",[sorted(x) for x in self.lanes],flush=True)
         print("CONTROL_RESIDENCE",len(self.residence),"".join(map(str,self.residence)),flush=True)
