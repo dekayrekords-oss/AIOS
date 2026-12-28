@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "d9e47a84212087981723d0deaa4d54606d0d215212525c7c2ce838877dc2bfc3",
-    "from-fat.efi": "d9e47a84212087981723d0deaa4d54606d0d215212525c7c2ce838877dc2bfc3",
-    "base.img": "aedd140b2c25044f07b33191613c609dd224f8b845adef6da1d25eca7f8d40f1"
+    "aios-kernel.efi": "3fdd24df0aaaadbef921b83f329a7401b373aad6692a7d1be38f2a11f02f5998",
+    "from-fat.efi": "3fdd24df0aaaadbef921b83f329a7401b373aad6692a7d1be38f2a11f02f5998",
+    "base.img": "e48e9250c0122043d4cee0dd16b4883420ca37556ef1e510628f4d1682b39858"
 }
 SOURCE = {
     "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
@@ -937,6 +937,14 @@ def retired(run):
          raw.index(b"[ONBOARD] armed=")<raw.index(b"[ONBOARD] activation_done=")<
          raw.index(CLOSED),"activation timing or retirement")
     print("BOOT_HANDOFF",arm,ready,until,arm-ready,flush=True)
+    billing=re.findall(rb"\[ONBOARD\] in_place=(\d+) charged=(\d+) quantum=(\d+)\r?\n",raw)
+    need(len(billing)==raw.count(b"[ONBOARD] in_place=")==1 and
+         raw.index(b"[ONBOARD] activation_done=")<raw.index(b"[ONBOARD] in_place=")<
+         raw.index(CLOSED),"retired billing")
+    placed,charged,quantum=map(int,billing[0])
+    need(quantum==50 and (placed==0)==(charged==0) and
+         0<=placed*quantum<=charged<2**64,"in-place accounting")
+    print("QUANTUM_RECORD",placed,charged,quantum,flush=True)
     counts = re.findall(rb"\[ONBOARD\] sched hz=(\d+) samples=(\d+) slow=(\d+)", raw)
     events = re.findall(rb"\[ONBOARD\] wait start=(\d+) span=(\d+) owner=(\d+)", raw)
     need(len(counts) == raw.count(b"[ONBOARD] sched ") == 1, "scheduler counters")
