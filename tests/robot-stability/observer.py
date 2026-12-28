@@ -410,6 +410,7 @@ class Tap:
         self.tx, self.rx = tx, rx
         self.starting = False
         self.halt = threading.Event()
+        self.delay_tail = threading.Event()
         self.abort = threading.Event()
         self.error = None
         self.joints = {}
@@ -474,6 +475,7 @@ class Tap:
         turn = since = resume = fresh = 0
         rejoined = []
         quiet_at = quiet_head = quiet_first = quiet_join = 0
+        freeze = advances = stop_ns = at_stop = 0
         trace = bytearray()
         poll_at = time.monotonic_ns()
         widest = this_gap = max_read = max_parse = max_reply = max_sensor = 0
@@ -489,6 +491,7 @@ class Tap:
             if self.halt.is_set() and not final:
                 nonce += 1
                 final = nonce
+                stop_ns, at_stop = now, waiting
                 msg = request(255, final, cursor, True, True)
                 assert os.write(self.tx, msg) == len(msg)
                 end = now + 1000*MS
@@ -530,8 +533,22 @@ class Tap:
                     answer = end_batch(block, final, cursor, stamp, True)
                     assert answer is not None
                     self.final, suffix = answer
+                    previous = self.live.verified
+                    pending = len(self.live.pending)
+                    assert freeze == cursor and head - cursor >= 60 and advances >= 4
+                    assert 64 <= len(suffix) <= DEEP_DEPTH
+                    assert self.final - cursor == len(suffix)
+                    assert pending >= advances and 0 < stop_ns <= received < end
                     self.append(suffix)
                     self.live.finish()
+                    assert self.live.verified - previous == pending
+                    # Stop may supersede an as yet unpacked request. If the
+                    # stream packet was already started it must finish first.
+                    assert not waiting or waiting == at_stop == final - 1
+                    print("TAIL_RECONCILED cursor", cursor, "head", head, "last", self.final,
+                          "samples", len(suffix), "bytes", len(block), "advances", advances,
+                          "verified", pending, "open_at_stop", at_stop, "superseded", waiting,
+                          "stop_to_final_ns", received - stop_ns, flush=True)
                     assert quiet_at and quiet_join >= quiet_first > quiet_head >= 6600
                     assert rejoined == [2, 4, 6] and not since
                     print("CREDIT_RETIRE outstanding", waiting, "stop", final,
@@ -615,6 +632,15 @@ class Tap:
                         continue
                     resume = head
                     assert fresh >= 4 and 80 <= resume - since <= 110
+                if self.delay_tail.is_set():
+                    # Keep receiving validated live readings until the existing
+                    # stop. Only the final record can complete this archive.
+                    assert rejoined == [2, 4, 6] and not since and quiet_join
+                    if not freeze:
+                        freeze = cursor
+                    assert cursor == freeze
+                    advances += int(advanced)
+                    continue
                 self.append(rows)
                 cursor = len(self.joints)
                 if resume and cursor == head:

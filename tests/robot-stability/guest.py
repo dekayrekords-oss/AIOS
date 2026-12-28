@@ -41,7 +41,7 @@ SOURCE = {
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
-    "observer.py": "839028071e0947d669f3e47a397a26e457146d281083eb56e2e13ade96a013aa",
+    "observer.py": "9b5fa42f626f4886e98634a7963a2b0e93dc3811499301525571403a30ac9285",
     "runner.py": "820a960c45250f2b3b9b773587bf9e1b5275cd14a96b86ffa608e63a1ff6d996",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
@@ -246,6 +246,10 @@ def exercise(run, vm, observer_tap, verify, chat):
                 shots += 1
                 while target <= seq:
                     target = next(targets, 1 << 40)
+            if seq >= 2118 and not observer_tap.delay_tail.is_set():
+                # Roughly 100 control periods before the unchanged stop.
+                need(shots == 171, "last screen capture not complete")
+                observer_tap.delay_tail.set()
             if seq >= 2130 and ending is None:
                 observer_tap.retire()
                 ending = time.monotonic() + 9
