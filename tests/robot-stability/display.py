@@ -376,4 +376,8 @@ if __name__ == "__main__":
     with socket.socket(fileno=int(sys.argv[2])) as peer, socket.socket(fileno=int(sys.argv[3])) as link:
         core.need(peer.family==link.family==socket.AF_UNIX and peer.getpeername()==link.getpeername()==""
                   and peer.type==socket.SOCK_STREAM and link.type==socket.SOCK_SEQPACKET, "peers")
+        affinity = os.sched_getaffinity(0)
+        core.need(len(affinity)==1, "private display lane")
         serve(peer,link,int(sys.argv[4]))
+        core.need(os.sched_getaffinity(0)==affinity, "display lane changed")
+        print("SCREEN_LANE",sorted(affinity),flush=True)

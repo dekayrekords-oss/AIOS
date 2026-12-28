@@ -39,7 +39,7 @@ PINS = {
     "base.img": "0f4f88681f137ef6d2497dd75ae9add5320d0030e3227e9fdbdb2b5c6dfdeaba"
 }
 SOURCE = {
-    "display.py": "3bf7801e9b418b20b2217ce4e01b426dbf77b2691eb9305697b127a60d73d12e",
+    "display.py": "a866c8fba5a6ba889ac78d0ff82621a794d1353890bd1446efafa0cd141fad78",
     "probe.py": "03bad089f00240fcd13c6fda6afe2c000899ac487159a648ee50734efd8b4a4e",
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
@@ -226,7 +226,16 @@ class Placement:
             need(os.path.samestat(key,self.owned(tid)), "changed vCPU")
             os.sched_setaffinity(tid,self.lanes[n])
             need(os.path.samestat(key,self.owned(tid)), "vCPU disappeared")
+        # This process was started paused. Its main thread services timers
+        # and virtual I/O. Keep it off the screen receiver's logical CPU.
+        pid = self.child.pid
+        self.main_key = (self.base/str(pid)).stat()
+        need(self.child.poll() is None and os.getuid()!=0 and pid not in self.tasks
+             and os.path.samefile("/proc/%d/exe" % pid, core.EMULATOR)
+             and os.sched_getaffinity(pid)==self.shared, "owned emulator main")
+        os.sched_setaffinity(pid,self.lanes[3])
         self.before = self.snapshot()
+        print("IO_LAYOUT reader",sorted(self.lanes[2]),"loop",sorted(self.lanes[3]),flush=True)
         print("CPU_MAP guest", [sorted(x) for x in self.lanes],
               "shared",sorted(self.shared),flush=True)
 
@@ -243,6 +252,11 @@ class Placement:
                 continue
             if tid not in self.tasks:
                 need(actual and actual <= self.shared, "unexpected QEMU placement")
+                if tid==self.child.pid:
+                    need(actual==self.lanes[3] and os.path.samestat(self.main_key,(self.base/name).stat()),
+                         "emulator event loop identity")
+                    stats[4] = list(map(int, (self.base/name/"schedstat").read_text().split()))
+                    need(len(stats[4])==3, "event loop counters")
                 continue
             n,key = self.tasks[tid]
             need(os.path.samestat(key, self.owned(tid)) and actual==self.lanes[n],
@@ -250,11 +264,14 @@ class Placement:
             info = (self.base/name/"schedstat").read_text()
             stats[n] = list(map(int, info.split()))
             need(len(stats[n])==3, "worker run counters")
-        need(sorted(stats)==[0,1,2,3], "worker census")
+        need(sorted(stats)==[0,1,2,3,4], "worker and loop census")
         return stats
 
     def report(self):
         after = self.snapshot()
+        delta = [b-a for a,b in zip(self.before[4],after[4])]
+        need(delta[0]>0 and min(delta)>=0, "event loop clock")
+        print("IO_CLOCK run_ns",delta[0],"ready_ns",delta[1],"turns",delta[2],flush=True)
         for n in range(4):
             delta = [b-a for a,b in zip(self.before[n], after[n])]
             need(delta[0]>0 and min(delta)>=0, "per-worker clock")
@@ -480,7 +497,18 @@ def operate(run, media, verify, built, masks):
         pixels, peer = socket.socketpair(socket.AF_UNIX)
         stack.enter_context(pixels)
         stack.enter_context(peer)
-        reader = stack.enter_context(display.reader(run, env, pixels))
+        shared, lanes = masks
+        need(os.sched_getaffinity(0)==shared and lanes[2]<shared and lanes[3]<shared
+             and lanes[2].isdisjoint(lanes[3]), "service pair")
+        # Only this calling thread is narrowed, solely while creating the
+        # reader. Its GIO thread inherits the same mask. Restore on any exit.
+        try:
+            os.sched_setaffinity(0, lanes[2])
+            reader = stack.enter_context(display.reader(run, env, pixels))
+        finally:
+            os.sched_setaffinity(0, shared)
+        need(os.sched_getaffinity(0)==shared and reader.proc.poll() is None
+             and os.sched_getaffinity(reader.proc.pid)==lanes[2], "reader lane")
         core.census("launch", run, 3072)
         verify()
         inherited = tuple(f for f, _, _ in media.fds) + (control.fileno(),)
