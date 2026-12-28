@@ -37,11 +37,11 @@ PINS = {
     "base.img": "ac6f7a75f5daf5c7d1bb385197c255341b3e9ad2039ae64dd8a49745def85c41"
 }
 SOURCE = {
-    "probe.py": "eb44eadb61ecbdb67e764f5901a2da58c868302325f3e038d499737ed1e13eeb",
+    "probe.py": "0494cee9b3ea67b896a14a1086a4a823cbcdd97f91797622acc498837440f158",
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
-    "observer.py": "05e966d30f37ecd2e540ae7e02306ec1026135b85851c3d1e606b30db50006c6",
+    "observer.py": "dcb1910f3b31a2eff06b8c2ce1f34f91c7aa6bfd994400fb09840628453dbde5",
     "runner.py": "92552753ea206ebe9453c649233eadf64d272b0f4738103dc66049ef10abd6bd",
     "witness.py": "12f059d5358eb79cd5e8872c918e06a85dca25c694bbc98f664883480e831828",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
@@ -226,11 +226,15 @@ def exercise(run, vm, observer_tap, verify, chat):
             if (not report and seq) or seq >= report + 360:
                 print("EXPOSURE", seq, "wall", round(now-vm.started, 3), flush=True)
                 report = seq
-            tick=len(observer_tap.joints)
-            sample=(tick, *observer_tap.joints[tick]) if tick else (0,0,0,0)
-            chat.probe.update(observer_tap.joints,tick)
+            snapshot = observer_tap.live.last
+            sample = snapshot[0]
+            chat.probe.update(observer_tap.joints, snapshot)
             chat.poll(seq,sample)
             chat.drive(vm,seq)
+            # Delay only the archive cursor during the three successful
+            # questions. Never delay a credit, key or control release.
+            if chat.sent in (2, 4, 6) and chat.keys == ["ret"]:
+                observer_tap.challenge = chat.sent
             if seq and seq >= target:
                 verify()
                 p = run / ("sim%04d.ppm" % target)

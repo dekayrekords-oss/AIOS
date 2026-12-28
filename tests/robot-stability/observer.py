@@ -176,6 +176,7 @@ class PresentationClock:
 
 def controls():
     clock_controls()
+    live_controls()
     # Reject a corrupt suffix without consuming the next valid record.
     sample = struct.pack('<QIH', 4000000, 250000 | (160 << 19), 0)
     good = request(255, 17, 0, True, True)
@@ -317,6 +318,93 @@ def clock_controls():
     print("CREDIT_CLOCK_SPLITS", count, flush=True)
 
 
+class LiveHead:
+    """Single reader of the wire. Consumers only take an immutable snapshot.
+
+    A24 includes a complete current CDR even when its history prefix does
+    not reach that sample. The archive remains the only ordered ROS stream.
+    """
+    def __init__(self):
+        self.last = ((0, 0, 0, 0), 0, 0)
+        self.last_cdr = None
+        self.pending = {}
+        self.heads = self.verified = self.repeated = self.max_pending = 0
+
+    def publish(self, current, cursor, issued):
+        # Only called after validation of the record, current CDR and RTT.
+        now = (current["tick"], current["sample"], current["um"], current["speed"])
+        tick, stamp, _, _ = now
+        cdr = current["cdr"]
+        previous = self.last[0]
+        assert issued > 0 and len(cdr) == 80
+        assert 0 <= tick - cursor <= DEEP_DEPTH, ("unrecoverable cursor", tick, cursor)
+        if tick == previous[0]:
+            assert now == previous and cdr == self.last_cdr, "conflicting live sample"
+            self.repeated += 1
+            # A duplicate must never make an old observation younger.
+            return
+        assert tick > previous[0] and stamp > previous[1], "regressed live sample"
+        assert tick > cursor and tick not in self.pending
+        assert len(self.pending) < DEEP_DEPTH
+        self.pending[tick] = (stamp, cdr)
+        self.heads += 1
+        self.max_pending = max(self.max_pending, len(self.pending))
+        self.last_cdr = cdr
+        # Keep host and guest clocks separate. Age is bounded by the full
+        # request interval plus the guest's own sample-to-pack interval.
+        self.last = (now, issued, current["sent"] - stamp)
+
+    def archived(self, tick, stamp, cdr):
+        if tick in self.pending:
+            assert self.pending[tick] == (stamp, cdr), "live/archive disagreement"
+            del self.pending[tick]
+            self.verified += 1
+
+    def finish(self):
+        assert self.heads and not self.pending and self.heads == self.verified
+        print("LIVE_HEAD unique", self.heads, "matched", self.verified, "repeated", self.repeated,
+              "max_pending", self.max_pending, flush=True)
+
+
+def live_controls():
+    def row(tick):
+        # The wire decoder is tested separately. These are opaque payloads
+        # for the live-versus-archive identity check.
+        return dict(tick=tick, sample=tick*MS, sent=tick*MS+10, um=250000,
+                    speed=0, cdr=struct.pack("<I",tick)*20)
+
+    def refuse(fn, *args):
+        try:
+            fn(*args)
+        except AssertionError:
+            return
+        raise AssertionError("invalid head accepted")
+
+    heads = LiveHead()
+    for tick in range(1, DEEP_DEPTH+1):
+        heads.publish(row(tick), 0, tick)
+        snap = heads.last
+        heads.publish(row(tick), 0, tick+1)
+        assert snap == heads.last and snap[0][0] == tick
+    assert len(heads.pending) == heads.max_pending == DEEP_DEPTH
+    last = row(DEEP_DEPTH)
+    broken = bytes(80)
+    refuse(heads.publish, row(DEEP_DEPTH+1), 0, 250)
+    refuse(heads.publish, row(DEEP_DEPTH-1), 0, 250)
+    refuse(heads.publish, dict(last, speed=1), 0, 250)
+    refuse(heads.publish, dict(last, cdr=broken), 0, 250)
+    refuse(heads.archived, 1, MS, broken)
+    refuse(heads.archived, 1, MS+1, row(1)["cdr"])
+    refuse(heads.finish)
+    for tick in range(1, DEEP_DEPTH+1):
+        heads.archived(tick, tick*MS, row(tick)["cdr"])
+    assert not heads.pending and heads.heads == heads.verified == heads.repeated == DEEP_DEPTH
+    heads.publish(last, DEEP_DEPTH, 260)
+    assert not heads.pending and heads.last == snap
+    refuse(heads.publish, dict(row(DEEP_DEPTH+1), sample=MS), DEEP_DEPTH, 261)
+    print("LIVE_CONTROLS capacity", DEEP_DEPTH, "refusals", 8, flush=True)
+
+
 class Tap:
     def __init__(self, tx, rx):
         self.tx, self.rx = tx, rx
@@ -325,6 +413,10 @@ class Tap:
         self.abort = threading.Event()
         self.error = None
         self.joints = {}
+        self.live = LiveHead()
+        # Foreground sets a monotonic turn number. Only the ROS reader
+        # manages the history cursor and verifies reassembly.
+        self.challenge = 0
         self.cdr = hashlib.sha256()
         self.clock = PresentationClock()
         self.thread = threading.Thread(target=self.pump, name="ROS-observer", daemon=True)
@@ -370,6 +462,7 @@ class Tap:
                 dt = ns-prior
                 assert dt > 0 and (dt <= 20*MS or v == 0)
                 assert u == origin + (1 if v >= 0 else -1) * (abs(v)*dt//MS)
+            self.live.archived(tick, ns, msg)
             self.joints[tick] = ns, u, v
             self.cdr.update(struct.pack("<Q", tick) + msg)
 
@@ -378,6 +471,8 @@ class Tap:
         issued = cursor = head = sample = bursts = latest = 0
         pauses = lag = head_end = joined = 0
         blocked = False
+        turn = since = resume = fresh = 0
+        rejoined = []
         trace = bytearray()
         poll_at = time.monotonic_ns()
         widest = this_gap = max_read = max_parse = max_reply = max_sensor = 0
@@ -435,6 +530,10 @@ class Tap:
                     assert answer is not None
                     self.final, suffix = answer
                     self.append(suffix)
+                    self.live.finish()
+                    assert rejoined == [2, 4, 6] and not since
+                    print("CREDIT_RETIRE outstanding", waiting, "stop", final,
+                          "suffix", len(suffix), flush=True)
                     assert self.final == len(self.joints) >= head >= cursor > 1000
                     assert bursts > 200 and self.clock.count > 12
                     assert head_end and 60 <= head_end-lag <= 110 and joined >= head_end
@@ -458,6 +557,9 @@ class Tap:
                 assert current["sample"] >= sample and current["tick"] >= head
                 waiting = 0
                 if final:
+                    assert received-issued < 120*MS, "late in-flight reply during retirement"
+                    self.live.publish(current, cursor, issued)
+                    print("CREDIT_INFLIGHT nonce", current["nonce"], "us", (received-issued)//1000, flush=True)
                     continue   # suffix includes everything after the same cursor
                 elapsed = received-issued
                 sensor = current["sent"]-current["sample"]
@@ -475,6 +577,7 @@ class Tap:
                           "guest_sample_send_ns", sensor, "pending_bytes", len(trace), flush=True)
                 assert received-issued < 120*MS, ("late burst", current["nonce"], current["tick"],
                     "elapsed_ns", elapsed, "host_gap_ns", gap, "guest_age_ns", sensor)
+                self.live.publish(current, cursor, issued)
                 due = max(issued+13*MS, issued+(len(block)*S+BURST_BUDGET-1)//BURST_BUDGET)
                 latest = max(latest, received-issued+current["sent"]-current["sample"])
                 advanced = current["tick"] > head
@@ -492,8 +595,25 @@ class Tap:
                     blocked = False
                     head_end = head
                     assert pauses >= 4
+                # Repeat the delayed-history exercise across real model
+                # questions. Only the contiguous cursor stops advancing.
+                if joined and self.challenge > turn:
+                    assert not since and self.challenge == turn + 2
+                    turn, since, fresh = self.challenge, cursor, 0
+                if since and not resume:
+                    if head - since < 80:
+                        fresh += int(advanced)
+                        continue
+                    resume = head
+                    assert fresh >= 4 and 80 <= resume - since <= 110
                 self.append(rows)
                 cursor = len(self.joints)
+                if resume and cursor == head:
+                    print("LIVE_REJOIN turn", turn, "through", since,
+                          "held_ticks", resume - since, "fresh_heads", fresh,
+                          "caught_up", head, flush=True)
+                    rejoined.append(turn)
+                    since = resume = fresh = 0
                 if head_end and not joined and head == cursor:
                     joined = head
 

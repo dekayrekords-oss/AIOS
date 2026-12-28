@@ -56,6 +56,8 @@ class Reader:
         self.samples=[]
         self.pending=b''
         self.positions=None
+        self.ahead = []
+        self.live_answers = {}
 
     def line(self,budget):
         deadline=time.monotonic()+budget
@@ -91,15 +93,33 @@ class Reader:
             print('MODEL answer turn',turn,'samples',source,tick,'bins',a,b,'token',word,'wall_ns',elapsed,flush=True)
         return a,b,word
 
-    def update(self,joints,tick):
-        if tick>160 and tick>=self.latest+8:
-            self.latest=tick
-            self.sample(tick,joints[tick][1],joints[tick-160][1],tick-160)
-        if tick>160:self.positions=(tick,joints[tick-160][1])
+    def update(self, joints, snapshot):
+        (tick, _, position, _), issued, packed_age = snapshot
+        if tick <= 160:
+            return
+        # A24 retains 144 slots. Even with a delayed archive, this older
+        # endpoint already exists and never has to be approximated.
+        through = len(joints)
+        assert tick - 160 <= through
+        old = joints[tick - 160][1]
+        gap = max(0, tick - through)
+        if tick >= self.latest + 8:
+            self.latest = tick
+            self.sample(tick, position, old, tick - 160)
+            if gap:
+                self.ahead.append((tick, gap))
+        self.positions = (tick, old, position, gap, issued, packed_age)
 
-    def ask(self,tick,u,turn):
-        assert self.positions[0]==tick
-        return self.sample(tick,u,self.positions[1],tick-160,turn)
+    def ask(self, tick, u, turn):
+        live, old, position, gap, issued, packed_age = self.positions
+        assert (tick, u) == (live, position)
+        age = time.monotonic_ns() - issued + packed_age
+        assert 0 <= age < 120_000_000, ("old answer input", turn, tick, age)
+        if turn != 5:
+            self.live_answers[turn] = (tick, gap, age)
+            print("LIVE_ANSWER turn", turn, "tick", tick, "ahead", gap,
+                  "age_upper_ns", age, flush=True)
+        return self.sample(tick, u, old, tick - 160, turn)
 
     def audit(self,joints,start,stop):
         answers=[]
@@ -113,6 +133,12 @@ class Reader:
             if turn:answers.append(turn)
             if start<tick<stop:during+=1
         assert answers==[2,4,5,6] and counts['invalid']==1
+        assert len(self.ahead) >= 8 and max(gap for _,gap in self.ahead) >= 48
+        assert sorted(self.live_answers) == [2,4,6]
+        assert all(gap >= 1 for _, gap, _ in self.live_answers.values()), self.live_answers
+        print("LIVE_MODEL predictions_ahead", len(self.ahead),
+              "max_ticks", max(gap for _,gap in self.ahead),
+              "fresh_chat", len(self.live_answers), flush=True)
         assert min(counts[k] for k in ('left','right','same'))>=50
         assert len(self.samples)>=800 and during>=45
         times=sorted(r[-1] for r in self.samples)
