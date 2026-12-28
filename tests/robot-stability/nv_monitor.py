@@ -340,6 +340,41 @@ def dedicated_control(allowed, layout, services, lanes):
     return desktop,ctrl,model,mask-ctrl
 
 
+def event_cpu(services, lanes):
+    # dedicated_control proved two intact SMT pairs. Only the event loop
+    # is moved. The camera remains eligible on three logical CPUs.
+    need(len(lanes)==4 and len(services)==2 and 0 in services, "event service pair")
+    desk, control, model, camera = lanes
+    slot = camera-services
+    need(all(len(v)==1 for v in (desk,control,model,slot))
+         and desk|model==services and services<=camera and control.isdisjoint(camera),
+         "event loop must have a spare sibling")
+    return slot
+
+
+def event_controls():
+    cases=0
+    for home in (1,2,3):
+        services={0,home}
+        for desk in services:
+            for control in {0,1,2,3}-services:
+                camera={0,1,2,3}-{control}
+                assert event_cpu(services,({desk},{control},services-{desk},camera))==camera-services
+                cases+=1
+    invalid=0
+    for lanes in [({0},{2},{1},{0,1,2}), ({0},{2},{1},{0,1}), ({1},{2},{1},{0,1,3}),
+                  ({0},{2,3},{1},{0,1,3}), ({0},{2},{1},{1,3}), ({0},{2},{1},{0,1,3,4}),
+                  ({0},{2},{1}), ({1},{0},{2},{0,1,3})]:
+        try:
+            event_cpu({0,1},lanes)
+        except RuntimeError:
+            invalid+=1
+        else:
+            raise AssertionError("unsafe event loop placement")
+    need((cases,invalid)==(12,8), "event placement coverage")
+    print("EVENT_CONTROLS valid=12 refused=8",flush=True)
+
+
 def dedicated_controls():
     import itertools
     passed=0
@@ -483,6 +518,7 @@ def workers():
     pair_controls()
     separate_camera_controls()
     dedicated_controls()
+    event_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
     time.sleep(1)
@@ -584,7 +620,7 @@ class Placement:
              struct.calcsize("P")==8 and ct.sizeof(ct.c_long)==8, "scheduler ABI")
         if leader:
             tid = self.child.pid
-            anchor, mask = self.leader_key, self.shared
+            anchor, mask = self.leader_key, self.event
             prefix = "IO_"
         else:
             [tid] = [key for key,(n,_) in self.tasks.items() if n==lane]
@@ -627,7 +663,13 @@ class Placement:
             need(os.path.samestat(key,self.owned(tid)), "changed vCPU")
             os.sched_setaffinity(tid,self.lanes[n])
             need(os.path.samestat(key,self.owned(tid)), "vCPU disappeared")
+        self.event = event_cpu(self.shared,self.lanes)
         self.leader_key = self.owned_leader()
+        need(os.sched_getaffinity(self.child.pid)==self.shared and
+             os.path.samestat(self.leader_key,self.owned_leader()),"leader inherited placement")
+        os.sched_setaffinity(self.child.pid,self.event)
+        self.event_before = self.leader_counters()
+        print("EVENT_CPU",sorted(self.event),"owned=true",flush=True)
         self.scheduling = {}
         for lane in (1,0,2,3):
             self.fair(True, lane=lane)
@@ -635,6 +677,15 @@ class Placement:
         self.before = self.snapshot()
         print("CPU_MAP guest", [sorted(x) for x in self.lanes],
               "shared",sorted(self.shared),flush=True)
+
+    def leader_counters(self):
+        tid = self.child.pid
+        need(os.path.samestat(self.leader_key,self.owned_leader()) and
+             os.sched_getaffinity(tid)==self.event, "owned event leader")
+        info=tuple(map(int,(self.base/str(tid)/"schedstat").read_text().split()))
+        need(len(info)==3 and min(info)>=0 and os.sched_getaffinity(tid)==self.event
+             and os.path.samestat(self.leader_key,self.owned_leader()), "event counters")
+        return info
 
     def snapshot(self):
         need(self.child.poll() is None and os.sched_getaffinity(0)==self.shared,
@@ -646,6 +697,10 @@ class Placement:
                 actual = os.sched_getaffinity(tid)
             except ProcessLookupError:
                 need(tid not in self.tasks,"lost worker")
+                continue
+            if tid == self.child.pid:
+                need(actual==self.event and os.path.samestat(self.leader_key,self.owned_leader()),
+                     "event placement changed")
                 continue
             if tid not in self.tasks:
                 if not actual or not actual <= self.shared:
@@ -686,6 +741,9 @@ class Placement:
         for lane in (1,0,2,3):
             self.fair(False, lane=lane)
         self.fair(False, leader=True)
+        io = [b-a for a,b in zip(self.event_before,self.leader_counters())]
+        need(io[0]>0 and min(io)>=0,"event leader timing")
+        print("EVENT_SCHED run_ns",io[0],"ready_ns",io[1],"turns",io[2],flush=True)
         for n in range(4):
             delta = [b-a for a,b in zip(self.before[n], after[n])]
             need(delta[0]>0 and min(delta)>=0, "per-worker clock")
