@@ -715,11 +715,11 @@ def last_cpu(record,tid,allowed):
 
 
 def handoff_layout(lanes,services,engine):
-    desk,pair,model,cam=lanes
-    need(len(services)==2 and 0 in services and desk==engine and len(engine)==1
-         and len(model)==1 and desk|model==services and pair==set(range(4))-services
-         and len(cam)==1 and cam<pair, "camera handoff plan")
-    return desk,pair,model,set(services)
+    desk,solo,model,cam=lanes
+    need(len(services)==2 and 0 in services and engine==cam
+         and all(len(s)==1 for s in lanes) and desk|model==services
+         and solo|cam==set(range(4))-services, "camera handoff plan")
+    return desk,solo,model,set(services)
 
 
 def camera_loaded(log):
@@ -739,9 +739,9 @@ def handoff_controls():
     for a,b,c,d in itertools.permutations(range(4)):
         if 0 not in {a,b}:
             continue
-        lanes=({a},{c,d},{b},{d})
+        lanes=({a},{c},{b},{d})
         service={a,b}
-        plan=handoff_layout(lanes,service,{a})
+        plan=handoff_layout(lanes,service,{d})
         need(plan[:3]==lanes[:3] and plan[3]==service and
              lanes[3]=={d} and plan[3].isdisjoint(plan[1]),"camera isolation")
         ok+=1
@@ -749,7 +749,7 @@ def handoff_controls():
             wrong=list(lanes)
             wrong[i]=wrong[(i+1)%4]
             try:
-                handoff_layout(wrong,service,{a})
+                handoff_layout(wrong,service,{d})
             except RuntimeError:
                 bad+=1
             else:
@@ -836,8 +836,10 @@ def workers():
     ctrl, = lanes[1]
     need(shared and all(layout[c] != layout[ctrl] for c in shared),
          "auxiliary work on controller core")
-    lanes,io=controller_core(before,layout,shared,lanes)
-    print("CAM_LANES",ctrl,"control",sorted(lanes[1]),"services",sorted(shared),flush=True)
+    lanes=distinct_lanes(before,layout,shared,lanes)
+    io=engine_mask(before,layout,shared,lanes)
+    print("DISTINCT_LANES",ctrl,"vision",next(iter(io)),"services",sorted(shared),flush=True)
+    print("EVENT_CPU",next(iter(io)),"solo",ctrl,"service",sorted(shared),flush=True)
     print("OBSERVER_MASK physical_core_excluded=true ram_prefaulted=true planned",
           sorted(shared), "servo",sorted(lanes[1]), "camera",sorted(lanes[3]), flush=True)
     print("CONTROL_AFFINITY avoid_cpu0=true checked_layouts=96", flush=True)
@@ -994,7 +996,8 @@ class Placement:
             need(os.path.samestat(key,self.owned(tid)), "changed vCPU")
             if n==1:
                 home=self.lanes[1]-self.lanes[3]
-                need(len(home)==1 and not home&self.shared,"control home")
+                need(len(home)==1 and home==self.lanes[1] and self.io==self.lanes[3]
+                     and home.isdisjoint(self.shared|self.io),"control home")
                 os.sched_setaffinity(tid,home)
                 need(os.path.samestat(key,self.owned(tid)) and os.sched_getaffinity(tid)==home,
                      "controller bootstrap placement")
@@ -1022,6 +1025,8 @@ class Placement:
         check(self.lanes[3])
         os.sched_setaffinity(tid,plan[3])
         check(plan[3])
+        need(self.io.isdisjoint(set.union(*plan)) and
+             set.union(*plan)==set(range(4))-self.io, "emulator core not reserved")
         self.lanes=plan
         self.released=True
         print("CAMERA_HANDOFF",loaded,"prearm_bytes",0,
