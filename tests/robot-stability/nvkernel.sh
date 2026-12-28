@@ -32,7 +32,7 @@ done
 
 work="$1"
 echo "9992cffcdcb0378f0ba29a97fc70874227119ee96dcda8d917dbfb3ee4f6a2e4  $work/nvdriver.rs" | sha256sum --check
-echo "fad886696338cba8cbc86ac7a21f66e99cda61363a9ec28e9e779166e835a266  $work/nvcheck.rs" | sha256sum --check
+echo "fb8f60747f314dddc48e79c878c53362fbbc1a52dacf54d8c8439c67d9f2f5cf  $work/nvcheck.rs" | sha256sum --check
 host="$out/x86_64-unknown-linux-gnu"
 uefi="$out/x86_64-unknown-uefi"
 rustc +1.100.0 --edition=2024 -Dwarnings -C panic=abort -O -L dependency="$host" \

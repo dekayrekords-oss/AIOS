@@ -34,11 +34,44 @@ fn main() {
     // Exercise exact subsystem matching across the upstream catalog. Some
     // rows are legitimately refused by the separate legacy branch gate.
     let mut matches = 0usize;
+    let mut vendor = 0usize;
+    let mut unknown = 0usize;
+    let mut excluded = 0usize;
+    let mut extras = 0usize;
     for p in &nv_rs_core::hardware::PRODUCTS {
         let mut probe = Discovery::default();
         let sv = p.subvendor.unwrap_or(0);
         let sd = p.subdevice.unwrap_or(0);
         let route = probe.offer(0x10de,p.device,3,0,Some(sv as u32 | ((sd as u32)<<16)));
+        assert_eq!(probe.displays, 1);
+        let hw = nv_rs_core::hardware::product(p.device, sv, sd);
+        if !nv_rs_core::hardware::pci_admitted(3, 0, 0x10de, p.device, sv, sd) ||
+            p.device == u16::MAX {
+            assert_eq!(route, Route::Refused);
+            excluded += 1;
+        } else if let Some(actual) = hw {
+            // Compare the upstream result with this input row, independently
+            // of the provider's whole-catalog search. A stock hit cannot be
+            // suppressed by the stock guard. Alias rows can resolve elsewhere.
+            if actual.device == p.device && actual.subvendor == p.subvendor &&
+                actual.subdevice == p.subdevice && actual.name == p.name &&
+                actual.route == p.route {
+                assert!(matches!(route, Route::NeedsVendorBackend(_) | Route::NeedsGsp(_)));
+            }
+            match route {
+                Route::Refused => extras += 1,
+                Route::NeedsVendorBackend(name) => {
+                    assert_eq!(name, actual.name);
+                    assert_eq!(actual.route, nv_rs_core::hardware::Route::Proprietary);
+                    vendor += 1;
+                }
+                Route::NeedsGsp(name) => assert_eq!(name, actual.name),
+                _ => panic!("upstream lookup and offer disagree"),
+            }
+        } else {
+            assert_eq!(route, Route::Unknown);
+            unknown += 1;
+        }
         if let Route::NeedsGsp(name) = route {
             assert!(!name.is_empty());
             assert_eq!(probe.candidates,1);
@@ -50,9 +83,47 @@ fn main() {
         }
     }
     assert!(matches > 100 && inventory_clean());
+    let total = nv_rs_core::hardware::PRODUCTS.len();
+    assert_eq!((total,matches),(1129,825));
+    assert_eq!(matches+vendor+unknown+excluded+extras,total);
+    println!("NV_STOCK rows={total} gsp={matches} vendor={vendor} unknown={unknown} legacy_or_invalid={excluded} other_refusal={extras}");
+    counter_checks();
     preflight();
-    println!("NV_ROUTE provider={} preferred={} products={} gsp_rows={} registered=0 fallback={}",
-             driver::ID,preferred_abi().unwrap(),nv_rs_core::hardware::PRODUCTS.len(),matches,driver::FALLBACK);
+    assert!(inventory_clean());
+    println!("NV_ROUTE provider={} preferred={} products={} gsp_rows={} inventory=empty fallback={}",
+             driver::ID,preferred_abi().unwrap(),total,matches,driver::FALLBACK);
+}
+
+fn counter_checks() {
+    let mut cases = 0usize;
+    for vendor in [0x1234,0x10de,0x1002] {
+        for class in 0..=u8::MAX {
+            for sub in 0..=u8::MAX {
+                let mut scan=Discovery::default();
+                let actual=scan.offer(vendor,0x2204,class,sub,None);
+                let expects=vendor==0x10de && class==3 && (sub==0 || sub==2);
+                assert_eq!(actual, if expects {Route::Refused} else {Route::Other});
+                assert_eq!((scan.displays,scan.candidates),(u32::from(expects),0));
+                cases+=1;
+            }
+        }
+    }
+    let mut scan=Discovery::default();
+    assert_eq!(scan.offer(0x1234,0x1111,3,0,Some(0)),Route::Other);
+    assert_eq!((scan.displays,scan.candidates),(0,0));
+    assert_eq!(scan.offer(0x10de,0x2204,3,0,None),Route::Refused);
+    assert_eq!((scan.displays,scan.candidates),(1,0));
+    assert_eq!(scan.offer(0x10de,0x13bd,3,0,Some(0xffff_10de)),Route::Unknown);
+    assert_eq!((scan.displays,scan.candidates),(2,0));
+    assert_eq!(scan.offer(0x10de,0x13bd,3,0,Some(0x1160_10de)),
+               Route::NeedsVendorBackend("NVIDIA Tesla M10"));
+    assert_eq!((scan.displays,scan.candidates),(3,0));
+    assert_eq!(scan.offer(0x10de,0x2204,3,0,Some(0)),Route::NeedsGsp("NVIDIA GeForce RTX 3090"));
+    assert_eq!((scan.displays,scan.candidates),(4,1));
+    assert!(inventory_clean());
+    assert_eq!(cases,196608);
+    println!("NV_COUNTERS matrix={cases} synthetic_displays={} gsp_candidates={} inventory=empty",
+             scan.displays, scan.candidates);
 }
 
 fn check_text(want: driver::State) {
