@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "1a0ddaf68918d2f72da4f6b38e39676a0f2a081e20a566ac32de1f3be5a4dc24",
-    "from-fat.efi": "1a0ddaf68918d2f72da4f6b38e39676a0f2a081e20a566ac32de1f3be5a4dc24",
-    "base.img": "e6c0d38f5bb87fb309889efce66f7e85e13efb6fa173554c69cc45f8b4d094cd"
+    "aios-kernel.efi": "9de4eeec9d1a0013d1d379a5271d898f842bbf327cd5a54448b669ac5dbe9278",
+    "from-fat.efi": "9de4eeec9d1a0013d1d379a5271d898f842bbf327cd5a54448b669ac5dbe9278",
+    "base.img": "4abbcc075b36539f72532b7f4fbedb989e6299e30690c9c21836681afcfd8ee3"
 }
 SOURCE = {
     "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
@@ -443,7 +443,7 @@ def workers():
     ctrl, = lanes[1]
     need(shared and all(layout[c] != layout[ctrl] for c in shared),
          "auxiliary work on controller core")
-    lanes = separate_camera(before,layout,shared,lanes)
+    lanes = control_pair(before,layout,shared,lanes)
     print("OBSERVER_MASK physical_core_excluded=true ram_prefaulted=true planned",
           sorted(shared), "servo",sorted(lanes[1]), "camera",sorted(lanes[3]), flush=True)
     print("CONTROL_AFFINITY avoid_cpu0=true checked_layouts=96", flush=True)
@@ -1122,6 +1122,59 @@ def audit_controls():
     print("GUEST_GRID_CONTROLS pass=8")
 
 
+def input_times(log,rows,show=True):
+    proofs=re.findall(rb"\[SERVO\] sampled=(\d+) retained=(\d+)",log)
+    need(proofs==[(str(len(rows)).encode(),b"16")] and len(rows)>=16
+         and log.count(b"[SERVO] sampled=")==1,"complete sample seal")
+    item=rb"\[ACQUIRE\] (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)\r?(?=\n)"
+    peaks=[tuple(map(int,m)) for m in re.findall(item,log)]
+    need(log.count(b"[ACQUIRE]")==len(peaks)==16,"complete ranking")
+    clocks=re.findall(rb"\[ONBOARD\] sched hz=(\d+) samples=\d+ slow=\d+", log)
+    need(len(clocks)==1 and 1_000_000<=int(clocks[0])<=100_000_000_000,"TSC calibration")
+    hz=int(clocks[0])
+    seen=set()
+    for slot,(number,tick,wake,now,a,b,c,d) in enumerate(peaks):
+        need(number==slot and 1<=tick<=len(rows) and tick not in seen
+             and tuple(rows[tick-1][:3])==(tick,wake,now)
+             and 0<wake<=now and 0<a<=b<=c<=d<2**64, "acquisition row or stamp")
+        seen.add(tick)
+    need(sorted(t[3]-t[2] for t in peaks)==sorted(t[2]-t[1] for t in rows)[-16:],
+         "not the sixteen longest intervals")
+    if show:
+        print("READ_HZ",hz,"samples",len(rows))
+        for entry in peaks:
+            print("READ_TSC",*entry)
+    return peaks
+
+
+def input_controls():
+    data=[(n+1,n*100+1,n*100+1+n//2) for n in range(24)]
+    header=b"[SERVO] sampled=24 retained=16\r\n[ONBOARD] sched hz=2600000000 samples=72 slow=0\r\n"
+    def row(i,actual=None):
+        n=i+8 if actual is None else actual
+        return ("[ACQUIRE] %d %d %d %d 80 90 100 120\r\n" % (i,*data[n])).encode()
+    body=b"".join(row(i) for i in range(16))
+    good=header+body
+    need(len(input_times(good,data,False))==16,"valid ranking")
+    bad=[good.replace(b"sampled=24",b"sampled=23"),good.replace(b"retained=16",b"retained=17"),
+         header+good,good.replace(b"hz=2600000000",b"hz=0"),
+         good.replace(row(2),b""),good+row(5),good.replace(row(1),row(1,8)),
+         good.replace(row(1),row(1,0)),good.replace(row(0),row(1)),
+         good.replace(b"0 9 801 805",b"0 9 801 806"),
+         good.replace(b"0 9 801 805",b"0 9 800 805"),
+         good.replace(b"80 90",b"0 90"),good.replace(b"80 90",b"95 90"),
+         good.replace(b"90 100",b"110 100"),good.replace(b"100 120",b"100 99"),
+         good.replace(b"100 120",b"100 18446744073709551616")]
+    need(len(bad)==16 and len(set(bad))==16 and good not in bad,"distinct ranking controls")
+    for broken in bad:
+        try:
+            input_times(broken,data,False)
+        except RuntimeError:
+            continue
+        raise AssertionError("invalid TSC ranking accepted")
+    print("READ_CONTROL accepted=1 refused=16",flush=True)
+
+
 def check_servo(run, log):
     source = run / "vision.bin"
     need(0 < source.stat().st_size <= 3*1024*1024, "bounded trace")
@@ -1212,6 +1265,7 @@ def check_servo(run, log):
     print("EYE_RECEIPT",len(events),hashlib.sha256(events).hexdigest(),len(frozen))
     for off in range(0,len(frozen),3000):
         print("EYE_CHUNK",off,frozen[off:off+3000])
+    input_times(log,ctrl)
     return not missed and not late
 
 
@@ -1437,6 +1491,7 @@ def simulate(mode, run, media, verify):
     slice_controls()
     audit_controls()
     camera_controls()
+    input_controls()
     with workers() as masks:
         EVIDENCE.append(operate(run, media, verify, masks))
     verify()
