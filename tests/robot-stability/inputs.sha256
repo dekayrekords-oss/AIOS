@@ -208,7 +208,7 @@ bd0d127d7d695493d549f8f484505c4d11ca28bc1404815eb592f993a9fa23c7  revision-f/sou
 74c07bf9db56c07595c131ff43a1a15a91e15cd79caf4951e3eacfdb23a14eb6  revision-f/source/kernel/src/graphics/surface.rs
 b713aeeac9fe15b9ea690d5399116c1a111b716966f9bfb370ab769f61f94182  revision-f/source/kernel/src/graphics/viewport.rs
 619f432c8a4aa7d844d5c692de6088a97ddbf73d283b5a54c9216de5de1ba896  revision-f/source/kernel/src/hardware/mod.rs
-29a90fc9558e8669c064f75cc60e4b14a6537db3c3cd4fd7104223a20423696f  revision-f/source/kernel/src/hardware/pci.rs
+e4ae062f9d870641695efc95027cbcc69f9c6a1cf611f558e2a2e82ea39e13ed  revision-f/source/kernel/src/hardware/pci.rs
 4d30010f8fe325592c58e5ffcf56a8b6e9b4a60d2c068db50d045a6192f4856d  revision-f/source/kernel/src/hardware/pci_config.rs
 8a6d6919ca677b424b6a2782dbf382fe910d592583b85979e4bcfe37675472c1  revision-f/source/kernel/src/hardware/pci_scan.rs
 dd3c327ec7591dadcf9e30083e51b38e9b469196e3f2f03bdc7080e7901f81a4  revision-f/source/kernel/src/input/aux_service.rs

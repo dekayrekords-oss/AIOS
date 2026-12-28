@@ -5,8 +5,8 @@ test "$#" = 1
 test "$1" = "package" -o "$1" = "simulation"
 test "$PWD" = "$GITHUB_WORKSPACE"
 src=tests/robot-stability
-echo "a6c833c93e8c1eb2c3df483b22616dc7a13efc9041f593285d9c0c521aa3723d  $src/turns.sh" | sha256sum --check
-echo "3cb4492b341f657097adb05888557a1419f1f4b54f01a49a3a6611776ad55098  $src/inputs.sha256" | sha256sum --check
+echo "39a71cf41b0b1eb7f8d18a3304271c5131d9f9d300531f1ee002923c8c632203  $src/turns.sh" | sha256sum --check
+echo "5e33fd73ef75a3c457e41c76062c58bc39864e75ca94fba95a6b35a4bf3f4939  $src/inputs.sha256" | sha256sum --check
 # Use exactly the verified compiler and program inventory steps from the
 # prior branch. Stop before the other matrix arms and keep their workdir.
 source <(sed -n '8,17p;20,57p' "$src/turns.sh")
@@ -36,6 +36,20 @@ test ! -e "$out/base.img"
 )
 "$CARGO_TARGET_DIR/release/aios-mkdisk" "$out/base.img" "$efi"
 test "$(stat -c '%s %a' "$out/base.img")" = "50331648 600"
+# Include upstream provenance and all notices alongside the exact EFI payload.
+nv="$GITHUB_WORKSPACE/nv-upstream"
+printf '%s\n' 'NVDriver v0.4.0' 'https://github.com/nvdriver/nvdriver' \
+    '84225abe7d4097cf51fb43c7fbe33441f9d38603' 'Default NVIDIA PCI provider, preferred ABI 621.73.03.' \
+    'No GSP firmware or device ownership. Software framebuffer and CPU remain active.' \
+    "AIOS source $SOURCE_SHA" > "$out/DRIVER.TXT"
+mmd -i "$out/base.img" ::/NVDRIVER
+for file in "$out/DRIVER.TXT" "$nv/LICENSE" "$nv/NOTICE.txt" "$nv"/licenses/*.txt; do
+    name="$(basename "$file")"
+    mcopy -i "$out/base.img" "$file" "::/NVDRIVER/$name"
+    mtype -i "$out/base.img" "::/NVDRIVER/$name" | cmp "$file" -
+done
+mdir -i "$out/base.img" ::/NVDRIVER
+echo "NV_NOTICES readback=verified"
 set -C
 mtype -i "$out/base.img" ::/EFI/BOOT/BOOTX64.EFI > "$out/from-fat.efi"
 cmp "$efi" "$out/from-fat.efi"
