@@ -31,12 +31,16 @@ for target in x86_64-unknown-linux-gnu x86_64-unknown-uefi; do
 done
 
 work="$1"
-echo "e667ebe66a94b6d9fb5ff638c41e9989ed6b87b955f683ba3e8f887b9f98f5f2  $work/nvdriver.rs" | sha256sum --check
-echo "e7a04bf5026d4d14782a17c2b68d53b74b49b676127e7cec6ff02f762f4bcf0a  $work/nvcheck.rs" | sha256sum --check
+echo "dc53d9d401e5bf630d84a69349393ac05e4ab982e1461e801f2545958c42daaa  $work/nvdriver.rs" | sha256sum --check
+echo "c9768c8ba1799cd43bf42865486c7749351212c4de4609d609ba4cccfafe2ea1  $work/nvcheck.rs" | sha256sum --check
 host="$out/x86_64-unknown-linux-gnu"
 uefi="$out/x86_64-unknown-uefi"
 rustc +1.100.0 --edition=2024 -Dwarnings -C panic=abort -O -L dependency="$host" \
-    --extern nv_rs_core="$host/libnv_rs_core.rlib" "$work/nvcheck.rs" -o "$out/check"
+    --crate-type rlib --crate-name aios_nvdriver --extern nv_rs_core="$host/libnv_rs_core.rlib" \
+    "$work/nvdriver.rs" -o "$host/libaios_nvdriver.rlib"
+rustc +1.100.0 --edition=2024 -Dwarnings -C panic=abort -O -L dependency="$host" \
+    --extern aios_nvdriver="$host/libaios_nvdriver.rlib" --extern nv_rs_core="$host/libnv_rs_core.rlib" \
+    "$work/nvcheck.rs" -o "$out/check"
 "$out/check"
 rustc +1.100.0 --edition=2024 -Dwarnings -C panic=abort -C opt-level=2 \
     --target x86_64-unknown-uefi --crate-name aios_nvdriver --crate-type rlib \

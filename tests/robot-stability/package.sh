@@ -5,7 +5,7 @@ test "$#" = 1
 test "$1" = "package" -o "$1" = "simulation"
 test "$PWD" = "$GITHUB_WORKSPACE"
 src=tests/robot-stability
-echo "39a71cf41b0b1eb7f8d18a3304271c5131d9f9d300531f1ee002923c8c632203  $src/turns.sh" | sha256sum --check
+echo "75f3c856813b100b6973f4cb27ab8f6567bec7d3bffe8f3ba633a5f3296cb223  $src/turns.sh" | sha256sum --check
 echo "5e33fd73ef75a3c457e41c76062c58bc39864e75ca94fba95a6b35a4bf3f4939  $src/inputs.sha256" | sha256sum --check
 # Use exactly the verified compiler and program inventory steps from the
 # prior branch. Stop before the other matrix arms and keep their workdir.
@@ -41,13 +41,24 @@ nv="$GITHUB_WORKSPACE/nv-upstream"
 printf '%s\n' 'NVDriver v0.4.0' 'https://github.com/nvdriver/nvdriver' \
     '84225abe7d4097cf51fb43c7fbe33441f9d38603' 'Default NVIDIA PCI provider, preferred ABI 621.73.03.' \
     'No GSP firmware or device ownership. Software framebuffer and CPU remain active.' \
-    "AIOS source $SOURCE_SHA" > "$out/DRIVER.TXT"
-mmd -i "$out/base.img" ::/NVDRIVER
-for file in "$out/DRIVER.TXT" "$nv/LICENSE" "$nv/NOTICE.txt" "$nv"/licenses/*.txt; do
+    'https://github.com/dekayrekords-oss/AIOS' > "$out/DRIVER.TXT"
+echo "8986184b82365e801d98e0cc94a4c665638219d9077bcc25d683272ca730da58  nvfat.rs" | sha256sum --check
+deps="$CARGO_TARGET_DIR/release/deps"
+libs=("$deps"/libfatfs-*.rlib)
+test "${#libs[@]}" -eq 1
+rustc --edition=2021 -Dwarnings -C panic=abort -L dependency="$deps" --extern fatfs="${libs[0]}" nvfat.rs -o "$out/add-notices"
+export LC_ALL=C
+files=("$out/DRIVER.TXT" "$nv/LICENSE" "$nv/NOTICE.txt" "$nv"/licenses/*.txt)
+"$out/add-notices" "$out/base.img" "${files[@]}"
+for file in "${files[@]}"; do
     name="$(basename "$file")"
-    mcopy -i "$out/base.img" "$file" "::/NVDRIVER/$name"
     mtype -i "$out/base.img" "::/NVDRIVER/$name" | cmp "$file" -
 done
+# Check every byte after a second independent format and metadata write.
+"$CARGO_TARGET_DIR/release/aios-mkdisk" "$out/recreated.img" "$efi"
+"$out/add-notices" "$out/recreated.img" "${files[@]}"
+cmp "$out/base.img" "$out/recreated.img"
+echo "NV_FAT timestamps=fixed identical=true"
 mdir -i "$out/base.img" ::/NVDRIVER
 echo "NV_NOTICES readback=verified"
 set -C

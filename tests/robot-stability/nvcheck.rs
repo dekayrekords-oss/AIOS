@@ -1,5 +1,4 @@
-#[path="nvdriver.rs"]
-mod driver;
+use aios_nvdriver as driver;
 use driver::{Discovery, Route, inventory_clean, preferred_abi};
 
 fn main() {

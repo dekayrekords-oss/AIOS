@@ -1,3 +1,5 @@
+#![no_std]
+#![forbid(unsafe_code)]
 //! AIOS NVIDIA provider. The PCI walk offers already discovered functions.
 //! Admission precedes hardware ownership. A possible match cannot make a live
 //! card, select a firmware ABI, switch the framebuffer or accept compute work.
