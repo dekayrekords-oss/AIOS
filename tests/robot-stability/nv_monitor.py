@@ -1009,6 +1009,22 @@ class Monitor:
             self.command("getfd",screen=peer,fdname="screen")
             self.command("add_client",protocol="@dbus-display",fdname="screen")
         self.display.start()
+        # Fixed separation between allocating the software machine and
+        # starting its firmware. All jobs take the same single interval.
+        # Counters are descriptive only. They never select a trial.
+        mask = set.union(*self.cpu_policy.lanes)
+        def host_totals():
+            return host_counts(mask, Path("/proc/schedstat").read_text())
+        previous = host_totals()
+        then = time.monotonic_ns()
+        time.sleep(36)
+        elapsed = time.monotonic_ns()-then
+        latest = host_totals()
+        rows = [[n, *(a-b for a,b in zip(latest[n],previous[n]))] for n in sorted(mask)]
+        need(len(rows)==4 and all(len(row)==4 and min(row)>=0 for row in rows)
+             and elapsed>=36_000_000_000 and self.command("query-status")["status"]=="prelaunch",
+             "fixed release interlock")
+        print("FIXED_ENTRY",elapsed,json.dumps(rows,separators=(",",":")),flush=True)
         self.command("cont")
         need(self.command("query-status")["running"], "resume state")
 
