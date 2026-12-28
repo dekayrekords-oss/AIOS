@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "7fba27168221dfadf104afc8ae9929f118a3bc4730223d084622e116000eb704  telemetry.rs" | sha256sum --check
+echo "f4511266754eedca3d05a9d654ef6b535357f90fab73ace15c76e9ac53ecdced  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -48,7 +48,7 @@ for token in ["const LAB_WORKERS: u32 = ", "fn lab_bsp_budget(", "fn lab_bsp_pol
     j=proc.index(";",i)+1 if token.startswith("const ") else proc.index("\n}",i)+2
     code+="\n"+proc[i:j]+"\n"
 code+="\nuse core::sync::atomic::{AtomicU32,Ordering};\n"
-for token in ["static LAB_IRQ_OWNER:", "fn lab_irq_revoke(", "fn lab_irq_admit(", "fn lab_irq_skip(", "fn lab_renewable(", "fn lab_continue_slice("]:
+for token in ["static LAB_IRQ_OWNER:", "fn lab_irq_revoke(", "fn lab_irq_admit(", "fn lab_irq_skip(", "fn lab_renewable(", "fn lab_continue_slice(", "fn lab_deferred_ack("]:
     assert proc.count(token)==1
     i=proc.index(token)
     j=proc.index(";",i)+1 if token.startswith("static ") else proc.index("\n}",i)+2
@@ -102,6 +102,14 @@ assert all(word not in deferred for word in ["take_reschedule(", "drop(", "retur
 assert "current.kill_requested,current.resident_hold_cpu,peer || any_other_rt" in deferred
 assert "current.assigned_cpu,current.run_cpu," in deferred and "if used>=SLICE_TICKS" in deferred
 assert deferred.index("LAB_CHARGED.fetch_add(")<deferred.index("lab_continue_slice(")<deferred.index("let count = if keep")
+committed=proc[proc.index("pub fn preempt_at_syscall_exit("):]
+committed=committed[:committed.index("\n}")]
+assert committed.index("save_syscall_frame(tid, frame, ret_rax)")<committed.index("let mut sg = lock_sched()")<committed.index("let was_running=t.present && t.state==ThreadState::Running;")<committed.index("t.state = ThreadState::Runnable;")<committed.index("sched().preemptions =")<committed.index("if was_running && t.state==ThreadState::Runnable")<committed.index("reschedule_pending()")<committed.index("LAB_DEFER_SEEN.fetch_add(")<committed.index("let solo=lab_irq_admit(")<committed.index("lab_deferred_ack(")<committed.index("||percpu::current().take_reschedule()")<committed.index("LAB_DEFER_ACK.fetch_add(")<committed.index("return_to_scheduler();")
+assert committed.count("take_reschedule(")==1 and committed.count("return_to_scheduler();")==1 and "drop(" not in committed and "return;" not in committed
+assert "p.sched_class.is_rt() ||" in committed and "sched_model::cpu_admits_class(p.affinity,1,p.sched_class,isolated)" in committed
+assert "owner.assigned_cpu,owner.run_cpu,owner.kill_requested,owner.resident_hold_cpu,peer" in committed
+assert "LAB_DEFER_ACK.store(0," in proc and "LAB_DEFER_SEEN.store(0," in proc
+assert "self.need_resched.swap(false, Ordering::SeqCst)" in local
 mid=deferred[deferred.index("lab_continue_slice("):deferred.index("let count = if keep")]
 assert mid.index("reschedule_pending()")<mid.index("LAB_IRQ_OWNER.compare_exchange(")<mid.rindex("reschedule_pending()")<mid.index("LAB_MID_COUNT.fetch_add(")<mid.index("return false;")
 assert not any(k in mid for k in ("start_tick", "bill_ticks(", "slice_overruns", "LAB_CHARGED", "take_reschedule(", "threads("))
@@ -263,6 +271,7 @@ grep -Fq "VIRGIN_BANK pages=313 rows=10000 branches=7" "$out/wire.log"
 grep -Fq "ARM_REPORT modes=32 deferred=1" "$out/wire.log"
 grep -Fq "RESELECT states=262144 eligible=1 boundaries=11" "$out/wire.log"
 grep -Fq "MID_SLICE states=262144 eligible=1 ages=52 extremes=7" "$out/wire.log"
+grep -Fq "DEFER_ACK states=262144 eligible=1 new_request=kept absent=0" "$out/wire.log"
 grep -Fq "EDGE_CLOCK lengths=8193 first=1 loss=0 malformed=raw" "$out/wire.log"
 grep -Fq "MIRROR sparse=126 refused=10 allocation_failures=" "$out/wire.log"
 grep -Fq "SEED comparison=192 short=3 foreign=6 modes=2" "$out/wire.log"

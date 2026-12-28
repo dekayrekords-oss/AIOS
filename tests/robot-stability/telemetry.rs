@@ -193,6 +193,47 @@ fn sampled_bytes_are_the_identical_stream_and_only_the_first_is_bracketed() {
 }
 
 #[test]
+fn deferred_ack_requires_a_real_sole_owner_switch() {
+    use sched_model::SchedClass::{Normal,Rt};
+    let mut accepted=0;
+    for mask in 0..(1u32<<18) {
+        let bad=|n:u32| mask&(1u32<<n)!=0;
+        let tid=if bad(0){sched_model::IDLE_TID}else{12};
+        let solo=lab_irq_admit(tid,!bad(1),if bad(2){Normal}else{Rt},if bad(3){6}else{2},
+            if bad(4){0}else{1},if bad(5){u16::MAX}else{1},bad(6),
+            if bad(7){1}else{u16::MAX},bad(8)||bad(9));
+        let mut calls=0;
+        let yes=lab_deferred_ack(tid,if bad(10){13}else{12},if bad(11){2}else{1},
+            if bad(12){6}else{2},solo,!bad(13),if bad(14){0}else{1},
+            if bad(15){0}else{12},if bad(16){u32::MAX}else{12},
+            || {calls+=1; !bad(17)});
+        assert_eq!(calls,if mask&0x1ffff==0 {1}else{0});
+        assert_eq!(yes,mask==0);
+        accepted+=usize::from(yes);
+    }
+    assert_eq!(accepted,1);
+    // Model the exact linearization point. A fresh request immediately
+    // after the exchange must survive the return to the scheduler.
+    use std::sync::atomic::{AtomicBool,Ordering::SeqCst};
+    let flag=AtomicBool::new(true);
+    let take=||flag.swap(false,SeqCst);
+    let ack=||lab_deferred_ack(12,12,1,2,true,true,1,12,12,take);
+    assert!(lab_deferred_ack(12,12,1,2,true,true,1,12,12,|| {
+        let old=take(); flag.store(true,SeqCst); old
+    }));
+    assert!(flag.load(SeqCst));
+    assert!(ack());
+    assert!(!flag.load(SeqCst));
+    assert!(!ack());
+    for owner in [0,13,u32::MAX] {
+        flag.store(true,SeqCst);
+        assert!(!lab_deferred_ack(12,12,1,2,true,true,1,12,owner,take));
+        assert!(flag.load(SeqCst));
+    }
+    println!("DEFER_ACK states=262144 eligible=1 new_request=kept absent=0");
+}
+
+#[test]
 fn solo_controller_finishes_the_original_slice_without_renewal() {
     use sched_model::SchedClass::{Normal,Rt};
     let mut eligible=0;

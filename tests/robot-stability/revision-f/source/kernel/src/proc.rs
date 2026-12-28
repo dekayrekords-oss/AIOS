@@ -3055,6 +3055,7 @@ pub fn preempt_at_syscall_exit(frame: &syscall::SyscallFrame, ret_rax: u64) -> !
     {
         let mut sg = lock_sched();
         let t = &mut threads(&mut sg)[tid as usize];
+        let was_running=t.present && t.state==ThreadState::Running;
         t.preemptions = t.preemptions.saturating_add(1);
         if !t.state.is_dead() {
             t.state = ThreadState::Runnable;
@@ -3062,6 +3063,34 @@ pub fn preempt_at_syscall_exit(frame: &syscall::SyscallFrame, ret_rax: u64) -> !
         // Billed inside the guard, as in `irq_preempt`: the guard is dropped
         // before `return_to_scheduler`, which must not run holding the lock.
         sched().preemptions = sched().preemptions.saturating_add(1);
+        // A pending IPI must force the real scheduling point first. The
+        // frame is saved, its owner is runnable, and this path cannot
+        // return to userspace without going through the scheduler. Do
+        // not consume the hint in the eligibility or in-place paths.
+        if was_running && t.state==ThreadState::Runnable && this_cpu()==1 &&
+            WAIT_ACTIVE.load(Ordering::Acquire)==1 &&
+            LAB_IRQ_OWNER.load(Ordering::SeqCst)==u32::from(tid) &&
+            percpu::current().reschedule_pending() {
+            LAB_DEFER_SEEN.fetch_add(1,Ordering::Relaxed);
+            let isolated=rt_isolated_cpus();
+            let table=threads(&mut sg);
+            let owner=&table[tid as usize];
+            let peer=table.iter().enumerate().any(|(id,p)| {
+                id!=tid as usize && id!=IDLE_TID as usize && p.present &&
+                    (p.sched_class.is_rt() ||
+                     sched_model::cpu_admits_class(p.affinity,1,p.sched_class,isolated))
+            });
+            let solo=lab_irq_admit(tid,was_running,owner.sched_class,owner.affinity,
+                owner.assigned_cpu,owner.run_cpu,owner.kill_requested,owner.resident_hold_cpu,peer);
+            if lab_deferred_ack(tid,sched().current,this_cpu(),isolated,solo,
+                    owner.present && owner.state==ThreadState::Runnable,
+                    WAIT_ACTIVE.load(Ordering::Acquire),LAB_IDLE.load(Ordering::Acquire),
+                    LAB_IRQ_OWNER.load(Ordering::SeqCst),||percpu::current().take_reschedule()) {
+                // Count only the request actually consumed. Keep the
+                // direct-IRQ forced-preemption counter independent.
+                LAB_DEFER_ACK.fetch_add(1,Ordering::Release);
+            }
+        }
     }
     return_to_scheduler();
 }
@@ -4476,6 +4505,8 @@ pub(crate) fn servo_irq_report() {
     let youngest=if continued==0 {0} else {LAB_MID_MIN.load(Ordering::Acquire)};
     crate::kprintln!("[ONBOARD] continued={} min_age={} max_age={}",
         continued,youngest,LAB_MID_MAX.load(Ordering::Acquire));
+    crate::kprintln!("[ONBOARD] deferred_ack={} observed={}",
+        LAB_DEFER_ACK.load(Ordering::Acquire),LAB_DEFER_SEEN.load(Ordering::Acquire));
     crate::kprintln!("[ONBOARD] in_place={} charged={} quantum={}",
         LAB_IN_PLACE.load(Ordering::Acquire),LAB_CHARGED.load(Ordering::Acquire),SLICE_TICKS);
     // A private simulation has one lease per boot. Do not reset or reuse
@@ -4497,6 +4528,20 @@ static LAB_RETURNS: LabWord = LabWord::new(0);
 static LAB_SWITCHES: LabWord = LabWord::new(0);
 static LAB_IN_PLACE: LabWord = LabWord::new(0);
 static LAB_CHARGED: LabWord = LabWord::new(0);
+static LAB_DEFER_SEEN: LabWord = LabWord::new(0);
+static LAB_DEFER_ACK: LabWord = LabWord::new(0);
+
+// The only caller is the irrevocable syscall-exit switch, with IF
+// masked by the scheduler lock. The atomic take leaves any subsequent
+// request pending for the next scheduling point.
+fn lab_deferred_ack(tid:u16,current:u16,cpu:usize,isolated:u32,solo:bool,
+                    runnable:bool,active:u32,workers:u32,owner:u32,
+                    take:impl FnOnce()->bool) -> bool {
+    tid!=sched_model::IDLE_TID && tid==current && cpu==1 && isolated==2 &&
+        solo && runnable && active==1 && workers==LAB_WORKERS &&
+        owner==u32::from(tid) && take()
+}
+
 static LAB_MID_COUNT: LabWord = LabWord::new(0);
 static LAB_MID_MIN: LabWord = LabWord::new(u64::MAX);
 static LAB_MID_MAX: LabWord = LabWord::new(0);
@@ -4549,6 +4594,8 @@ fn lab_begin_waits() {
     LAB_MID_MIN.store(u64::MAX, Ordering::Relaxed);
     LAB_MID_MAX.store(0, Ordering::Relaxed);
     LAB_MID_COUNT.store(0, Ordering::Release);
+    LAB_DEFER_SEEN.store(0, Ordering::Relaxed);
+    LAB_DEFER_ACK.store(0, Ordering::Release);
     BSP_READ_WAITS.store(0, Ordering::Relaxed);
     WAIT_HZ.store(crate::arch::x86_64::apic::tsc_hz(), Ordering::Relaxed);
     WAIT_TOTAL.store(0, Ordering::Relaxed);

@@ -3,5 +3,5 @@ set -euo pipefail
 umask 077
 test "$#" = 1 && test "$1" = package
 cd "$GITHUB_WORKSPACE"
-echo "852056a9e80bd6e4feb33c7481d05624cc0fd4edebdb56475310f31aea07d5be  tests/robot-stability/runner.py" | sha256sum --check
+echo "e031b9e7ad3cba97d9841cbaf5382b2ba7a8703218a9ef5bbe599e0d521d7580  tests/robot-stability/runner.py" | sha256sum --check
 python3 -I -B tests/robot-stability/runner.py package
