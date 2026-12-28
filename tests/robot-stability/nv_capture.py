@@ -54,7 +54,40 @@ def initial_surface(spec, size, count, taken):
     return False
 
 
+def frame_times(row, bootstrap):
+    # Sender and receiver share the host monotonic timebase. The child
+    # may see a request before the parent returns from its send.
+    core.need(len(row)==10 and all(type(n) is int and 0<=n<2**64 for n in row)
+              and type(bootstrap) is int and bootstrap in (0,1), "capture clock shape")
+    start, call, registered, ready, initial, entry, copied, detached, rgb, stored = row
+    core.need(0<start<=call<registered<=ready<=entry<copied<=detached<=rgb<=stored
+              and stored-start<400_000_000 and
+              (ready<=initial<=entry if bootstrap else initial==0),
+              "capture clock order or budget")
+
+
+def frame_controls():
+    good=[1,2,3,4,5,6,7,8,9,10]
+    direct=[*good[:4],0,*good[5:]]
+    frame_times(good,1)
+    frame_times(direct,0)
+    bad=[(good,0),(direct,1),(good,2),(good[:-1],1),([*good[:-1],400_000_001],1),
+         ([*good[:-1],2**64],1),([*good[:-1],True],1)]
+    for i in range(10):
+        x=good.copy()
+        x[i]=0 if i!=9 else 7
+        bad.append((x,1))
+    for row,flag in bad:
+        try:
+            frame_times(row,flag)
+        except RuntimeError:
+            continue
+        raise AssertionError("bad capture sample")
+    print("FRAME_CONTROLS valid=2 refused=%d"%len(bad),flush=True)
+
+
 def controls():
+    frame_controls()
     fmt = FORMATS[0]
     n = WIDTH * HEIGHT * 4
     validate(WIDTH, HEIGHT, 5120, fmt, n)
@@ -115,6 +148,7 @@ class Feed:
         self.detached = threading.Event()
         self.received = False
         self.bootstrap = 0
+        self.initial_ns = 0
         self.pending = queue.Queue(4)
         self.completed = queue.SimpleQueue()
         self.thread = None
@@ -151,6 +185,8 @@ class Feed:
                 stack.callback(console.close_sync, None)
                 core.need(console.get_capabilities() & Gio.DBusCapabilityFlags.UNIX_FD_PASSING,
                           "display descriptor passing")
+                # Parsing our static interface requires no display request.
+                node = interface()
                 # Keep the private transport authenticated, but do not stream
                 # the whole desktop during boot or the first four seconds.
                 # Only the guest exposure marker authorizes our one listener.
@@ -163,19 +199,21 @@ class Feed:
                 with first, second:
                     fds = Gio.UnixFDList.new()
                     index = fds.append(second.fileno())
+                    self.call_ns = time.monotonic_ns()
                     console.call_with_unix_fd_list_sync(
                         None, ROOT+"/Console_0", NAME+"Console", "RegisterListener",
                         GLib.Variant("(h)", (index,)), GLib.VariantType.new("()"),
                         Gio.DBusCallFlags.NONE, 3000, fds, None)
+                    self.registered_ns = time.monotonic_ns()
                     del fds
                     listener = open_peer(first, True)
                 stack.callback(listener.close_sync, None)
-                node = interface()
                 key = listener.register_object(
                     ROOT+"/Listener", node.interfaces[0], self.handle,
                     lambda *args: GLib.Variant("as", []), None)
                 core.need(key > 0, "register software screen")
                 stack.callback(listener.unregister_object, key)
+                self.ready_ns = time.monotonic_ns()
                 listener.start_message_processing()
                 if not self.stopping.is_set():
                     self.loop.run()
@@ -191,11 +229,13 @@ class Feed:
     def handle(self, conn, sender, path, iface, method, args, request):
         try:
             if method == "Scanout":
+                entered = time.monotonic_ns()
                 spec = tuple(args.get_child_value(i).get_uint32() for i in range(4))
                 size = args.get_child_value(4).get_size()
                 if initial_surface(spec,size,self.bootstrap,self.full):
                     core.need(self.wanted.is_set() and self.pending.qsize()==1, "unrequested initial surface")
                     self.bootstrap = 1
+                    self.initial_ns = entered
                     request.return_value(GLib.Variant("()", ()))
                     return
                 self.full += 1
@@ -212,7 +252,7 @@ class Feed:
                     core.need(0 < end-key[3] < 400_000_000, "scanout deadline")
                     core.need(not self.received and self.full == 1, "extra full frame")
                     self.received = True
-                    self.completed.put((key, end, raw))
+                    self.completed.put((key, entered, end, raw))
             elif method == "Update":
                 # A patch never substitutes for a requested complete image.
                 self.damage += 1
@@ -260,7 +300,7 @@ class Feed:
 # Only numeric frame jobs and receipts flow over this private, ordered link.
 # The display process never gets a descriptor for QMP, model, disks or ROS.
 JOB = struct.Struct("<IIQ")
-DONE = struct.Struct("<IIQQ32s")
+DONE = struct.Struct("<II10Q32s")
 
 
 FRAME = 16 + WIDTH * HEIGHT * 3
@@ -309,12 +349,14 @@ def serve(peer, link, writer):
                 last += 1
             while True:
                 try:
-                    (t, s, path, begin), end, raw = feed.completed.get_nowait()
+                    (t, s, path, begin), entered, end, raw = feed.completed.get_nowait()
                 except queue.Empty:
                     break
                 core.need(feed.detached.wait(.3), "display disconnect deadline")
                 feed.check()
+                detached = time.monotonic_ns()
                 image = ppm(raw, WIDTH, HEIGHT)
+                rgb = time.monotonic_ns()
                 core.need(identity == core.ident(base, 0o700, True), "capture owner")
                 core.need(len(image) == FRAME and feed.captured < 1 and
                           os.pwrite(writer, image, FRAME * feed.captured) == FRAME, "frame write")
@@ -322,7 +364,10 @@ def serve(peer, link, writer):
                 core.need(begin < end <= stamp < begin+400_000_000, "image storage deadline")
                 if stamp-begin >= 80_000_000:
                     print("SCREEN_DELAY target",t,"request",begin,"received",end,"stored",stamp,flush=True)
-                link.sendall(DONE.pack(t,s,begin,end,hashlib.sha256(image).digest()))
+                times = (begin, feed.call_ns, feed.registered_ns, feed.ready_ns,
+                         feed.initial_ns, entered, end, detached, rgb, stamp)
+                frame_times(times, feed.bootstrap)
+                link.sendall(DONE.pack(t,s,*times,hashlib.sha256(image).digest()))
                 feed.frames.append((t,s,begin,end))
                 feed.captured += 1
         raise RuntimeError("display lifetime")
@@ -333,6 +378,7 @@ def serve(peer, link, writer):
 class Reader:
     def __init__(self, link, proc, root, mem):
         self.mem, self.receipts = mem, []
+        self.times = None
         self.link, self.proc, self.root = link, proc, root
         self.captured = 0
         self.queue = collections.deque()
@@ -356,7 +402,12 @@ class Reader:
         while select.select([self.link], [], [], 0)[0]:
             reply = self.link.recv(128)
             core.need(len(reply)==DONE.size and self.queue, "frame receipt")
-            t,s,begin,end,digest = DONE.unpack(reply)
+            t,s,*times,digest = DONE.unpack(reply)
+            frame_times(times, int(times[4]!=0))
+            begin,end = times[0],times[6]
+            core.need(self.times is None and times[-1]<=time.monotonic_ns(),
+                      "duplicate or future frame times")
+            self.times = tuple(times)
             key,path = self.queue.popleft()
             core.need((t,s,begin)==key and begin<end<=time.monotonic_ns()<begin+400_000_000,
                       "display order or timeout")

@@ -36,7 +36,7 @@ PINS = {
     "base.img": "0d15f665ff9128f1fafad899621d8785e3c0d1934b992a7acdc594a8cd45aa95"
 }
 SOURCE = {
-    "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
+    "nv_capture.py": "22c62c63ecd99fff553853d46f6d5894314d48d3600f022844fec13eaf6e85c6",
     "display.py": "3bf7801e9b418b20b2217ce4e01b426dbf77b2691eb9305697b127a60d73d12e",
     "probe.py": "03bad089f00240fcd13c6fda6afe2c000899ac487159a648ee50734efd8b4a4e",
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
@@ -1733,6 +1733,10 @@ def exercise(run, vm, verify):
                 print("PHOTO_CLOCK",capture_mark-last_short,request_time-capture_mark,
                       submit_time-capture_mark,observed_time-capture_mark,flush=True)
                 edges.sample(fd)
+                times = vm.display.times
+                need(times and request_time <= times[0] <= submit_time and
+                     times[-1] <= observed_time, "scanout request correlation")
+                print("SCREEN_TIMES",*(n-capture_mark if n else 0 for n in times),flush=True)
                 for row in edges.records(capture_mark):
                     print("HOST_EDGE", *row, flush=True)
                 print("EDGE_SAMPLES", edges.count, flush=True)
