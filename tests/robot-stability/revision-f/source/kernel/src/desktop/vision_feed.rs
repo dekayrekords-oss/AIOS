@@ -108,7 +108,12 @@ fn emit_trace(bytes:&[u8]) {
 }
 
 fn timed_emit_trace(bytes: &[u8]) -> [u64; 2] {
-    stamp_first(bytes, crate::syscall::clock_ns_now, emit_trace)
+    #[cfg(target_os = "uefi")]
+    { stamp_first(bytes, crate::syscall::clock_ns_now, emit_trace) }
+    // The host renderer imports this module without the kernel or I/O port.
+    // Zero means the clock was unavailable and is never a usable sample.
+    #[cfg(not(target_os = "uefi"))]
+    { stamp_first(bytes, || 0, emit_trace) }
 }
 
 fn timed_trace(kind: u8, values: &[u64], pair: Option<&mut [u64; 2]>) {
@@ -353,6 +358,9 @@ impl Feed {
         if let Some(batch)=self.backlog.take() {
             let end_stamp = timed_emit_trace(batch.bytes());
             trace(b'D', &batch.summary());
+            #[cfg(not(target_os = "uefi"))]
+            let _ = end_stamp;
+            #[cfg(target_os = "uefi")]
             crate::kprintln!("[SYNC_MARKS] {} {} {} {} {} {}",
                 batch.arm_stamp[0], batch.arm_stamp[1],
                 batch.image_stamp[0], batch.image_stamp[1], end_stamp[0], end_stamp[1]);
