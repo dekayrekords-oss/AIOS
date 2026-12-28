@@ -74,7 +74,7 @@ def bind(work):
 
 def options(media, monitor):
     return [str(core.EMULATOR), "-no-user-config", "-machine", "pc", "-accel", "tcg,thread=multi",
-            "-S", "-m", "1024", "-smp", "4", "-display", "dbus,p2p=on,gl=off", "-vga", "std",
+            "-S", "-m", "1024", "-mem-prealloc", "-smp", "4", "-display", "dbus,p2p=on,gl=off", "-vga", "std",
             "-monitor", "none",
             "-chardev", f"socket,id=control,fd={monitor},server=off",
             "-mon", "chardev=control,mode=control", "-serial", "file:serial.log",
@@ -292,6 +292,18 @@ def servo_placement(allowed, layout, scores):
     return io,lanes
 
 
+def balanced_services(allowed, layout, scores):
+    # Never move a vCPU. Let the Linux scheduler choose the less loaded
+    # service sibling for emulator I/O and the display observer. No task
+    # outside this owned emulator and harness is pinned or reprioritized.
+    io, lanes = servo_placement(allowed, layout, scores)
+    controller, = lanes[1]
+    mask = {cpu for cpu in allowed if layout[cpu] != layout[controller]}
+    need(io <= mask and lanes[0] <= mask and lanes[2] <= mask
+         and mask.isdisjoint(lanes[1]) and len(mask) >= 2, "service core placement")
+    return mask, lanes
+
+
 def servo_placement_controls():
     import itertools
     count = 0
@@ -304,6 +316,8 @@ def servo_placement_controls():
             assert set((d,c,m,v))==set(layout)
             assert c==next(n for n in order if ids[n]!=ids[0])
             assert io=={n for n in (m,v) if ids[n]!=ids[c]}
+            services, fixed = balanced_services(set(layout),layout,rank)
+            assert fixed == lanes and services == {n for n in layout if ids[n]!=ids[c]}
             assert ids[d]!=ids[c] and ids[m]!=ids[c] and m in io
             if len(set(ids))==2:
                 assert ids[v]==ids[c] and ids[m]==ids[0] and io=={m}
@@ -332,8 +346,16 @@ def workers():
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
     time.sleep(1)
-    shared, lanes = servo_placement(before, layout, lane_survey(before))
+    free = re.findall(r"^MemAvailable: +([0-9]+) kB$", Path("/proc/meminfo").read_text(), re.M)
+    need(len(free)==1 and int(free[0]) >= 3*1024*1024, "insufficient software runner memory")
+    shared, lanes = balanced_services(before, layout, lane_survey(before))
+    print("SERVICE_CPU",sorted(shared),"prealloc_mib",1024,"available_kib",free[0],flush=True)
     need(0 not in lanes[1], "boot CPU isolation")
+    ctrl, = lanes[1]
+    need(shared and all(layout[c] != layout[ctrl] for c in shared),
+         "auxiliary work on controller core")
+    print("OBSERVER_MASK physical_core_excluded=true ram_prefaulted=true planned",
+          sorted(shared), "dedicated",ctrl, flush=True)
     print("CONTROL_AFFINITY avoid_cpu0=true checked_layouts=96", flush=True)
     pressure = job_pressure()
     try:
