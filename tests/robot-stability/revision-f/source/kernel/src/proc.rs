@@ -4345,6 +4345,79 @@ fn lab_irq_refresh(sg:&mut SchedGuard, tid:u16) {
     }
 }
 
+// In the 10 s audit, CPU 1 is the only writer. Append the first 64
+// long intervals. An acquire snapshot never reads an uncommitted row.
+// No shared locks, allocation, output or scheduler policy in this probe.
+const TIMER_LIMIT: usize = 64;
+struct TimerTrace {
+    last: LabWord,
+    count: LabWord,
+    slow: LabWord,
+    invalid: LabWord,
+    rows: [[LabWord; 6]; TIMER_LIMIT],
+}
+impl TimerTrace {
+    const fn new() -> Self {
+        Self {
+            last: LabWord::new(0),
+            count: LabWord::new(0),
+            slow: LabWord::new(0),
+            invalid: LabWord::new(0),
+            rows: [const { [const { LabWord::new(0) }; 6] }; TIMER_LIMIT],
+        }
+    }
+    // Local APIC timer gates keep IF cleared through EOI. No nesting.
+    fn note(&self, hz:u64, enter:u64, eoi:u64, done:u64, user:bool) {
+        let last=self.last.load(Ordering::Relaxed);
+        if hz<1_000_000 || enter==0 || last>enter || enter>eoi || eoi>done {
+            self.invalid.store(1,Ordering::Release);
+            return;
+        }
+        self.last.store(done,Ordering::Relaxed);
+        let n=self.count.load(Ordering::Relaxed).saturating_add(1);
+        self.count.store(n,Ordering::Relaxed);
+        let before=if last==0 {enter} else {last};
+        if done-before<hz.div_ceil(2000) { return; }
+        let index=self.slow.load(Ordering::Relaxed);
+        if index<TIMER_LIMIT as u64 {
+            for (out,v) in self.rows[index as usize].iter().zip([n,before,enter,eoi,done,u64::from(user)]) {
+                out.store(v,Ordering::Relaxed);
+            }
+        }
+        self.slow.store(index.saturating_add(1),Ordering::Release);
+    }
+    fn row(&self,index:usize) -> Option<[u64;6]> {
+        if index as u64>=self.slow.load(Ordering::Acquire) { return None; }
+        let row=self.rows.get(index)?;
+        Some(core::array::from_fn(|j| row[j].load(Ordering::Relaxed)))
+    }
+}
+static TIMER_TRACE: TimerTrace = TimerTrace::new();
+
+#[inline]
+pub(crate) fn servo_irq_probe() -> bool {
+    LAB_IRQ_OWNER.load(Ordering::Acquire)!=u32::MAX && this_cpu()==1 &&
+        WAIT_ACTIVE.load(Ordering::Acquire)==1 && LAB_IDLE.load(Ordering::Acquire)==LAB_WORKERS
+}
+pub(crate) fn servo_irq_note(enter:u64, eoi:u64, done:u64, user:bool) {
+    if servo_irq_probe() {
+        TIMER_TRACE.note(WAIT_HZ.load(Ordering::Relaxed),enter,eoi,done,user);
+    }
+}
+pub(crate) fn servo_irq_report() {
+    // A private simulation has one lease per boot. Do not reset or reuse
+    // committed entries even if a second request is made during teardown.
+    let slow=TIMER_TRACE.slow.load(Ordering::Acquire);
+    crate::kprintln!("[TIMER] count={} slow={} invalid={} off={}",
+        TIMER_TRACE.count.load(Ordering::Acquire),slow,TIMER_TRACE.invalid.load(Ordering::Acquire),
+        LAB_IRQ_OWNER.load(Ordering::Acquire)==u32::MAX && WAIT_ACTIVE.load(Ordering::Acquire)==0);
+    for i in 0..slow.min(TIMER_LIMIT as u64) as usize {
+        if let Some(x)=TIMER_TRACE.row(i) {
+            crate::kprintln!("[TIMER] {} {} {} {} {} {} {}",i,x[0],x[1],x[2],x[3],x[4],x[5]);
+        }
+    }
+}
+
 static LAB_RETURNS: LabWord = LabWord::new(0);
 static LAB_SWITCHES: LabWord = LabWord::new(0);
 static BSP_READ_WAITS: LabWord = LabWord::new(0);

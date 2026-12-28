@@ -30,6 +30,19 @@ fn model_wait_ticks(lab: bool, arm: u64, seen: u64, now: u64) -> u64 {
     (remaining.saturating_sub(2_000_000) / 200_000).clamp(1, 6)
 }
 
+// Notifications only shorten an idle scan. Stay out of the scheduler
+// while there is no new CDR data. The caller rechecks clock, lease and
+// the injection window before reading any message, including on change.
+fn wait_notification(mut changed:impl FnMut()->bool, mut live:impl FnMut()->bool) -> u64 {
+    for group in 1..=8 {
+        for _ in 0..512 {
+            if changed() { return group; }
+        }
+        if !live() { return group; }
+    }
+    8
+}
+
 pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
     let [observation, advice, window, report] = bus::args(argc, argv)?;
     let rx = bus::subscriber(observation, bus::CDR)?;
@@ -89,10 +102,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
                 // bounded idle scan. Do not enter the kernel every 64
                 // loads while this dedicated worker waits. Recheck the
                 // actual clock and lease before inspecting any payload.
-                for _ in 0..512 {
-                    if rx.region().notify() != hint { break; }
-                }
-                progress[3]+=1;
+                progress[3]+=wait_notification(||rx.region().notify()!=hint, ||lease.live(now));
                 continue;
             }
             if schedule.park(now) {

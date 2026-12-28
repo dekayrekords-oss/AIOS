@@ -200,6 +200,15 @@ fn affinity_fault(mask: u32, expected: u32, armed: bool, captured: u64, now: u64
     armed || captured == 0 || now < captured || now - captured > 1_000 * MS
 }
 
+// The closing slot is an actual camera exposure of the last fresh
+// published joint state. Expiry comes first and cannot be postponed.
+fn closing_capture(limits:[u64;4], now:u64, servo:bool, armed:bool, good:bool) -> bool {
+    let [start,end,lab,revoked]=limits;
+    servo && armed && good && start!=0 && lab==1 && revoked==1 &&
+        end.checked_sub(start)==Some(super::slide_page::SERVO_NS) && now>=end &&
+        (now-start)/super::vision_wire::PERIOD==300
+}
+
 impl Pair {
     fn create(lab: bool) -> Result<Self, &'static str> {
         let vision = super::robot_port::vision();
@@ -418,11 +427,26 @@ impl Pair {
         Ok(())
     }
     fn revoke(&mut self) {
+        self.disarm(false);
+    }
+    fn disarm(&mut self, natural:bool) {
         if !self.stopping {
             self.stopping = true;
             self.revoke_at = clock();
             self.limits[3] = 1;
             self.publish_window();
+            // An ordinary service turn that notices expiry before calling
+            // vision would otherwise lose frame 301. No catch-up: the
+            // existing Feed still checks slot, sequence and freshness.
+            if natural && closing_capture(self.limits,self.revoke_at,super::robot_port::servo(),self.masks_seen,!self.bad) {
+                let state=self.stats();
+                let now=clock();
+                if closing_capture(self.limits,now,super::robot_port::servo(),self.masks_seen,!self.bad) {
+                    if let Some(v)=self.sight.as_mut() {
+                        v.tick(self.limits[0],true,now,state.as_ref());
+                    }
+                }
+            }
             if let Some(mut idle) = self.idle.take() {
                 self.bad |= !idle.finish();
             }
@@ -500,7 +524,7 @@ impl Pair {
                 self.bad = true;
                 crate::kprintln!("[ONBOARD] readiness timeout");
             }
-            self.revoke();
+            self.disarm(true);
         }
         for i in 0..self.live.len() {
             let Some(id) = self.live[i] else {
@@ -929,6 +953,7 @@ impl Lab {
                         }
                         trace(b'X',&[dumped]);
                         crate::kprintln!("[SERVO] drained={} after_reap=true",dumped);
+                        proc::servo_irq_report();
                         // The measured interval has ended and the three writers
                         // are reaped. Do not emit from an IRQ or a live worker.
                         // SAFETY: the same size and physical report base

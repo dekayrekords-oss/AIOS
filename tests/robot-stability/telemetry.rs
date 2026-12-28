@@ -12,6 +12,89 @@ use slide_page::MS;
 include!(env!("AFFINITY_SOURCE"));
 
 #[test]
+fn released_camera_has_one_real_closing_interval() {
+    use slide_page::SERVO_NS;
+    let arm=4_000_000_000;
+    let end=arm+SERVO_NS;
+    let outside=arm+301*PERIOD;
+    assert_eq!(arm+300*PERIOD,end-100);
+    let mut cases=0;
+    for mask in 0..64 {
+        let b=|bit:u32|mask & (1i32<<bit)==0;
+        let input=[if b(0) {arm} else {0}, if b(1) {end} else {end-1}, u64::from(b(2)),u64::from(b(3))];
+        for good in [true,false] {
+            for stamp in [0,arm,end-101,end-100,end-1,end,end+1,outside-1,outside,u64::MAX] {
+                assert_eq!(closing_capture(input,stamp,b(4),b(5),good),
+                    mask==0 && good && (end..outside).contains(&stamp));
+                cases+=1;
+            }
+        }
+    }
+    assert_eq!(cases,1280);
+    assert!(!closing_capture([1,0,1,1],1,true,true,true));
+    assert!(!closing_capture([u64::MAX-10,u64::MAX,1,1],5,true,true,true));
+    assert!(closing_capture([u64::MAX-SERVO_NS,u64::MAX,1,1],u64::MAX,true,true,true));
+    println!("REAL_CLOSE gates={cases} limits=3");
+}
+
+#[test]
+fn bounded_ai_poll_stops_on_notification_or_revocation() {
+    for n in 1..=4097 {
+        let (mut probes,mut leases)=(0,0);
+        let groups=wait_notification(||{probes+=1; probes==n},||{leases+=1;true});
+        assert_eq!(probes,n.min(4096));
+        assert_eq!(groups,(probes+511)/512);
+        assert_eq!(leases,(n-1)/512);
+    }
+    for stop in 1..=8 {
+        let (mut probes,mut leases)=(0,0);
+        let groups=wait_notification(||{probes+=1;false},||{leases+=1;leases!=stop});
+        assert_eq!((groups,probes,leases),(stop,stop*512,stop));
+    }
+    println!("AI_IDLE notifications=4097 revocations=8");
+}
+
+#[test]
+fn irq_trace_preserves_first_rows_over_capacity_and_rejects_backwards_time() {
+    let trace=TimerTrace::new();
+    let hz=2_000_000_001;
+    let mut prev=1;
+    trace.note(hz,1,1,prev,false);
+    trace.note(hz,2,3,1_000_001,false);
+    prev=1_000_001;
+    assert_eq!(trace.row(0),None);
+    let mut wanted=Vec::new();
+    for n in 0..129u64 {
+        let start=prev+20;
+        let eoi=start+n;
+        let end=prev+1_000_001+n;
+        trace.note(hz,start,eoi,end,n%2==1);
+        wanted.push([n+3,prev,start,eoi,end,n%2]);
+        prev=end;
+        for (i,&row) in wanted.iter().take(64).enumerate() {
+            assert_eq!(trace.row(i),Some(row));
+        }
+        assert!(trace.row(wanted.len()).is_none());
+    }
+    assert_eq!(trace.count.load(Relaxed),131);
+    assert_eq!(trace.slow.load(Relaxed),129);
+    assert_eq!(trace.invalid.load(Relaxed),0);
+    assert_eq!(trace.row(usize::MAX),None);
+    for (rate,a,b,c) in [(hz,0,1,2),(hz,prev-1,prev,prev),(hz,prev+4,prev+2,prev+3),
+                          (hz,prev,prev+2,prev+1),(0,prev,prev,prev)] {
+        trace.invalid.store(0,Relaxed);
+        trace.note(rate,a,b,c,true);
+        assert_eq!(trace.invalid.load(Relaxed),1);
+        assert_eq!(trace.count.load(Relaxed),131);
+        assert_eq!(trace.slow.load(Relaxed),129);
+    }
+    let first=TimerTrace::new();
+    first.note(1_000_000,9,509,509,false);
+    assert_eq!(first.row(0),Some([1,9,9,509,509,0]));
+    println!("IRQ_PHASE rows=64 observed=129 rejected=5");
+}
+
+#[test]
 fn wait_only_after_a_successful_exposure_and_away_from_the_next_boundary() {
     let arm = 230_301_010;
     assert_eq!(PERIOD, 33_333_333);

@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "4903e659124c64c3021f21fa552c4764a7c0c17f336207df1fd717173573f90a  telemetry.rs" | sha256sum --check
+echo "14a68ecefdae582589b973337a71ece55043062d342fdec209e15a4437f3f361  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -119,6 +119,29 @@ assert src.index("pair.live.iter().all(Option::is_none)") < src.index("trace(b'X
 assert "seen.is_some()" in ctrl and "let mut shadow=" in ctrl and "r[6]!=0" in ctrl
 model=Path("revision-f/source/user/m1_ai_worker/src/live.rs").read_text()
 assert model.count("fn model_wait_ticks(")==1
+begin=model.index("fn wait_notification(")
+code+=model[begin:model.index("\n}",begin)+2]+"\n"
+idle=model[model.index("if fast {",model.index("if rx.latest_seq() <= seen")):model.index("if schedule.park(now)")]
+assert "wait_notification(||rx.region().notify()!=hint, ||lease.live(now));" in idle
+assert idle.count("continue;")==1 and "clock_ns" not in idle and "sleep_ticks" not in idle
+cycle=model[model.index("let mut seen = 0;"):]
+assert cycle.index("let now = clock_ns();")<cycle.index("if !lease.live(now)")<cycle.index("!window.permits(now, now)")<cycle.index("if rx.latest_seq() <= seen")<cycle.index("bus::newest(")
+start=src.index("fn closing_capture(")
+code+="mod closing {pub "+src[start:src.index("\n}",start)+2]+"}\nuse closing::closing_capture;\n"
+assert src.count("self.disarm(true);")==1 and src.count("self.disarm(false);")==1
+assert 'fn revoke(&mut self) {\n        self.disarm(false);' in src
+assert src.index("if now >= self.limits[1]")<src.index("self.disarm(true);")<src.index("for i in 0..self.live.len()")
+close=src[src.index("fn disarm("):src.index("fn maintain(")]
+assert close.index("self.limits[3] = 1;")<close.index("self.publish_window();")<close.index("if natural && closing_capture")<close.index("let state=self.stats();")<close.index("let now=clock();")<close.index("if closing_capture(self.limits,now")<close.index("v.tick(")<close.index("idle.finish()")
+assert src.index('trace(b\'X\',')<src.index('proc::servo_irq_report();')
+app=Path("revision-f/source/kernel/src/arch/x86_64/apic.rs").read_text()
+dispatch=app[app.index("pub extern \"C\" fn apic_irq_dispatch("):]
+assert dispatch.count("    eoi();")==1
+assert dispatch.index("v == LAPIC_TIMER_VECTOR && crate::proc::servo_irq_probe()")<dispatch.index("let entered = if measure")<dispatch.index("percpu::on_timer_tick();")<dispatch.index("timer_rearm();")<dispatch.index("let ack = if measure")<dispatch.index("    eoi();")<dispatch.index("let done = rdtsc();")<dispatch.index("servo_irq_note(")<dispatch.index("crate::proc::irq_preempt(frame)")
+assert proc.index("fn servo_irq_probe()")<proc.index("fn servo_irq_note(")
+phase=proc[proc.index("const TIMER_LIMIT:"):proc.index("static TIMER_TRACE:")]
+assert "lock_sched(" not in phase and "kprintln!" not in phase and "spin_loop" not in phase
+code+="\nuse core::sync::atomic::AtomicU64 as LabWord;\n"+phase+"\n"
 ix=model.index("fn model_wait_ticks(")
 code+=model[ix:model.index("\n}",ix)+2]+"\n"
 assert model.index("if rx.latest_seq() <= seen") < model.index("if schedule.park(now)") < model.index("first_empty.take()") < model.index("if rx.latest_seq() > seen || !schedule.park(check)") < model.index("sleep_ticks(ticks)") < model.index("schedule.resumed(begin, end)") < model.index("schedule.consumed(sensed)") < model.index("first_empty = Some(sensed)")
@@ -155,6 +178,9 @@ grep -Fq 'READ_PEAK_REFUSALS rejected=9 sealed=1' "$out/wire.log"
 grep -Fq 'WIRE_BATCH rows=903 bytes=86688 marker=120' "$out/wire.log"
 grep -Fq 'WIRE_BATCH_REFUSAL shapes=6 short=192 full=1 oversized=1' "$out/wire.log"
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
+grep -Fq "IRQ_PHASE rows=64 observed=129 rejected=5" "$out/wire.log"
+grep -Fq "AI_IDLE notifications=4097 revocations=8" "$out/wire.log"
+grep -Fq "REAL_CLOSE gates=1280 limits=3" "$out/wire.log"
 grep -Fq "READ_EXACT samples=10000 prefix=46 tie=3,13" "$out/wire.log"
 grep -Fq "SERVO_HINT limits=1400028 cap_ns=128000" "$out/wire.log"
 grep -Fq "BSP_READ gates=9216 budgets=9" "$out/wire.log"
