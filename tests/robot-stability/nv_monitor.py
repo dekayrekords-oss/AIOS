@@ -828,10 +828,11 @@ def sibling_list(mask):
     return f"{a}-{b}" if b==a+1 else f"{a},{b}"
 
 
-def core_totals(mask):
+def core_totals(mask,primary):
     readings=host_counts(mask,Path("/proc/schedstat").read_text())
     need(len(readings)==2, "two logical CPUs")
-    return tuple(map(sum,zip(*readings.values())))
+    need(primary in readings, "controller survey")
+    return tuple(map(sum,zip(*readings.values()))),tuple(readings[primary])
 
 
 def paired_controls():
@@ -975,6 +976,21 @@ def workers():
     paired_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
+    # The duration is fixed before any observation. Neither the CPU
+    # deltas nor their rate can choose a host or delay the start.
+    def total_by_cpu():
+        return host_counts(before,Path("/proc/schedstat").read_text())
+    previous_cpu=total_by_cpu()
+    for window in range(6):
+        then_ns=time.monotonic_ns()
+        time.sleep(12)
+        span_ns=time.monotonic_ns()-then_ns
+        next_cpu=total_by_cpu()
+        differences=[[n,*(b-a for a,b in zip(previous_cpu[n],next_cpu[n]))] for n in sorted(before)]
+        need(len(differences)==4 and span_ns>=12_000_000_000 and
+             all(len(vec)==4 and min(vec)>=0 for vec in differences),"prelaunch accounting")
+        print("POST_BUILD",window,span_ns,json.dumps(differences,separators=(",",":")),flush=True)
+        previous_cpu=next_cpu
     time.sleep(12)
     free = re.findall(r"^MemAvailable: +([0-9]+) kB$", Path("/proc/meminfo").read_text(), re.M)
     need(len(free)==1 and int(free[0]) >= 3*1024*1024, "insufficient software runner memory")
@@ -1317,6 +1333,22 @@ class Placement:
         print("COHORT_HOST",len(rows),digest(raw),len(buf))
         for offset in range(0,len(buf),3000):
             print("COHORT_TRACE",offset,buf[offset:offset+3000])
+        # The grouped sample alone cannot say which logical processor had
+        # other work. Reuse the same reads, storing only relative counts.
+        primary=rows[0][17:20]
+        split=[]
+        for n,row in enumerate(rows):
+            a,b=row[17:20],row[20:23]
+            need(len(row)==23 and all(0<=l<=m<=r for l,m,r in zip(primary,a,b)),
+                 "control processor bracket")
+            if n:
+                need(all(m<=r for m,r in zip(rows[n-1][20:23],a)),"control processor ordering")
+            split.append([row[0],*(x-y for x,y in zip(a+b,primary*2))])
+        raw=json.dumps(split,separators=(",",":")).encode("ascii")
+        buf=base64.b64encode(zlib.compress(raw,9)).decode("ascii")
+        print("LOGICAL_HOST",len(rows),digest(raw),len(buf))
+        for offset in range(0,len(buf),3000):
+            print("LOGICAL_TRACE",offset,buf[offset:offset+3000])
 
     def track_control(self, samples, dense):
         # Owned emulator only. Reuse an existing poll and never wake a guest.
@@ -1333,13 +1365,13 @@ class Placement:
             peer=self.base/str(cam)
             need(os.path.samestat(cam_key,peer.stat()),"camera scheduler identity")
             start=time.monotonic_ns()
-            left=core_totals(self.lanes[1]|self.lanes[3])
+            left,cpu_left=core_totals(self.lanes[1]|self.lanes[3],self.primary)
             pre=time.monotonic_ns()
         counters = tuple(int(x) for x in (base/"schedstat").read_text().split())
         if dense:
             camera=tuple(int(x) for x in (peer/"schedstat").read_text().split())
             post=time.monotonic_ns()
-            right=core_totals(self.lanes[1]|self.lanes[3])
+            right,cpu_right=core_totals(self.lanes[1]|self.lanes[3],self.primary)
             end=time.monotonic_ns()
             need(len(camera)==3 and min(camera)>=0 and os.path.samestat(cam_key,peer.stat())
                  and os.sched_getaffinity(cam)==self.lanes[3],"camera scheduler counters")
@@ -1361,7 +1393,7 @@ class Placement:
             helpers,gone=self.sample_members() if self.dense_count%64==0 else (0,0)
             cost=time.monotonic_ns()-audit
             self.cohort.append((len(samples)-1,start-now,pre-now,post-now,end-now,
-                                *left,*right,helpers,gone,cost,*camera))
+                                *left,*right,helpers,gone,cost,*camera,*cpu_left,*cpu_right))
             self.dense_count+=1
 
     def report(self):
