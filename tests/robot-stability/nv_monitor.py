@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "7ba35fc1d59ecb5e79f3190ea07e39ad7964b50207d5be2369d7b06273b47faf",
-    "from-fat.efi": "7ba35fc1d59ecb5e79f3190ea07e39ad7964b50207d5be2369d7b06273b47faf",
-    "base.img": "49bbb4a42681cf04b47fcd50ed144cf5ccba8c72a5461654f4c22aaeb9df5825"
+    "aios-kernel.efi": "707ebf45817b46c3898a487ba7693b4b7df6bd5fd218eb2c13a61b9b6a429d4e",
+    "from-fat.efi": "707ebf45817b46c3898a487ba7693b4b7df6bd5fd218eb2c13a61b9b6a429d4e",
+    "base.img": "60cf10d587d19a9f452c5a423b7ec44a7d4a7a18659f521b7fa32051ccdea7c8"
 }
 SOURCE = {
     "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
