@@ -15,6 +15,31 @@ include!(env!("AFFINITY_SOURCE"));
 pub mod boot_pages;
 
 #[test]
+fn full_quantum_requires_the_only_eligible_controller_and_no_request() {
+    use sched_model::SchedClass::{Normal,Rt};
+    let mut eligible=0;
+    for mask in 0..(1u32<<18) {
+        let bad=|n:u32| mask&(1u32<<n)!=0;
+        let tid=if bad(0) {sched_model::IDLE_TID} else {12};
+        let solo=lab_irq_admit(tid,!bad(1),if bad(2){Normal}else{Rt},if bad(3){6}else{2},
+            if bad(4){0}else{1},if bad(5){u16::MAX}else{1},bad(6),
+            if bad(7){1}else{u16::MAX},bad(8)||bad(9));
+        let ok=lab_renewable(tid,if bad(10){2}else{1},if bad(11){6}else{2},solo,
+            100,if bad(12){149}else{150},bad(13),if bad(14){0}else{1},
+            if bad(15){4}else{12},if bad(16){u32::MAX}else if bad(17){0}else{12});
+        assert_eq!(ok,mask==0);
+        eligible+=usize::from(ok);
+    }
+    assert_eq!(eligible,1);
+    let top=u64::MAX;
+    for (a,b,yes) in [(0,0,false),(0,49,false),(0,50,true),(0,51,true),(1,50,false),
+        (1,51,true),(top-49,top,false),(top-50,top,true),(top,0,false),(100,5,false),(0,top,true)] {
+        assert_eq!(lab_renewable(3,1,2,true,a,b,false,1,12,3),yes);
+    }
+    println!("RESELECT states=262144 eligible={eligible} boundaries=11");
+}
+
+#[test]
 fn only_an_active_servo_camera_defers_the_receipt() {
     let mut count=0;
     for lab in [0,1,2,u64::MAX] {

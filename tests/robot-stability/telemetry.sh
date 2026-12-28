@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "a9b1ed1f4b15d9aa1621e09ca481fb1658eff3d3511b876eab1b3359d20cbefb  telemetry.rs" | sha256sum --check
+echo "1fd04871256236d437ec2c4f7ad2f5c649d4d059b9295b661091dc7c2c4c7164  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -44,7 +44,7 @@ for token in ["const LAB_WORKERS: u32 = ", "fn lab_bsp_budget(", "fn lab_bsp_pol
     j=proc.index(";",i)+1 if token.startswith("const ") else proc.index("\n}",i)+2
     code+="\n"+proc[i:j]+"\n"
 code+="\nuse core::sync::atomic::{AtomicU32,Ordering};\n"
-for token in ["static LAB_IRQ_OWNER:", "fn lab_irq_revoke(", "fn lab_irq_admit(", "fn lab_irq_skip("]:
+for token in ["static LAB_IRQ_OWNER:", "fn lab_irq_revoke(", "fn lab_irq_admit(", "fn lab_irq_skip(", "fn lab_renewable("]:
     assert proc.count(token)==1
     i=proc.index(token)
     j=proc.index(";",i)+1 if token.startswith("static ") else proc.index("\n}",i)+2
@@ -86,6 +86,14 @@ deferred=deferred[:deferred.index("\n}")]
 assert deferred.index("sched_model::deferred_switch_allowed") < deferred.index("if !owed") < deferred.index("let peer = table.iter()") < deferred.index("let keep = lab_keep_running(")
 assert "other.present" in deferred and "cpu_admits_class(other.affinity, 1, other.sched_class, isolated)" in deferred
 assert "LAB_IDLE.load(Ordering::Acquire) != LAB_WORKERS" in deferred and "current.kill_requested" in deferred
+local=Path("revision-f/source/kernel/src/percpu/mod.rs").read_text()
+observe=local[local.index("pub(crate) fn reschedule_pending("):]
+observe=observe[:observe.index("\n    }")]
+assert observe.count("self.need_resched.load(Ordering::SeqCst)")==1 and ".swap(" not in observe and "store(" not in observe
+assert deferred.index("let mut sg = lock_sched()")<deferred.index("let peer =")<deferred.index("let any_other_rt=")<deferred.index("lab_irq_admit(")<deferred.index("lab_renewable(")<deferred.index("percpu::current().reschedule_pending()")<deferred.index("LAB_IRQ_OWNER.compare_exchange(")<deferred.index("let used=bill_ticks(")<deferred.index("t.slice_overruns=")<deferred.index("LAB_IN_PLACE.fetch_add(")
+assert all(word not in deferred for word in ["take_reschedule(", "drop(", "return_to_scheduler(", "save_syscall_frame(", "request_reschedule("])
+assert "current.kill_requested,current.resident_hold_cpu,peer || any_other_rt" in deferred
+assert "current.assigned_cpu,current.run_cpu," in deferred and "if used>=SLICE_TICKS" in deferred
 ctrl=Path("revision-f/source/user/m1_rt_ctrl/src/live.rs").read_text()
 ordinary=ctrl[ctrl.index("'run: loop {"):]
 assert ordinary.index("let sensed = input") < ordinary.index("let now = if vision") < ordinary.index("grid.release_after_sample") < ordinary.index("history.record(") < ordinary.index("source.note_delay(") < ordinary.index("watch.published(")
@@ -202,6 +210,7 @@ grep -Fq 'WIRE_BATCH_REFUSAL shapes=6 short=192 full=1 oversized=1' "$out/wire.l
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
 grep -Fq "CAMERA_ARM sequences=16" "$out/wire.log"
 grep -Fq "ARM_REPORT modes=32 deferred=1" "$out/wire.log"
+grep -Fq "RESELECT states=262144 eligible=1 boundaries=11" "$out/wire.log"
 grep -Fq "SEED comparison=192 short=3 foreign=6 modes=2" "$out/wire.log"
 grep -Fq "IRQ_RETAIN cases=91 capacity=2048 report=64" "$out/wire.log"
 grep -Fq "IRQ_PHASE rows=64 observed=129 rejected=5" "$out/wire.log"

@@ -2939,6 +2939,32 @@ pub fn deferred_preemption_owed() -> bool {
         || LAB_IDLE.load(Ordering::Acquire) != LAB_WORKERS {
         return true;
     }
+    // The early-return policy above is unchanged. If the full quantum
+    // expired, take a fresh scheduling decision in this IRQ-masked guard.
+    // An actual peer, sleeper, kill, hold or IPI keeps the switch path.
+    if !keep && LAB_IRQ_OWNER.load(Ordering::SeqCst)==u32::from(tid) {
+        let any_other_rt=table.iter().enumerate().any(|(i,t)|
+            i!=tid as usize && i!=IDLE_TID as usize && t.present && t.sched_class.is_rt());
+        let solo=lab_irq_admit(tid,current.present && current.state==ThreadState::Running,
+            current.sched_class,current.affinity,current.assigned_cpu,current.run_cpu,
+            current.kill_requested,current.resident_hold_cpu,peer || any_other_rt);
+        if lab_renewable(tid,this_cpu(),isolated,solo,current.start_tick,now,
+                         percpu::current().reschedule_pending(),WAIT_ACTIVE.load(Ordering::Acquire),
+                         LAB_IDLE.load(Ordering::Acquire),LAB_IRQ_OWNER.load(Ordering::SeqCst))
+            && LAB_IRQ_OWNER.compare_exchange(u32::from(tid),u32::from(tid),
+                                              Ordering::SeqCst,Ordering::SeqCst).is_ok() {
+            // Same elapsed-time billing as finish_thread. No departure,
+            // saved frame, forced switch, migration or new IRQ is claimed.
+            let used=bill_ticks(&mut sg,tid);
+            let t=&mut threads(&mut sg)[tid as usize];
+            if used>=SLICE_TICKS {
+                t.slice_overruns=t.slice_overruns.saturating_add(1);
+            }
+            LAB_IN_PLACE.fetch_add(1,Ordering::Relaxed);
+            LAB_CHARGED.fetch_add(used,Ordering::Relaxed);
+            return false;
+        }
+    }
     let count = if keep { &LAB_RETURNS } else { &LAB_SWITCHES };
     count.store(count.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
     !keep
@@ -4430,6 +4456,8 @@ pub(crate) fn servo_irq_note(enter:u64, eoi:u64, done:u64, user:bool) {
     }
 }
 pub(crate) fn servo_irq_report() {
+    crate::kprintln!("[ONBOARD] in_place={} charged={} quantum={}",
+        LAB_IN_PLACE.load(Ordering::Acquire),LAB_CHARGED.load(Ordering::Acquire),SLICE_TICKS);
     // A private simulation has one lease per boot. Do not reset or reuse
     // committed entries even if a second request is made during teardown.
     let slow=TIMER_TRACE.slow.load(Ordering::Acquire);
@@ -4447,6 +4475,15 @@ pub(crate) fn servo_irq_report() {
 
 static LAB_RETURNS: LabWord = LabWord::new(0);
 static LAB_SWITCHES: LabWord = LabWord::new(0);
+static LAB_IN_PLACE: LabWord = LabWord::new(0);
+static LAB_CHARGED: LabWord = LabWord::new(0);
+
+fn lab_renewable(tid:u16,cpu:usize,isolated:u32,solo:bool,start:u64,now:u64,
+                 pending:bool,active:u32,workers:u32,proof:u32)->bool {
+    tid!=sched_model::IDLE_TID && proof==u32::from(tid) && cpu==1 && isolated==2 &&
+        active==1 && workers==LAB_WORKERS && now>=start &&
+        sched_model::slice_expired(start,now) && !sched_model::switch_worthwhile(!solo,pending)
+}
 static BSP_READ_WAITS: LabWord = LabWord::new(0);
 static WAIT_HZ: LabWord = LabWord::new(0);
 static WAIT_TOTAL: LabWord = LabWord::new(0);
@@ -4475,6 +4512,8 @@ fn lab_keep_running(cpu: usize, isolation: u32, affinity: u32, assigned: u16, ow
 fn lab_begin_waits() {
     LAB_RETURNS.store(0, Ordering::Relaxed);
     LAB_SWITCHES.store(0, Ordering::Relaxed);
+    LAB_IN_PLACE.store(0, Ordering::Relaxed);
+    LAB_CHARGED.store(0, Ordering::Relaxed);
     BSP_READ_WAITS.store(0, Ordering::Relaxed);
     WAIT_HZ.store(crate::arch::x86_64::apic::tsc_hz(), Ordering::Relaxed);
     WAIT_TOTAL.store(0, Ordering::Relaxed);
