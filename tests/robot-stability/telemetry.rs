@@ -821,6 +821,66 @@ fn trace_batch_refuses_damage_without_partial_writes() {
 }
 
 #[test]
+fn exact_read_indices_when_replacing_one_of_several_minima() {
+    use slide_page::{ReadPeaks, ServoLog, READ_PEAKS, SERVO_COUNT, SERVO_PAGES};
+    // Measured nanosecond costs. In particular, tick 42 replaces a
+    // higher index with a value tied with tick 35 at the lower index.
+    let first:[u64;46]=[43169,2270146,2748,1702,213111,40781,52817,43230,26433,2389,2549,3634,2430,3116,2509,3395,2250,2220,2459,2250,2051,1902,3136,3017,2220,2211,3117,3335,2907,3226,3774,3127,3245,2977,3246,3504,3036,3345,3176,2957,3375,3246,2180,2330,2300,5227];
+    #[derive(Clone)]
+    #[repr(C,align(4096))]
+    struct Block([u8;4096]);
+    let mut pages=vec![Block([0;4096]);SERVO_PAGES as usize];
+    // SAFETY: fresh aligned zeroed backing for a single test writer.
+    let log=unsafe {ServoLog::mapped(pages.as_mut_ptr() as usize,pages.len()*4096)}.unwrap();
+    let mut actual=ReadPeaks::default();
+    let mut by_slot:Vec<(u64,usize,u64)>=Vec::new();
+    let mut changed=0;
+    for i in 0..SERVO_COUNT {
+        let tick=i as u64+1;
+        let wake=10_000_000+tick*5_000_000;
+        let cost=first.get(i).copied().unwrap_or_else(||20_000+tick/7);
+        let stamp=tick*20_000_000;
+        let marks=[stamp,stamp+1,stamp+2,stamp+3];
+        actual.note(log,tick,wake,wake+cost,marks).unwrap();
+        // Tuple ordering chooses the lowest index among tied lengths.
+        if i<READ_PEAKS {
+            by_slot.push((cost,i,tick));
+        } else {
+            let (floor,slot,_)=*by_slot.iter().min().unwrap();
+            if cost>floor { by_slot[slot]=(cost,slot,tick); changed+=1; }
+        }
+        for &(v,j,n) in &by_slot {
+            let row=log.peak(j).unwrap();
+            assert_eq!((row[0],row[2]-row[1]),(n,v));
+            assert_eq!(row[3],n*20_000_000);
+        }
+        if tick==46 {
+            assert_eq!(log.peak(3).unwrap()[0],46);
+            assert_eq!(log.peak(13).unwrap()[0],42);
+        }
+    }
+    assert!(changed>9000);
+    actual.seal(log);
+    assert_eq!(log.reads(),Some(10000));
+    println!("READ_EXACT samples=10000 prefix=46 tie=3,13");
+}
+
+#[test]
+fn calibrated_servo_wait_never_passes_the_next_required_clock_check() {
+    let mut checked=0;
+    for rate in [0,99_999_999,100_000_000,2_699_998_371,10_000_000_000,10_000_000_001,u64::MAX] {
+        for left in (0..=200_000u64).chain([1_000_000,u64::MAX-60_000,u64::MAX]) {
+            let bounds=if (100_000_000..=10_000_000_000).contains(&rate) { left.min(128000) } else {0};
+            let want=u128::from(bounds)*u128::from(rate)/1_000_000_000;
+            assert_eq!(servo_wait_cycles(rate,left) as u128,want);
+            checked+=1;
+        }
+    }
+    assert_eq!(checked,1_400_028);
+    println!("SERVO_HINT limits=1400028 cap_ns=128000");
+}
+
+#[test]
 fn slow_reads_preserve_the_old_grant_and_each_release() {
     use slide_page::{ReadPeaks, ServoLog, READ_PEAKS, SERVO_COUNT, SERVO_PAGES};
     #[derive(Clone)]

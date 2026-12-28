@@ -29,6 +29,15 @@ fn poll_wait_cycles(hz: u64, left: u64) -> u64 {
     hz * nanos / 1_000_000_000
 }
 
+// The dedicated servo lane can spend the final 12 us checking its
+// read-only lease in user mode too. The caller takes the initial counter
+// before clock_ns and must reenter clock_ns even after exhausting this
+// hint. Same cycle cap, same group cap, no synthetic release timestamp.
+fn servo_wait_cycles(hz:u64, remaining:u64) -> u64 {
+    if !(100_000_000..=10_000_000_000).contains(&hz) { return 0; }
+    hz * remaining.min(128_000) / 1_000_000_000
+}
+
 fn poll_again(start: u64, counter: u64, cycles: u64, groups: u64) -> bool {
     groups < 128 && counter >= start && counter - start < cycles
 }
@@ -300,9 +309,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
                 total=total.saturating_add(cost);
                 if t>=due { break (t,a,b); }
                 last=[a,t,b];
-                // Preserve the existing bounded probe and revocation
-                // checks. Only the final 12 us need tight clock syscalls.
-                let cycles=poll_wait_cycles(polls[0],(due-t).saturating_add(60_000 - 12_000));
+                let cycles=servo_wait_cycles(polls[0],due-t);
                 let mut groups=0;
                 loop {
                     for _ in 0..16 {
@@ -311,7 +318,11 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
                     groups+=1;
                     if !poll_again(start,userlib::rdtsc(),cycles,groups) { break; }
                 }
+                polls[2]=polls[2].saturating_add(u64::from(cycles!=0));
+                polls[3]=polls[3].saturating_add(groups-1);
+                polls[4]=polls[4].saturating_add(u64::from(groups==128));
             };
+            polls[1]=polls[1].saturating_add(count);
             let mut marks=[0;4];
             let reserve=reserve_due(wake,due);
             let (sample,next,now)=receive_step(v,&rx,wake,reserve,&mut buf,&mut marks)?;

@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "0faa42fd5b448ed529a232376c505e67e1a1aa353f8fd39ae1e7261b385dcea6  telemetry.rs" | sha256sum --check
+echo "4903e659124c64c3021f21fa552c4764a7c0c17f336207df1fd717173573f90a  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -104,6 +104,7 @@ assert sample.index("bus::newest(") < sample.index("let advice=read_stamp()") < 
 lab=ctrl[ctrl.index("if lease.servo()"):ctrl.index("'run: loop {")]
 assert lab.index("let end=publish_step(") < lab.index("due=edge.next_ns;") < lab.index("peaks.note(") < lab.index("peaks.seal(") < lab.index("tx.socket.close()")
 assert lab.count("peaks.note(")==1 and "kprintln!" not in lab
+assert lab.index("let start=userlib::rdtsc()")<lab.index("let t=clock_ns()")<lab.index("if !lease.live(t)")<lab.index("if t>=due")<lab.index("servo_wait_cycles(polls[0],due-t)")<lab.index("for _ in 0..16")<lab.rindex("if !lease.live(t)")<lab.index("if !poll_again(")<lab.index("let mut marks")
 assert lab.index("let a=read_stamp();") < lab.index("let t=clock_ns();") < lab.index("let b=read_stamp();")
 assert lab.index("if !lease.live(t)") < lab.index("if t>=due") < lab.index("let reserve=reserve_due(wake,due)")
 assert lab.index("let end=publish_step(") < lab.index("let after=read_stamp();") < lab.index("rank.note(") < lab.index("rank.seal(") < lab.index("tx.socket.close()")
@@ -125,7 +126,7 @@ assert "if !lease.live(check)" in model and "if !fresh(sensed, finished, if fast
 assert "progress[8 + bin(finished - sensed)] += 1;" in model
 assert "model_wait combined={}" in src
 assert ctrl.count("if controller_can_sleep(")==1 and "vision, lease.lab, polls[0], watch.allow_timer(now), pace.can_park(due - now)," in ctrl
-for signature in ["fn reserve_due(", "fn optional_advice<", "fn diagnostic_flags(", "fn controller_can_sleep(", "fn poll_wait_cycles(", "fn poll_ratio(", "fn poll_again("]:
+for signature in ["fn reserve_due(", "fn optional_advice<", "fn diagnostic_flags(", "fn controller_can_sleep(", "fn poll_wait_cycles(", "fn servo_wait_cycles(", "fn poll_ratio(", "fn poll_again("]:
     assert ctrl.count(signature)==1
     ix=ctrl.index(signature)
     code+=ctrl[ix:ctrl.index("\n}",ix)+2]+"\n"
@@ -154,6 +155,8 @@ grep -Fq 'READ_PEAK_REFUSALS rejected=9 sealed=1' "$out/wire.log"
 grep -Fq 'WIRE_BATCH rows=903 bytes=86688 marker=120' "$out/wire.log"
 grep -Fq 'WIRE_BATCH_REFUSAL shapes=6 short=192 full=1 oversized=1' "$out/wire.log"
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
+grep -Fq "READ_EXACT samples=10000 prefix=46 tie=3,13" "$out/wire.log"
+grep -Fq "SERVO_HINT limits=1400028 cap_ns=128000" "$out/wire.log"
 grep -Fq "BSP_READ gates=9216 budgets=9" "$out/wire.log"
 grep -Fq "WIRE_IDLE checks=24576 supervision=26" "$out/wire.log"
 grep -Fq "WIRE_RESIDENT cases=112 preserved=100 active=12" "$out/wire.log"

@@ -88,7 +88,11 @@ impl ReadPeaks {
         if tick <= READ_PEAKS as u64 {
             if elapsed < self.elapsed[self.minimum] { self.minimum = i; }
         } else {
-            for j in 0..READ_PEAKS {
+            // The replaced cell can tie an earlier index. Recompute
+            // from zero so the next replacement always takes the first
+            // minimum, as it does while initially filling the bank.
+            self.minimum = 0;
+            for j in 1..READ_PEAKS {
                 if self.elapsed[j] < self.elapsed[self.minimum] { self.minimum = j; }
             }
         }
