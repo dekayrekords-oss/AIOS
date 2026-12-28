@@ -206,12 +206,18 @@ def survey_controls():
             assert lanes[1]=={c} and lanes[0]=={d}
             assert set.union(*lanes)==cpus and shared==cpus-{c,d}
             assert all(len(lane)==1 for lane in lanes)
+            shared, lanes = placement(cpus, {cpu:(0,ids[cpu]) for cpu in cpus}, rank, True)
+            c = next(cpu for cpu in order if cpu != 0)
+            d = next(cpu for cpu in order if ids[cpu] != ids[c])
+            assert lanes[1]=={c} and lanes[0]=={d}
+            assert set.union(*lanes)==cpus and shared==cpus-{c,d}
+            assert all(len(lane)==1 for lane in lanes)
             n += 1
     assert n == 96
     print("SURVEY_CONTROLS layouts=96 malformed=6 reversed=3", flush=True)
 
 
-def placement(allowed, layout=None, scores=None):
+def placement(allowed, layout=None, scores=None, reserve_boot=False):
     mask = set(allowed)
     need(len(mask) >= 4 and all(type(v) is int and v >= 0 for v in mask),
          "four permitted logical CPUs required")
@@ -225,7 +231,10 @@ def placement(allowed, layout=None, scores=None):
         scores = {cpu:(0,0,0) for cpu in mask}
     need(set(scores)==mask, "incomplete CPU survey")
     cost = lambda cpu: (scores[cpu], -cpu)
-    ctrl = min(allowed,key=cost)
+    # A short quiet preflight does not exclude later housekeeping on
+    # Linux's boot CPU. Keep that CPU eligible for the other three lanes.
+    eligible = (mask-{0}) if reserve_boot else mask
+    ctrl = min(eligible,key=cost)
     # Separate the two busy loops. If there are just two SMT cores, put
     # the sensor that sleeps between exposures beside the controller.
     desktop = min(mask-{ctrl},key=lambda cpu:(layout[cpu]==layout[ctrl],cost(cpu)))
@@ -273,7 +282,9 @@ def placement_controls():
 def workers():
     before = os.sched_getaffinity(0)
     layout = core_layout(before)
-    shared, lanes = placement(before, layout, lane_survey(before))
+    shared, lanes = placement(before, layout, lane_survey(before), True)
+    need(0 not in lanes[1], "boot CPU isolation")
+    print("CONTROL_AFFINITY avoid_cpu0=true checked_layouts=96", flush=True)
     pressure = job_pressure()
     try:
         os.sched_setaffinity(0, shared)
