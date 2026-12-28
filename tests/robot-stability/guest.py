@@ -34,9 +34,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "f419ac5a0ad9724b618b3c4dc2bfcf2c8a081ae2ad37b45b931028ea17c5871e",
-    "from-fat.efi": "f419ac5a0ad9724b618b3c4dc2bfcf2c8a081ae2ad37b45b931028ea17c5871e",
-    "base.img": "bb9f30abef4c24114730d233ae9b07934b191aca88e3f5be712a9611df41cae6"
+    "aios-kernel.efi": "45c72e4a922586881eaf7047947aca962f8c9c98eba2f8f7d9754831f6a626fb",
+    "from-fat.efi": "45c72e4a922586881eaf7047947aca962f8c9c98eba2f8f7d9754831f6a626fb",
+    "base.img": "9978b335c0ad3084b30e749de106e6027921bee9984c061ec8f2f1492a2060da"
 }
 SOURCE = {
     "display.py": "3bf7801e9b418b20b2217ce4e01b426dbf77b2691eb9305697b127a60d73d12e",
@@ -387,6 +387,15 @@ def retire(run):
          stamp-due == counts[12] and due-arm == counts[13], "peak capture chronology")
     print("CONTROL_RETURN", kept, switched, "peak", tick, "poll_ns", polled-due,
           "snapshot_ns", stamp-polled)
+    tails = re.findall(rb"\[ONBOARD\] tail turns=(\d+) blocks=(\d+) completions=(\d+) busy=(\d+)", raw)
+    spans = re.findall(rb"\[ONBOARD\] inferred=\d+ accepted=\d+ fast_max=\d+ decision_max=\d+ painted=(\d+) delivered=(\d+)", raw)
+    need(len(tails) == len(spans) == 1, "transfer coverage")
+    turns, blocks, done, busy = map(int, tails[0])
+    paints, packets = map(int, spans[0])
+    need(0 < turns <= paints and 0 < blocks <= 4*turns and
+         0 <= done <= min(packets, blocks, turns) and 0 <= busy <= turns-done and
+         4*(turns-done-busy)+done <= blocks <= 4*turns-busy, "bounded transfer coverage")
+    print("WIRE_TAIL", turns, blocks, done, busy)
     pairs = re.findall(rb"\[ONBOARD\] reaped lane=(\d) pid=\d+ rc=0 mask=(\d+) last=(\d+) moves=0 ", raw)
     need(sorted(pairs) == [(b"0", b"2", b"1"), (b"1", b"4", b"2"), (b"2", b"8", b"3")], "lane retirement")
     flips = [(int(n), int(page)) for n, page in re.findall(rb"\[SCANOUT\] flip=(\d+) page=(\d+)", raw)]
