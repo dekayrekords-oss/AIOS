@@ -10,6 +10,7 @@ directories=("$RUNNER_TEMP"/virtual-*/aios-host.*/output)
 test "${#directories[@]}" = 1
 test -d "${directories[0]}" && test ! -L "${directories[0]}"
 cd "${directories[0]}"
+test "$(stat -c %s from-fat.efi)" = 4379648
 test -f base.img && test ! -L base.img && test "$(stat -c %s base.img)" = 50331648
 test -f from-fat.efi && test ! -L from-fat.efi
 cmp from-fat.efi cargo/x86_64-unknown-uefi/release/aios-kernel.efi
