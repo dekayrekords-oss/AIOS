@@ -324,3 +324,51 @@ fn servo_capture_requires_exact_opt_in_and_preserves_default() {
     assert!(!robot_port::servo());
     assert!(!robot_port::enabled() && !robot_port::vision() && robot_port::onboard() == 0);
 }
+
+mod camera_boot {
+    use super::{classify, scene, vision_wire::*, WEIGHTS as MODEL};
+    include!("classifier_preflight.rs");
+
+    #[test]
+    fn calibrated_startup_is_scratch_only() {
+        let mut pixels = [u16::MAX; PIXELS];
+        let mut expected = [0; PIXELS];
+        scene::expose(&mut expected, None, 0, 0, 0, 0, 0);
+        let mut calls = 0;
+        assert!(classifier_ready(&mut pixels, |image| {
+            if calls == 1 {
+                for y in 20..44 {
+                    expected[y * W + 36..y * W + 60].fill(rgb(24, 36, 9));
+                }
+            }
+            assert_eq!(image, &expected);
+            calls += 1;
+            observe(image)
+        }));
+        assert_eq!(calls, 2);
+        assert_eq!(pixels, [0; PIXELS]);
+        assert_eq!(observe(&pixels).label, BLIND);
+    }
+
+    #[test]
+    fn bad_calibration_and_false_clear_withhold_readiness() {
+        for fault in 0..5 {
+            let mut pixels = [0; PIXELS];
+            let mut pass = 0;
+            assert!(!classifier_ready(&mut pixels, |image| {
+                pass += 1;
+                let mut pred = observe(image);
+                match (pass, fault) {
+                    (1, 0) | (2, 1) => pred = Prediction::blind(),
+                    (2, 2) => pred = Prediction { score: 100, ..Prediction::default() },
+                    (2, 3) => pred.rect.x += 1,
+                    (1, 4) => pred.score = 99,
+                    _ => {}
+                }
+                pred
+            }));
+            assert_eq!(pass, 2);
+            assert_eq!(pixels, [0; PIXELS]);
+        }
+    }
+}

@@ -10,11 +10,14 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the reviewed and pinned preparation only. No old suites run.
 source <(sed -n '1,46p' tests/robot-stability/run.sh)
-echo "ae255190fa94a11892be3cb8bd59c9ddf418fbb257534bf56bad2acdc04b733a  panel.rs" | sha256sum --check
+echo "983d18095843674200d74a4cd5d8e7618943d04f1594434e38801141e7e2daa8  panel.rs" | sha256sum --check
 echo "2e1f30b8d14557f2a8c6911ff9bc87a82982ef0afaccffec722b1745b31fdf26  revision-f/checks/check.rs" | sha256sum --check
 sha256sum panel.rs revision-f/source/kernel/src/desktop/{robot_paint,vision_feed,scanout}.rs
 train
 compile_libs
+(set -C; sed -n '/^\/\/ classifier preflight begin$/,/^\/\/ classifier preflight end$/p' \
+    "$source_dir/user/m1_ai_worker/src/vision.rs" > "$build/checks/classifier_preflight.rs")
+test -s "$build/checks/classifier_preflight.rs"
 (set -C; cat "$build/checks/check.rs" panel.rs > "$build/checks/panel_ci.rs")
 "${r[@]}" --crate-type rlib --crate-name aios_text_render "$source_dir/desktop/text/src/lib.rs" -o "$out/libaios_text_render.rlib"
 "${r[@]}" --crate-type rlib --crate-name aios_ps2kbd "$source_dir/drivers/ps2kbd/src/lib.rs" \
@@ -24,9 +27,13 @@ compile_libs
     --extern aios_text_render="$out/libaios_text_render.rlib" \
     --extern aios_ps2kbd="$out/libaios_ps2kbd.rlib" -o "$out/panel"
 if [[ "$1" == servo-profile ]]; then
-  timeout 20 "$out/panel" --test-threads=1 --exact servo_capture_requires_exact_opt_in_and_preserves_default | tee "$out/profile.log"
+  timeout 20 "$out/panel" --test-threads=1 --exact servo_capture_requires_exact_opt_in_and_preserves_default \
+    camera_boot::calibrated_startup_is_scratch_only \
+    camera_boot::bad_calibration_and_false_clear_withhold_readiness | tee "$out/profile.log"
   grep -Fx 'test servo_capture_requires_exact_opt_in_and_preserves_default ... ok' "$out/profile.log"
-  grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;' "$out/profile.log"
+  grep -Fx 'test camera_boot::calibrated_startup_is_scratch_only ... ok' "$out/profile.log"
+  grep -Fx 'test camera_boot::bad_calibration_and_false_clear_withhold_readiness ... ok' "$out/profile.log"
+  grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured;' "$out/profile.log"
   check_inputs
   echo "752 inputs verified after $1"
   exit 0

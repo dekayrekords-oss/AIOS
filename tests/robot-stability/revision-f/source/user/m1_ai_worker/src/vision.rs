@@ -24,7 +24,45 @@ fn camera_wait_ticks(lab: bool, arm: u64, now: u64, observed: u64, published: u6
     8 // About 1.6 ms at the existing nominal 200 us tick.
 }
 
-pub fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
+// classifier preflight begin
+// Keep the hot path identical for the readiness exercise and the camera.
+#[inline(never)]
+fn observe(pixels: &Rgb) -> Prediction {
+    classify(pixels, MODEL)
+}
+
+// Scratch only. This routine has no camera, result page, clock or sequence.
+// A blank image alone stops at the registration check, before the full
+// belt test, descriptor extraction or learned comparison can run.
+fn classifier_ready(pixels: &mut Rgb, mut predict: impl FnMut(&Rgb) -> Prediction) -> bool {
+    for (i, p) in pixels.iter_mut().enumerate() {
+        let (x, y) = (i % W, i / W);
+        *p = if (x < 2 || x >= W - 2) && (y < 2 || y >= H - 2) {
+            rgb(18, 48, 27)
+        } else if x == 36 || x == 59 {
+            rgb(2, 12, 7)
+        } else if x % 20 < 2 && (y < 8 || y >= H - 8) {
+            rgb(3, 11, 7)
+        } else if y == 7 || y == H - 8 || x == 2 || x == W - 3 {
+            rgb(2, 9, 6)
+        } else {
+            rgb(1, 4 + ((x / 4 + y / 4) % 2) as u16, 4)
+        };
+    }
+    let clear = predict(core::hint::black_box(&*pixels));
+    for y in 20..44 {
+        pixels[y * W + 36..y * W + 60].fill(rgb(24, 36, 9));
+    }
+    let obstacle = predict(core::hint::black_box(&*pixels));
+    pixels.fill(0);
+    let expected = Box2 { x: 36, y: 20, w: 24, h: 24 };
+    clear.valid() && clear.label == 0
+        && obstacle.valid() && (1..=UNKNOWN).contains(&obstacle.label)
+        && obstacle.rect == expected
+}
+// classifier preflight end
+
+pub fn run(argc: isize, argv: *const *const u8, servo: bool) -> Result<(), isize> {
     let [input, result, window] = bus::args(argc, argv)?;
     let im = Mapping::map(input, SHM_PROT_READ).map_err(|_| 71isize)?;
     let om = Mapping::map(result, SHM_PROT_RW).map_err(|_| 72isize)?;
@@ -37,8 +75,14 @@ pub fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
     for p in MODEL.chunks(4096) {
         core::hint::black_box(p[0]);
     }
+    if servo && !classifier_ready(&mut pixels, observe) {
+        return Err(75);
+    }
     state[11] = READY;
     let lease = bus::Lease::open(window, || page.publish(&state))?;
+    if servo != lease.servo() {
+        return Err(76);
+    }
     let mut seen = 0;
     loop {
         let ns = clock_ns();
@@ -68,7 +112,7 @@ pub fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
             state[10] += 1;
             continue;
         }
-        let pred = classify(&pixels, MODEL);
+        let pred = observe(&pixels);
         let end = clock_ns();
         if !lease.live(end) {
             break;

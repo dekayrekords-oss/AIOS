@@ -398,7 +398,10 @@ impl Pair {
         if let Some(v) = &self.sight {
             let (id, _) = proc::spawn_with_grants_affinity_and_class(
                 "m1_ai_worker",
-                &["vision", "$0", "$1", "$2"],
+                &[
+                    if super::robot_port::servo() { "vision-khz" } else { "vision" },
+                    "$0", "$1", "$2",
+                ],
                 &[
                     v.image.grant(false),
                     v.result.grant(true),

@@ -352,7 +352,7 @@ pub extern "C" fn prog_main(argc: isize, argv: *const *const u8) -> isize {
     let mode = unsafe { arg_str(argv, 1) };
     match mode {
         "slide" => live::run(argc, argv).err().unwrap_or(0),
-        "vision" => vision::run(argc, argv).err().unwrap_or(0),
+        "vision" | "vision-khz" => vision::run(argc, argv, mode == "vision-khz").err().unwrap_or(0),
         "coexist" if argc >= 4 => {
             let plant_h = match parse_u64(unsafe { arg_str(argv, 2) }) {
                 Some(handle) => handle,
