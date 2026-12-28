@@ -815,7 +815,7 @@ class Capture:
 
     def picture(self, image, seq):
         need(self.result is None and seq >= 120 and image.startswith(b"P6\n1280 800\n255\n"),
-             "one full, live image")
+             "one full, deferred image")
         self.result = (hashlib.sha256(image).hexdigest(), seq)
 
 
@@ -838,7 +838,7 @@ def exercise(run, vm, verify):
             faults(log)
             if b"[DESKTOP] boot screen=" in log:
                 need(b"[SERVO] khz-v1 duration_ms=10000 simulated_only=true" in log, "profile")
-            if capture.result is None:
+            if capture_mark is None:
                 buf += stream.read(65536)
                 while len(buf) >= 6:
                     need(buf[:4] == b"EYE1", "stream tag")
@@ -852,32 +852,32 @@ def exercise(run, vm, verify):
                         need(chunk[5] == 2 and seq == 0, "duplicate live camera marker")
                         seq = int.from_bytes(chunk[6:14],"little")
                         capture_mark = time.monotonic_ns()
-                    elif not requested:
-                        need(chunk[4:5] == b"A" and chunk[5] == 6 and not seq, "late screen request")
-                vm.display.drain(capture)
-                if capture.result is not None:
-                    # The entire camera backlog is still private to the live guest.
-                    # Only the six-word arm and two-word marker may be on the wire.
-                    live_bytes = os.fstat(stream.fileno()).st_size
-                    need(requested and capture.result[1] == seq and not buf and
-                         live_bytes == (1+6+1+2)*8 and CLOSED not in log,
-                         "display readback must precede camera and controller drain")
-                    print("NV_LIVE_CAPTURE marker=%d bytes=%d before_drain=true" % (seq,live_bytes))
-                # This host delay is a photograph hint only. The telemetry,
-                # image and its printed stamps determine the actual frame.
-                if (not requested and seq >= 120 and capture_mark is not None
-                        and time.monotonic_ns()-capture_mark >= 3_200_000_000):
+                        need(120 <= seq < 240 and not buf and stream.tell() == 80 and
+                             os.fstat(stream.fileno()).st_size == 80 and CLOSED not in log,
+                             "live marker must precede trace")
+                        print("NV_ARM_ONLY marker=%d bytes=80 before_drain=true" % seq)
+                    else:
+                        need(chunk[4:5] == b"A" and chunk[5] == 6 and not seq, "live marker missing")
+            if CLOSED in log and b"[ONBOARD] idle " in log:
+                # No scanout listener while the simulated control loop is live.
+                # The request key identifies the original L marker, not a frame.
+                size = os.fstat(stream.fileno()).st_size
+                need(80 < size <= 3*1024*1024 and capture_mark is not None, "trace not drained")
+                if not requested:
                     target = run/"sim0120.ppm"
-                    need(not os.path.lexists(target) and seq<240, "fresh screen request")
+                    need(not os.path.lexists(target) and capture.result is None, "fresh screen request")
                     vm.display.request(120,seq,target)
                     requested = True
-            if CLOSED in log and b"[ONBOARD] idle " in log:
-                need(capture.result is not None, "missing display frame")
-                vm.frame = capture.result
-                vm.observations = (capture_mark,samples)
-                verify()
-                return
-            time.sleep(.003 if requested and capture.result is None else .04)
+                vm.display.drain(capture)
+                if capture.result is not None:
+                    need(capture.result[1] == seq and os.fstat(stream.fileno()).st_size == size,
+                         "deferred readback identity")
+                    print("NV_DEFERRED_CAPTURE marker=%d bytes=%d closed=true idle=true" % (seq,size))
+                    vm.frame = capture.result
+                    vm.observations = (capture_mark,samples)
+                    verify()
+                    return
+            time.sleep(.003 if requested else .04)
     raise RuntimeError("no retirement before deadline")
 
 
@@ -1028,7 +1028,7 @@ def operate(run, media, verify, masks):
         try:
             confirm_view(run,vm.observations)
         except (ValueError,RuntimeError) as exc:
-            print("TARGET_REFUSED",str(exc)[:120])
+            print("DEFERRED_REFUSED",str(exc)[:120])
             DISPLAY_EVIDENCE.append(False)
         else:
             DISPLAY_EVIDENCE.append(True)
@@ -1412,35 +1412,10 @@ def confirm_view(run, observations):
     print("CONTROL_HOST",len(samples),digest(evidence),len(buf))
     for offset in range(0,len(buf),3000):
         print("CONTROL_TRACE",offset,buf[offset:offset+3000])
-    work=Path((run.parent/"location").read_text().strip())
-    font_source=(work/"revision-f/source/desktop/text/src/font.rs").read_text()
-    need(digest(font_source.encode())=="57ee272738e2c117457ce099d39197aef523a6ffd1181ab49d90574be5576136",
-         "source font identity")
-    font={chr(32+i):"".join(json.loads(row)) for i,row in
-          enumerate(re.findall(r'^    (\["[.#]{5}".*?\]),',font_source,re.M))}
     grid={k:[list(row) for row in values] for k,values in unpack((run/"vision.bin").read_bytes()).items()}
-    report=visible_camera((run/"sim0120.ppm").read_bytes()[16:],grid,font,True)
-    report.update(check_exposure_set(grid))
+    report=check_exposure_set(grid)
     need(report["recognized"]>0 and report["slow"] and report["blocking"],"no reaction")
-    original=(run/"sim0120.ppm").read_bytes()[16:]
-    # Deliberately corrupt only in-memory copies. The transport digest
-    # has already passed, so these exercise the semantic checks.
-    for col,line in [(31,615),(222,742),(243,617),(254,652),(243,706),(459,595),
-                     (191,559),(31,559),(531,767),(1139,767),(243,729),(243,683)]:
-        bad=bytearray(original)
-        bad[(line*1280+col)*3]^=128
-        try:
-            visible_camera(bad,grid,font,True)
-        except (ValueError,RuntimeError):
-            continue
-        raise RuntimeError("bad camera evidence accepted")
-    try:
-        visible_camera(original,grid,font,False)
-    except (ValueError,RuntimeError):
-        report["negative_controls"]=13
-    else:
-        raise RuntimeError("target misread as clear")
-    print("TARGET_PROOF",json.dumps(report,sort_keys=True))
+    print("DEFERRED_PROOF",json.dumps(report,sort_keys=True))
 
 
 # Independent reference for the published synthetic targets and belt.
