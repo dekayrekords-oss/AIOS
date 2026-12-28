@@ -56,6 +56,7 @@ FAILED = (b"[ONBOARD] refused:", b"[ONBOARD] abort:", b"[ONBOARD] closed clean=f
           b"W^X ambiguous")
 CLOSED = b"[ONBOARD] closed clean=true released=true restored=true"
 EVIDENCE = []
+DISPLAY_EVIDENCE = []
 
 
 def bind(work):
@@ -883,7 +884,15 @@ def operate(run, media, verify, masks):
         log = retired(run)
         export_screen(vm, run)
         gate = check_servo(run, log)
-        confirm_view(run,vm.observations)
+        # On an assertion mismatch preserve the independent image and
+        # guest retirement checks. The display verdict remains mandatory.
+        try:
+            confirm_view(run,vm.observations)
+        except (ValueError,RuntimeError) as exc:
+            print("TARGET_REFUSED",str(exc)[:120])
+            DISPLAY_EVIDENCE.append(False)
+        else:
+            DISPLAY_EVIDENCE.append(True)
         return gate
 
 
@@ -1138,6 +1147,24 @@ def confirm_view(run, observations):
     report=visible_camera((run/"sim0120.ppm").read_bytes()[16:],grid,font,True)
     report.update(check_exposure_set(grid))
     need(report["recognized"]>0 and report["slow"] and report["blocking"],"no reaction")
+    original=(run/"sim0120.ppm").read_bytes()[16:]
+    # Deliberately corrupt only in-memory copies. The transport digest
+    # has already passed, so these exercise the semantic checks.
+    for col,line in [(31,615),(222,742),(243,617),(254,652),(243,706),(459,595),
+                     (191,559),(31,559),(531,767),(1139,767),(243,729),(243,683)]:
+        bad=bytearray(original)
+        bad[(line*1280+col)*3]^=128
+        try:
+            visible_camera(bad,grid,font,True)
+        except (ValueError,RuntimeError):
+            continue
+        raise RuntimeError("bad camera evidence accepted")
+    try:
+        visible_camera(original,grid,font,False)
+    except (ValueError,RuntimeError):
+        report["negative_controls"]=13
+    else:
+        raise RuntimeError("target misread as clear")
     print("TARGET_PROOF",json.dumps(report,sort_keys=True))
 
 
@@ -1149,7 +1176,7 @@ def synthetic_view(seq, micrometres):
     millimetres = micrometres // 1000
     shift = seq % 200 + millimetres
     def belt(x, y):
-        if min(x,95-x,y,63-y)<2 and x not in range(2,94) and y not in range(2,62):
+        if x not in range(2,94) and y not in range(2,62):
             return 18*2048+48*32+27
         if x in (36,59):
             return 2*2048+12*32+7
@@ -1168,7 +1195,7 @@ def synthetic_view(seq, micrometres):
         y0 = 30+(seq//6)%5 - width//2
         gain = 224 + (7*(seq//5))%52
         # The public fixture is cyan with a moving highlight. It occupies
-        # the class called "Soda can" in the UI, independent of predictions.
+        # the class called "Rubber duck" in the UI, independent of predictions.
         pose,qtr = divmod((step-18)//5,4)
         theta = math.radians((25,55,27)[pose]+90*qtr)
         hx,hy = (19+round(10*f(theta)) for f in (math.cos,math.sin))
@@ -1189,7 +1216,7 @@ def synthetic_view(seq, micrometres):
     return values,checksum,present
 
 def check_exposure_set(rows):
-    actual = {row[1]: row for row in rows["R"] if row[1] and row[6] in (0,10)}
+    actual = {row[1]: row for row in rows["R"] if row[1] and row[10] not in (0,6,7)}
     total,matched,side,stop=0,0,0,0
     for f,_,signature,_,um in rows["C"]:
         values,checksum,on_belt=synthetic_view(f,um)
@@ -1262,13 +1289,16 @@ def visible_camera(raw, rows, font, target):
     live = rows["K"][tick-1]
     need(live[0]==tick and live[12]==seq, "motion display frame identity")
     speed=signed(live[6])
-    position=live[5]//1000
-    direction="LIVE LEFT" if speed<0 else "LIVE RIGHT"
+    position=(live[5]+500)//1000
+    need(live[7] in (0,2), "motion flags")
+    veto=live[7]==2
+    direction="LIMIT" if veto else ("LIVE LEFT" if speed<0 else "LIVE RIGHT")
+    color=yellow if veto else teal
     need(speed and match(31,559,str(position),text,2) and
-            match(191,559,str(speed),teal,2) and match(483-16*len(direction),408,direction,teal,2),"motion panel")
-    need(match(531,767,direction,teal,2,panel) and
+            match(191,559,str(speed),color,2) and match(483-16*len(direction),408,direction,color,2),"motion panel")
+    need(match(531,767,direction,color,2,panel) and
             match(723,767,str(position)+" mm",text,2,panel) and
-            match(867,767,str(speed)+" mm/s",teal,2,panel),"live motion strip")
+            match(867,767,str(speed)+" mm/s",color,2,panel),"live motion strip")
     shot,=[c for c in rows["C"] if c[0]==seq]
     readings=[r for r in rows["R"] if r[1]==seq and r[11]<=tick and r[2:4]==shot[1:3]
               and match(243,706,"Decision tick  "+str(r[11]),dim)]
@@ -1276,14 +1306,14 @@ def visible_camera(raw, rows, font, target):
     r=readings[0]
     need(any(p[:2]==[r[0],seq] and p[2]<=tick for p in rows["P"]), "unacknowledged image")
     label,box,score,cap=r[6:10]
-    need(abs(speed)<=cap and live[2]-shot[1] in range(90000000),"expired or above limit")
+    need(live[13]==cap+65536*r[10] and abs(speed)<=cap and live[2]-shot[1] in range(90000000),"expired or above limit")
     if target:
         need(211<=seq<=223 and label==10 and cap==48 and r[10]==2 and box and
                 rows["K"][shot[3]-1][6]!=0,"expected a moving off-axis target")
     else:
         need((label,box,score,cap)==(0,0,100,160),"expected clear belt")
     ink=yellow if target else teal
-    name="Soda can" if target else "Clear belt"
+    name="Rubber duck" if target else "Clear belt"
     need(match(243,617,name,text,2),"displayed class")
     word="SLOW" if target else "OPEN"
     need(match(254,652,word+"  /  "+str(cap)+" mm/s max",ink,1,panel),"displayed speed limit")
@@ -1326,4 +1356,5 @@ if __name__ == "__main__":
     finally:
         print("LOCK_ABSENT", not os.path.lexists(core.LOCK), flush=True)
     need(EVIDENCE == [True] and not os.path.lexists(core.LOCK), "guest absolute 1 ms windows missed or late")
+    need(DISPLAY_EVIDENCE == [True], "missing or mismatched display proof")
     print("GUEST_SERVO_PASS windows=10000 period_ns=1000000 missed=0 late=0 synthetic_only=true")
