@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "b08155ea0f5bbae3a5607f75b88f34db432b04f6ef6b788650fa6a0d317030ac  telemetry.rs" | sha256sum --check
+echo "8cdac1d33207f2de4afda7458ffdd1744eb7e51fb63244f00d85de6001654fd0  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -188,6 +188,9 @@ dispatch=app[app.index("pub extern \"C\" fn apic_irq_dispatch("):]
 assert dispatch.count("    eoi();")==1
 assert dispatch.index("v == LAPIC_TIMER_VECTOR && crate::proc::servo_irq_probe()")<dispatch.index("let entered = if measure")<dispatch.index("percpu::on_timer_tick();")<dispatch.index("timer_rearm();")<dispatch.index("let ack = if measure")<dispatch.index("    eoi();")<dispatch.index("let done = rdtsc();")<dispatch.index("servo_irq_note(")<dispatch.index("crate::proc::irq_preempt(frame)")
 assert proc.index("fn servo_irq_probe()")<proc.index("fn servo_irq_note(")
+assert dispatch.count("servo_irq_return(")==1 and dispatch.index("crate::proc::irq_preempt(frame)")<dispatch.index("if captured != 0")<dispatch.index("servo_irq_return(captured, rdtsc())")
+assert proc.index("fn servo_irq_return(")<proc.index("TIMER_TRACE.returned(done,stamp);")<proc.index("pub(crate) fn servo_irq_report()")<proc.index("TIMER_TRACE.prior_return(")
+
 phase=proc[proc.index("const TIMER_LIMIT:"):proc.index("static TIMER_TRACE:")]
 assert "lock_sched(" not in phase and "kprintln!" not in phase and "spin_loop" not in phase
 code+="\nuse core::sync::atomic::AtomicU64 as LabWord;\n"+phase+"\n"

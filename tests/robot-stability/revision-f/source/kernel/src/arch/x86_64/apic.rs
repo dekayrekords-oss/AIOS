@@ -1314,10 +1314,11 @@ pub extern "C" fn apic_irq_dispatch(vector: u64, frame: *mut IrqFrame) {
     // complete before anything that might not come back.
     let ack = if measure { rdtsc() } else { 0 };
     eoi();
-    if measure {
+    let captured = if measure {
         let done = rdtsc();
         crate::proc::servo_irq_note(entered, ack, done, frame.from_user());
-    }
+        done
+    } else { 0 };
 
     // §3: the timer may take the CPU from the interrupted thread, whether or
     // not that thread asked to give it up.
@@ -1330,5 +1331,9 @@ pub extern "C" fn apic_irq_dispatch(vector: u64, frame: *mut IrqFrame) {
     // about the slice.
     if v == LAPIC_TIMER_VECTOR {
         crate::proc::irq_preempt(frame);
+        // A switch can abandon this stack. Only stamp an actual return.
+        if captured != 0 {
+            crate::proc::servo_irq_return(captured, rdtsc());
+        }
     }
 }

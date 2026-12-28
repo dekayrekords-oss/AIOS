@@ -99,7 +99,7 @@ b871fd3b1c51961be2601d3be7c2041b181473f13a9c9ebb1e694b23e34e1182  revision-f/sou
 24779fba1a0f7ac31e886b7ebefc53dbb7655fa548c689e194305bb83429595d  revision-f/source/kernel/src/arch.rs
 526fd83860db75be1d98b806c10f2732133bc60e92a495a41f2944fe6c2dabfc  revision-f/source/kernel/src/arch/aarch64.rs
 386bfd3c95e936dca27a765d9d3c92a06c881bed2508978cf4b1a32326c4cf9c  revision-f/source/kernel/src/arch/x86_64/ap_trampoline.rs
-efb754c3c47829caff603b69472484d8593ce3834b5f717b8526eed2fdf8292b  revision-f/source/kernel/src/arch/x86_64/apic.rs
+9eb1bfd7aea57592c0bb7426de96948bb95fe80ffce862176b3460b0c81f6edc  revision-f/source/kernel/src/arch/x86_64/apic.rs
 e5a33c47d7af7a65204aad82adcf8fed4200027d27eeee97dd8d6fc4dffa7a4b  revision-f/source/kernel/src/arch/x86_64/apic_handoff.rs
 acd316e8dd06769196b1fbea4a448e569495ba77a29ad1bc2740f0bbb3deff41  revision-f/source/kernel/src/arch/x86_64/boot_policy.rs
 812ee9d6b0cebabe1c00e8279be3522eaca6a83ea212c458fcee6e7f39289b08  revision-f/source/kernel/src/arch/x86_64/cpu.rs
@@ -260,7 +260,7 @@ e0241ae22cc3471a3b7bbc364ecc26761403b51cf32c287eede21266406916f1  revision-f/sou
 b64e6e1c2f53b5a36a858e1023828c10f10eede57ae5c455954c63123f79d6bd  revision-f/source/kernel/src/percpu/mod.rs
 c0f0765f6667f416a8bad5135e5d4804f926e16d9874ebd4bc0f87eabae59278  revision-f/source/kernel/src/persist.rs
 15258d3acbe5376a876ae91542488f4326e40fd793062594c9fa630ed6e7b1ae  revision-f/source/kernel/src/pkgmgr.rs
-e9f40d8e0c470242d3a434687ba3b4131135a8e4722bb9538b54c519a21d5704  revision-f/source/kernel/src/proc.rs
+a6ba37cad40771ac0c7250914e3d5be801564fcf221a2476633ccc123f241824  revision-f/source/kernel/src/proc.rs
 a533412bdc00f791f8e6c44006b71758cf2c02775e07af05fe1f7a9504491ebc  revision-f/source/kernel/src/reap_storage.rs
 f399415a88e0bcb6d36d3fbb6fc0de66bd0cf43b857c5de52349658131fd3769  revision-f/source/kernel/src/resilience.rs
 d9c4f092accfa2b14afca32a2d8e340018c69f94190971315a2c161f68a0f93a  revision-f/source/kernel/src/ring3_test.rs

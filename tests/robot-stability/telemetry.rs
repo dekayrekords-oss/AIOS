@@ -494,6 +494,46 @@ fn preannouncing_the_actual_arm_is_idempotent_and_never_rebinds_a_run() {
 }
 
 #[test]
+fn preceding_irq_return_is_scoped_to_one_interrupted_frame() {
+    let hz=1_000_000;
+    let bank=TimerBank::<3>::new();
+    assert_eq!(bank.prior_return(0),None);
+    bank.note(hz,1000,1020,1600,true);
+    assert_eq!(bank.prior_return(0),Some(0)); // first row has no predecessor
+    bank.returned(1600,1650);
+    bank.note(hz,1670,1680,1690,true); // too short to store
+    bank.note(hz,2300,2320,2340,false); // prior IRQ switched away
+    assert_eq!(bank.prior_return(1),Some(0));
+    bank.returned(2340,2600);
+    bank.note(hz,2980,3080,3090,true);
+    assert_eq!(bank.prior_return(2),Some(2600));
+    assert_eq!(bank.row(2),Some([4,2340,2980,3080,3090,1]));
+    bank.returned(3090,3100);
+    bank.note(hz,3800,3810,3820,false);
+    assert_eq!(bank.prior_return(3),None);
+    assert_eq!(bank.prior_return(usize::MAX),None);
+    assert_eq!(bank.prior_return(2),Some(2600));
+    assert_eq!(bank.invalid.load(Ordering::Acquire),0);
+    for (done,stamp,twice) in [(0,0,false),(8,10,false),(9,8,false),(9,10,true),(9,501,false)] {
+        let test=TimerBank::<1>::new();
+        test.note(hz,7,8,9,true);
+        if twice {test.returned(9,9);}
+        test.returned(done,stamp);
+        test.note(hz,500,508,509,true);
+        assert_eq!(test.invalid.load(Ordering::Acquire),1);
+    }
+    for delta in 0..=1000 {
+        let test=TimerBank::<1>::new();
+        test.note(hz,1,2,3,true);
+        test.returned(3,3+delta);
+        test.note(hz,1003,1004,1005,false);
+        assert_eq!(test.prior_return(0),Some(3+delta));
+        assert_eq!(test.invalid.load(Ordering::Acquire),0);
+    }
+    println!("IRQ_TAIL endpoints=1001 bad=5 retained=3 missing=2");
+}
+
+#[test]
 fn retained_timer_intervals_match_independent_stable_sort_after_retirement() {
     let mut cases=0;
     for seed in 0..7u64 {

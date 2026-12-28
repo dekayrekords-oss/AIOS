@@ -4427,6 +4427,8 @@ struct TimerBank<const CAP:usize> {
     count: LabWord,
     slow: LabWord,
     invalid: LabWord,
+    returned_at: LabWord,
+    post: [LabWord; CAP],
     rows: [[LabWord; 6]; CAP],
 }
 impl<const CAP:usize> TimerBank<CAP> {
@@ -4436,12 +4438,20 @@ impl<const CAP:usize> TimerBank<CAP> {
             count: LabWord::new(0),
             slow: LabWord::new(0),
             invalid: LabWord::new(0),
+            returned_at: LabWord::new(0),
+            post: [const { LabWord::new(0) }; CAP],
             rows: [const { [const { LabWord::new(0) }; 6] }; CAP],
         }
     }
     // Local APIC timer gates keep IF cleared through EOI. No nesting.
     fn note(&self, hz:u64, enter:u64, eoi:u64, done:u64, user:bool) {
         let last=self.last.load(Ordering::Relaxed);
+        let post=self.returned_at.load(Ordering::Relaxed);
+        self.returned_at.store(0,Ordering::Relaxed);
+        if post!=0 && (last==0 || post<last || post>enter) {
+            self.invalid.store(1,Ordering::Release);
+            return;
+        }
         if hz<1_000_000 || enter==0 || last>enter || enter>eoi || eoi>done {
             self.invalid.store(1,Ordering::Release);
             return;
@@ -4453,11 +4463,27 @@ impl<const CAP:usize> TimerBank<CAP> {
         if done-before<hz.div_ceil(2000) { return; }
         let index=self.slow.load(Ordering::Relaxed);
         if index<CAP as u64 {
+            self.post[index as usize].store(post,Ordering::Relaxed);
             for (out,v) in self.rows[index as usize].iter().zip([n,before,enter,eoi,done,u64::from(user)]) {
                 out.store(v,Ordering::Relaxed);
             }
         }
         self.slow.store(index.saturating_add(1),Ordering::Release);
+    }
+    // The interrupt gate still masks nested interrupts here. A real
+    // switch can abandon the interrupt stack. It leaves zero (unknown)
+    // for this event and cannot carry a previous timestamp forward.
+    fn returned(&self, done:u64, stamp:u64) {
+        if done==0 || self.last.load(Ordering::Relaxed)!=done || stamp<done ||
+           self.returned_at.load(Ordering::Relaxed)!=0 {
+            self.invalid.store(1,Ordering::Release);
+            return;
+        }
+        self.returned_at.store(stamp,Ordering::Relaxed);
+    }
+    fn prior_return(&self, index:usize) -> Option<u64> {
+        if index as u64>=self.slow.load(Ordering::Acquire) { return None; }
+        Some(self.post.get(index)?.load(Ordering::Relaxed))
     }
     fn row(&self,index:usize) -> Option<[u64;6]> {
         if index as u64>=self.slow.load(Ordering::Acquire) { return None; }
@@ -4500,6 +4526,11 @@ pub(crate) fn servo_irq_note(enter:u64, eoi:u64, done:u64, user:bool) {
         TIMER_TRACE.note(WAIT_HZ.load(Ordering::Relaxed),enter,eoi,done,user);
     }
 }
+pub(crate) fn servo_irq_return(done:u64, stamp:u64) {
+    if servo_irq_probe() {
+        TIMER_TRACE.returned(done,stamp);
+    }
+}
 pub(crate) fn servo_irq_report() {
     let continued=LAB_MID_COUNT.load(Ordering::Acquire);
     let youngest=if continued==0 {0} else {LAB_MID_MIN.load(Ordering::Acquire)};
@@ -4520,6 +4551,9 @@ pub(crate) fn servo_irq_report() {
     for (i,&j) in ids[..n].iter().enumerate() {
         if let Some(x)=TIMER_TRACE.row(j) {
             crate::kprintln!("[TIMER] {} {} {} {} {} {} {}",i,x[0],x[1],x[2],x[3],x[4],x[5]);
+            if let Some(post)=TIMER_TRACE.prior_return(j) {
+                crate::kprintln!("[TIMER_EXIT] {} {} {} {}",i,x[0],x[1],post);
+            }
         }
     }
 }
