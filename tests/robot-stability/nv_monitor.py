@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "3f6e4d0e71e09b696a087de4f873fae4c0d85ce067ac60bad40f99ccffd5ae1a",
+    "runner.py": "f69348bbc51074fe0be936d7b4e4f5fd150b9f9d7df81767205077d3a47a4afc",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -1341,13 +1341,52 @@ def timer_controls():
     print("PHASE_CONTROLS valid=4 refused=%d"%len(bad),flush=True)
 
 
-def supervisor_stats(raw,waits):
+def supervisor_stats(raw,waits,width=8,limit=256):
     m=re.findall(rb"^\[ONBOARD\] bsp_tick groups=([1-9]\d{0,15}) samples=([1-9]\d{0,15}) changes=(0|[1-9]\d{0,15})\r?$",raw,re.M)
     need(raw.count(b"[ONBOARD] bsp_tick ")==len(m)==1,"bad BSP receipt")
     g,n,c=map(int,m[0])
-    need(0<waits<=g<=waits*256 and 0<=c<=waits and
-         8*g-7*c<=n<=8*g,"BSP counts")
+    need(0<waits<=g<=waits*limit and 0<=c<=waits and
+         width*g-(width-1)*c<=n<=width*g,"BSP counts")
     return g,n,c,waits+g-c
+
+
+def desktop_window(raw,waits,hz):
+    g,n,c,reads=supervisor_stats(raw,waits,32,64)
+    stops=re.findall(rb"^\[ONBOARD\] bsp_stop expired=(\d{1,15}) capped=(\d{1,15}) long=(\d{1,15}) peak=(\d{1,20})\r?$",raw,re.M)
+    need(raw.count(b"[ONBOARD] bsp_stop ")==len(stops)==1,"BSP stop receipt")
+    expired,cap,slow,peak=map(int,stops[0])
+    budget=hz//50000
+    need(100000000<=hz<=10000000000 and expired+cap+c==waits and
+         waits+63*cap<=g and slow<=expired and peak<2**64 and
+         (peak>=budget)==bool(expired) and (peak>=50*budget)==bool(slow),
+         "BSP stop accounting")
+    return (g,n,c,reads),(expired,cap,slow,peak)
+
+
+def desktop_controls():
+    def receipt(g,n,c,x,y,z,p):
+        return ("[ONBOARD] bsp_tick groups=%d samples=%d changes=%d\r\n"
+                "[ONBOARD] bsp_stop expired=%d capped=%d long=%d peak=%d\r\n"%(g,n,c,x,y,z,p)).encode()
+    def validate(row):return desktop_window(row,10,2500000000)
+    good=receipt(130,4098,2,7,1,0,50000)
+    need(validate(good)==((130,4098,2,138),(7,1,0,50000)) and
+         validate(receipt(640,20480,0,0,10,0,49999))==((640,20480,0,650),(0,10,0,49999)) and
+         validate(receipt(10,10,10,0,0,0,0))==((10,10,10,10),(0,0,0,0)) and
+         validate(receipt(100,3200,0,10,0,1,2500000))==((100,3200,0,110),(10,0,1,2500000)),
+         "BSP window reference")
+    bad=(b"",good+good,good.splitlines(keepends=True)[0],good+b"[ONBOARD] bsp_stop ",
+         receipt(130,4097,2,7,1,0,50000),receipt(130,4161,2,7,1,0,50000),
+         receipt(641,20512,0,10,0,0,50000),receipt(72,2304,0,9,1,0,50000),
+         receipt(130,4098,2,6,1,0,50000),receipt(130,4098,2,8,1,0,50000),
+         receipt(130,4098,2,7,1,0,49999),receipt(130,4098,2,7,1,0,2500000),
+         receipt(130,4098,2,7,1,8,2500000),receipt(130,4098,2,7,1,1,2499999),
+         receipt(130,4098,2,7,1,1,2**64),receipt(640,20480,0,0,10,0,50000))
+    for row in bad:
+        try:validate(row)
+        except RuntimeError:continue
+        raise AssertionError("invalid BSP window")
+    need(len(bad)==16,"BSP window cases")
+    print("WINDOW_CONTROLS valid=4 denied=16",flush=True)
 
 
 def supervisor_controls():
@@ -1802,7 +1841,9 @@ def retired(run):
     need(len(reads)==raw.count(b"[ONBOARD] bsp_reads=")==1 and int(reads[0])>=1000,
          "expected bounded supervisor activity and restoration")
     print("BSP_READ_WAITS",int(reads[0]),"disabled=true",flush=True)
-    print("BSP_ACTIVITY",*supervisor_stats(raw,int(reads[0])),flush=True)
+    local,stops=desktop_window(raw,int(reads[0]),hz)
+    print("BSP_ACTIVITY",*local,flush=True)
+    print("BSP_STOP",*stops,flush=True)
     snapshots=re.findall(rb"\[ONBOARD\] poll_budget=\[(\d+), (\d+), (\d+), (\d+), (\d+), (\d+)\]",raw)
     need(len(snapshots)==raw.count(b"[ONBOARD] poll_budget=")==1,"missing controller snapshot")
     frame,rate,calls,hints,extra,caps=map(int,snapshots[0])
@@ -2845,6 +2886,7 @@ def simulate(mode, run, media, verify):
     hint_controls()
     worker_cost_controls()
     supervisor_controls()
+    desktop_controls()
     reserve_controls()
     with workers() as masks:
         EVIDENCE.append(operate(run, media, verify, masks))

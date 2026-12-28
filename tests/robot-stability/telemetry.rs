@@ -176,6 +176,46 @@ fn fresh_supervisor_mirrors_match_original_per_page_and_refuse_in_place() {
 }
 
 #[test]
+fn desktop_window_never_stretches_the_local_read_limit() {
+    let (mut probes,mut stops)=([0;3],[0;4]);
+    assert!(!lab_bsp_window(0,0,||panic!(),||panic!(),&mut probes,&mut stops));
+    assert_eq!((probes,stops),([0;3],[0;4]));
+    let mut cases=0;
+    // Both the tick and counter cross zero. A change on the last
+    // possible read still takes precedence over the next clock check.
+    for tick in [0u64,u64::MAX] {
+        for delta in [0u64,1,3,19,20,21,999,1000,1001] {
+            for at in 1u64..=2049 {
+                let mut n=0u64;
+                let mut stamps=0u64;
+                let mut reads=[0;3];
+                let mut stats=[0;4];
+                assert!(lab_bsp_window(20,tick,||{
+                    n+=1;
+                    if n==at {tick.wrapping_add(1)} else {tick}
+                },||{
+                    let x=(u64::MAX-5).wrapping_add(stamps*delta);
+                    stamps+=1;
+                    x
+                },&mut reads,&mut stats));
+                let cap=if delta==0 {2048} else {20u64.div_ceil(delta).min(64)*32};
+                let want=at.min(cap);
+                let groups=want.div_ceil(32);
+                let changed=u64::from(at<=cap);
+                let elapsed=(groups-changed)*delta;
+                let expired=u64::from(elapsed>=20);
+                assert_eq!((n,stamps),(want,1+groups-changed));
+                assert_eq!(reads,[groups,want,changed]);
+                assert_eq!(stats,[expired,1-changed-expired,u64::from(elapsed>=1000),elapsed]);
+                cases+=1;
+            }
+        }
+    }
+    assert_eq!(cases,36882);
+    println!("BSP_WINDOW cases={cases} max_groups=64 max_reads=2048 probes=65");
+}
+
+#[test]
 fn controller_core_never_enters_desktop_tick_burst() {
     assert_eq!(lab_bsp_budget(1,12,2,1,42,2_700_000_000),0);
     let mut cases=0;
@@ -186,8 +226,8 @@ fn controller_core_never_enters_desktop_tick_burst() {
             for at in 1u64..=2049 {
                 let mut count=[0u64;3];
                 let (mut ticks,mut probes)=(0u64,0u64);
-                let served=lab_bsp_poll(stop,start,
-                    ||lab_bsp_tick(start,||{
+                let served=lab_bsp_poll(stop,start,256,
+                    ||lab_bsp_tick(start,8,||{
                         ticks+=1;
                         if ticks==at {start.wrapping_add(1)} else {start}
                     },&mut count),
@@ -827,13 +867,13 @@ fn read_only_supervisor_budget_is_exclusive_and_bounded() {
         }
     }
     assert_eq!(total,9216);
-    assert!(!lab_bsp_poll(0,9,|| panic!(),|| panic!()));
+    assert!(!lab_bsp_poll(0,9,256,|| panic!(),|| panic!()));
     for (tick_at,delta,want_ticks,want_reads) in [
         (1,0u64,1,1), (4,0,4,4), (257,0,256,257), (257,20,1,2),
         (257,19,2,3), (257,1,20,21), (257,u64::MAX,1,2), (20,1,20,20),
     ] {
         let (mut n,mut m)=(0,0);
-        assert!(lab_bsp_poll(20,9,|| { n+=1; if n>=tick_at {10} else {9} },|| {
+        assert!(lab_bsp_poll(20,9,256,|| { n+=1; if n>=tick_at {10} else {9} },|| {
             let t=400u64.wrapping_add(delta.wrapping_mul(m));
             m+=1;
             t

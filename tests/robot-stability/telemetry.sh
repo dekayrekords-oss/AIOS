@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "c063240ef98668a34d3eceab12ed5345d5d41db7db61c83d1142ccc5d4a18a93  telemetry.rs" | sha256sum --check
+echo "4732eb487d1754180a19e2cd8086430c06d0619ebfe707186fe3fe81f95d8a29  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -42,7 +42,7 @@ code+="\n"+src[i:src.index("\n}",i)+2]+"\n"
 activation=src[src.index("fn maintain("):]
 assert activation.index("if now >= self.limits[1]")<activation.index("if affinity_fault(")<activation.index("&& stage_open(")<activation.index("&& self.masks == [2, 4]")<activation.index("let group_deadline=self.limits[1];")<activation.index("start < self.limits[1]")<activation.index("self.limits[0] = start + 20 * MS;")
 proc=Path("revision-f/source/kernel/src/proc.rs").read_text()
-for token in ["const LAB_WORKERS: u32 = ", "fn lab_bsp_budget(", "fn lab_bsp_tick(", "fn lab_bsp_poll(", "fn lab_idle_allowed(", "fn lab_ticks_advanced(", "fn lab_wait_rank(", "fn lab_loaded(", "fn lab_keep_running("]:
+for token in ["const LAB_WORKERS: u32 = ", "fn lab_bsp_budget(", "fn lab_bsp_tick(", "fn lab_bsp_poll(", "fn lab_bsp_window(", "fn lab_idle_allowed(", "fn lab_ticks_advanced(", "fn lab_wait_rank(", "fn lab_loaded(", "fn lab_keep_running("]:
     assert proc.count(token)==1
     i=proc.index(token)
     j=proc.index(";",i)+1 if token.startswith("const ") else proc.index("\n}",i)+2
@@ -79,8 +79,9 @@ assert "||camera.sequence(),||lease.live(ns)" in vision
 wait=proc[proc.index("fn idle_spin() {"):]
 wait=wait[:wait.index("\n}")]
 assert wait.index('asm!("cli"') < wait.index("let runnable =") < wait.index("runq_has_runnable_for") < wait.index("if !runnable && tick_now() == before") < wait.index('asm!("sti", "hlt"') < wait.index("LAB_RESUMES")
-assert wait.index("if runnable {") < wait.index("if tick_now() >= deadline") < wait.index("lab_bsp_poll(") < wait.index("for _ in 0..IDLE_PAUSES")
-assert wait.count("lab_bsp_tick(before,|| slot.ticks(),&mut observed)")==1
+assert wait.index("if runnable {") < wait.index("if tick_now() >= deadline") < wait.index("lab_bsp_window(") < wait.index("for _ in 0..IDLE_PAUSES")
+assert wait.count("lab_bsp_window(budget,before,||slot.ticks(),crate::arch::x86_64::apic::rdtsc,")==1
+assert proc.count("lab_bsp_poll(budget,tick,64,")==1 and proc.count("lab_bsp_tick(tick,32,&mut read,counts)")==1
 assert wait.count('asm!("sti", "hlt"')==1 and 'if cpu==0 && mask==LAB_WORKERS' in wait
 assert "self.limits[2] != 0 && self.sight.is_some()" in src
 assert src.index("clock().checked_add(3000 * MS)") < src.index("LabIdle::start(clock())") < src.index("let (ctrl, _)") < src.index("idle.arm(start)") < src.index("self.limits[0] = start + 20 * MS")
@@ -315,6 +316,7 @@ grep -Fq "REAL_CLOSE gates=1280 limits=3" "$out/wire.log"
 grep -Fq "READ_EXACT samples=10000 prefix=46 tie=3,13" "$out/wire.log"
 grep -Fq "SERVO_HINT limits=1400028 cap_ns=128000" "$out/wire.log"
 grep -Fq "COUNTER_BUDGET boundaries=32508 revocations=2049 max_groups=128" "$out/wire.log"
+grep -Fq "BSP_WINDOW cases=36882 max_groups=64 max_reads=2048 probes=65" "$out/wire.log"
 grep -Fq "BSP_TICK cases=36882 max_groups=256 max_reads=2048" "$out/wire.log"
 grep -Fq "BSP_READ gates=9216 budgets=9" "$out/wire.log"
 grep -Fq "WIRE_IDLE checks=24576 supervision=26" "$out/wire.log"
