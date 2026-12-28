@@ -237,6 +237,53 @@ pub(super) fn fifo_turn(mut write: impl FnMut(&[u8]) -> bool) -> impl FnMut(&[u8
     }
 }
 
+/// A separate completion event on the BSP, after the compositor has
+/// transferred a real frame. Only continue an immutable A24 packet that
+/// the ordinary service has already started. No new credit, mark or poll.
+pub(super) struct PresentTail {
+    pub(super) turns: u32,
+    pub(super) blocks: u32,
+    pub(super) completions: u32,
+    pub(super) busy: u32,
+}
+impl PresentTail {
+    pub(super) const fn new() -> Self {
+        Self { turns: 0, blocks: 0, completions: 0, busy: 0 }
+    }
+    pub(super) fn drain(
+        &mut self,
+        active: bool,
+        data: &[u8],
+        offset: &mut usize,
+        mut write: impl FnMut(&[u8]) -> bool,
+    ) -> bool {
+        if !active
+            || !(112..=MAX_FRAME).contains(&data.len())
+            || data.len() % 16 != 0
+            || !data.starts_with(b"A24!")
+            || *offset == 0
+            || *offset >= data.len()
+            || *offset % 16 != 0
+        {
+            return false;
+        }
+        self.turns = self.turns.saturating_add(1);
+        for _ in 0..SERVICE_FIFOS {
+            if !write(&data[*offset..*offset + 16]) {
+                self.busy = self.busy.saturating_add(1);
+                break;
+            }
+            *offset += 16;
+            self.blocks = self.blocks.saturating_add(1);
+            if *offset == data.len() {
+                self.completions = self.completions.saturating_add(1);
+                return true;
+            }
+        }
+        false
+    }
+}
+
 // A single optional readback slot on the existing observation link.
 // A P19! record is exactly one 16-byte FIFO. It reports a *completed*
 // compositor transfer, not scanout, model completion or a motion command.

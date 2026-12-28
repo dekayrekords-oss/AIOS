@@ -661,6 +661,7 @@ pub struct Lab {
     transfer_max: u64,
     transfer: [u64; 16],
     delivered: u32,
+    tail: protocol::PresentTail,
     tx: [u8; protocol::MAX_FRAME],
     tx_len: usize,
     sent: usize,
@@ -693,6 +694,7 @@ impl Lab {
             transfer_max: 0,
             transfer: [0; 16],
             delivered: 0,
+            tail: protocol::PresentTail::new(),
             tx: [0; protocol::MAX_FRAME],
             tx_len: 0,
             sent: 0,
@@ -752,6 +754,19 @@ impl Lab {
         }
         self.marks
             .presented(now, self.drawn_stamp, self.last, self.painted);
+        // The next ordinary turn includes a scheduler pass. Use this actual
+        // transfer event to advance an in-flight observation before that wait.
+        let active = transferred > 0
+            && self.uart
+            && super::robot_port::onboard() == 1
+            && self.pair.as_ref().is_some_and(|p| {
+                p.sight.is_some() && p.masks_seen && !p.stopping && !p.bad
+                    && p.limits[0] <= now && now < p.limits[1]
+            });
+        let mut port = Com3;
+        if self.tail.drain(active, &self.tx[..self.tx_len], &mut self.sent, |b| port.chunk(b)) {
+            self.delivered += 1;
+        }
     }
     pub fn service(&mut self, lab: bool) -> (Option<wire::Frame>, bool) {
         let mut port = Com3;
@@ -827,6 +842,10 @@ impl Lab {
                 self.under_ms
             );
             crate::kprintln!("[ONBOARD] marks={:?}", self.marks.counts());
+            crate::kprintln!(
+                "[ONBOARD] tail turns={} blocks={} completions={} busy={}",
+                self.tail.turns, self.tail.blocks, self.tail.completions, self.tail.busy
+            );
             let extra = pair.sight.as_mut().map(|v| {
                 v.finish();
                 [v.image.0, v.result.0, v.journal.0]

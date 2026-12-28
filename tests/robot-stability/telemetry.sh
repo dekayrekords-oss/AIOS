@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "7dea436ad9809746b7547819efc14f2ed6111bd6761c58132ef75c805ccb107b  telemetry.rs" | sha256sum --check
+echo "bc5a0c79eeb7127bd1ae709acf203482c67b354e62e8333be1f2aecfce61a7fa  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -23,6 +23,11 @@ assert "if now >= self.limits[1]" in src and "start < self.limits[1]" in src
 assert "clock().checked_add(3000 * MS)" in src
 body=src[src.index("pub fn service(&mut self, lab: bool)"):]
 assert body.count("protocol::fifo_turn(")==1 and body.count("&mut offer")==2
+tail=src[src.index("pub fn presented(&mut self, transferred: usize)"):src.index("pub fn service(&mut self, lab: bool)")]
+assert tail.count("self.tail.drain(")==1 and tail.count("port.chunk(")==1
+assert tail.index(".presented(now, self.drawn_stamp, self.last, self.painted)") < tail.index("self.tail.drain(")
+assert all(x in tail for x in ["transferred > 0", "self.uart", "onboard() == 1", "p.sight.is_some()", "p.masks_seen", "!p.stopping", "!p.bad", "p.limits[0] <= now", "now < p.limits[1]"])
+assert "port.read(" not in tail and "self.credit" not in tail and "self.tx =" not in tail
 first=body.index("&mut offer")
 packed=body.index("self.tx = b.data;")
 second=body.rindex("&mut offer")
@@ -71,6 +76,7 @@ rustc --edition=2021 --test -Dwarnings "${flags[@]}" telemetry.rs -o "$out/wire"
 "$out/wire" --nocapture --test-threads=1 | tee "$out/wire.log"
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
 grep -Fq "WIRE_IDLE checks=24576 supervision=26" "$out/wire.log"
+grep -Fq "WIRE_DRAIN cases=315 busy=210 refused=10786" "$out/wire.log"
 grep -Fq "WIRE_RETURN cases=4096 kept=3" "$out/wire.log"
 grep -Fq "WIRE_PHASE journal=16 writes=2048 bytes=3200" "$out/wire.log"
 grep -Fq "WIRE_LOAD cases=2401" "$out/wire.log"

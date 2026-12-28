@@ -432,3 +432,80 @@ fn phase_record_is_independent_of_every_camera_receipt() {
     assert!(mem.0[size/8..].iter().all(|w| w.load(core::sync::atomic::Ordering::Relaxed) == 0));
     println!("WIRE_PHASE journal=16 writes=2048 bytes={size}");
 }
+
+#[test]
+fn post_transfer_only_continues_one_partial_vision_reply() {
+    use onboard_wire::{PresentFeed, PresentTail, MAX_FRAME};
+    let mut packet: [u8; MAX_FRAME + 16] = core::array::from_fn(|i| i as u8);
+    packet[..4].copy_from_slice(b"A24!");
+    let mut cases = 0;
+    let mut blocked = 0;
+    for n in (112..=MAX_FRAME).step_by(16) {
+        for pos in (16..n).step_by(16) {
+            for allowance in 0..=4 {
+                let mut tail = PresentTail::new();
+                let mut marks = PresentFeed::new();
+                marks.activate(true, 1);
+                marks.presented(15, 10, 11, 2);
+                let mut off = pos;
+                let mut seen = Vec::from(&packet[..pos]);
+                let mut calls = 0;
+                let done = tail.drain(true, &packet[..n], &mut off, |block| {
+                    calls += 1;
+                    assert_eq!(block.len(), 16);
+                    if calls > allowance {
+                        return false;
+                    }
+                    seen.extend_from_slice(block);
+                    true
+                });
+                let left = (n - pos) / 16;
+                let sent = left.min(allowance);
+                let busy = allowance < left.min(4);
+                assert_eq!(calls, sent + usize::from(busy));
+                assert_eq!(off, pos + sent * 16);
+                assert_eq!(seen, packet[..off]);
+                assert_eq!(done, off == n);
+                assert_eq!((tail.turns, tail.blocks, tail.completions, tail.busy),
+                           (1, sent as u32, done as u32, busy as u32));
+                assert_eq!(marks.counts(), [0, 0, 1]);
+                let mut deliveries = usize::from(done);
+                for _ in 0..4 {
+                    deliveries += usize::from(marks.flush(16, &packet[..n], &mut off, |b| {
+                        seen.extend_from_slice(b); true
+                    }));
+                }
+                assert_eq!(deliveries, 1);
+                assert_eq!(off, n);
+                assert_eq!(&seen[..n], &packet[..n]);
+                assert_eq!(&seen[n..n+4], b"P19!");
+                assert_eq!(seen.len(), n + 16);
+                assert_eq!(marks.counts(), [1, 0, 0]);
+                assert!(!tail.drain(true, &packet[..n], &mut off, |_| panic!("repeat")));
+                cases += 1;
+                blocked += usize::from(busy);
+            }
+        }
+    }
+    let mut refused = 0;
+    let mut inactive = PresentTail::new();
+    for enabled in [false, true] {
+        for prefix in [b"A18!", b"P19!", b"A24!"] {
+            packet[..4].copy_from_slice(prefix);
+            for n in 0..=packet.len() {
+                for pos in [0, 15, 16, 17, 32, n, n+1, usize::MAX] {
+                    if enabled && prefix == b"A24!" && (112..=208).contains(&n)
+                        && n % 16 == 0 && (pos == 16 || pos == 32)
+                    { continue; }
+                    let mut off = pos;
+                    assert!(!inactive.drain(enabled, &packet[..n], &mut off, |_| panic!("unauthorized")));
+                    assert_eq!(off, pos);
+                    refused += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(inactive.turns, 0);
+    assert_eq!((cases, blocked, refused), (315, 210, 10786));
+    println!("WIRE_DRAIN cases={cases} busy={blocked} refused={refused}");
+}
