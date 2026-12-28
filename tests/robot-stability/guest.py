@@ -110,8 +110,9 @@ class Screen:
         self.mem = os.memfd_create("scanout", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
         stack.callback(os.close, self.mem)
         os.fchmod(self.mem, 0o600)
-        need(os.write(self.mem, bytes(self.SIZE)) == self.SIZE, "allocate scanout")
-        mask = fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
+        # QEMU opens a screenshot with O_TRUNC even for a descriptor set.
+        # Only this empty anonymous output can be truncated, never a disk.
+        mask = fcntl.F_SEAL_SEAL
         fcntl.fcntl(self.mem, fcntl.F_ADD_SEALS, mask)
         self.fd = os.open("/proc/self/fd/%d" % self.mem, os.O_WRONLY | os.O_CLOEXEC)
         stack.callback(os.close, self.fd)
@@ -122,6 +123,28 @@ class Screen:
         need(fcntl.fcntl(self.fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY
              and fcntl.fcntl(self.fd, fcntl.F_GET_SEALS) == mask, "scanout descriptor")
         self.st = st
+        self.pending = []
+
+    def controls(self):
+        def reject():
+            try:
+                self.take()
+            except RuntimeError:
+                return
+            raise AssertionError("incomplete frame accepted")
+        self.reset()
+        reject()
+        need(os.write(self.fd, self.HEADER) == len(self.HEADER), "test header")
+        reject()
+        self.reset()
+        need(os.write(self.fd, bytes(self.SIZE)) == self.SIZE, "test blank")
+        reject()
+        self.reset()
+        pixels = self.HEADER + b"\x01\x02\x03"*(1280*800)
+        need(os.write(self.fd, pixels) == self.SIZE and self.take() == pixels, "scanout roundtrip")
+        self.reset()
+        reject()
+        print("SCANOUT_TEST full=1 refused=4", flush=True)
 
     def reset(self):
         need(os.path.samestat(self.st, os.fstat(self.fd))
@@ -167,6 +190,8 @@ class Monitor:
             if "event" in rec:
                 need(rec["event"] not in {"GUEST_PANICKED", "BLOCK_IO_ERROR", "WATCHDOG"}, "bad event")
                 continue
+            if name == "screendump" and "error" in rec:
+                print("SNAPSHOT_FAILED",re.sub("[^a-zA-Z0-9 .:/_-]", " ",str(rec["error"])[:180]),flush=True)
             need(rec.get("id") == self.seq and "return" in rec, "QMP command " + name)
             return rec["return"]
 
@@ -283,10 +308,10 @@ def exercise(run, vm, observer_tap, verify, chat):
                 before = time.monotonic_ns()
                 vm.command("screendump", filename="/dev/fdset/%d" % Screen.SET)
                 vm.dispatch.pictures.append((target,seq,before,time.monotonic_ns()))
-                core.put(p, vm.screen.take())
-                core.ident(p)
-                need(p.stat().st_size == 3072016, "unexpected dimensions")
-                chat.picture(p.read_bytes(),seq)
+                need(len(vm.screen.pending) < 171, "capture count")
+                snapshot = vm.screen.take()
+                chat.picture(snapshot,seq)
+                vm.screen.pending.append((p, snapshot))
                 shots += 1
                 while target <= seq:
                     target = next(targets, 1 << 40)
@@ -333,6 +358,8 @@ def operate(run, media, verify, built):
         verify()
         core.census("launch", run, 3072)
         verify()
+        with contextlib.ExitStack() as test_stack:
+            Screen(test_stack).controls()
         screen = Screen(stack)
         inherited = tuple(f for f, _, _ in media.fds) + (screen.fd,)
         need(len(set(inherited)) == len(inherited) and screen.mem not in inherited, "screen mapping")
@@ -391,6 +418,11 @@ def operate(run, media, verify, built):
                     print("SERIAL", re.sub(rb"[^a-zA-Z0-9 ,_:.=/%()\[\]-]", b" ", row[:230]).decode())
         need(rc == 0 and quit_ack and not txt, "clean QMP retirement")
         retire(run)
+        need(len(screen.pending) == 171, "missing captures")
+        for path, snapshot in screen.pending:
+            core.put(path, snapshot)
+            need(path.stat().st_size == 3072016, "unexpected dimensions")
+        screen.pending.clear()
         chat.verify(observer_tap.joints)
         return observer_tap, chat.answers
 
