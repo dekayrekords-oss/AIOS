@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import select
 import signal
+import socket
 import stat
 import struct
 import subprocess as sp
@@ -20,6 +21,7 @@ if not (__debug__ and sys.flags.isolated and sys.dont_write_bytecode):
     raise RuntimeError("isolated run required")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner as core
+import display
 import witness
 import observer
 import recovery
@@ -37,6 +39,7 @@ PINS = {
     "base.img": "ff6e9caa816c81436a7c19b99038204ff64c40ce38e0eb93b3141d3a2e62a2ff"
 }
 SOURCE = {
+    "display.py": "c4197cb139034f75e6348dcc6ca77b23ff1c7495d7696501f48ff962b4f0e4d8",
     "probe.py": "03bad089f00240fcd13c6fda6afe2c000899ac487159a648ee50734efd8b4a4e",
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
@@ -72,10 +75,12 @@ def bind(work):
     core.verify_tree(work)
 
 
-def options(media):
+def options(media, monitor):
     return [str(core.EMULATOR), "-no-user-config", "-machine", "pc", "-accel", "tcg,thread=multi",
-            "-S", "-m", "1024", "-smp", "4", "-display", "none", "-vga", "std",
-            "-monitor", "none", "-qmp", "stdio", "-serial", "file:serial.log",
+            "-S", "-m", "1024", "-smp", "4", "-display", "dbus,p2p=on,gl=off", "-vga", "std",
+            "-monitor", "none",
+            "-chardev", f"socket,id=control,fd={monitor},server=off",
+            "-mon", "chardev=control,mode=control", "-serial", "file:serial.log",
             "-rtc", "base=utc,clock=host", "-no-reboot", "-no-shutdown", "-nic", "none",
             "-fw_cfg", "name=opt/aios.boot,string=desktop",
             "-fw_cfg", "name=opt/aios.assistant,string=local-v1",
@@ -97,78 +102,9 @@ def options(media):
             "-drive", "if=none,id=blkro,file=/dev/fdset/5,format=raw,readonly=on"]
 
 
-class Screen:
-    """Keep display conversion on QMP but move filesystem I/O out of it."""
-    SIZE = 16 + 3*1280*800
-    SET = 6
-    HEADER = b"P6\n1280 800\n255\n"
-
-    def __init__(self, stack):
-        import fcntl
-        # The monitor duplicates the O_WRONLY descriptor. It shares that
-        # descriptor's offset. The observer reads via a separate description.
-        self.mem = os.memfd_create("scanout", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
-        stack.callback(os.close, self.mem)
-        os.fchmod(self.mem, 0o600)
-        # QEMU opens a screenshot with O_TRUNC even for a descriptor set.
-        # Only this empty anonymous output can be truncated, never a disk.
-        mask = fcntl.F_SEAL_SEAL
-        fcntl.fcntl(self.mem, fcntl.F_ADD_SEALS, mask)
-        self.fd = os.open("/proc/self/fd/%d" % self.mem, os.O_WRONLY | os.O_CLOEXEC)
-        stack.callback(os.close, self.fd)
-        st = os.fstat(self.mem)
-        need(self.fd > 2 and os.path.samestat(st,os.fstat(self.fd)) and
-             stat.S_ISREG(st.st_mode) and st.st_nlink == 0 and st.st_uid == os.getuid()
-             and stat.S_IMODE(st.st_mode) == 0o600, "private scanout")
-        need(fcntl.fcntl(self.fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY
-             and fcntl.fcntl(self.fd, fcntl.F_GET_SEALS) == mask, "scanout descriptor")
-        self.st = st
-        self.pending = []
-        self.times = []
-
-    def controls(self):
-        def reject():
-            try:
-                self.take()
-            except RuntimeError:
-                return
-            raise AssertionError("incomplete frame accepted")
-        self.reset()
-        reject()
-        need(os.write(self.fd, self.HEADER) == len(self.HEADER), "test header")
-        reject()
-        self.reset()
-        need(os.write(self.fd, bytes(self.SIZE)) == self.SIZE, "test blank")
-        reject()
-        self.reset()
-        pixels = self.HEADER + b"\x01\x02\x03"*(1280*800)
-        need(os.write(self.fd, pixels) == self.SIZE and self.take() == pixels, "scanout roundtrip")
-        self.reset()
-        reject()
-        print("SCANOUT_TEST full=1 refused=4", flush=True)
-
-    def report(self):
-        ns = sorted(d for _,_,d in self.times)
-        need(len(ns)==171 and min(ns)>0 and all(t<=s for t,s,_ in self.times)
-             and all(a[1]<b[0] for a,b in zip(self.times,self.times[1:])), "snapshot sequence")
-        print("SCREEN_IO count",len(ns),"median_ns",ns[85],"p95_ns",ns[162],
-              "max_ns",ns[-1],"over_period",sum(d>=4_000_000 for d in ns),flush=True)
-
-    def reset(self):
-        need(os.path.samestat(self.st, os.fstat(self.fd))
-             and os.lseek(self.fd, 0, os.SEEK_SET) == 0, "rewind scanout")
-
-    def take(self):
-        need(os.path.samestat(self.st, os.fstat(self.mem))
-             and os.fstat(self.fd).st_size == self.SIZE
-             and os.lseek(self.fd, 0, os.SEEK_CUR) == self.SIZE, "incomplete display write")
-        data = os.pread(self.mem, self.SIZE, 0)
-        need(len(data)==self.SIZE and data.startswith(self.HEADER), "bad scanout")
-        return data
-
-
 class Monitor:
-    def __init__(self, proc):
+    def __init__(self, proc, channel):
+        self.channel = channel
         self.proc = proc
         self.pending = b""
         self.seq = 0
@@ -178,28 +114,33 @@ class Monitor:
     def read(self, limit):
         while b"\n" not in self.pending:
             wait = limit - time.monotonic()
-            need(wait > 0 and select.select([self.proc.stdout], [], [], wait)[0], "QMP timeout")
-            data = os.read(self.proc.stdout.fileno(), 32768)
+            need(wait > 0 and select.select([self.channel], [], [], wait)[0], "QMP timeout")
+            data = self.channel.recv(32768)
             need(data and len(self.pending) < 1 << 19, "QMP ended")
             self.pending += data
         row, self.pending = self.pending.split(b"\n", 1)
         return json.loads(row)
 
-    def command(self, name, **params):
+    def command(self, name, *, screen=None, **params):
         self.seq += 1
         req = dict(execute=name, id=self.seq)
         if params:
             req["arguments"] = params
         payload = json.dumps(req).encode() + b"\n"
-        need(os.write(self.proc.stdin.fileno(), payload) == len(payload), "QMP write")
+        if screen is None:
+            self.channel.sendall(payload)
+        else:
+            need(name == "getfd" and params == {"fdname": "screen"}
+                 and screen.family == socket.AF_UNIX and screen.getpeername() == "",
+                 "only an anonymous scanout peer may be passed")
+            control = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i",screen.fileno()))]
+            need(self.channel.sendmsg([payload],control)==len(payload), "display peer transfer")
         limit = min(self.until, time.monotonic() + 6)
         while True:
             rec = self.read(limit)
             if "event" in rec:
                 need(rec["event"] not in {"GUEST_PANICKED", "BLOCK_IO_ERROR", "WATCHDOG"}, "bad event")
                 continue
-            if name == "screendump" and "error" in rec:
-                print("SNAPSHOT_FAILED",re.sub("[^a-zA-Z0-9 .:/_-]", " ",str(rec["error"])[:180]),flush=True)
             need(rec.get("id") == self.seq and "return" in rec, "QMP command " + name)
             return rec["return"]
 
@@ -213,6 +154,10 @@ class Monitor:
         need(sorted(c["cpu-index"] for c in cpus) == list(range(4)), "cpu topology")
         need(len({c["thread-id"] for c in cpus}) == 4, "MTTCG workers")
         print("TCG virtual_cpus=4 threads=4 network=none COM2=GGUF_fixture", flush=True)
+        with self.display_peer as peer:
+            self.command("getfd", screen=peer, fdname="screen")
+            self.command("add_client", protocol="dbus-display", fdname="screen")
+        self.display.start()
         self.command("cont")
         need(self.command("query-status")["running"], "resume state")
 
@@ -298,6 +243,7 @@ def exercise(run, vm, observer_tap, verify, chat):
             if (not report and seq) or seq >= report + 360:
                 print("EXPOSURE", seq, "wall", round(now-vm.started, 3), flush=True)
                 report = seq
+            vm.display.drain(chat)
             snapshot = observer_tap.live.last
             sample = snapshot[0]
             chat.probe.update(observer_tap.joints, snapshot)
@@ -311,20 +257,14 @@ def exercise(run, vm, observer_tap, verify, chat):
                 verify()
                 p = run / ("sim%04d.ppm" % target)
                 need(not os.path.lexists(p), "display output exists")
-                vm.screen.reset()
-                before = time.monotonic_ns()
-                vm.command("screendump", filename="/dev/fdset/%d" % Screen.SET)
-                vm.screen.times.append((target, seq, time.monotonic_ns()-before))
-                need(len(vm.screen.pending) < 171, "capture count")
-                snapshot = vm.screen.take()
-                chat.picture(snapshot,seq)
-                vm.screen.pending.append((p, snapshot))
+                vm.display.request(target, seq, p)
                 shots += 1
                 while target <= seq:
                     target = next(targets, 1 << 40)
             if seq >= 2118 and not observer_tap.delay_tail.is_set():
                 # Roughly 100 control periods before the unchanged stop.
                 need(shots == 171, "last screen capture not complete")
+                need(vm.display.captured == shots, "display still pending")
                 observer_tap.delay_tail.set()
             if seq >= 2130 and ending is None:
                 observer_tap.retire()
@@ -365,25 +305,33 @@ def operate(run, media, verify, built):
         verify()
         core.census("launch", run, 3072)
         verify()
-        with contextlib.ExitStack() as test_stack:
-            Screen(test_stack).controls()
-        screen = Screen(stack)
-        inherited = tuple(f for f, _, _ in media.fds) + (screen.fd,)
-        need(len(set(inherited)) == len(inherited) and screen.mem not in inherited, "screen mapping")
-        launch = options(media) + ["-add-fd", "fd=%d,set=%d" % (screen.fd, Screen.SET)]
+        channel, control = socket.socketpair(socket.AF_UNIX)
+        stack.enter_context(channel)
+        stack.enter_context(control)
+        channel.settimeout(6)
+        pixels, peer = socket.socketpair(socket.AF_UNIX)
+        stack.enter_context(pixels)
+        stack.enter_context(peer)
+        inherited = tuple(f for f, _, _ in media.fds) + (control.fileno(),)
+        need(min(inherited)>2 and len(inherited)==len(set(inherited)), "monitor descriptor")
+        launch = options(media, control.fileno())
         core.put(run / "started", b"one\n")
         child = sp.Popen(launch, cwd=run, env=env, pass_fds=inherited,
-                         close_fds=True, start_new_session=True, stdin=sp.PIPE, stdout=sp.PIPE, stderr=err,
+                         close_fds=True, start_new_session=True, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=err,
                          bufsize=0)
-        vm = Monitor(child)
-        vm.screen = screen
+        vm = Monitor(child, channel)
         quit_ack = False
         handle = None
         try:
             handle = os.pidfd_open(child.pid)
             stack.callback(os.close, handle)
             need(os.path.samefile("/proc/%d/exe" % child.pid, core.EMULATOR), "owned process")
+            control.close()
+            vm.display_peer = peer
+            vm.display = display.Reader(pixels)
+            stack.callback(vm.display.close)
             exercise(run, vm, observer_tap, verify, chat)
+            vm.display.finish()
         finally:
             if child.poll() is None:
                 try:
@@ -399,8 +347,7 @@ def operate(run, media, verify, built):
                 need(handle is not None, "missing child handle")
                 signal.pidfd_send_signal(handle, signal.SIGKILL)
                 rc = child.wait(timeout=5)
-            child.stdin.close()
-            child.stdout.close()
+            channel.close()
             print("REAP status", rc, "qmp_quit", quit_ack,
                   "wall", round(time.monotonic()-vm.started, 3), flush=True)
             need(not Path("/proc", str(child.pid)).exists(), "process still present")
@@ -420,12 +367,6 @@ def operate(run, media, verify, built):
                     print("SERIAL", re.sub(rb"[^a-zA-Z0-9 ,_:.=/%()\[\]-]", b" ", row[:230]).decode())
         need(rc == 0 and quit_ack and not txt, "clean QMP retirement")
         retire(run)
-        need(len(screen.pending) == 171, "missing captures")
-        for path, snapshot in screen.pending:
-            core.put(path, snapshot)
-            need(path.stat().st_size == 3072016, "unexpected dimensions")
-        screen.pending.clear()
-        screen.report()
         chat.verify(observer_tap.joints)
         return observer_tap, chat.answers
 
@@ -444,6 +385,7 @@ def simulate(mode, run, media, verify):
     key = core.ident(exe, 0o700), core.sha(exe)
     bind(work)
     built=probe.prepare(work,run,bind,verify)
+    display.controls()
     observer.grid_controls()
     audit_data, answers = operate(run, media, verify, built)
     verify()
