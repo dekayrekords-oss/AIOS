@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "af6c8412c25c0cc530529e6fa2a2496e4602f568e5c93d392dc7048dbd725da3",
-    "from-fat.efi": "af6c8412c25c0cc530529e6fa2a2496e4602f568e5c93d392dc7048dbd725da3",
-    "base.img": "2e449e83e68046f23f639ef5e401768a8b0dbb0b73c6af9f433365385e05214b"
+    "aios-kernel.efi": "daffdc2ac668239ca3a9b1b2a0ac6d223751b192853217c730b668c609401e07",
+    "from-fat.efi": "daffdc2ac668239ca3a9b1b2a0ac6d223751b192853217c730b668c609401e07",
+    "base.img": "d33deff682e58f108931d9e8905a85de37d73798d76f00bd8c83d4da41429811"
 }
 SOURCE = {
     "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
@@ -1110,6 +1110,94 @@ def continuation_controls():
         raise RuntimeError("invalid continuation admitted")
     print("MID_CONTROLS valid=4 refused=%d"%len(bad),flush=True)
 
+def guest_edges(raw, issued, ready, arm, until):
+    rows = re.findall(rb"(?m)^\[SYNC_MARKS\] ((?:\d{1,20} ){5}\d{1,20})\r?$", raw)
+    need(len(rows) == raw.count(b"[SYNC_MARKS]") == 1, "guest clock receipt")
+    a,b,c,d,e,f = marks = list(map(int, rows[0].split()))
+    need(0 < issued <= a <= b <= ready < arm < c <= d < until <= e <= f < 2**64
+         and 3_000_000_000 <= c-arm < 5_000_000_000, "guest clock order")
+    return marks
+
+class ClockEdges:
+    # A occupies [0,56), L uses [56,80), the first retired byte is #80.
+    # Bracket visibility at the kernel file rather than the buffered reader.
+    def __init__(self):
+        self.previous = None
+        self.events = []
+        self.count = 0
+
+    def add(self, lo, size, hi):
+        p = self.previous
+        self.count += 1
+        need(self.count <= 2_000_000 and 0 < lo <= hi and 0 <= size < 2**20 and
+             ((p is None and size == 0) or (p is not None and p[2] <= lo and p[1] <= size)),
+             "invalid observer")
+        if p is not None:
+            for offset in (0,56,80):
+                if p[1] <= offset < size:
+                    self.events.append((offset,p[0],hi,p[1],size))
+        self.previous = (lo,size,hi)
+
+    def sample(self, fd):
+        lo = time.monotonic_ns()
+        size = os.fstat(fd).st_size
+        self.add(lo,size,time.monotonic_ns())
+
+    def delay(self, fd, seconds):
+        # Preserve the existing outer poll period and the bounded VM deadline.
+        # Only the already assigned service CPU observes the three edges.
+        end = time.monotonic_ns() + round(seconds*1e9)
+        while True:
+            now = time.monotonic_ns()
+            if now >= end:
+                break
+            delta = now - self.events[0][2] if self.events else 0
+            fast = (not self.events or
+                    (len(self.events)==1 and 3_450_000_000 <= delta <= 4_650_000_000) or
+                    (len(self.events)==2 and 9_500_000_000 <= delta <= 12_500_000_000))
+            time.sleep(min(end-now, 110_000 if fast else end-now) / 1e9)
+            self.sample(fd)
+
+    def records(self, mark):
+        need([e[0] for e in self.events]==[0,56,80] and
+             self.events[0][2] <= self.events[1][1] <= self.events[1][2] <= mark <= self.events[2][1],
+             "unresolved observer boundaries")
+        return [(o,a-mark,b-mark,n,m) for o,a,b,n,m in self.events]
+
+def edge_controls():
+    def make(nums):
+        return b"[SYNC_MARKS] " + b" ".join(str(n).encode() for n in nums) + b"\r\n"
+    nums=[2,3,4_000_000_000,4_000_000_001,11_000_000_001,11_000_000_002]
+    def checked(raw):
+        return guest_edges(raw,1,3,4,10_000_000_004)
+    good = make(nums)
+    need(checked(good)==nums, "valid timing case")
+    invalid=[b"",good+good,make(nums[:-1]),good.replace(b" 3 ",b" -3 "),make(nums+[0])]
+    for i,v in [(0,0),(0,4),(1,4),(2,20),(2,6_000_000_000),(3,30),
+                (3,12_000_000_000),(4,9_000_000_000),(5,5),(5,2**64)]:
+        altered=list(nums)
+        altered[i]=v
+        invalid.append(make(altered))
+    for raw in invalid:
+        try: checked(raw)
+        except RuntimeError: continue
+        raise RuntimeError("bad guest timing accepted")
+    def observe(data):
+        edge = ClockEdges()
+        for row in data: edge.add(*row)
+        return edge.records(20)
+    healthy = [(1,0,2),(3,56,4),(9,56,10),(11,57,12),(17,80,18),(22,80,23),(26,86,27)]
+    need(observe(healthy)==[(0,-19,-16,0,56),(56,-11,-8,56,57),(80,2,7,80,86)],
+         "edge visibility brackets")
+    bad = [healthy[1:], healthy[:-1], healthy+[(25,87,28)], healthy+[(29,80,31)],
+           healthy+[(29,87,28)],healthy+[(28,2**20,29)],[(1,0,2),(3,83,4)]]
+    for rows in bad:
+        try: observe(rows)
+        except RuntimeError: continue
+        raise RuntimeError("bad observer accepted")
+    print("EDGE_CONTROLS guest",len(invalid),"host",len(bad),flush=True)
+
+
 def retired(run):
     raw = (run / "serial.log").read_bytes()
     faults(raw)
@@ -1155,6 +1243,7 @@ def retired(run):
          issued<=ready<arm,"startup budget")
     print("BUDGET_CLOCK",bound-3_000_000_000,issued,bound,ready,arm,flush=True)
     print("BOOT_HANDOFF",arm,ready,until,arm-ready,flush=True)
+    print("GUEST_EDGES",*guest_edges(raw,issued,ready,arm,until),flush=True)
     billing=re.findall(rb"\[ONBOARD\] in_place=(\d+) charged=(\d+) quantum=(\d+)\r?\n",raw)
     need(len(billing)==raw.count(b"[ONBOARD] in_place=")==1 and
          raw.index(b"[ONBOARD] activation_done=")<raw.index(b"[ONBOARD] in_place=")<
@@ -1222,7 +1311,6 @@ class Capture:
 
 
 def exercise(run, vm, verify):
-    vm.start()
     samples = []
     capture_mark = None
     dense_until = None
@@ -1232,6 +1320,10 @@ def exercise(run, vm, verify):
     requested = False
     feed = run / "vision.bin"
     with feed.open("rb") as stream:
+        edges = ClockEdges()
+        fd = stream.fileno()
+        edges.sample(fd)
+        vm.start()
         buf = b""
         seq = 0
         while time.monotonic() + 7 < vm.until:
@@ -1247,6 +1339,7 @@ def exercise(run, vm, verify):
             if capture.result is None:
                 reading = time.monotonic_ns()
                 buf += stream.read(65536)
+                edges.sample(fd)
                 while len(buf) >= 6:
                     need(buf[:4] == b"EYE1", "stream tag")
                     length = 8*(buf[5]+1)
@@ -1292,10 +1385,14 @@ def exercise(run, vm, verify):
                      and request_time-capture_mark >= 3_200_000_000, "photo time order")
                 print("PHOTO_CLOCK",capture_mark-last_short,request_time-capture_mark,
                       submit_time-capture_mark,observed_time-capture_mark,flush=True)
+                edges.sample(fd)
+                for row in edges.records(capture_mark):
+                    print("HOST_EDGE", *row, flush=True)
+                print("EDGE_SAMPLES", edges.count, flush=True)
                 vm.observations = (capture_mark,samples)
                 verify()
                 return
-            time.sleep(.003 if requested and capture.result is None else .005 if dense else .04)
+            edges.delay(fd, .003 if requested and capture.result is None else .005 if dense else .04)
     raise RuntimeError("no retirement before deadline")
 
 
@@ -1447,7 +1544,7 @@ def operate(run, media, verify, masks):
             log = (run / "serial.log").read_bytes()
             for row in log.splitlines():
                 if row.startswith((b"[DESKTOP] boot screen=", b"[SERVO]", b"[ONBOARD]", b"[VISION]", b"[PANIC]",
-                                   b"[FATAL]", b"[SCANOUT]", b"[TEST:FAIL]", b"[TIMER]", b"[TIMER_BANK]", b"[BOOT] ERROR")):
+                                   b"[FATAL]", b"[SCANOUT]", b"[TEST:FAIL]", b"[TIMER]", b"[TIMER_BANK]", b"[SYNC_MARKS]", b"[BOOT] ERROR")):
                     print("SERIAL", re.sub(rb"[^a-zA-Z0-9 ,_:.=/%()\[\]-]", b" ", row[:230]).decode())
         need(rc == 0 and quit_ack and not txt, "clean QMP retirement")
         log = retired(run)
@@ -2204,6 +2301,7 @@ def simulate(mode, run, media, verify):
     poll_controls()
     tail_controls()
     continuation_controls()
+    edge_controls()
     timer_controls()
     reserve_controls()
     with workers() as masks:
