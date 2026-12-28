@@ -99,7 +99,7 @@ b871fd3b1c51961be2601d3be7c2041b181473f13a9c9ebb1e694b23e34e1182  revision-f/sou
 24779fba1a0f7ac31e886b7ebefc53dbb7655fa548c689e194305bb83429595d  revision-f/source/kernel/src/arch.rs
 526fd83860db75be1d98b806c10f2732133bc60e92a495a41f2944fe6c2dabfc  revision-f/source/kernel/src/arch/aarch64.rs
 386bfd3c95e936dca27a765d9d3c92a06c881bed2508978cf4b1a32326c4cf9c  revision-f/source/kernel/src/arch/x86_64/ap_trampoline.rs
-c4dedd49a11d062e8190da1a235af63d4c16575b184e6d1c270095d574719d00  revision-f/source/kernel/src/arch/x86_64/apic.rs
+bb4b551eb2ed99a43e21ec7979a9bf402082a4e8eb9397be8eed4e358b5d1b81  revision-f/source/kernel/src/arch/x86_64/apic.rs
 e5a33c47d7af7a65204aad82adcf8fed4200027d27eeee97dd8d6fc4dffa7a4b  revision-f/source/kernel/src/arch/x86_64/apic_handoff.rs
 acd316e8dd06769196b1fbea4a448e569495ba77a29ad1bc2740f0bbb3deff41  revision-f/source/kernel/src/arch/x86_64/boot_policy.rs
 812ee9d6b0cebabe1c00e8279be3522eaca6a83ea212c458fcee6e7f39289b08  revision-f/source/kernel/src/arch/x86_64/cpu.rs

@@ -276,6 +276,64 @@ const CAL_WINDOW_TICKS: u16 = 5_966;
 /// Initial count loaded for the calibration run (≈4.29 s of a 1 GHz bus clock).
 const CAL_LAPIC_START: u32 = 0xFFFF_FF00;
 
+// Private simulation build only. Compare each actual pair, including the
+// ratio the timer will use. Cross-products of two u64 values fit in u128.
+fn lab_choose_clock(samples: [(u64, u64); 3]) -> Option<usize> {
+    let close = |a: u128, b: u128| a.abs_diff(b) <= a.min(b) / 200;
+    for (i, &(bus, tsc)) in samples.iter().enumerate() {
+        if !(1_000..=100_000_000_000).contains(&bus)
+            || !(1_000_000..=100_000_000_000).contains(&tsc)
+        {
+            return None;
+        }
+        for &(other_bus, other_tsc) in &samples[..i] {
+            if !close(bus.into(), other_bus.into())
+                || !close(tsc.into(), other_tsc.into())
+                || !close(bus as u128 * other_tsc as u128, other_bus as u128 * tsc as u128)
+            {
+                return None;
+            }
+        }
+    }
+    let mut order = [0usize, 1, 2];
+    order.sort_unstable_by_key(|&i| (samples[i].1, i));
+    Some(order[1])
+}
+
+fn lab_calibrate(prior: (u64, u64)) -> Result<(u64, u64), super::boot_policy::Refusal> {
+    const WINDOW: u16 = 47_727;
+    let bad = super::boot_policy::Refusal::BadCalibration;
+    let mut samples = [(0, 0); 3];
+    let mut counts = [(0u32, 0u64, 0u32); 3];
+    for (i, pair) in samples.iter_mut().enumerate() {
+        lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
+        lapic_write(LAPIC_TIMER_DIV, TIMER_DIV_BY_1);
+        lapic_write(LAPIC_TIMER_INITCNT, CAL_LAPIC_START);
+        let start = rdtsc();
+        let ok = pit_wait(WINDOW);
+        let end = rdtsc();
+        let remaining = lapic_read(LAPIC_TIMER_CURCNT);
+        lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
+        *pair = super::boot_policy::calibration_frequencies(
+            ok, CAL_LAPIC_START, remaining, start, end, PIT_HZ, WINDOW,
+        )?;
+        if remaining == 0 {
+            return Err(bad);
+        }
+        counts[i] = (CAL_LAPIC_START - remaining, end - start, PIT_POLLS.load(Ordering::Relaxed));
+    }
+    for (i, &(bus, tsc)) in samples.iter().enumerate() {
+        let (elapsed, cycles, polls) = counts[i];
+        crate::kprintln!("[SERVO] ref i={} ticks={} elapsed={} cycles={} bus={} tsc={} polls={}",
+            i, WINDOW, elapsed, cycles, bus, tsc, polls);
+    }
+    let index = lab_choose_clock(samples).ok_or(bad)?;
+    let (bus, tsc) = samples[index];
+    crate::kprintln!("[SERVO] median i={} bus={} tsc={} prior_bus={} prior_tsc={}",
+        index, bus, tsc, prior.0, prior.1);
+    Ok((bus, tsc))
+}
+
 /// Measure the APIC bus clock and the TSC against the PIT.
 ///
 /// Both measurements share one 5 ms PIT window: the LAPIC timer free-runs
@@ -308,6 +366,12 @@ pub fn timer_calibrate() -> Result<(u64, u64), super::boot_policy::Refusal> {
         ok, CAL_LAPIC_START, remaining, tsc0, tsc1, PIT_HZ, CAL_WINDOW_TICKS,
     )?;
 
+    // Keep the original validated reference as the sole ordinary boot path.
+    let (bus_hz, tsc_hz) = match option_env!("AIOS_B146_SIM_PIT") {
+        None => (bus_hz, tsc_hz),
+        Some("paired-40ms-v1") if remaining != 0 => lab_calibrate((bus_hz, tsc_hz))?,
+        _ => return Err(super::boot_policy::Refusal::BadCalibration),
+    };
     BUS_HZ.store(bus_hz, Ordering::SeqCst);
     TSC_HZ.store(tsc_hz, Ordering::SeqCst);
     CALIBRATED.store(true, Ordering::SeqCst);

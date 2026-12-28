@@ -193,6 +193,47 @@ fn sampled_bytes_are_the_identical_stream_and_only_the_first_is_bracketed() {
 }
 
 #[test]
+fn paired_clock_keeps_a_measured_pair_and_rejects_inconsistent_clocks() {
+    let cold = (1_000_000_000, 2_000_000_000);
+    let middle = (999_000_000, 2_001_000_000);
+    let high = (1_001_000_000, 2_002_000_000);
+    let three = [cold, middle, high];
+    for a in 0..3 {
+        for b in 0..3 {
+            if b == a { continue; }
+            let p = [three[a], three[b], three[3-a-b]];
+            let i = lab_choose_clock(p).unwrap();
+            assert_eq!(p[i], middle);
+        }
+    }
+    assert_eq!(lab_choose_clock([cold; 3]), Some(1));
+    assert_eq!(lab_choose_clock([cold, high, cold]), Some(2));
+    for x in [(1_000,1_000_000), (100_000_000_000,100_000_000_000)] {
+        assert_eq!(lab_choose_clock([x; 3]), Some(1));
+    }
+    for x in [(0,0), (999,1_000_000), (1_000,999_999),
+              (100_000_000_001,2_000_000), (1_000_000,100_000_000_001),
+              (u64::MAX,u64::MAX)] {
+        assert_eq!(lab_choose_clock([x; 3]), None);
+    }
+    for db in [0, 1, 4_999_999, 5_000_000, 5_000_001] {
+        for dt in [0, 1, 9_999_999, 10_000_000, 10_000_001] {
+            let y = (cold.0 + db, cold.1 + dt);
+            // Moving both rates up within tolerance bounds their ratio too.
+            let ok = db <= 5_000_000 && dt <= 10_000_000;
+            assert_eq!(lab_choose_clock([cold,cold,y]).is_some(), ok);
+            let a = (cold.0 + db, cold.1);
+            let b = (cold.0, cold.1 + dt);
+            let ratio_ok = (a.0 as u128 * b.1 as u128) * 200
+                         <= (cold.0 as u128 * cold.1 as u128) * 201;
+            for p in [[a,cold,b],[b,cold,a],[cold,b,a]] {
+                assert_eq!(lab_choose_clock(p).is_some(), ratio_ok);
+            }
+        }
+    }
+}
+
+#[test]
 fn deferred_ack_requires_a_real_sole_owner_switch() {
     use sched_model::SchedClass::{Normal,Rt};
     let mut accepted=0;
