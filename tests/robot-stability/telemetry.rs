@@ -1463,6 +1463,38 @@ fn trace_batch_refuses_damage_without_partial_writes() {
 }
 
 #[test]
+fn retired_load_costs_use_only_complete_monotonic_stamps() {
+    let mut checked = 0;
+    for first in [1u64, 1_000_000_001, 1<<63, u64::MAX-13] {
+        for mask in 1u32..8192 {
+            let mut row = [first; 14];
+            let mut expected = [0u64; 13];
+            for i in 0..13 {
+                expected[i] = u64::from((mask>>i)&1);
+                row[i+1] = row[i] + expected[i];
+            }
+            assert_eq!(load_parts(&row),Some(expected));
+            assert_eq!(expected.iter().sum::<u64>(),row[13]-row[0]);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked,32764);
+    assert_eq!(load_parts(&[1;14]),None);
+    let good:[u64;14]=std::array::from_fn(|i| 10+i as u64*2);
+    for i in 0..14 {
+        let mut row=good;
+        row[i]=0;
+        assert_eq!(load_parts(&row),None);
+    }
+    for i in 1..14 {
+        let mut row=good;
+        row[i]=row[i-1]-1;
+        assert_eq!(load_parts(&row),None);
+    }
+    println!("LOAD_PARTS monotonic=32764 missing=14 reverse=13 flat=1");
+}
+
+#[test]
 fn distant_probes_preserve_every_lease_visit_and_short_wait() {
     let mut trials = 0;
     for rate in [0u64, 99_999_999, 100_000_000, 2_699_998_371,

@@ -5764,18 +5764,30 @@ pub fn spawn_with_grants_affinity_and_class(
     affinity: Option<u32>,
     class: sched_model::SchedClass,
 ) -> Result<(u16, alloc::vec::Vec<crate::ipc::Handle>), &'static str> {
+    spawn_observed(name, args, grants, affinity, class, None)
+}
+
+pub(crate) fn spawn_observed(
+    name: &str,
+    args: &[&str],
+    grants: &[HandleGrant],
+    affinity: Option<u32>,
+    class: sched_model::SchedClass,
+    times: Option<&mut elf::LoadTimes>,
+) -> Result<(u16, alloc::vec::Vec<crate::ipc::Handle>), &'static str> {
     if let Some(mask) = affinity {
         if mask == 0 {
             return Err("empty affinity mask");
         }
     }
-    spawn_with_grants_affinity(
+    spawn_profile(
         name,
         args,
         grants,
         affinity,
         class,
         default_quotas_for_class(class),
+        times,
     )
 }
 
@@ -5871,6 +5883,19 @@ fn spawn_with_grants_affinity(
     class: sched_model::SchedClass,
     quotas: ResourceQuotas,
 ) -> Result<(u16, alloc::vec::Vec<crate::ipc::Handle>), &'static str> {
+    spawn_profile(name, args, grants, affinity, class, quotas, None)
+}
+
+fn spawn_profile(
+    name: &str,
+    args: &[&str],
+    grants: &[HandleGrant],
+    affinity: Option<u32>,
+    class: sched_model::SchedClass,
+    quotas: ResourceQuotas,
+    mut times: Option<&mut elf::LoadTimes>,
+) -> Result<(u16, alloc::vec::Vec<crate::ipc::Handle>), &'static str> {
+    elf::load_mark(&mut times, 0);
     let quotas = clamp_quotas(quotas);
     // Checked before anything is allocated, not after: a fresh process's
     // handle table always starts with at least `quotas.max_handles` free slots,
@@ -5906,7 +5931,7 @@ fn spawn_with_grants_affinity(
     )?;
     let exports: [elf::Export; 1] = [("aios_syscall", syscall::syscall_address())];
     let progress = elf::Progress::for_spawn(name, args, crate::desktop::wm::compositor_installed());
-    let mut image = elf::load_with_progress(blob, &exports, progress)?;
+    let mut image = elf::load_measured(blob, &exports, progress, &mut times)?;
 
     // Interrupt delivery must work while this process is the current one, so
     // hand its address space the APIC MMIO windows before anything runs.
@@ -5918,6 +5943,7 @@ fn spawn_with_grants_affinity(
         map_interrupt_mmio(aspace);
         map_storage_mmio(aspace);
     }
+    elf::load_mark(&mut times, 11);
 
     let (run_base, run_pages) = image.stack_run();
     let guard_pages = run_pages.saturating_sub(image.stack_pages());
@@ -6270,9 +6296,11 @@ fn spawn_with_grants_affinity(
             notify_target_cpu(&mut sg, tid);
         }
     }
+    elf::load_mark(&mut times, 12);
     progress.report(format_args!(
         "sched: spawn pid={pid} tid={tid} name={name} entry=0x{entry:x} cr3=0x{cr3:x} rsp=0x{rsp_init:x}"
     ));
+    elf::load_mark(&mut times, 13);
     Ok((pid, granted))
 }
 

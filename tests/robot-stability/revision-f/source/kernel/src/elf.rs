@@ -211,6 +211,27 @@ pub(crate) fn load_with_progress(
     exports: &[Export],
     progress: Progress,
 ) -> Result<Image, &'static str> {
+    load_measured(data, exports, progress, &mut None)
+}
+
+// One caller-owned trace per service. All marks precede arming.
+// Never do I/O here or infer progress from a later stage.
+pub(crate) type LoadTimes = [u64; 14];
+
+#[inline]
+pub(crate) fn load_mark(times: &mut Option<&mut LoadTimes>, index: usize) {
+    if let Some(t) = times.as_mut() {
+        t[index] = crate::syscall::clock_ns_now();
+    }
+}
+
+pub(crate) fn load_measured(
+    data: &[u8],
+    exports: &[Export],
+    progress: Progress,
+    times: &mut Option<&mut LoadTimes>,
+) -> Result<Image, &'static str> {
+    load_mark(times, 1);
     if ELF_TRACE {
         crate::kprintln!("elf: start");
     }
@@ -280,6 +301,7 @@ pub(crate) fn load_with_progress(
     }
     // Reserve the complete rollback ledger before taking any physical frames.
     // Each region contributes at most one entry, so the pushes cannot grow it.
+    load_mark(times, 2);
     let mut loaded = elf_region_records::reserve(regions.len())?;
     for region in &regions {
         if ELF_TRACE {
@@ -316,6 +338,7 @@ pub(crate) fn load_with_progress(
     if ELF_TRACE {
         crate::kprintln!("elf: filling segments");
     }
+    load_mark(times, 3);
     if let Err(e) = fill_all(data, segs, &loaded) {
         free_all(&loaded);
         return Err(e);
@@ -327,6 +350,7 @@ pub(crate) fn load_with_progress(
     if ELF_TRACE {
         crate::kprintln!("elf: applying relocations");
     }
+    load_mark(times, 4);
     if let Err(e) = apply_relocations(data, &ehdr, exports, &loaded) {
         free_all(&loaded);
         return Err(e);
@@ -338,6 +362,7 @@ pub(crate) fn load_with_progress(
     if ELF_TRACE {
         crate::kprintln!("elf: allocating stack");
     }
+    load_mark(times, 5);
     let stack = match UserStack::new(USER_STACK_PAGES) {
         Ok(s) => s,
         Err(e) => {
@@ -360,6 +385,7 @@ pub(crate) fn load_with_progress(
         free_all(&loaded);
         return Err("elf: stack run overlaps the user image window");
     }
+    load_mark(times, 6);
     progress.report(format_args!(
         "elf: stack 0x{:x}..0x{:x} guard=0x{:x} (run 0x{:x}+{}p)",
         stack.stack_base(),
@@ -372,6 +398,7 @@ pub(crate) fn load_with_progress(
     if ELF_TRACE {
         crate::kprintln!("elf: creating user address space");
     }
+    load_mark(times, 7);
     let address_space = match AddressSpace::new_user() {
         Ok(aspace) => aspace,
         Err(e) => {
@@ -382,6 +409,7 @@ pub(crate) fn load_with_progress(
         }
     };
 
+    load_mark(times, 8);
     // Map all program segments as user pages (overwriting the supervisor
     // mapping inherited from the kernel mirror). W^X is enforced: the
     // conversion from requested permissions to leaf attributes lives in
@@ -416,6 +444,7 @@ pub(crate) fn load_with_progress(
 
     // Evidence, not intent: walk the image's own page tables and record what
     // they say about the slot below the stack.
+    load_mark(times, 9);
     let stack_guard = guard_check(&address_space, &stack);
     let wx_ambiguous_pages = regions.iter().filter(|r| r.mixed).map(|r| r.pages).sum();
     progress.guard(stack_guard.ok()).report(format_args!(
@@ -434,6 +463,7 @@ pub(crate) fn load_with_progress(
         address_space.pml4_phys()
     ));
 
+    load_mark(times, 10);
     Ok(Image {
         entry: ehdr.e_entry,
         regions: loaded,

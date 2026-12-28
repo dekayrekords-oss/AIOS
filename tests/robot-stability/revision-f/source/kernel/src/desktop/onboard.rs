@@ -207,7 +207,21 @@ fn defer_arm_log(lab:u64,servo:bool,camera:bool,armed:bool)->bool {
     lab==1 && servo && camera && armed
 }
 
+// Spans are diagnostic only, recorded before arming and printed only
+// after revocation. A missing or backward timestamp is never a fast load.
+fn load_parts(times: &[u64; 14]) -> Option<[u64; 13]> {
+    if times[0] == 0 || times[13] <= times[0] {
+        return None;
+    }
+    let mut out = [0; 13];
+    for (i, pair) in times.windows(2).enumerate() {
+        out[i] = pair[1].checked_sub(pair[0])?;
+    }
+    Some(out)
+}
+
 struct Pair {
+    loads: Option<[crate::elf::LoadTimes; 3]>,
     receipt:Option<ArmReceipt>,
     idle: Option<proc::LabIdle>,
     sight: Option<Sight>,
@@ -342,6 +356,7 @@ impl Pair {
             lab
         );
         Ok(Self {
+            loads: None,
             receipt: None,
             idle: None,
             scheduler_start,
@@ -402,8 +417,11 @@ impl Pair {
         if self.limits[2] != 0 && self.sight.is_some() {
             self.idle = Some(proc::LabIdle::start(clock()).ok_or("worker idle refused")?);
         }
+        if self.limits[2] == 1 && super::robot_port::servo() && self.sight.is_some() {
+            self.loads = Some([[0; 14]; 3]);
+        }
         let (ctrl, _) = if let Some(v) = &self.sight {
-            proc::spawn_with_grants_affinity_and_class(
+            proc::spawn_observed(
                 "m1_rt_ctrl",
                 &["slide-vision", "$0", "$1", "$2", "$3", "$4", "$5", "$6"],
                 &[
@@ -417,6 +435,7 @@ impl Pair {
                 ],
                 Some(2),
                 SchedClass::Rt,
+                self.loads.as_mut().map(|rows| &mut rows[0]),
             )
         } else {
             proc::spawn_with_grants_affinity_and_class(
@@ -434,7 +453,7 @@ impl Pair {
         }?;
         self.live[0] = Some(Owned::capture(ctrl)?);
         self.check_loading()?;
-        let (model, _) = proc::spawn_with_grants_affinity_and_class(
+        let (model, _) = proc::spawn_observed(
             "m1_ai_worker",
             &["slide", "$0", "$1", "$2", "$3"],
             &[
@@ -445,11 +464,12 @@ impl Pair {
             ],
             Some(4),
             SchedClass::BestEffort,
+            self.loads.as_mut().map(|rows| &mut rows[1]),
         )?;
         self.live[1] = Some(Owned::capture(model)?);
         self.check_loading()?;
         if let Some(v) = &self.sight {
-            let (id, _) = proc::spawn_with_grants_affinity_and_class(
+            let (id, _) = proc::spawn_observed(
                 "m1_ai_worker",
                 &[
                     if super::robot_port::servo() { "vision-khz" } else { "vision" },
@@ -462,6 +482,7 @@ impl Pair {
                 ],
                 Some(8),
                 SchedClass::BestEffort,
+                self.loads.as_mut().map(|rows| &mut rows[2]),
             )?;
             self.live[2] = Some(Owned::capture(id)?);
             self.check_loading()?;
@@ -493,6 +514,17 @@ impl Pair {
             }
             if let Some(mut idle) = self.idle.take() {
                 self.bad |= !idle.finish();
+            }
+            // Never print during an active lease. A failed load may leave
+            // a partial trace. No partial row counts as an observed load.
+            if let Some(rows) = self.loads.as_ref() {
+                for (i, times) in rows.iter().enumerate() {
+                    if let Some(parts) = load_parts(times) {
+                        crate::kprintln!("[ONBOARD] load_ns={} {:?}", i, parts);
+                    } else {
+                        crate::kprintln!("[ONBOARD] load_ns={} missing", i);
+                    }
+                }
             }
         }
     }

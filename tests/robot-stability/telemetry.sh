@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "f220d99ebf31c32570bb9b4ef4f987391c7ec15eacb816869ebb9e8fdc57c813  telemetry.rs" | sha256sum --check
+echo "ff7cc96a03a2e9ea5b18a49bd41574377cd92c7462c6217993d870a187d4523f  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -236,6 +236,15 @@ assert feed.count("timed_trace(b'L',")==1 and "Some(&mut batch.image_stamp)" in 
 assert feed.index("let Some(batch)=self.backlog.take()") < feed.index("timed_emit_trace(batch.bytes());") < feed.index("trace(b'D',") < feed.index("[SYNC_MARKS]")
 assert feed.count("[SYNC_MARKS]")==1 and "stamp_first(bytes, crate::syscall::clock_ns_now, emit_trace)" in feed
 code+="\nuse vision_wire::WIDTH;\n"+feed[feed.index("const TRACE_CAP:"):feed.index("pub(super) fn trace(")]
+i=src.index("fn load_parts(")
+code+="\n"+src[i:src.index("\n}",i)+2]+"\n"
+elf=Path("revision-f/source/kernel/src/elf.rs").read_text()
+assert src.count("proc::spawn_observed(")==3 and src.count("self.loads.as_mut().map(")==3
+assert src.index("self.publish_window();",src.index("fn disarm(")) < src.index("idle.finish()") < src.index("[ONBOARD] load_ns=")
+assert elf.count("load_mark(times, ")==10 and proc.count("elf::load_mark(&mut times, ")==4
+assert [elf.index("load_mark(times, "+str(n)+");") for n in range(1,11)]==sorted(elf.index("load_mark(times, "+str(n)+");") for n in range(1,11))
+assert proc.index("elf::load_mark(&mut times, 0);")<proc.index("elf::load_measured(blob,")<proc.index("elf::load_mark(&mut times, 11);")<proc.index("elf::load_mark(&mut times, 12);")<proc.index("elf::load_mark(&mut times, 13);")
+assert 'clock().checked_add(3000 * MS)' in src and "start < self.limits[1]" in src
 i=src.index("fn defer_arm_log(")
 code+="\n"+src[i:src.index("\n}",i)+2]+"\n"
 assert src.count("self.receipt=Some(note);")==1 and src.count("pair.receipt.take()")==1
@@ -319,6 +328,7 @@ grep -Fq "WIRE_RANK cases=1024" "$out/wire.log"
 grep -Fq "WIRE_EXPOSURE windows=2130 cases=191700" "$out/wire.log"
 grep -Eq 'test result: ok. [1-9][0-9]+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$out/wire.log"
 grep -Fq 'split_telemetry_orders_marks_at_packet_edges_with_four_fifos_only ... ok' "$out/wire.log"
+grep -Fq 'LOAD_PARTS monotonic=32764 missing=14 reverse=13 flat=1' "$out/wire.log"
 grep -Fq 'HINT_GROUP boundaries=70434 revocations=4098 max_groups=128' "$out/wire.log"
 grep -Fq 'WIRE_TURN combinations=5460' "$out/wire.log"
 grep -Fq 'WIRE_COST modeled_before_ms=125 modeled_after_ms=100' "$out/wire.log"
