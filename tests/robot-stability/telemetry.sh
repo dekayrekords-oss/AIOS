@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "ecbcbbc41404b48ada4c3975f45c391d5c39648784a065afabcf31e963fa1ea0  telemetry.rs" | sha256sum --check
+echo "b08155ea0f5bbae3a5607f75b88f34db432b04f6ef6b788650fa6a0d317030ac  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -167,15 +167,23 @@ close=src[src.index("fn disarm("):src.index("fn maintain(")]
 assert close.index("self.limits[3] = 1;")<close.index("self.publish_window();")<close.index("if natural && closing_capture")<close.index("let state=self.stats();")<close.index("let now=clock();")<close.index("if closing_capture(self.limits,now")<close.index("v.tick(")<close.index("idle.finish()")
 assert src.index('trace(b\'X\',')<src.index('proc::servo_irq_report();')
 app=Path("revision-f/source/kernel/src/arch/x86_64/apic.rs").read_text()
+idx=app.index("fn lab_poll_gap(")
+code+=app[idx:app.index("\n}",idx)+2]+"\n"
+policy=Path("revision-f/source/kernel/src/arch/x86_64/boot_policy.rs").read_text()
+idx=policy.index("pub fn wait_for_pit(")
+code+="mod lab_original_pit { #[derive(Debug,PartialEq,Eq)] pub enum Refusal { PitZero, PitBadStatus, PitTimeout }\n"+policy[idx:policy.index("\n}",idx)+2]+"\n}\n"
+gap=app[app.index("fn lab_pit_wait("):app.index("fn lab_calibrate(")]
+assert gap.index("super::boot_policy::wait_for_pit(")<gap.index("lab_poll_gap(reference_hz, rdtsc)")<gap.index("out8(PIT_COMMAND, 0xE2)")<gap.index("in8(PIT_CHANNEL0)")<gap.index("}, 200_000);")
+assert gap.count("in8(")==1 and gap.count("return 0;")==1 and app.count("}, 200_000);")==2
 idx=app.index("fn lab_choose_clock(")
 code+=app[idx:app.index("\n}",idx)+2]+"\n"
 pit=app[app.index("fn lab_calibrate("):app.index("pub fn bus_hz()")]
 assert pit.count("super::boot_policy::calibration_frequencies(")==2
 assert "const WINDOW: u16 = 47_727;" in pit and "for (i, pair) in samples.iter_mut().enumerate()" in pit
-assert pit.index("pit_wait(WINDOW)")<pit.index("if remaining == 0")<pit.index("lab_choose_clock(samples).ok_or(bad)?")<pit.index("pit_wait(CAL_WINDOW_TICKS)")<pit.index('option_env!("AIOS_B146_SIM_PIT")')<pit.index('Some("paired-40ms-v1") if remaining != 0')<pit.index("BUS_HZ.store(bus_hz,")
+assert pit.index("lab_pit_wait(WINDOW, prior.1)")<pit.index("if remaining == 0")<pit.index("lab_choose_clock(samples).ok_or(bad)?")<pit.index("pit_wait(CAL_WINDOW_TICKS)")<pit.index('option_env!("AIOS_B146_SIM_PIT")')<pit.index('Some("paced-40ms-v2") if remaining != 0')<pit.index("BUS_HZ.store(bus_hz,")
 assert "None => (bus_hz, tsc_hz)," in pit and "}, 200_000);" in app
 package=Path("package.sh").read_text()
-assert package.index('test -z "${AIOS_B146_SIM_PIT+x}"')<package.index("export AIOS_B146_SIM_PIT=paired-40ms-v1")<package.index("source <(sed")<package.index("unset AIOS_B146_SIM_PIT")
+assert package.index('test -z "${AIOS_B146_SIM_PIT+x}"')<package.index("export AIOS_B146_SIM_PIT=paced-40ms-v2")<package.index("source <(sed")<package.index("unset AIOS_B146_SIM_PIT")
 dispatch=app[app.index("pub extern \"C\" fn apic_irq_dispatch("):]
 assert dispatch.count("    eoi();")==1
 assert dispatch.index("v == LAPIC_TIMER_VECTOR && crate::proc::servo_irq_probe()")<dispatch.index("let entered = if measure")<dispatch.index("percpu::on_timer_tick();")<dispatch.index("timer_rearm();")<dispatch.index("let ack = if measure")<dispatch.index("    eoi();")<dispatch.index("let done = rdtsc();")<dispatch.index("servo_irq_note(")<dispatch.index("crate::proc::irq_preempt(frame)")

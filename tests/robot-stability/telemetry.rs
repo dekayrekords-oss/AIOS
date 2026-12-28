@@ -193,6 +193,47 @@ fn sampled_bytes_are_the_identical_stream_and_only_the_first_is_bracketed() {
 }
 
 #[test]
+fn pit_pacing_cannot_stall_or_complete_the_timer() {
+    for (hz, step, expected) in [
+        (1_000_000u64,1u64,2u64), (2_600_000_000,100,27),
+        (2_600_000_000,101,27), (u64::MAX,1000,101),
+        (u64::MAX,1,129), (0,1,2),
+    ] {
+        let mut reads = 0;
+        assert!(lab_poll_gap(hz, || { reads += 1; reads * step }));
+        assert_eq!(reads,expected);
+    }
+    let mut n = 0;
+    assert!(!lab_poll_gap(2_600_000_000, || { n+=1; 22 }));
+    assert_eq!(n,129);
+    for at in 2..=129 {
+        let mut call = 0;
+        assert!(!lab_poll_gap(u64::MAX, || {
+            call += 1;
+            if call==at { 0 } else { call }
+        }));
+        assert_eq!(call,at);
+    }
+    use lab_original_pit::{wait_for_pit,Refusal::*};
+    for (edge, status, result) in [
+        (1,0xb0,Ok(())), (1,0,Err(PitZero)), (2,0xa0,Err(PitBadStatus)),
+        (200_000,0xb0,Ok(())), (200_001,0xb0,Err(PitTimeout)),
+    ] {
+        let mut probes = 0;
+        let mut time = 0u64;
+        let actual = wait_for_pit(|| {
+            probes += 1;
+            assert!(lab_poll_gap(2_600_000_000, || { time+=2600; time }));
+            if probes == edge { status } else { 0x30 }
+        },200_000);
+        assert_eq!(actual,(edge.min(200_000),result));
+        assert_eq!(probes,actual.0);
+    }
+    let mut wrap = [u64::MAX,0].into_iter();
+    assert!(!lab_poll_gap(2_600_000_000, || wrap.next().unwrap()));
+}
+
+#[test]
 fn paired_clock_keeps_a_measured_pair_and_rejects_inconsistent_clocks() {
     let cold = (1_000_000_000, 2_000_000_000);
     let middle = (999_000_000, 2_001_000_000);

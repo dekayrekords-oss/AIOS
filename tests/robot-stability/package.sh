@@ -6,14 +6,14 @@ test "$1" = "package" -o "$1" = "simulation"
 test "$PWD" = "$GITHUB_WORKSPACE"
 src=tests/robot-stability
 echo "a30601ac60b02397cfd1709775ac61a57afcb2760d180e01aabdade21bf2b3a0  $src/turns.sh" | sha256sum --check
-echo "c450a1c2625173a5980bb32f663dba8c2e36d2afaba78b9b2769d996b99439db  $src/inputs.sha256" | sha256sum --check
+echo "e9ae50a4b10de48a5968d7d38cbd82afaced3604fc05e2456a03bbaf5f9efcc6  $src/inputs.sha256" | sha256sum --check
 # Use exactly the verified compiler and program inventory steps from the
 # prior branch. Stop before the other matrix arms and keep their workdir.
 test -z "${AIOS_B146_SIM_PIT+x}"
-export AIOS_B146_SIM_PIT=paired-40ms-v1
+export AIOS_B146_SIM_PIT=paced-40ms-v2
 source <(sed -n '8,17p;20,57p' "$src/turns.sh")
 unset AIOS_B146_SIM_PIT
-echo "PIT_PROFILE paired-40ms-v1 simulation-only"
+echo "PIT_PROFILE paced-40ms-v2 simulation-only"
 check_inputs
 echo "9f740cc1a706311aca175f3613654aaf46af992e18467d6537750237e9dcf252  contact.rs" | sha256sum --check
 rustc --edition=2021 --crate-type rlib --crate-name aios_text_render revision-f/source/desktop/text/src/lib.rs -o "$out/libaios_text_render.rlib"

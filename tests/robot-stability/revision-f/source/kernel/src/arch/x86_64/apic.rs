@@ -300,6 +300,48 @@ fn lab_choose_clock(samples: [(u64, u64); 3]) -> Option<usize> {
     Some(order[1])
 }
 
+// Delay only the next port access. Only a real PIT status can finish
+// the window, and each status read still spends one of 200,000 probes.
+fn lab_poll_gap(reference_hz: u64, mut read: impl FnMut() -> u64) -> bool {
+    let ticks = (reference_hz / 1_000_000).clamp(1, 100_000);
+    let first = read();
+    let mut previous = first;
+    for _ in 0..128 {
+        let now = read();
+        if now < previous {
+            return false;
+        }
+        if now - first >= ticks {
+            return true;
+        }
+        previous = now;
+    }
+    // The fixed iteration limit only allows another status read.
+    // Reject an entirely stopped reference counter.
+    previous > first
+}
+
+fn lab_pit_wait(ticks: u16, reference_hz: u64) -> Result<(), super::boot_policy::Refusal> {
+    // SAFETY: same masked BSP PIT transaction as pit_wait, in the
+    // explicitly selected CI image. Never synthesize a terminal count.
+    unsafe {
+        out8(PIT_COMMAND, 0x30);
+        out8(PIT_CHANNEL0, (ticks & 0xFF) as u8);
+        out8(PIT_CHANNEL0, (ticks >> 8) as u8);
+        let mut bad_clock = false;
+        let (polls, result) = super::boot_policy::wait_for_pit(|| {
+            if !lab_poll_gap(reference_hz, rdtsc) {
+                bad_clock = true;
+                return 0;
+            }
+            out8(PIT_COMMAND, 0xE2);
+            in8(PIT_CHANNEL0)
+        }, 200_000);
+        PIT_POLLS.store(polls, Ordering::Relaxed);
+        if bad_clock { Err(super::boot_policy::Refusal::BadCalibration) } else { result }
+    }
+}
+
 fn lab_calibrate(prior: (u64, u64)) -> Result<(u64, u64), super::boot_policy::Refusal> {
     const WINDOW: u16 = 47_727;
     let bad = super::boot_policy::Refusal::BadCalibration;
@@ -310,10 +352,14 @@ fn lab_calibrate(prior: (u64, u64)) -> Result<(u64, u64), super::boot_policy::Re
         lapic_write(LAPIC_TIMER_DIV, TIMER_DIV_BY_1);
         lapic_write(LAPIC_TIMER_INITCNT, CAL_LAPIC_START);
         let start = rdtsc();
-        let ok = pit_wait(WINDOW);
+        let ok = lab_pit_wait(WINDOW, prior.1);
         let end = rdtsc();
         let remaining = lapic_read(LAPIC_TIMER_CURCNT);
         lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
+        if ok.is_err() {
+            crate::kprintln!("[SERVO] refused i={} ticks={} polls={}", i, WINDOW,
+                PIT_POLLS.load(Ordering::Relaxed));
+        }
         *pair = super::boot_policy::calibration_frequencies(
             ok, CAL_LAPIC_START, remaining, start, end, PIT_HZ, WINDOW,
         )?;
@@ -362,6 +408,10 @@ pub fn timer_calibrate() -> Result<(u64, u64), super::boot_policy::Refusal> {
     // Park the timer again; `timer_start` programs the real mode.
     lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
 
+    if option_env!("AIOS_B146_SIM_PIT").is_some() && ok.is_err() {
+        crate::kprintln!("[SERVO] refused initial ticks={} polls={}", CAL_WINDOW_TICKS,
+            PIT_POLLS.load(Ordering::Relaxed));
+    }
     let (bus_hz, tsc_hz) = super::boot_policy::calibration_frequencies(
         ok, CAL_LAPIC_START, remaining, tsc0, tsc1, PIT_HZ, CAL_WINDOW_TICKS,
     )?;
@@ -369,7 +419,7 @@ pub fn timer_calibrate() -> Result<(u64, u64), super::boot_policy::Refusal> {
     // Keep the original validated reference as the sole ordinary boot path.
     let (bus_hz, tsc_hz) = match option_env!("AIOS_B146_SIM_PIT") {
         None => (bus_hz, tsc_hz),
-        Some("paired-40ms-v1") if remaining != 0 => lab_calibrate((bus_hz, tsc_hz))?,
+        Some("paced-40ms-v2") if remaining != 0 => lab_calibrate((bus_hz, tsc_hz))?,
         _ => return Err(super::boot_policy::Refusal::BadCalibration),
     };
     BUS_HZ.store(bus_hz, Ordering::SeqCst);
