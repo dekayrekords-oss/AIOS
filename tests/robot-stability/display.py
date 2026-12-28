@@ -1,14 +1,10 @@
 """Read the lab's virtual display without doing synchronous PPM conversion in QMP.
 
-Use the emulator's reverse RFB connection. No TCP, guest network, listening
+Use a connected local RFB stream. No TCP, guest network, listening
 QEMU server, input events, clipboard, scaling or lossy encodings. Background updates are
 discarded. Only an independently requested full screen can be evidence.
 """
-import contextlib
-import os
 import queue
-import socket
-import stat
 import struct
 import threading
 import time
@@ -117,35 +113,9 @@ def controls():
     print("READBACK_CONTROLS strips=2 damage=1 refused",len(bad)+4,flush=True)
 
 
-@contextlib.contextmanager
-def endpoint(run):
-    root = core.ident(run, 0o700, True)
-    path = run / "screen.sock"
-    core.need(not os.path.lexists(path) and len(os.fsencode(path)) < 108, "display endpoint")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-        listener.bind(str(path))
-        st = path.lstat()
-        core.need(stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid()
-                  and st.st_mode & 0o077 == 0 and st.st_nlink == 1, "socket mode")
-        listener.settimeout(6)
-        listener.listen(1)
-        yield listener
-        core.need(os.path.samestat(st, path.lstat()) and
-                  core.ident(run, 0o700, True) == root, "display path changed")
-
-
 class Reader:
-    def __init__(self, listener, child):
-        conn, _ = listener.accept()
-        listener.close()
-        try:
-            peer = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-            core.need(struct.unpack("3i",peer) == (child.pid, os.getuid(), os.getgid())
-                      and child.poll() is None and os.getuid() != 0, "display owner")
-            conn.settimeout(1)
-        except BaseException:
-            conn.close()
-            raise
+    def __init__(self, conn):
+        conn.settimeout(1)
         self.conn = conn
         self.worker = None
         self.failure = None
@@ -158,7 +128,7 @@ class Reader:
         handshake(self.conn)
         self.worker = threading.Thread(target=self.pull, name="display-reader",daemon=True)
         self.worker.start()
-        print("READBACK mode=local-reverse-raw peer=child network=none input=none", flush=True)
+        print("READBACK mode=local-pair-raw peer=child network=none input=none", flush=True)
 
     def pull(self):
         try:

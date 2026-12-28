@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import select
 import signal
+import socket
 import stat
 import struct
 import subprocess as sp
@@ -38,7 +39,7 @@ PINS = {
     "base.img": "ff6e9caa816c81436a7c19b99038204ff64c40ce38e0eb93b3141d3a2e62a2ff"
 }
 SOURCE = {
-    "display.py": "093e84248a591d3349edbf62277af6bb890e9f1c5a229f6d33c0c6e0f99c3c46",
+    "display.py": "858264cb3e6e68e51063736f4b671bde37aeb4e200d243acbb776b629981c5e9",
     "probe.py": "03bad089f00240fcd13c6fda6afe2c000899ac487159a648ee50734efd8b4a4e",
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
@@ -74,11 +75,12 @@ def bind(work):
     core.verify_tree(work)
 
 
-def options(media):
+def options(media, monitor):
     return [str(core.EMULATOR), "-no-user-config", "-machine", "pc", "-accel", "tcg,thread=multi",
             "-S", "-m", "1024", "-smp", "4", "-display", "none", "-vga", "std",
-            "-vnc", "unix:screen.sock,reverse=on",
-            "-monitor", "none", "-qmp", "stdio", "-serial", "file:serial.log",
+            "-vnc", "none", "-monitor", "none",
+            "-chardev", f"socket,id=control,fd={monitor},server=off",
+            "-mon", "chardev=control,mode=control", "-serial", "file:serial.log",
             "-rtc", "base=utc,clock=host", "-no-reboot", "-no-shutdown", "-nic", "none",
             "-fw_cfg", "name=opt/aios.boot,string=desktop",
             "-fw_cfg", "name=opt/aios.assistant,string=local-v1",
@@ -101,7 +103,8 @@ def options(media):
 
 
 class Monitor:
-    def __init__(self, proc):
+    def __init__(self, proc, channel):
+        self.channel = channel
         self.proc = proc
         self.pending = b""
         self.seq = 0
@@ -111,20 +114,27 @@ class Monitor:
     def read(self, limit):
         while b"\n" not in self.pending:
             wait = limit - time.monotonic()
-            need(wait > 0 and select.select([self.proc.stdout], [], [], wait)[0], "QMP timeout")
-            data = os.read(self.proc.stdout.fileno(), 32768)
+            need(wait > 0 and select.select([self.channel], [], [], wait)[0], "QMP timeout")
+            data = self.channel.recv(32768)
             need(data and len(self.pending) < 1 << 19, "QMP ended")
             self.pending += data
         row, self.pending = self.pending.split(b"\n", 1)
         return json.loads(row)
 
-    def command(self, name, **params):
+    def command(self, name, *, screen=None, **params):
         self.seq += 1
         req = dict(execute=name, id=self.seq)
         if params:
             req["arguments"] = params
         payload = json.dumps(req).encode() + b"\n"
-        need(os.write(self.proc.stdin.fileno(), payload) == len(payload), "QMP write")
+        if screen is None:
+            self.channel.sendall(payload)
+        else:
+            need(name == "getfd" and params == {"fdname": "screen"}
+                 and screen.family == socket.AF_UNIX and screen.getpeername() == "",
+                 "only an anonymous scanout peer may be passed")
+            control = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i",screen.fileno()))]
+            need(self.channel.sendmsg([payload],control)==len(payload), "display peer transfer")
         limit = min(self.until, time.monotonic() + 6)
         while True:
             rec = self.read(limit)
@@ -211,6 +221,10 @@ def exercise(run, vm, observer_tap, verify, chat):
             if not observer_tap.starting and seq >= 3 and b"[ONBOARD] armed=" in data:
                 print("LIVE camera", seq, "wall", round(now-vm.started,3), flush=True)
                 observer_tap.start()
+                # Attach only after the display is live. No listener or host port.
+                with vm.display_peer as peer:
+                    vm.command("getfd", screen=peer, fdname="screen")
+                    vm.command("add_client", protocol="vnc", fdname="screen")
                 vm.display.start()
             observer_tap.check()
             if ending is not None:
@@ -264,7 +278,6 @@ def exercise(run, vm, observer_tap, verify, chat):
 
 def operate(run, media, verify, built):
     flags = os.O_NONBLOCK | os.O_RDWR | os.O_NOFOLLOW
-    launch = options(media)
     env = {"PATH": "/usr/bin:/bin", "HOME": str(run), "TMPDIR": str(run), "LC_ALL": "C", "TZ": "UTC"}
     with contextlib.ExitStack() as stack:
         pipes = []
@@ -295,19 +308,30 @@ def operate(run, media, verify, built):
         verify()
         core.census("launch", run, 3072)
         verify()
-        listener = stack.enter_context(display.endpoint(run))
+        channel, control = socket.socketpair(socket.AF_UNIX)
+        stack.enter_context(channel)
+        stack.enter_context(control)
+        channel.settimeout(6)
+        pixels, peer = socket.socketpair(socket.AF_UNIX)
+        stack.enter_context(pixels)
+        stack.enter_context(peer)
+        inherited = tuple(f for f, _, _ in media.fds) + (control.fileno(),)
+        need(min(inherited)>2 and len(inherited)==len(set(inherited)), "monitor descriptor")
+        launch = options(media, control.fileno())
         core.put(run / "started", b"one\n")
-        child = sp.Popen(launch, cwd=run, env=env, pass_fds=tuple(f for f, _, _ in media.fds),
-                         close_fds=True, start_new_session=True, stdin=sp.PIPE, stdout=sp.PIPE, stderr=err,
+        child = sp.Popen(launch, cwd=run, env=env, pass_fds=inherited,
+                         close_fds=True, start_new_session=True, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=err,
                          bufsize=0)
-        vm = Monitor(child)
+        vm = Monitor(child, channel)
         quit_ack = False
         handle = None
         try:
             handle = os.pidfd_open(child.pid)
             stack.callback(os.close, handle)
             need(os.path.samefile("/proc/%d/exe" % child.pid, core.EMULATOR), "owned process")
-            vm.display = display.Reader(listener, child)
+            control.close()
+            vm.display_peer = peer
+            vm.display = display.Reader(pixels)
             stack.callback(vm.display.close)
             with observer.DispatchTrace(child) as dispatch:
                 vm.dispatch = observer_tap.dispatch = dispatch
@@ -331,8 +355,7 @@ def operate(run, media, verify, built):
                 need(handle is not None, "missing child handle")
                 signal.pidfd_send_signal(handle, signal.SIGKILL)
                 rc = child.wait(timeout=5)
-            child.stdin.close()
-            child.stdout.close()
+            channel.close()
             print("REAP status", rc, "qmp_quit", quit_ack,
                   "wall", round(time.monotonic()-vm.started, 3), flush=True)
             need(not Path("/proc", str(child.pid)).exists(), "process still present")
