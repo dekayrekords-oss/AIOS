@@ -30,9 +30,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "bf4da942d639f944ce6d30e9a79661ff0ed7178fd0295f3eb9b57122b8fd9f04",
-    "from-fat.efi": "bf4da942d639f944ce6d30e9a79661ff0ed7178fd0295f3eb9b57122b8fd9f04",
-    "base.img": "bc5006bad3648db5972e3bf0f84e7e08b8b4125f8b1ac8125f1488c989df5e7e"
+    "aios-kernel.efi": "81256052ee413a4449123c8dd69fd656ba08b5282c26836514aa1298f079b63b",
+    "from-fat.efi": "81256052ee413a4449123c8dd69fd656ba08b5282c26836514aa1298f079b63b",
+    "base.img": "1eba077e848fa504e15943d38f0c2a360ee529ebc300196dfa4433f95855525c"
 }
 SOURCE = {
     "nv_capture.py": "49ead5468035386a6a9be3e9bb7879374f6d492a60bab9be07342c8dfe1c9b6c",
@@ -276,11 +276,63 @@ def placement_controls():
     print("ISOLATION_CONTROLS verified=3 refused=6", flush=True)
 
 
+def servo_placement(allowed, layout, scores):
+    # Do not put I/O, the observer or the AI worker beside the servo on a
+    # dual-core SMT runner. The camera spends most of the time asleep.
+    mask = set(allowed)
+    need(set(layout)==set(scores)==mask and len(set(layout.values()))>=2,
+         "two physical cores and a complete survey required")
+    boot = layout.get(0)
+    ranked = {n:(layout[n]==boot,scores[n]) for n in mask}
+    shared, lanes = placement(mask, layout, ranked, True)
+    ctrl, = lanes[1]
+    io = {cpu for cpu in shared if layout[cpu] != layout[ctrl]}
+    need(io and layout[ctrl] != boot and io.isdisjoint(lanes[0]|lanes[1])
+         and len(set.union(*lanes)) == 4, "controller core protection")
+    return io,lanes
+
+
+def servo_placement_controls():
+    import itertools
+    count = 0
+    for ids in ((0,1,0,1), (0,0,1,1), (2,3,3,2), (0,1,2,3)):
+        layout = {n:(0,c) for n,c in enumerate(ids)}
+        for order in itertools.permutations(range(4)):
+            rank = {n:(r,3,1) for r,n in enumerate(order)}
+            io, lanes = servo_placement(set(layout),layout,rank)
+            d,c,m,v = [next(iter(l)) for l in lanes]
+            assert set((d,c,m,v))==set(layout)
+            assert c==next(n for n in order if ids[n]!=ids[0])
+            assert io=={n for n in (m,v) if ids[n]!=ids[c]}
+            assert ids[d]!=ids[c] and ids[m]!=ids[c] and m in io
+            if len(set(ids))==2:
+                assert ids[v]==ids[c] and ids[m]==ids[0] and io=={m}
+            else:
+                assert io=={m,v}
+            count += 1
+    nozero = {2,3,4,5}
+    io,lanes = servo_placement(nozero,{n:(0,n//2) for n in nozero},{n:(0,0,0) for n in nozero})
+    assert lanes[1]=={5} and io=={2}
+    for ids in ((0,0,0,0), (0,1,1,1)):
+        try:
+            servo_placement(set(range(4)), {n:(0,v) for n,v in enumerate(ids)},
+                            {n:(0,0,0) for n in range(4)})
+        except RuntimeError:
+            continue
+        raise AssertionError("no separate I/O lane")
+    assert count==96
+    print("SERVO_PLACEMENT layouts=97 refused=2",flush=True)
+
+
 @contextlib.contextmanager
 def workers():
     before = os.sched_getaffinity(0)
     layout = core_layout(before)
-    shared, lanes = placement(before, layout, lane_survey(before), True)
+    servo_placement_controls()
+    # Let package creation and first-touch interpreter work settle before
+    # one fixed survey. The guest clock starts later, once, at its own arm.
+    time.sleep(1)
+    shared, lanes = servo_placement(before, layout, lane_survey(before))
     need(0 not in lanes[1], "boot CPU isolation")
     print("CONTROL_AFFINITY avoid_cpu0=true checked_layouts=96", flush=True)
     pressure = job_pressure()
@@ -361,7 +413,7 @@ class Placement:
              "emulator leader identity")
         return key
 
-    def fair(self, start, leader=False):
+    def fair(self, start, leader=False, lane=1):
         # Linux x86-64 native ABI. Never change the policy, weight, clamps
         # or priority. A failed call terminates this run with no retry.
         import ctypes as ct
@@ -372,9 +424,9 @@ class Placement:
             anchor, mask = self.leader_key, self.shared
             prefix = "IO_"
         else:
-            [tid] = [key for key,(n,_) in self.tasks.items() if n==1]
-            anchor, mask = self.tasks[tid][1], self.lanes[1]
-            prefix = ""
+            [tid] = [key for key,(n,_) in self.tasks.items() if n==lane]
+            anchor, mask = self.tasks[tid][1], self.lanes[lane]
+            prefix = "" if lane == 1 else "VCPU%d_" % lane
         def identity():
             key = self.owned_leader() if leader else self.owned(tid)
             need(os.path.samestat(anchor,key) and os.sched_getaffinity(tid)==mask,
@@ -414,7 +466,8 @@ class Placement:
             need(os.path.samestat(key,self.owned(tid)), "vCPU disappeared")
         self.leader_key = self.owned_leader()
         self.scheduling = {}
-        self.fair(True)
+        for lane in (1,0,2,3):
+            self.fair(True, lane=lane)
         self.fair(True, leader=True)
         self.before = self.snapshot()
         print("CPU_MAP guest", [sorted(x) for x in self.lanes],
@@ -451,7 +504,8 @@ class Placement:
 
     def report(self):
         after = self.snapshot()
-        self.fair(False)
+        for lane in (1,0,2,3):
+            self.fair(False, lane=lane)
         self.fair(False, leader=True)
         for n in range(4):
             delta = [b-a for a,b in zip(self.before[n], after[n])]

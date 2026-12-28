@@ -9,6 +9,6 @@ shopt -s nullglob
 directories=("$RUNNER_TEMP"/virtual-*/aios-host.*/output)
 test "${#directories[@]}" = 1
 cd "${directories[0]}"
-echo "bc5006bad3648db5972e3bf0f84e7e08b8b4125f8b1ac8125f1488c989df5e7e  base.img" | sha256sum --check
-echo "bf4da942d639f944ce6d30e9a79661ff0ed7178fd0295f3eb9b57122b8fd9f04  from-fat.efi" | sha256sum --check
-echo "bf4da942d639f944ce6d30e9a79661ff0ed7178fd0295f3eb9b57122b8fd9f04  cargo/x86_64-unknown-uefi/release/aios-kernel.efi" | sha256sum --check
+echo "1eba077e848fa504e15943d38f0c2a360ee529ebc300196dfa4433f95855525c  base.img" | sha256sum --check
+echo "81256052ee413a4449123c8dd69fd656ba08b5282c26836514aa1298f079b63b  from-fat.efi" | sha256sum --check
+echo "81256052ee413a4449123c8dd69fd656ba08b5282c26836514aa1298f079b63b  cargo/x86_64-unknown-uefi/release/aios-kernel.efi" | sha256sum --check
