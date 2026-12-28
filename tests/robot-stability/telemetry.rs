@@ -382,3 +382,53 @@ fn both_loading_workers_must_make_forward_progress() {
     }
     println!("WIRE_LOAD cases={cases}");
 }
+
+#[test]
+fn only_a_lone_early_controller_may_keep_running() {
+    let mut cases = 0;
+    let mut kept = 0;
+    for mask in 0..512 {
+        for (start, now, fresh) in [(0,0,true), (10,17,true), (10,18,false), (10,59,false),
+                (10,60,false), (u64::MAX, 0, false), (10,9,false), (u64::MAX-1,u64::MAX,true)] {
+            let flip = |bit: u32| (mask as u32 & (1u32 << bit)) != 0;
+            let keep = lab_keep_running(if flip(0) { 2 } else { 1 },
+                if flip(1) { 0 } else { 2 }, if flip(2) { 3 } else { 2 },
+                if flip(3) { 0 } else { 1 }, if flip(4) { u16::MAX } else { 1 },
+                !flip(5),flip(6),flip(7),flip(8),start,now);
+            assert_eq!(keep, mask == 0 && fresh);
+            cases += 1;
+            kept += usize::from(keep);
+        }
+    }
+    assert_eq!((cases, kept), (4096, 3));
+    println!("WIRE_RETURN cases={cases} kept={kept}");
+}
+
+#[test]
+fn phase_record_is_independent_of_every_camera_receipt() {
+    use vision_wire::{Journal, RECEIPTS, WIDTH};
+    let mem = Ram::zeroed();
+    let at = mem.0.as_ptr() as usize;
+    let size = core::mem::size_of::<Journal>();
+    assert_eq!(size, 3200);
+    assert_eq!(RECEIPTS, 16);
+    // Fresh, aligned atomic RAM and only this test publishes.
+    let journal = unsafe { Journal::mapped(at, 4096) }.unwrap();
+    assert!(unsafe { Journal::mapped(at, size-1) }.is_none());
+    assert!(unsafe { Journal::mapped(at+1, 4096) }.is_none());
+    assert_eq!(journal.peak_delay(), None);
+    for seq in 1u64..=2048 {
+        journal.push(&[seq; WIDTH]);
+        let prev = journal.peak_delay();
+        if seq>1 { assert_eq!(prev, Some([seq-1; 7])); }
+        journal.note_delay(&[seq; 7]);
+        assert_eq!(journal.peak_delay(), Some([seq; 7]));
+        assert_eq!(journal.total(), seq);
+        for old in seq.saturating_sub(15).max(1)..=seq {
+            assert_eq!(journal.get(old), Some([old; WIDTH]));
+        }
+        if seq>16 { assert_eq!(journal.get(seq - 16), None); }
+    }
+    assert!(mem.0[size/8..].iter().all(|w| w.load(core::sync::atomic::Ordering::Relaxed) == 0));
+    println!("WIRE_PHASE journal=16 writes=2048 bytes={size}");
+}

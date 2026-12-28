@@ -2897,7 +2897,32 @@ pub fn deferred_preemption_owed() -> bool {
         return false;
     }
     let state = t.present.then(|| t.state.into());
-    sched_model::deferred_switch_allowed(true, tid, state)
+    let owed = sched_model::deferred_switch_allowed(true, tid, state);
+    if !owed || WAIT_ACTIVE.load(Ordering::Acquire) == 0 || this_cpu() != 1 {
+        return owed;
+    }
+    // This is still an interrupt-masked scheduler snapshot. Count every
+    // eligible peer, even one that is asleep or on another runqueue.
+    let isolated = rt_isolated_cpus();
+    let table = threads(&mut sg);
+    let current = &table[tid as usize];
+    let peer = table.iter().enumerate().any(|(i, other)| {
+        i != tid as usize && i != IDLE_TID as usize && other.present
+            && sched_model::cpu_admits_class(other.affinity, 1, other.sched_class, isolated)
+    });
+    let now = tick_now();
+    let keep = lab_keep_running(
+        this_cpu(), isolated, current.affinity, current.assigned_cpu, current.run_cpu,
+        current.sched_class.is_rt(), current.kill_requested, peer,
+        sched_model::slice_expired(current.start_tick, now), current.start_tick, now,
+    );
+    if WAIT_ACTIVE.load(Ordering::Acquire) == 0
+        || LAB_IDLE.load(Ordering::Acquire) != LAB_WORKERS {
+        return true;
+    }
+    let count = if keep { &LAB_RETURNS } else { &LAB_SWITCHES };
+    count.store(count.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
+    !keep
 }
 
 /// Arm or disarm the test-only residency hold for the thread owning `pid`.
@@ -4252,6 +4277,8 @@ static LAB_RESUMES: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 use core::sync::atomic::AtomicU64 as LabWord;
 
 static WAIT_ACTIVE: AtomicU32 = AtomicU32::new(0);
+static LAB_RETURNS: LabWord = LabWord::new(0);
+static LAB_SWITCHES: LabWord = LabWord::new(0);
 static WAIT_HZ: LabWord = LabWord::new(0);
 static WAIT_TOTAL: LabWord = LabWord::new(0);
 static WAIT_LONG: LabWord = LabWord::new(0);
@@ -4269,7 +4296,16 @@ fn lab_wait_rank(spans: &[u64; 16], elapsed: u64) -> Option<usize> {
     (elapsed > spans[slot]).then_some(slot)
 }
 
+fn lab_keep_running(cpu: usize, isolation: u32, affinity: u32, assigned: u16, owner: u16,
+                    rt: bool, kill: bool, peer: bool, expired: bool, start: u64, now: u64) -> bool {
+    cpu == 1 && isolation == 2 && affinity == 2 && assigned == 1 && owner == 1
+        && rt && !kill && !peer && !expired
+        && now.checked_sub(start).is_some_and(|age| age < 8)
+}
+
 fn lab_begin_waits() {
+    LAB_RETURNS.store(0, Ordering::Relaxed);
+    LAB_SWITCHES.store(0, Ordering::Relaxed);
     WAIT_HZ.store(crate::arch::x86_64::apic::tsc_hz(), Ordering::Relaxed);
     WAIT_TOTAL.store(0, Ordering::Relaxed);
     WAIT_LONG.store(0, Ordering::Relaxed);
@@ -4297,6 +4333,8 @@ fn lab_report_waits() {
     // Drain any in-progress update before reading the controller counters.
     // No temporary lock survives across serial output.
     drop(SCHED_LOCK.lock());
+    crate::kprintln!("[ONBOARD] deferred kept={} switched={}",
+        LAB_RETURNS.load(Ordering::Relaxed), LAB_SWITCHES.load(Ordering::Relaxed));
     crate::kprintln!("[ONBOARD] sched hz={} samples={} slow={}",
         WAIT_HZ.load(Ordering::Relaxed), WAIT_TOTAL.load(Ordering::Relaxed),
         WAIT_LONG.load(Ordering::Relaxed));

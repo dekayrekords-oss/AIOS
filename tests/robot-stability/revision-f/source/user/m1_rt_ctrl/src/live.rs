@@ -46,6 +46,10 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
         missed: 0,
     };
     let mut buf = [0; 40];
+    let mut previous_poll = 0;
+    let mut publication = 0;
+    let mut resume = 0;
+    let mut peak = None;
     'run: loop {
         let now = clock_ns();
         if !lease.live(now) {
@@ -53,10 +57,12 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
         }
         let due = grid.next;
         if now < due {
+            previous_poll = now;
             if watch.allow_timer(now) && pace.can_park(due - now) {
                 sleep_ticks(1);
                 let finish = clock_ns();
                 let delayed = finish.saturating_sub(now);
+                resume = finish;
                 watch.resumed(now, finish, due);
                 pace.observed(delayed);
                 rail.data[30] = rail.data[30].max(delayed);
@@ -118,7 +124,16 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
         rail.data[29] = rail.data[29].max(clock_ns().saturating_sub(now));
         rail.data[112..127].copy_from_slice(&watch.counters());
         page.publish(&rail.data);
-        watch.published(now, clock_ns());
+        if lease.lab && peak.is_none_or(|high| late > high) {
+            if let Some(source) = input.as_ref() {
+                source.note_delay(&[rail.tick, due, publication, previous_poll, resume, polled, now]);
+                peak = Some(late);
+            }
+        }
+        publication = clock_ns();
+        watch.published(now, publication);
+        previous_poll = 0;
+        resume = 0;
     }
     tx.socket.close();
     Ok(())

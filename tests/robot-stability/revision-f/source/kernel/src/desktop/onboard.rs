@@ -619,6 +619,15 @@ impl Pair {
             crate::kprintln!("[ONBOARD] lateness={:?}", &r[80..96]);
             crate::kprintln!("[ONBOARD] jitter={:?}", &r[96..112]);
             crate::kprintln!("[ONBOARD] release={:?}", &r[112..127]);
+            if self.limits[2] != 0 {
+                if let Some(v) = &self.sight {
+                    if let Some(log) = unsafe { Journal::mapped(v.book, 4096) } {
+                        if let Some(row) = log.peak_delay() {
+                            crate::kprintln!("[ONBOARD] peak={:?}", row);
+                        }
+                    }
+                }
+            }
         }
         if let Some(m) = self.model_stats() {
             crate::kprintln!("[ONBOARD] published={} poll_parks={} poll_groups={} poll_late={} errors={} slowest={} source={}",m[1],m[2],m[3],m[4],m[5],m[6],m[7]);

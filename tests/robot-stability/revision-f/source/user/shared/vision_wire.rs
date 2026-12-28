@@ -300,6 +300,8 @@ pub type Entry = [u64; WIDTH];
 pub struct Journal {
     head: Page<1>,
     slots: [Page<WIDTH>; RECEIPTS],
+    // Separate from all sixteen camera receipts. Used only after the run.
+    timing: Page<7>,
 }
 const _: () = assert!(core::mem::size_of::<Journal>() <= 4096);
 impl Journal {
@@ -312,6 +314,14 @@ impl Journal {
     pub fn push(&self, data: &Entry) {
         self.slots[data[0] as usize % RECEIPTS].publish(data);
         self.head.publish(&[data[0]])
+    }
+    #[cfg(not(target_os = "uefi"))]
+    pub fn note_delay(&self, row: &[u64; 7]) {
+        self.timing.publish(row);
+    }
+    #[cfg(any(target_os = "uefi", test))]
+    pub fn peak_delay(&self) -> Option<[u64; 7]> {
+        self.timing.read().filter(|row| row[0] != 0)
     }
     pub fn total(&self) -> u64 {
         self.head.read().map_or(0, |v| v[0])

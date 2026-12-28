@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "27f36312db2687f8b54d7972d076b4a1705a58f6beebbc9105a6ae23321a6fca  telemetry.rs" | sha256sum --check
+echo "7dea436ad9809746b7547819efc14f2ed6111bd6761c58132ef75c805ccb107b  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -33,7 +33,7 @@ a=src.index("fn affinity_fault(")
 b=src.index("\n}",a)+2
 code=src[a:b]
 proc=Path("revision-f/source/kernel/src/proc.rs").read_text()
-for token in ["const LAB_WORKERS: u32 = ", "fn lab_idle_allowed(", "fn lab_ticks_advanced(", "fn lab_wait_rank(", "fn lab_loaded("]:
+for token in ["const LAB_WORKERS: u32 = ", "fn lab_idle_allowed(", "fn lab_ticks_advanced(", "fn lab_wait_rank(", "fn lab_loaded(", "fn lab_keep_running("]:
     assert proc.count(token)==1
     i=proc.index(token)
     j=proc.index(";",i)+1 if token.startswith("const ") else proc.index("\n}",i)+2
@@ -56,6 +56,13 @@ assert proc.index("let Some(resumed) = lab_loaded") < proc.index("self.initial =
 assert "self.idle.take()" in src and "!idle.healthy(now)" in src and "!idle.finish()" in src
 release=proc[proc.index("pub(crate) fn finish(&mut self) -> bool {"):]
 assert release.index("LAB_IDLE.swap(0,") < release.index("smp::reschedule(2)") < release.index("smp::reschedule(3)")
+deferred=proc[proc.index("pub fn deferred_preemption_owed()"):]
+deferred=deferred[:deferred.index("\n}")]
+assert deferred.index("sched_model::deferred_switch_allowed") < deferred.index("if !owed") < deferred.index("let peer = table.iter()") < deferred.index("let keep = lab_keep_running(")
+assert "other.present" in deferred and "cpu_admits_class(other.affinity, 1, other.sched_class, isolated)" in deferred
+assert "LAB_IDLE.load(Ordering::Acquire) != LAB_WORKERS" in deferred and "current.kill_requested" in deferred
+ctrl=Path("revision-f/source/user/m1_rt_ctrl/src/live.rs").read_text()
+assert ctrl.index("let sensed = input") < ctrl.index("let now = if vision") < ctrl.index("grid.release_after_sample") < ctrl.index("history.record(") < ctrl.index("source.note_delay(") < ctrl.index("watch.published(")
 with Path(os.environ["AFFINITY_SOURCE"]).open("x") as f:
     f.write(code)
 print("WIRE_SOURCE",hashlib.sha256(code.encode()).hexdigest())
@@ -64,6 +71,8 @@ rustc --edition=2021 --test -Dwarnings "${flags[@]}" telemetry.rs -o "$out/wire"
 "$out/wire" --nocapture --test-threads=1 | tee "$out/wire.log"
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
 grep -Fq "WIRE_IDLE checks=24576 supervision=26" "$out/wire.log"
+grep -Fq "WIRE_RETURN cases=4096 kept=3" "$out/wire.log"
+grep -Fq "WIRE_PHASE journal=16 writes=2048 bytes=3200" "$out/wire.log"
 grep -Fq "WIRE_LOAD cases=2401" "$out/wire.log"
 grep -Fq "WIRE_RANK cases=1024" "$out/wire.log"
 grep -Fq "WIRE_EXPOSURE windows=2130 cases=191700" "$out/wire.log"

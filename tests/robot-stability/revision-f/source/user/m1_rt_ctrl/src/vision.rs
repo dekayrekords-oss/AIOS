@@ -47,6 +47,9 @@ impl Input<'_> {
     pub fn arm(&mut self, arm: u64) {
         self.gate = Gate::new(arm)
     }
+    pub fn note_delay(&self, sample: &[u64; 7]) {
+        self.journal.note_delay(sample);
+    }
     pub fn observation(&self) -> Option<[u64; 12]> {
         self.result.read()
     }
