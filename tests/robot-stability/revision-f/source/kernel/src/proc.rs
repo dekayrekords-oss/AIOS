@@ -2948,6 +2948,7 @@ pub fn deferred_preemption_owed() -> bool {
         let solo=lab_irq_admit(tid,current.present && current.state==ThreadState::Running,
             current.sched_class,current.affinity,current.assigned_cpu,current.run_cpu,
             current.kill_requested,current.resident_hold_cpu,peer || any_other_rt);
+        let slice_start=current.start_tick;
         if lab_renewable(tid,this_cpu(),isolated,solo,current.start_tick,now,
                          percpu::current().reschedule_pending(),WAIT_ACTIVE.load(Ordering::Acquire),
                          LAB_IDLE.load(Ordering::Acquire),LAB_IRQ_OWNER.load(Ordering::SeqCst))
@@ -2963,6 +2964,21 @@ pub fn deferred_preemption_owed() -> bool {
             LAB_IN_PLACE.fetch_add(1,Ordering::Relaxed);
             LAB_CHARGED.fetch_add(used,Ordering::Relaxed);
             return false;
+        }
+        // A lone controller can finish the rest of its original time slice.
+        // Keep its start tick and balance intact. A new reschedule request,
+        // revoked ownership or any other runnable candidate takes precedence.
+        if let Some(age)=lab_continue_slice(tid,this_cpu(),isolated,solo,slice_start,now,
+                percpu::current().reschedule_pending(),WAIT_ACTIVE.load(Ordering::Acquire),
+                LAB_IDLE.load(Ordering::Acquire),LAB_IRQ_OWNER.load(Ordering::SeqCst)) {
+            if LAB_IRQ_OWNER.compare_exchange(u32::from(tid),u32::from(tid),
+                    Ordering::SeqCst,Ordering::SeqCst).is_ok()
+                && !percpu::current().reschedule_pending() {
+                LAB_MID_MIN.fetch_min(age,Ordering::Relaxed);
+                LAB_MID_MAX.fetch_max(age,Ordering::Relaxed);
+                LAB_MID_COUNT.fetch_add(1,Ordering::Release);
+                return false;
+            }
         }
     }
     let count = if keep { &LAB_RETURNS } else { &LAB_SWITCHES };
@@ -4456,6 +4472,10 @@ pub(crate) fn servo_irq_note(enter:u64, eoi:u64, done:u64, user:bool) {
     }
 }
 pub(crate) fn servo_irq_report() {
+    let continued=LAB_MID_COUNT.load(Ordering::Acquire);
+    let youngest=if continued==0 {0} else {LAB_MID_MIN.load(Ordering::Acquire)};
+    crate::kprintln!("[ONBOARD] continued={} min_age={} max_age={}",
+        continued,youngest,LAB_MID_MAX.load(Ordering::Acquire));
     crate::kprintln!("[ONBOARD] in_place={} charged={} quantum={}",
         LAB_IN_PLACE.load(Ordering::Acquire),LAB_CHARGED.load(Ordering::Acquire),SLICE_TICKS);
     // A private simulation has one lease per boot. Do not reset or reuse
@@ -4477,6 +4497,18 @@ static LAB_RETURNS: LabWord = LabWord::new(0);
 static LAB_SWITCHES: LabWord = LabWord::new(0);
 static LAB_IN_PLACE: LabWord = LabWord::new(0);
 static LAB_CHARGED: LabWord = LabWord::new(0);
+static LAB_MID_COUNT: LabWord = LabWord::new(0);
+static LAB_MID_MIN: LabWord = LabWord::new(u64::MAX);
+static LAB_MID_MAX: LabWord = LabWord::new(0);
+
+fn lab_continue_slice(tid:u16,cpu:usize,isolated:u32,solo:bool,start:u64,now:u64,
+                      pending:bool,active:u32,workers:u32,proof:u32)->Option<u64> {
+    let age=now.checked_sub(start)?;
+    (tid!=sched_model::IDLE_TID && proof==u32::from(tid) && cpu==1 && isolated==2
+        && active==1 && workers==LAB_WORKERS && solo && !pending && age>=8
+        && !sched_model::slice_expired(start,now)).then_some(age)
+}
+
 
 fn lab_renewable(tid:u16,cpu:usize,isolated:u32,solo:bool,start:u64,now:u64,
                  pending:bool,active:u32,workers:u32,proof:u32)->bool {
@@ -4514,6 +4546,9 @@ fn lab_begin_waits() {
     LAB_SWITCHES.store(0, Ordering::Relaxed);
     LAB_IN_PLACE.store(0, Ordering::Relaxed);
     LAB_CHARGED.store(0, Ordering::Relaxed);
+    LAB_MID_MIN.store(u64::MAX, Ordering::Relaxed);
+    LAB_MID_MAX.store(0, Ordering::Relaxed);
+    LAB_MID_COUNT.store(0, Ordering::Release);
     BSP_READ_WAITS.store(0, Ordering::Relaxed);
     WAIT_HZ.store(crate::arch::x86_64::apic::tsc_hz(), Ordering::Relaxed);
     WAIT_TOTAL.store(0, Ordering::Relaxed);

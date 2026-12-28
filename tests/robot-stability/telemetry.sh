@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "a3997a59f0a2aa7d4bf6b3d67f1154c2f892939ff396f1c8f308f107a4997139  telemetry.rs" | sha256sum --check
+echo "ec0374e5d56737ddc33c8ab85987a5a6911942151fff288eb37228654c459b9f  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -48,7 +48,7 @@ for token in ["const LAB_WORKERS: u32 = ", "fn lab_bsp_budget(", "fn lab_bsp_pol
     j=proc.index(";",i)+1 if token.startswith("const ") else proc.index("\n}",i)+2
     code+="\n"+proc[i:j]+"\n"
 code+="\nuse core::sync::atomic::{AtomicU32,Ordering};\n"
-for token in ["static LAB_IRQ_OWNER:", "fn lab_irq_revoke(", "fn lab_irq_admit(", "fn lab_irq_skip(", "fn lab_renewable("]:
+for token in ["static LAB_IRQ_OWNER:", "fn lab_irq_revoke(", "fn lab_irq_admit(", "fn lab_irq_skip(", "fn lab_renewable(", "fn lab_continue_slice("]:
     assert proc.count(token)==1
     i=proc.index(token)
     j=proc.index(";",i)+1 if token.startswith("static ") else proc.index("\n}",i)+2
@@ -101,6 +101,10 @@ assert deferred.index("let mut sg = lock_sched()")<deferred.index("let peer =")<
 assert all(word not in deferred for word in ["take_reschedule(", "drop(", "return_to_scheduler(", "save_syscall_frame(", "request_reschedule("])
 assert "current.kill_requested,current.resident_hold_cpu,peer || any_other_rt" in deferred
 assert "current.assigned_cpu,current.run_cpu," in deferred and "if used>=SLICE_TICKS" in deferred
+assert deferred.index("LAB_CHARGED.fetch_add(")<deferred.index("lab_continue_slice(")<deferred.index("let count = if keep")
+mid=deferred[deferred.index("lab_continue_slice("):deferred.index("let count = if keep")]
+assert mid.index("reschedule_pending()")<mid.index("LAB_IRQ_OWNER.compare_exchange(")<mid.rindex("reschedule_pending()")<mid.index("LAB_MID_COUNT.fetch_add(")<mid.index("return false;")
+assert not any(k in mid for k in ("start_tick", "bill_ticks(", "slice_overruns", "LAB_CHARGED", "take_reschedule(", "threads("))
 ctrl=Path("revision-f/source/user/m1_rt_ctrl/src/live.rs").read_text()
 ordinary=ctrl[ctrl.index("'run: loop {"):]
 assert ordinary.index("let sensed = input") < ordinary.index("let now = if vision") < ordinary.index("grid.release_after_sample") < ordinary.index("history.record(") < ordinary.index("source.note_delay(") < ordinary.index("watch.published(")
@@ -254,6 +258,7 @@ grep -Fq "STAGE_CLOCK cases=96" "$out/wire.log"
 grep -Fq "VIRGIN_BANK pages=313 rows=10000 branches=7" "$out/wire.log"
 grep -Fq "ARM_REPORT modes=32 deferred=1" "$out/wire.log"
 grep -Fq "RESELECT states=262144 eligible=1 boundaries=11" "$out/wire.log"
+grep -Fq "MID_SLICE states=262144 eligible=1 ages=52 extremes=7" "$out/wire.log"
 grep -Fq "MIRROR sparse=126 refused=10 allocation_failures=" "$out/wire.log"
 grep -Fq "SEED comparison=192 short=3 foreign=6 modes=2" "$out/wire.log"
 grep -Fq "IRQ_RETAIN cases=91 capacity=2048 report=64" "$out/wire.log"

@@ -157,6 +157,43 @@ fn fresh_supervisor_mirrors_match_original_per_page_and_refuse_in_place() {
 }
 
 #[test]
+fn solo_controller_finishes_the_original_slice_without_renewal() {
+    use sched_model::SchedClass::{Normal,Rt};
+    let mut eligible=0;
+    for mask in 0..(1u32<<18) {
+        let bad=|n:u32| mask&(1u32<<n)!=0;
+        let tid=if bad(0){sched_model::IDLE_TID}else{12};
+        let solo=lab_irq_admit(tid,!bad(1),if bad(2){Normal}else{Rt},if bad(3){6}else{2},
+            if bad(4){0}else{1},if bad(5){u16::MAX}else{1},bad(6),
+            if bad(7){1}else{u16::MAX},bad(8)||bad(9));
+        let age=lab_continue_slice(tid,if bad(10){2}else{1},if bad(11){6}else{2},solo,
+            100,if bad(12){150}else{149},bad(13),if bad(14){0}else{1},
+            if bad(15){4}else{12},if bad(16){u32::MAX}else if bad(17){0}else{12});
+        assert_eq!(age,(mask==0).then_some(49));
+        eligible+=usize::from(age.is_some());
+    }
+    assert_eq!(eligible,1);
+    for age in 0..=51u64 {
+        let end=100+age;
+        let early=lab_keep_running(1,2,2,1,1,true,false,false,
+            sched_model::slice_expired(100,end),100,end);
+        let mid=lab_continue_slice(12,1,2,true,100,end,false,1,12,12);
+        let renewed=lab_renewable(12,1,2,true,100,end,false,1,12,12);
+        assert_eq!(early,age<8);
+        assert_eq!(mid,(8..50).contains(&age).then_some(age));
+        assert_eq!(renewed,age>=50);
+        assert_eq!(u8::from(early)+u8::from(mid.is_some())+u8::from(renewed),1);
+        assert_eq!(lab_continue_slice(12,1,2,true,100,end,true,1,12,12),None);
+    }
+    let top=u64::MAX;
+    for (a,b,v) in [(top,0,None),(100,99,None),(top-7,top,None),
+        (top-8,top,Some(8)),(top-49,top,Some(49)),(top-50,top,None),(0,top,None)] {
+        assert_eq!(lab_continue_slice(12,1,2,true,a,b,false,1,12,12),v);
+    }
+    println!("MID_SLICE states=262144 eligible={eligible} ages=52 extremes=7");
+}
+
+#[test]
 fn full_quantum_requires_the_only_eligible_controller_and_no_request() {
     use sched_model::SchedClass::{Normal,Rt};
     let mut eligible=0;
