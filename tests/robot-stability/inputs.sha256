@@ -148,7 +148,7 @@ b0c8a5015cd34fd6755c0c6d818777ae613162655bb406cd5d46bce35e012a99  revision-f/sou
 33c8ffca2256c97f58cebca95de250789e8f3875766d48ac1ed574c2f986b544  revision-f/source/kernel/src/desktop/look.rs
 14a46dab6667a4b04ece94ad3e0f718fe7c02db460b45aa6a702adbe382a4f49  revision-f/source/kernel/src/desktop/mod.rs
 b1c4ed67f75c5854d4575685f9d41e21c481fd9852ed5dfc0c50d7b4a60f19a9  revision-f/source/kernel/src/desktop/onboard.rs
-107e0b847cbc3f3720eb6d98a1d7a9d6d4a051edac999ca7159826f3c74fa78c  revision-f/source/kernel/src/desktop/onboard_wire.rs
+8aec1b7e5cfee8ee71983b1dd1fe220f1907eb9cbb1f28dfd389a54c60bcf4d3  revision-f/source/kernel/src/desktop/onboard_wire.rs
 34ab038ec10994f4215dd56b400962af5e93474ee7d7577c2ce05505c9070141  revision-f/source/kernel/src/desktop/pmm_pixels.rs
 febd6a4918c29fff94a245b6ab4b98c4328f82e8336ccc9c0ba7834cc2dc4f07  revision-f/source/kernel/src/desktop/robot_packet.rs
 6414bcbde8d86bd0e71d1705ebffdc73429a14ddd762b9dcd10c2a7429cd28d8  revision-f/source/kernel/src/desktop/robot_paint.rs

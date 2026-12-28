@@ -1122,6 +1122,35 @@ mod tests {
                 }
             }
         }
+        // An actual transfer can interleave with ordinary turns. A second
+        // presentation supersedes the unsent mark, never the running packet.
+        let mut data = data;
+        data[..4].copy_from_slice(b"A24!");
+        let mut f = PresentFeed::new();
+        let mut tail = PresentTail::new();
+        let mut offset = 0;
+        let mut out = Vec::new();
+        f.activate(true, 1);
+        {
+            let mut send = |chunk: &[u8]| { out.extend_from_slice(chunk); true };
+            assert!(!f.flush(10, &data, &mut offset, &mut send));
+            assert_eq!(offset, 64);
+            f.presented(15, 9, 11, 3);
+            assert!(!tail.drain(true, &data, &mut offset, &mut send));
+            assert_eq!(offset, 128);
+            assert!(!f.flush(20, &data, &mut offset, &mut send));
+            assert_eq!(offset, 192);
+            f.presented(25, 20, 12, 4);
+            assert!(tail.drain(true, &data, &mut offset, &mut send));
+            assert_eq!(offset, MAX_FRAME);
+            assert!(!tail.drain(true, &data, &mut offset, &mut send));
+            assert!(!f.flush(30, &data, &mut offset, &mut send));
+        }
+        assert_eq!((tail.turns, tail.blocks, tail.completions, tail.busy), (2, 5, 1, 0));
+        assert_eq!(f.counts(), [1, 1, 0]);
+        assert_eq!(out.len(), MAX_FRAME + 16);
+        assert_eq!(&out[..MAX_FRAME], &data);
+        assert_eq!(&out[MAX_FRAME..MAX_FRAME + 10], b"P19!\x04\0\0\x0c\0\0");
     }
     #[test]
     fn old_stop_still_works_but_no_old_lamp_or_corrupt_stop() {
