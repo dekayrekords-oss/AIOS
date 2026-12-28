@@ -687,6 +687,126 @@ def restore_observer(shared):
     need(os.sched_getaffinity(0)==shared,"observer not restored")
 
 
+def controller_core(mask,layout,shared,lanes):
+    # Check the four original roles before assigning the two physical cores.
+    # The controller may move to the camera's logical CPU. Every other
+    # job thread stays off the primary, including the emulator I/O pool.
+    home=distinct_lanes(mask,layout,shared,lanes)
+    desk,pair,model,vision=control_pair(mask,layout,shared,home)
+    need(len(mask)==4 and mask==set(range(4)) and 0 in shared and pair==home[1]|home[3]
+         and desk==home[0] and model==home[2] and vision==home[3]
+         and len(vision)==1 and pair-vision==home[1]
+         and len(desk)==len(model)==1 and len(pair)==2 and desk|model==shared
+         and pair.isdisjoint(shared),"unverified controller core")
+    return (desk,pair,model,vision),set(desk)
+
+
+def last_cpu(record,tid,allowed):
+    # /proc/<pid>/task/<tid>/stat field 39 is the last processor.
+    # comm can contain spaces and ')'. Field 3 starts after the last ')'.
+    need(type(record) is str and 0<len(record)<8192 and record.startswith(str(tid)+" (")
+         and ") " in record and type(tid) is int and tid>0,"bad stat header")
+    fields=record.rsplit(") ",1)[1].split()
+    need(len(fields)>=37 and len(fields[0])==1 and fields[0] in "RSDTtWPI"
+         and re.fullmatch("[0-9]{1,4}",fields[36]),"bad processor record")
+    cpu=int(fields[36])
+    need(cpu in allowed,"last CPU outside controller core")
+    return cpu
+
+
+def handoff_layout(lanes,services,engine):
+    desk,pair,model,cam=lanes
+    need(len(services)==2 and 0 in services and desk==engine and len(engine)==1
+         and len(model)==1 and desk|model==services and pair==set(range(4))-services
+         and len(cam)==1 and cam<pair, "camera handoff plan")
+    return desk,pair,model,set(services)
+
+
+def camera_loaded(log):
+    stamp=rb"\[ONBOARD\] loaded_ms=\[Some\((\d+)\), Some\((\d+)\), Some\((\d+)\)\]"
+    found=re.findall(stamp,log)
+    if not found:
+        return None
+    need(len(found)==log.count(b"[ONBOARD] loaded_ms=")==1,"ambiguous load")
+    values=[int(t) for t in found[0]]
+    need(values==sorted(values) and values[-1]<3000,"late load")
+    return values
+
+
+def handoff_controls():
+    import itertools
+    ok=bad=0
+    for a,b,c,d in itertools.permutations(range(4)):
+        if 0 not in {a,b}:
+            continue
+        lanes=({a},{c,d},{b},{d})
+        service={a,b}
+        plan=handoff_layout(lanes,service,{a})
+        need(plan[:3]==lanes[:3] and plan[3]==service and
+             lanes[3]=={d} and plan[3].isdisjoint(plan[1]),"camera isolation")
+        ok+=1
+        for i in range(4):
+            wrong=list(lanes)
+            wrong[i]=wrong[(i+1)%4]
+            try:
+                handoff_layout(wrong,service,{a})
+            except RuntimeError:
+                bad+=1
+            else:
+                raise AssertionError("invalid transition accepted")
+    prefix=b"[ONBOARD] loaded_ms="
+    good=prefix+b"[Some(0), Some(1), Some(2999)]"
+    need((ok,bad)==(12,48) and camera_loaded(good)==[0,1,2999] and
+         camera_loaded(good[:-1]) is None and camera_loaded(prefix+b"[None]") is None,
+         "load or mapping controls")
+    for data in (good+good,good.replace(b"2999",b"3000"),good.replace(b"(0)",b"(2)")):
+        try:
+            camera_loaded(data)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("unsafe camera transition")
+    print("HANDOFF_CONTROLS valid=12 refused=48 parse=6",flush=True)
+
+
+def controller_core_tests():
+    import itertools
+    ok=bad=0
+    for shape in ((0,0,1,1),(0,1,0,1),(0,1,1,0)):
+        layout={i:(0,v) for i,v in enumerate(shape)}
+        for order in itertools.permutations(range(4)):
+            rank={i:(j,1,1) for j,i in enumerate(order)}
+            shared,base=balanced_services(set(layout),layout,rank)
+            lanes,io=controller_core(set(layout),layout,shared,base)
+            assert lanes[1]=={i for i in layout if shape[i]!=shape[0]}
+            assert lanes[3]==base[3] and len(lanes[3])==1 and lanes[3]<lanes[1]
+            assert lanes[1]-lanes[3]==base[1] and io==lanes[0] and lanes[0]|lanes[2]==shared
+            ok+=1
+            for i in range(4):
+                shifted=list(base)
+                shifted[i]=set(base[(i+1)%4])
+                try:
+                    controller_core(set(layout),layout,shared,shifted)
+                except RuntimeError:
+                    bad+=1
+                else:
+                    raise AssertionError("overlapping physical core")
+    line="43 (worker ) 1) S "+"0 "*35
+    for cpu in (2,3):
+        need(last_cpu(line+str(cpu)+" 18 30\n",43,{2,3})==cpu,"comm parsing")
+    denied=0
+    for s in [line+"1",line+"-3",line+"2x",line, line+"3.0",
+              line.replace("43 (","44 (")+"3",line.replace(") S ",") X ")+"2",None]:
+        try:
+            last_cpu(s,43,{2,3})
+        except RuntimeError:
+            denied+=1
+        else:
+            raise AssertionError("invalid control task status")
+    need((ok,bad,denied)==(72,288,8),"control core tests")
+    print("CORE_CONTROLS valid=72 refused=288 stat=2 denied=8",flush=True)
+
+
 @contextlib.contextmanager
 def workers():
     before = os.sched_getaffinity(0)
@@ -699,6 +819,8 @@ def workers():
     reserved_controls()
     distinct_controls()
     engine_controls()
+    controller_core_tests()
+    handoff_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
     time.sleep(12)
@@ -714,8 +836,8 @@ def workers():
     ctrl, = lanes[1]
     need(shared and all(layout[c] != layout[ctrl] for c in shared),
          "auxiliary work on controller core")
-    lanes = distinct_lanes(before,layout,shared,lanes)
-    print("DISTINCT_LANES",ctrl,"vision",min(lanes[3]),"services",sorted(shared),flush=True)
+    lanes,io=controller_core(before,layout,shared,lanes)
+    print("CAM_LANES",ctrl,"control",sorted(lanes[1]),"services",sorted(shared),flush=True)
     print("OBSERVER_MASK physical_core_excluded=true ram_prefaulted=true planned",
           sorted(shared), "servo",sorted(lanes[1]), "camera",sorted(lanes[3]), flush=True)
     print("CONTROL_AFFINITY avoid_cpu0=true checked_layouts=96", flush=True)
@@ -723,7 +845,7 @@ def workers():
     try:
         os.sched_setaffinity(0, shared)
         need(os.sched_getaffinity(0)==shared, "harness placement")
-        yield shared, lanes, engine_mask(before,layout,shared,lanes)
+        yield shared, lanes, io
     finally:
         os.sched_setaffinity(0, before)
         need(os.sched_getaffinity(0)==before, "harness placement restore")
@@ -788,6 +910,8 @@ class Placement:
         self.child = child
         self.shared, self.lanes, self.io = masks
         self.tasks = {}
+        self.residence = []
+        self.released = False
         self.base = Path("/proc",str(child.pid),"task")
 
     def owned(self, tid):
@@ -868,6 +992,13 @@ class Placement:
             self.tasks[tid] = n,key
         for tid, (n,key) in self.tasks.items():
             need(os.path.samestat(key,self.owned(tid)), "changed vCPU")
+            if n==1:
+                home=self.lanes[1]-self.lanes[3]
+                need(len(home)==1 and not home&self.shared,"control home")
+                os.sched_setaffinity(tid,home)
+                need(os.path.samestat(key,self.owned(tid)) and os.sched_getaffinity(tid)==home,
+                     "controller bootstrap placement")
+                print("INITIAL_HOME",next(iter(home)),flush=True)
             os.sched_setaffinity(tid,self.lanes[n])
             need(os.path.samestat(key,self.owned(tid)), "vCPU disappeared")
         self.leader_key = self.owned_leader()
@@ -878,6 +1009,23 @@ class Placement:
         self.before = self.snapshot()
         print("CPU_MAP guest", [sorted(x) for x in self.lanes],
               "shared",sorted(self.shared),flush=True)
+
+    def release_camera(self, feed, loaded):
+        # Relocate the already running camera once, never the controller.
+        # No receipt is allowed on the wire before this move is complete.
+        plan=handoff_layout(self.lanes,self.shared,self.io)
+        tid,key=next((t,k) for t,(n,k) in self.tasks.items() if n==3)
+        def check(mask):
+            need(os.path.samestat(key,self.owned(tid)) and os.sched_getaffinity(tid)==mask
+                 and os.fstat(feed.fileno()).st_size==0 and not self.released,
+                 "missed pre-arm camera boundary")
+        check(self.lanes[3])
+        os.sched_setaffinity(tid,plan[3])
+        check(plan[3])
+        self.lanes=plan
+        self.released=True
+        print("CAMERA_HANDOFF",loaded,"prearm_bytes",0,
+              "steady",[sorted(x) for x in plan],flush=True)
 
     def snapshot(self):
         need(self.child.poll() is None and os.sched_getaffinity(0)==self.shared,
@@ -928,14 +1076,20 @@ class Placement:
                        if s.startswith(("voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:")))
         voluntary = int(changes["voluntary_ctxt_switches"])
         involuntary = int(changes["nonvoluntary_ctxt_switches"])
+        cpu=last_cpu((base/"stat").read_text(),tid,self.lanes[1])
         need(min(voluntary,involuntary)>=0 and self.child.poll() is None, "switch counters")
         stamp = time.monotonic_ns()
         need(os.path.samestat(key,base.stat()) and len(counters)==3 and min(counters)>=0
              and stamp>=now, "control scheduler sample")
+        need(len(self.residence)==len(samples),"controller sample alignment")
         samples.append((now, stamp, *counters, voluntary, involuntary, int(dense)))
+        self.residence.append(cpu)
 
     def report(self):
         after = self.snapshot()
+        if self.released:
+            print("STEADY_MAP",[sorted(x) for x in self.lanes],flush=True)
+        print("CONTROL_RESIDENCE",len(self.residence),"".join(map(str,self.residence)),flush=True)
         for lane in (1,0,2,3):
             self.fair(False, lane=lane)
         self.fair(False, leader=True)
@@ -1156,10 +1310,8 @@ class ClockEdges:
             now = time.monotonic_ns()
             if now >= end:
                 break
-            delta = now - self.events[0][2] if self.events else 0
-            fast = (not self.events or
-                    (len(self.events)==1 and 3_450_000_000 <= delta <= 4_650_000_000) or
-                    (len(self.events)==2 and 9_500_000_000 <= delta <= 12_500_000_000))
+            # Use only the existing poll cadence after observing the first byte.
+            fast = not self.events
             time.sleep(min(end-now, 110_000 if fast else end-now) / 1e9)
             self.sample(fd)
 
@@ -1346,6 +1498,10 @@ def exercise(run, vm, verify):
             need(port.stat().st_size < 2**20, "serial bounds")
             log = port.read_bytes()
             faults(log)
+            if not vm.cpu_policy.released:
+                loaded=camera_loaded(log)
+                if loaded is not None:
+                    vm.cpu_policy.release_camera(stream,loaded)
             if b"[DESKTOP] boot screen=" in log:
                 need(b"[SERVO] khz-v1 duration_ms=10000 simulated_only=true" in log, "profile")
             if capture.result is None:
@@ -1366,7 +1522,7 @@ def exercise(run, vm, verify):
                         capture_mark = time.monotonic_ns()
                     elif not requested:
                         need(chunk[4:5] == b"A" and chunk[5] == 6 and not seq, "late screen request")
-                        need(dense_until is None, "second arm")
+                        need(dense_until is None and vm.cpu_policy.released, "arm order")
                         dense_until=time.monotonic_ns()+11_000_000_000
                 if not seq and not buf:
                     last_short = reading
@@ -1401,10 +1557,12 @@ def exercise(run, vm, verify):
                 for row in edges.records(capture_mark):
                     print("HOST_EDGE", *row, flush=True)
                 print("EDGE_SAMPLES", edges.count, flush=True)
+                print("EDGE_CADENCE after_first=outer_poll", flush=True)
                 vm.observations = (capture_mark,samples)
                 verify()
                 return
-            edges.delay(fd, .003 if requested and capture.result is None else .005 if dense else .04)
+            loading=not vm.cpu_policy.released and b"[ONBOARD] init=" in log
+            edges.delay(fd, .003 if loading or (requested and capture.result is None) else .005 if dense else .04)
     raise RuntimeError("no retirement before deadline")
 
 
