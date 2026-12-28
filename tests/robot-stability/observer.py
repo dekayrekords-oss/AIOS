@@ -877,6 +877,15 @@ def release_report(tap, log, origin, bins, missed):
     exact = exact_grid(origin,times)
     assert exact == (missed==0 and max(latency)<4000000)
     tap.zero_grid = exact
+    # Publish every original release timestamp after retirement. A separate
+    # reader can rebuild every slot without consulting the aggregate counters.
+    import base64
+    import zlib
+    raw = struct.pack("<%dQ" % (1+len(times)), origin, *times)
+    encoded = base64.b64encode(zlib.compress(raw, 9)).decode("ascii")
+    print("GRID_TRACE",len(times),len(encoded),hashlib.sha256(raw).hexdigest(),flush=True)
+    for k in range(0,len(encoded),1800):
+        print("GRID_CHUNK",k,encoded[k:k+1800],flush=True)
     print("GRID_RELEASE samples",len(times),"first_ns",latency[0],
           "elapsed_ns",times[-1]-origin,"p95_ns",ordered[len(times)*95//100],
           "p99_ns",ordered[len(times)*99//100],"max_ns",max(latency),

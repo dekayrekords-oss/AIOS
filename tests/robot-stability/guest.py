@@ -41,7 +41,7 @@ SOURCE = {
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
-    "observer.py": "73de0e17899d6e64fed7d8d88fd00a8c91f336314bac03a78b8199038f448176",
+    "observer.py": "6ef74b57be24d479e467b31ed383da0f1938ebcf9e6ad2a56772df384a3e0fbc",
     "runner.py": "820a960c45250f2b3b9b773587bf9e1b5275cd14a96b86ffa608e63a1ff6d996",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
@@ -95,6 +95,45 @@ def options(media):
             "-drive", "if=none,id=blk0,file=/dev/fdset/4,format=raw",
             "-device", "virtio-blk-pci,drive=blkro",
             "-drive", "if=none,id=blkro,file=/dev/fdset/5,format=raw,readonly=on"]
+
+
+class Screen:
+    """Keep display conversion on QMP but move filesystem I/O out of it."""
+    SIZE = 16 + 3*1280*800
+    SET = 6
+    HEADER = b"P6\n1280 800\n255\n"
+
+    def __init__(self, stack):
+        import fcntl
+        # The monitor duplicates the O_WRONLY descriptor. It shares that
+        # descriptor's offset. The observer reads via a separate description.
+        self.mem = os.memfd_create("scanout", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        stack.callback(os.close, self.mem)
+        os.fchmod(self.mem, 0o600)
+        need(os.write(self.mem, bytes(self.SIZE)) == self.SIZE, "allocate scanout")
+        mask = fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
+        fcntl.fcntl(self.mem, fcntl.F_ADD_SEALS, mask)
+        self.fd = os.open("/proc/self/fd/%d" % self.mem, os.O_WRONLY | os.O_CLOEXEC)
+        stack.callback(os.close, self.fd)
+        st = os.fstat(self.mem)
+        need(self.fd > 2 and os.path.samestat(st,os.fstat(self.fd)) and
+             stat.S_ISREG(st.st_mode) and st.st_nlink == 0 and st.st_uid == os.getuid()
+             and stat.S_IMODE(st.st_mode) == 0o600, "private scanout")
+        need(fcntl.fcntl(self.fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY
+             and fcntl.fcntl(self.fd, fcntl.F_GET_SEALS) == mask, "scanout descriptor")
+        self.st = st
+
+    def reset(self):
+        need(os.path.samestat(self.st, os.fstat(self.fd))
+             and os.lseek(self.fd, 0, os.SEEK_SET) == 0, "rewind scanout")
+
+    def take(self):
+        need(os.path.samestat(self.st, os.fstat(self.mem))
+             and os.fstat(self.fd).st_size == self.SIZE
+             and os.lseek(self.fd, 0, os.SEEK_CUR) == self.SIZE, "incomplete display write")
+        data = os.pread(self.mem, self.SIZE, 0)
+        need(len(data)==self.SIZE and data.startswith(self.HEADER), "bad scanout")
+        return data
 
 
 class Monitor:
@@ -240,9 +279,11 @@ def exercise(run, vm, observer_tap, verify, chat):
                 verify()
                 p = run / ("sim%04d.ppm" % target)
                 need(not os.path.lexists(p), "display output exists")
+                vm.screen.reset()
                 before = time.monotonic_ns()
-                vm.command("screendump", filename=p.name)
+                vm.command("screendump", filename="/dev/fdset/%d" % Screen.SET)
                 vm.dispatch.pictures.append((target,seq,before,time.monotonic_ns()))
+                core.put(p, vm.screen.take())
                 core.ident(p)
                 need(p.stat().st_size == 3072016, "unexpected dimensions")
                 chat.picture(p.read_bytes(),seq)
@@ -262,7 +303,6 @@ def exercise(run, vm, observer_tap, verify, chat):
 
 def operate(run, media, verify, built):
     flags = os.O_NONBLOCK | os.O_RDWR | os.O_NOFOLLOW
-    launch = options(media)
     env = {"PATH": "/usr/bin:/bin", "HOME": str(run), "TMPDIR": str(run), "LC_ALL": "C", "TZ": "UTC"}
     with contextlib.ExitStack() as stack:
         pipes = []
@@ -293,11 +333,16 @@ def operate(run, media, verify, built):
         verify()
         core.census("launch", run, 3072)
         verify()
+        screen = Screen(stack)
+        inherited = tuple(f for f, _, _ in media.fds) + (screen.fd,)
+        need(len(set(inherited)) == len(inherited) and screen.mem not in inherited, "screen mapping")
+        launch = options(media) + ["-add-fd", "fd=%d,set=%d" % (screen.fd, Screen.SET)]
         core.put(run / "started", b"one\n")
-        child = sp.Popen(launch, cwd=run, env=env, pass_fds=tuple(f for f, _, _ in media.fds),
+        child = sp.Popen(launch, cwd=run, env=env, pass_fds=inherited,
                          close_fds=True, start_new_session=True, stdin=sp.PIPE, stdout=sp.PIPE, stderr=err,
                          bufsize=0)
         vm = Monitor(child)
+        vm.screen = screen
         quit_ack = False
         handle = None
         try:
