@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "9de4eeec9d1a0013d1d379a5271d898f842bbf327cd5a54448b669ac5dbe9278",
-    "from-fat.efi": "9de4eeec9d1a0013d1d379a5271d898f842bbf327cd5a54448b669ac5dbe9278",
-    "base.img": "4abbcc075b36539f72532b7f4fbedb989e6299e30690c9c21836681afcfd8ee3"
+    "aios-kernel.efi": "dd211dbc9bcaad628d266bb508b3a90501f08cd10595618561cc1951ef3bf9c5",
+    "from-fat.efi": "dd211dbc9bcaad628d266bb508b3a90501f08cd10595618561cc1951ef3bf9c5",
+    "base.img": "f5768abfee177a25b6105c11fcbcff588a3a1dd508a1db4ab701d18c78f0b61d"
 }
 SOURCE = {
     "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
@@ -1122,6 +1122,60 @@ def audit_controls():
     print("GUEST_GRID_CONTROLS pass=8")
 
 
+def verify_reserve(arm,ctrl,show=True):
+    # Wake relative to the NEXT scheduled slot following the prior decision.
+    # Recompute from the recorded decision timestamp, never from the marker.
+    due=arm
+    after=0
+    previous_position=130000
+    prior=[0,0,0,0]
+    holds=[]
+    for a in ctrl:
+        tick,wake,now,_,_,position,speed,flags,*_=a
+        expected=wake>=due+750000
+        need(arm<=due<=wake<=now and 0<=flags<8 and bool(flags&4)==expected,
+             "wrong reserve or early wake")
+        if expected:
+            need(flags&1 and not speed and position==previous_position and
+                 list(a[8:12])==prior,"reserve moved or accepted advice")
+            after=tick
+            holds.append(tick)
+        if speed and after:
+            need(a[8]>=after,"pre-reserve advice reused")
+        prior=list(a[8:12])
+        previous_position=position
+        due=arm+((now-arm)//1_000_000+1)*1_000_000
+    if show:
+        print("RESERVE_TRACE",len(holds),"sample",*holds[:16],flush=True)
+    return holds
+
+
+def reserve_controls():
+    def row(i,x,v,tag,src,position=130000,finish=None):
+        return [i,x,x if finish is None else finish,0,0,position,v,tag,src,0,0,src,0,0,1]
+    a=row(1,750009,0,1,0)
+    b=row(2,1750010,0,5,0)
+    c=row(3,2000010,1,0,2,130001)
+    d=row(4,4200000,0,5,2,130001)
+    need(verify_reserve(10,[a,b,c,d],False)==[2,4],"threshold and hole")
+    cross=row(2,1700010,0,1,0,finish=2050010)
+    need(verify_reserve(10,[a,cross],False)==[],"acquisition crossing")
+    count=0
+    for k,i,wrong in [(0,1,9),(0,7,5),(1,1,1750009),(1,5,130001),(1,6,1),
+                      (1,7,1),(1,7,4),(1,7,13),(1,8,1),(1,9,9),(1,10,9),(1,11,4),
+                      (2,8,1),(3,7,1)]:
+        bad=[r[:] for r in [a,b,c,d]]
+        need(bad[k][i]!=wrong,"duplicate negative")
+        bad[k][i]=wrong
+        try:
+            verify_reserve(10,bad,False)
+        except RuntimeError:
+            count+=1
+            continue
+        raise AssertionError("invalid reserve command accepted")
+    print("RESERVE_CONTROLS accepted=2 refused="+str(count),flush=True)
+
+
 def input_times(log,rows,show=True):
     proofs=re.findall(rb"\[SERVO\] sampled=(\d+) retained=(\d+)",log)
     need(proofs==[(str(len(rows)).encode(),b"16")] and len(rows)>=16
@@ -1140,6 +1194,18 @@ def input_times(log,rows,show=True):
         seen.add(tick)
     need(sorted(t[3]-t[2] for t in peaks)==sorted(t[2]-t[1] for t in rows)[-16:],
          "not the sixteen longest intervals")
+    # The multiset cannot see swapped ticks with equal durations.
+    # Reconstruct the exact retained tick at each index as well.
+    keep=[]
+    for tick,wake,now,*_ in rows:
+        item=now-wake
+        if len(keep)<16:
+            keep.append((item,tick))
+        else:
+            j=min(range(16),key=lambda idx:keep[idx][0])
+            if item>keep[j][0]:
+                keep[j]=(item,tick)
+    need(keep==[(v[3]-v[2],v[1]) for v in peaks],"acquisition identity at each index")
     if show:
         print("READ_HZ",hz,"samples",len(rows))
         for entry in peaks:
@@ -1151,7 +1217,7 @@ def input_controls():
     data=[(n+1,n*100+1,n*100+1+n//2) for n in range(24)]
     header=b"[SERVO] sampled=24 retained=16\r\n[ONBOARD] sched hz=2600000000 samples=72 slow=0\r\n"
     def row(i,actual=None):
-        n=i+8 if actual is None else actual
+        n=(i+8)%16+8 if actual is None else actual
         return ("[ACQUIRE] %d %d %d %d 80 90 100 120\r\n" % (i,*data[n])).encode()
     body=b"".join(row(i) for i in range(16))
     good=header+body
@@ -1160,8 +1226,8 @@ def input_controls():
          header+good,good.replace(b"hz=2600000000",b"hz=0"),
          good.replace(row(2),b""),good+row(5),good.replace(row(1),row(1,8)),
          good.replace(row(1),row(1,0)),good.replace(row(0),row(1)),
-         good.replace(b"0 9 801 805",b"0 9 801 806"),
-         good.replace(b"0 9 801 805",b"0 9 800 805"),
+         good.replace(b"0 17 1601 1609",b"0 17 1601 1610"),
+         good.replace(b"0 17 1601 1609",b"0 17 1600 1609"),
          good.replace(b"80 90",b"0 90"),good.replace(b"80 90",b"95 90"),
          good.replace(b"90 100",b"110 100"),good.replace(b"100 120",b"100 99"),
          good.replace(b"100 120",b"100 18446744073709551616")]
@@ -1173,6 +1239,15 @@ def input_controls():
             continue
         raise AssertionError("invalid TSC ranking accepted")
     print("READ_CONTROL accepted=1 refused=16",flush=True)
+    ties=header+row(0,17)+row(1,16)+body[len(row(0))+len(row(1)):]
+    need(ties!=good and data[16][2]-data[16][1]==data[17][2]-data[17][1],"same-length swap")
+    try:
+        input_times(ties,data,False)
+    except RuntimeError as err:
+        need("acquisition identity at each index" in str(err),"wrong rejection for tied readings")
+    else:
+        raise AssertionError("swapped equal-duration samples accepted")
+    print("READ_TIE rejected=1",flush=True)
 
 
 def check_servo(run, log):
@@ -1189,6 +1264,7 @@ def check_servo(run, log):
     need(ctrl and r["X"] == [(len(ctrl),)] and
          log.count(b"[SERVO] drained=%d after_reap=true" % len(ctrl)) == 1, "reaped report")
     windows, missed, late, report, peak = verdict(arm, ctrl)
+    reserved=set(verify_reserve(arm,ctrl))
     # Postmortem only. Include the first row and the final observation.
     for phase, col in (("receive",2),("decide_publish",3),("report",4)):
         spans=sorted(row[col]-row[col-1] for row in ctrl)
@@ -1224,7 +1300,8 @@ def check_servo(run, log):
         serial, seq, ns, digest, start, finish, label, box, score, limit, why, tick, now, um = row[:14]
         need(serial == i and 0 < tick <= len(ctrl), "vision ordering")
         a = ctrl[tick-1]
-        need((now, um, row[16], row[17], seq, limit | (why << 16)) ==
+        need(0 <= row[17] <= 3, "live control flags")
+        need((now, um, row[16], row[17] | (4 if tick in reserved else 0), seq, limit | (why << 16)) ==
              (a[2],a[5],a[6],a[7],a[12],a[13]), "vision/use identity")
         if seq:
             need(shots.get(seq) == (ns,digest) and arm <= ns <= start <= finish <= now and label <= 14,
@@ -1492,6 +1569,7 @@ def simulate(mode, run, media, verify):
     audit_controls()
     camera_controls()
     input_controls()
+    reserve_controls()
     with workers() as masks:
         EVIDENCE.append(operate(run, media, verify, masks))
     verify()
