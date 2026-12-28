@@ -41,7 +41,7 @@ SOURCE = {
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
-    "observer.py": "9b5fa42f626f4886e98634a7963a2b0e93dc3811499301525571403a30ac9285",
+    "observer.py": "a2ef6198367cbb2ed416c744a20ba4b75dfaa94e077c78712c61ccd39dd8540a",
     "runner.py": "820a960c45250f2b3b9b773587bf9e1b5275cd14a96b86ffa608e63a1ff6d996",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
@@ -141,6 +141,7 @@ class Monitor:
         need(sorted(c["cpu-index"] for c in cpus) == list(range(4)), "cpu topology")
         need(len({c["thread-id"] for c in cpus}) == 4, "MTTCG workers")
         print("TCG virtual_cpus=4 threads=4 network=none COM2=GGUF_fixture", flush=True)
+        self.dispatch.begin(cpus)
         self.command("cont")
         need(self.command("query-status")["running"], "resume state")
 
@@ -301,7 +302,9 @@ def operate(run, media, verify, built):
             handle = os.pidfd_open(child.pid)
             stack.callback(os.close, handle)
             need(os.path.samefile("/proc/%d/exe" % child.pid, core.EMULATOR), "owned process")
-            exercise(run, vm, observer_tap, verify, chat)
+            with observer.DispatchTrace(child) as dispatch:
+                vm.dispatch = observer_tap.dispatch = dispatch
+                exercise(run, vm, observer_tap, verify, chat)
         finally:
             if child.poll() is None:
                 try:
