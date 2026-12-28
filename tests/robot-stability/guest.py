@@ -338,17 +338,38 @@ class Placement:
              and self.child.poll() is None and os.path.samestat(key,p.stat()), "task owner")
         return key
 
-    def fair(self, start):
+    def owned_leader(self):
+        tid = self.child.pid
+        need(self.child.poll() is None and tid > 0 and tid not in self.tasks
+             and os.getuid()!=0, "live emulator leader")
+        p = self.base / str(tid)
+        key = p.stat()
+        values = dict(s.split(":",1) for s in (p/"status").read_text().splitlines()
+                      if s.startswith(("Tgid:", "Pid:", "Uid:")))
+        need(int(values["Tgid"])==tid==int(values["Pid"])
+             and list(map(int,values["Uid"].split())) == [os.getuid()]*4
+             and os.path.samestat(key,p.stat()) and self.child.poll() is None,
+             "emulator leader identity")
+        return key
+
+    def fair(self, start, leader=False):
         # Linux x86-64 native ABI. Never change the policy, weight, clamps
         # or priority. A failed call terminates this run with no retry.
         import ctypes as ct
         need(sys.platform=="linux" and os.uname().machine=="x86_64" and
              struct.calcsize("P")==8 and ct.sizeof(ct.c_long)==8, "scheduler ABI")
-        [tid] = [key for key,(n,_) in self.tasks.items() if n==1]
-        anchor = self.tasks[tid][1]
+        if leader:
+            tid = self.child.pid
+            anchor, mask = self.leader_key, self.shared
+            prefix = "IO_"
+        else:
+            [tid] = [key for key,(n,_) in self.tasks.items() if n==1]
+            anchor, mask = self.tasks[tid][1], self.lanes[1]
+            prefix = ""
         def identity():
-            need(os.path.samestat(anchor,self.owned(tid)) and
-                 os.sched_getaffinity(tid)==self.lanes[1], "owned controller")
+            key = self.owned_leader() if leader else self.owned(tid)
+            need(os.path.samestat(anchor,key) and os.sched_getaffinity(tid)==mask,
+                 "owned scheduler subject")
         native = ct.CDLL(None, use_errno=True).syscall
         native.restype = ct.c_long
         record = struct.Struct("=IIQiIQQQII")
@@ -360,15 +381,15 @@ class Placement:
             return record.unpack(raw.raw)
         if start:
             current = get()
-            print("SLICE_OBSERVED", os.uname().release.split("-")[0], *current, flush=True)
-            self.scheduling = shorter_slice(current)
-            if current != self.scheduling:
-                raw = ct.create_string_buffer(record.pack(*self.scheduling), record.size)
+            print(prefix+"SLICE_OBSERVED", os.uname().release.split("-")[0], *current, flush=True)
+            self.scheduling[tid] = shorter_slice(current)
+            if current != self.scheduling[tid]:
+                raw = ct.create_string_buffer(record.pack(*self.scheduling[tid]), record.size)
                 identity()
                 need(native(314, tid, ct.byref(raw), 0)==0, "normal scheduling slice refused")
         actual = get()
-        need(actual == self.scheduling, "changed scheduling attributes")
-        print("SLICE_CHECK", "begin" if start else "end", *actual, flush=True)
+        need(actual == self.scheduling[tid], "changed scheduling attributes")
+        print(prefix+"SLICE_CHECK", "begin" if start else "end", *actual, flush=True)
 
     def set(self, cpus):
         ids = {v["cpu-index"]:v["thread-id"] for v in cpus}
@@ -382,7 +403,10 @@ class Placement:
             need(os.path.samestat(key,self.owned(tid)), "changed vCPU")
             os.sched_setaffinity(tid,self.lanes[n])
             need(os.path.samestat(key,self.owned(tid)), "vCPU disappeared")
+        self.leader_key = self.owned_leader()
+        self.scheduling = {}
         self.fair(True)
+        self.fair(True, leader=True)
         self.before = self.snapshot()
         print("CPU_MAP guest", [sorted(x) for x in self.lanes],
               "shared",sorted(self.shared),flush=True)
@@ -419,6 +443,7 @@ class Placement:
     def report(self):
         after = self.snapshot()
         self.fair(False)
+        self.fair(False, leader=True)
         for n in range(4):
             delta = [b-a for a,b in zip(self.before[n], after[n])]
             need(delta[0]>0 and min(delta)>=0, "per-worker clock")
