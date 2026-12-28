@@ -108,15 +108,18 @@ fn publish_step(
     v: &mut crate::vision::Input<'_>, rail: &mut Rail, tx: &mut aios_bus::LatestPublisher,
     page: &Report, history: &History, row: &crate::slide_page::Page<15>,
     sample: Option<[u64;12]>, wake: u64, now: u64, skipped: u64, polls: [u64;5], lost: u64, reserve: bool,
-) -> Result<u64,isize> {
+) -> Result<(u64,u64,[u64;3]),isize> {
     // Nonzero inhibits motion through the same safety gate. The real
     // cumulative count stays in skipped, independent of a reserve hold.
     let inhibit=lost | u64::from(reserve);
     v.step(sample,rail,now,skipped,polls,Some(inhibit));
     let flags=diagnostic_flags(rail.data[5],rail.speed,reserve).ok_or(64isize)?;
     let wire=slide_cdr::encode(now,rail.um as u64,rail.speed).ok_or(39isize)?;
+    let encoded=read_stamp();
     if tx.publish_polled(&wire,now,rail.tick)!=Ok(rail.tick) { return Err(40); }
+    let delivered=read_stamp();
     let sent=clock_ns();
+    let confirmed=read_stamp();
     if sent<now { return Err(51); }
     history.record(rail.tick,now,rail.um as u64,rail.speed,&wire);
     for (slot,src) in rail.data[16..26].iter_mut().zip(wire.chunks_exact(8)) {
@@ -129,7 +132,7 @@ fn publish_step(
     let d=&rail.data;
     crate::slide_page::ServoLog::put(row,rail.tick,&[rail.tick,wake,now,sent,end,d[2],d[3],flags,d[6],d[7],d[8],d[9],
                     frame,cap|(why<<16),crate::slide_page::cdr_check(&wire) as u64]).ok_or(52isize)?;
-    Ok(end)
+    Ok((end,sent,[encoded,delivered,confirmed]))
 }
 
 // Rehearsal is never a release. Spending the lead-in is optional,
@@ -192,7 +195,7 @@ fn preflight(input: &crate::vision::Input<'_>, rx:&aios_bus::sys::LatestSubscrib
             // The no-frame gate keeps the private rail stopped either way.
             rail.accept_servo(Advice::parse(&hint.bytes()),now);
         }
-        let stop=publish_step(&mut v,&mut rail,&mut shadow,page,hist,row,
+        let (stop,_,_)=publish_step(&mut v,&mut rail,&mut shadow,page,hist,row,
                                Some(raw),wake,now,0,[0;5],0,reserve)?;
         let r=row.read().ok_or(59isize)?;
         let sealed=page.read().ok_or(60isize)?;
@@ -342,7 +345,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
                 rail.accept_servo(a,now);
             }
             let row=log.output(rail.tick+1).ok_or(52isize)?;
-            let end=publish_step(v,&mut rail,&mut tx.socket,page,history,row,
+            let (end,sent,stages)=publish_step(v,&mut rail,&mut tx.socket,page,history,row,
                 sample,wake,now,skipped,polls,edge.skipped+u64::from(overrun),reserve)?;
             let after=read_stamp();
             overrun=end>=edge.next_ns;
@@ -351,6 +354,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
             let _=peaks.note(log,rail.tick,wake,now,marks);
             let _=rank.note(polls_log,[rail.tick,expected,wake,finished,first,count,
                 last[0],last[1],last[2],enter,exit,slow,gap,total,jump]);
+            let _=rank.sent(rail.tick,now,sent,[marks[3],stages[0],stages[1],stages[2]]);
             finished=after;
             previous_end=end;
         }

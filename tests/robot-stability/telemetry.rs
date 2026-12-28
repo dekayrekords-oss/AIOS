@@ -1483,3 +1483,64 @@ fn invalid_probe_sequences_cannot_seal_a_complete_report() {
     assert!(log.row(1).is_none());
     println!("POLL_REFUSALS invalid={} duplicate=1 sealed=1",cases.len());
 }
+
+#[test]
+fn actual_flip_indices_are_disjoint_and_bounded() {
+    let mut indices=Vec::new();
+    for i in 0..65536u32 {
+        if matches!(i,2|3) || (i>=4 && (i & (i-1))==0) {
+            assert_eq!(milestone(i),Some(indices.len()));
+            indices.push(i);
+        } else {
+            assert_eq!(milestone(i),None);
+        }
+    }
+    for bit in 16..32 {
+        let n=1u32<<bit;
+        assert_eq!(milestone(n),Some(indices.len()));
+        assert_eq!(milestone(n-1),None);
+        assert_eq!(milestone(n+1),None);
+        indices.push(n);
+    }
+    assert_eq!(indices.len(),32);
+    assert_eq!(milestone(u32::MAX),None);
+    println!("FLIP_SLOTS indices=32 small=65536");
+}
+
+#[test]
+fn publication_receipt_keeps_first_longest_and_refuses_gaps() {
+    use slide_page::{PollLog,PollRank,SERVO_PAGES};
+    #[repr(C,align(4096))]
+    #[derive(Clone)]
+    struct Block([u8;4096]);
+    let mut pages=vec![Block([0;4096]);SERVO_PAGES as usize];
+    let base=pages.as_mut_ptr() as usize;
+    let len=pages.len()*4096;
+    // SAFETY: this test owns every aligned byte and uses only the suffix.
+    let log=unsafe { PollLog::mapped(base,len) }.unwrap();
+    let mut rank=PollRank::default();
+    assert_eq!(log.delivery(),None);
+    for t in 1..=10_000u64 {
+        let a=t*1_000_000;
+        let last=if t==1 {0} else {a-5};
+        let stages=[a+2,a+4,a+4,a+6];
+        rank.note(log,[t,a,a,last,a,1,0,0,0,a,a+1,1,0,1,0]).unwrap();
+        if t==1 {
+            for (tick,now,sent,v) in [(2,1,2,stages),(1,0,1,stages),(1,2,1,stages),
+                (1,1,1,[0,1,2,3]),(1,1,2,[2,1,2,3]),(1,1,2,[1,3,2,4]),(1,1,2,[1,2,4,3])] {
+                assert_eq!(rank.sent(tick,now,sent,v),None);
+            }
+        }
+        let span=if t==9 || t==10_000 { 1_200_000 } else { t-1 };
+        rank.sent(t,a,a+span,stages).unwrap();
+        assert_eq!(rank.sent(t,a,a+span,stages),None);
+        if t==1 {
+            rank.seal(log);
+            assert_eq!(log.delivery(),Some([1,1,a+2,a+4,a+4,a+6]));
+        }
+    }
+    rank.seal(log);
+    assert_eq!(log.delivery(),Some([10_000,9,9_000_002,9_000_004,9_000_004,9_000_006]));
+    assert_eq!(log.count(),Some(10_000));
+    println!("SEND_AUDIT attempts=10000 invalid=7 first_tie=9");
+}

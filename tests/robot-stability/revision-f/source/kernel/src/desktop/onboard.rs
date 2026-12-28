@@ -986,6 +986,7 @@ impl Lab {
                         trace(b'X',&[dumped]);
                         crate::kprintln!("[SERVO] drained={} after_reap=true",dumped);
                         proc::servo_irq_report();
+                        super::compositor::scanout_device::retire_flips();
                         // The measured interval has ended and the three writers
                         // are reaped. Do not emit from an IRQ or a live worker.
                         // SAFETY: the same size and physical report base
@@ -995,6 +996,9 @@ impl Lab {
                         } {
                             if let Some(count)=polls.count() {
                                 crate::kprintln!("[SERVO] polled={} retained={}",count,super::slide_page::POLL_PEAKS);
+                                if let Some([seen,tick,a,b,c,d])=polls.delivery() {
+                                    crate::kprintln!("[SERVO] delivery={} peak={} marks={} {} {} {}",seen,tick,a,b,c,d);
+                                }
                                 for i in 0..super::slide_page::POLL_PEAKS {
                                     if let Some(v)=polls.row(i) {
                                         crate::kprintln!("[POLL] {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",

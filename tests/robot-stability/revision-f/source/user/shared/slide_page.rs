@@ -111,7 +111,7 @@ impl ReadPeaks {
 // every call and pacing interval since the preceding completed report.
 pub const POLL_PEAKS: usize = 7;
 #[repr(C)]
-pub struct PollLog([Page<15>; POLL_PEAKS], Page<1>);
+pub struct PollLog([Page<15>; POLL_PEAKS], Page<7>);
 const POLL_OFFSET: usize = 4096 + core::mem::size_of::<ServoLog>();
 const _: () = assert!(POLL_OFFSET % core::mem::align_of::<PollLog>() == 0
     && core::mem::size_of::<PollLog>() == 960
@@ -134,12 +134,21 @@ impl PollLog {
     pub fn count(&self) -> Option<u64> { self.1.read().map(|v| v[0]) }
     #[cfg(any(target_os = "uefi", test))]
     pub fn row(&self, i: usize) -> Option<[u64; 15]> { self.0.get(i)?.read() }
+
+    // Six words that were padding in the existing cache-line-sized seal.
+    #[cfg(any(target_os = "uefi", test))]
+    pub fn delivery(&self) -> Option<[u64;6]> {
+        let [_,seen,tick,a,b,c,d] = self.1.read()?;
+        Some([seen,tick,a,b,c,d])
+    }
 }
 
 #[cfg(not(target_os = "uefi"))]
 #[derive(Default)]
 pub struct PollRank {
     delays: [u64; POLL_PEAKS],
+    delivery: [u64;6],
+    longest: u64,
     tick: u64,
     minimum: usize,
 }
@@ -182,7 +191,29 @@ impl PollRank {
         Some(())
     }
 
-    pub fn seal(&self, log: &PollLog) { log.1.publish(&[self.tick]); }
+    // Record only after the original end clock. No release, safety
+    // decision or wire message depends on a diagnostic stamp.
+    #[inline(never)]
+    pub fn sent(&mut self, tick:u64, decision:u64, sent:u64, stages:[u64;4]) -> Option<()> {
+        let span=sent.checked_sub(decision)?;
+        let [a,b,c,d]=stages;
+        if decision==0 || tick!=self.tick || tick!=self.delivery[0]+1 || tick>SERVO_COUNT as u64 ||
+           a==0 || a>b || b>c || c>d {
+            return None;
+        }
+        if tick==1 || span>self.longest {
+            self.longest=span;
+            self.delivery=[tick,tick,a,b,c,d];
+        } else {
+            self.delivery[0]=tick;
+        }
+        Some(())
+    }
+
+    pub fn seal(&self, log: &PollLog) {
+        let [seen,tick,a,b,c,d]=self.delivery;
+        log.1.publish(&[self.tick,seen,tick,a,b,c,d]);
+    }
 }
 
 // Exercise both recording paths before the first deadline. This routine
@@ -212,6 +243,7 @@ pub fn rehearse_timing() -> Option<()> {
              start+8,start+13,5,3,10,lag+1]
         };
         rank.note(&log,row)?;
+        rank.sent(tick,wake,wake+lag,[start+14,start+15,start+16,start+17])?;
     }
     rank.seal(&log);
     // Tick 17 must have replaced the first read. The seven
@@ -219,7 +251,7 @@ pub fn rehearse_timing() -> Option<()> {
     // 15,16,17,11,12,13,14. Tick 18 must not displace a peak.
     if cells[0].read()?[0]!=17 || cells[15].read()?[0]!=16 ||
         log.0[0].read()?[0]!=15 || log.0[2].read()?[0]!=17 ||
-        log.0[3].read()?[0]!=11 || log.1.read()?[0]!=18 { return None; }
+        log.0[3].read()?[0]!=11 || log.1.read()?[..3]!=[18,18,17] { return None; }
     Some(())
 }
 

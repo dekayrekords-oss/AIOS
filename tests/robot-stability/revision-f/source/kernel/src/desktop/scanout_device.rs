@@ -12,6 +12,39 @@ static COUNT: AtomicU32 = AtomicU32::new(0);
 static RECEIPT: AtomicU32 = AtomicU32::new(0);
 static SEEDED: AtomicBool = AtomicBool::new(false);
 static FAULT: AtomicBool = AtomicBool::new(false);
+static REPORTED: AtomicBool = AtomicBool::new(false);
+
+
+// Only the simulated onboard servo workload defers success announcements.
+// The BSP is the sole compositor. Capture actual page IDs after submit()
+// succeeds, even if two presents occur between calls to report(). Never
+// infer a successful page from the ordinal alone. The first stays live.
+static MILESTONES: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
+static RETIRED: AtomicBool = AtomicBool::new(false);
+
+fn milestone(n: u32) -> Option<usize> {
+    match n {
+        2 => Some(0),
+        3 => Some(1),
+        v if v >= 4 && v.is_power_of_two() => Some(v.trailing_zeros() as usize),
+        _ => None,
+    }
+}
+
+pub(in crate::desktop) fn retire_flips() {
+    if !super::super::robot_port::servo() || RETIRED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let count = COUNT.load(Ordering::Acquire);
+    crate::kprintln!("[SCANOUT] retired transfers={}", count);
+    for (slot, entry) in MILESTONES.iter().enumerate() {
+        let value = entry.load(Ordering::Acquire);
+        if value != 0 {
+            let n = if slot < 2 { slot as u32 + 2 } else { 1u32 << slot };
+            crate::kprintln!("[SCANOUT] flip={} page={}", n, value);
+        }
+    }
+}
 
 fn out(port: u16, word: u16) {
     // SAFETY: fixed DISPI ports on the checked, explicitly requested virtual VGA.
@@ -161,7 +194,13 @@ pub(super) fn present(
     if let Some(page) = result {
         let n = COUNT.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         if n <= 3 || n.is_power_of_two() {
-            RECEIPT.store((n << 2) | page as u32, Ordering::Release);
+            if n == 1 || !super::super::robot_port::servo() || RETIRED.load(Ordering::Acquire) {
+                RECEIPT.store((n << 2) | page as u32, Ordering::Release);
+            } else if let Some(i) = milestone(n) {
+                if MILESTONES[i].compare_exchange(0, page as u32, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                    FAULT.store(true, Ordering::Release);
+                }
+            }
         }
         // Report logical damage only. Historical tile repair is internal.
         Some(report.pixels)
@@ -178,7 +217,15 @@ pub(super) fn report() {
     if SEEDED.swap(false, Ordering::AcqRel) {
         crate::kprintln!("[SCANOUT] initialized pages={} before_control=true", PAGES);
     }
-    match RECEIPT.swap(0, Ordering::AcqRel) {
+    let bits = RECEIPT.swap(0, Ordering::AcqRel);
+    if super::super::robot_port::servo() && FAULT.load(Ordering::Acquire) {
+        // A later successful transfer cannot overwrite the failure.
+        if !REPORTED.swap(true, Ordering::AcqRel) {
+            crate::kprintln!("[SCANOUT] transfer refused");
+        }
+        return;
+    }
+    match bits {
         0 => (),
         u32::MAX => crate::kprintln!("[SCANOUT] transfer refused"),
         bits => crate::kprintln!("[SCANOUT] flip={} page={}", bits >> 2, bits & 3),

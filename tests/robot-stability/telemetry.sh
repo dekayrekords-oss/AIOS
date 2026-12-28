@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "136c875a8f07a0471f0d0b6ff4bc8e528b683ecbc35cd6ed74d9e89d655520ab  telemetry.rs" | sha256sum --check
+echo "8d41026c1d647a50fab7261d83578f6a1586cf220c951c103ba7f45a6e8d4e08  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -103,19 +103,19 @@ assert ctrl.index("if lease.servo()") < ctrl.index("has_lead(lease.arm,before,12
 assert "if !lease.live(wake) || !has_lead(lease.arm,wake,4*crate::slide_page::MS)" in ctrl
 j=ctrl.index("fn has_lead(")
 code+=ctrl[j:ctrl.index("\n}",j)+2]+"\n"
-assert ctrl.index("let (sample,next,now)=receive_step") < ctrl.index("Release::at(due,now)") < ctrl.index("let end=publish_step(")
+assert ctrl.index("let (sample,next,now)=receive_step") < ctrl.index("Release::at(due,now)") < ctrl.index("let (end,sent,stages)=publish_step(")
 sample=ctrl[ctrl.index("fn receive_step("):]
 sample=sample[:sample.index("\n}")]
 assert sample.count("read_stamp()")==4
 assert sample.index("let start=read_stamp()") < sample.index("v.observation()") < sample.index("let vision=read_stamp()") < sample.index("bus::newest(")
 assert sample.index("bus::newest(") < sample.index("let advice=read_stamp()") < sample.index("let now=clock_ns()") < sample.index("*marks=[start,vision,advice,read_stamp()]")
 lab=ctrl[ctrl.index("if lease.servo()"):ctrl.index("'run: loop {")]
-assert lab.index("let end=publish_step(") < lab.index("due=edge.next_ns;") < lab.index("peaks.note(") < lab.index("peaks.seal(") < lab.index("tx.socket.close()")
+assert lab.index("let (end,sent,stages)=publish_step(") < lab.index("due=edge.next_ns;") < lab.index("peaks.note(") < lab.index("peaks.seal(") < lab.index("tx.socket.close()")
 assert lab.count("peaks.note(")==1 and "kprintln!" not in lab
 assert lab.index("let start=userlib::rdtsc()")<lab.index("let t=clock_ns()")<lab.index("if !lease.live(t)")<lab.index("if t>=due")<lab.index("servo_wait_cycles(polls[0],due-t)")<lab.index("for _ in 0..16")<lab.rindex("if !lease.live(t)")<lab.index("if !poll_again(")<lab.index("let mut marks")
 assert lab.index("let a=read_stamp();") < lab.index("let t=clock_ns();") < lab.index("let b=read_stamp();")
 assert lab.index("if !lease.live(t)") < lab.index("if t>=due") < lab.index("let reserve=reserve_due(wake,due)")
-assert lab.index("let end=publish_step(") < lab.index("let after=read_stamp();") < lab.index("rank.note(") < lab.index("rank.seal(") < lab.index("tx.socket.close()")
+assert lab.index("let (end,sent,stages)=publish_step(") < lab.index("let after=read_stamp();") < lab.index("rank.note(") < lab.index("rank.seal(") < lab.index("tx.socket.close()")
 assert src.index("trace(b'X',") < src.index("polls.count()") < src.index("polls.row(i)") < src.index("[POLL]")
 assert lab.index("let reserve=reserve_due(wake,due)")<lab.index("receive_step(v,&rx,wake,reserve,")<lab.index("if !lease.live(now)")<lab.index("Release::at(due,now)")
 assert lab.index("edge.skipped+u64::from(overrun),reserve)?") < lab.index("due=edge.next_ns;")
@@ -192,6 +192,13 @@ assert src.count("self.receipt=Some(note);")==1 and src.count("pair.receipt.take
 assert src.index("v.feed.announce(")<src.index("self.receipt=Some(note);")<src.index("if pair.maintain(now)")<src.index("pair.receipt.take()")<src.index("pair.summarize(")
 device=Path("revision-f/source/kernel/src/desktop/scanout_device.rs").read_text()
 assert device.count("self.seed = super::super::robot_port::servo();")==1
+ms=device.index("fn milestone(")
+code+=device[ms:device.index("\n}",ms)+2]+"\n"
+assert device.index("LOCKED.try_lock()?.submit(")<device.index("MILESTONES[i].compare_exchange(")
+assert src.index("proc::servo_irq_report();")<src.index("scanout_device::retire_flips();")<src.index("polls.delivery()")
+tx=ctrl[ctrl.index("fn publish_step("):ctrl.index("fn has_lead(")]
+assert tx.index("let encoded=read_stamp();")<tx.index("tx.publish_polled(")<tx.index("let delivered=read_stamp();")<tx.index("let sent=clock_ns();")<tx.index("let confirmed=read_stamp();")<tx.index("history.record(")<tx.index("let end=clock_ns();")
+assert lab.index("let after=read_stamp();")<lab.index("rank.note(")<lab.index("rank.sent(")<lab.index("rank.seal(")
 assert device.index("LOCKED.try_lock()?.submit(")<device.index("SEEDED.store(true,")<device.index("SEEDED.swap(false,")
 vm=Path("revision-f/source/kernel/src/mm/vmm.rs").read_text()
 space=Path("revision-f/source/kernel/src/mm/address_space.rs").read_text()
@@ -220,6 +227,8 @@ grep -Fq 'ADVICE_RESERVE wakes=1000001 ordinary=750000 flags=160 extremes=6' "$o
 grep -Fq 'REHEARSAL banks=16 lead_cases=18 live_writes=0' "$out/wire.log"
 grep -Fq 'POLL_TRACE windows=10000 retained=7 suffix_bytes=960 guards=4' "$out/wire.log"
 grep -Fq 'POLL_REFUSALS invalid=19 duplicate=1 sealed=1' "$out/wire.log"
+grep -Fq 'SEND_AUDIT attempts=10000 invalid=7 first_tie=9' "$out/wire.log"
+grep -Fq 'FLIP_SLOTS indices=32 small=65536' "$out/wire.log"
 grep -Fq 'READ_PEAKS windows=10000 kept=16 pages=314 mapping_rejections=5' "$out/wire.log"
 grep -Fq 'READ_PEAK_REFUSALS rejected=9 sealed=1' "$out/wire.log"
 grep -Fq 'WIRE_BATCH rows=903 bytes=86688 marker=120' "$out/wire.log"

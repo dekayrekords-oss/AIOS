@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "89448bf983a71b0dad7e745045403665c3c49ef6fcb10f2fbb79a90ba4204bf2",
+    "runner.py": "dcff83cfad550da64630d1c53460bb4adce52bb1632bcc007535eb540d90b810",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -1619,6 +1619,56 @@ def poll_controls():
     print("POLL_CONTROLS good=1 refused=%d"%len(bad),flush=True)
 
 
+def tail_evidence(log,rows,show=True):
+    # No in-mission output apart from the first flip and failures. A
+    # successful sparse entry comes from the observed DISPI page value.
+    transfers=re.findall(rb"(?m)^\[SCANOUT\] retired transfers=(\d+)\r?$",log)
+    need(len(transfers)==log.count(b"[SCANOUT] retired")==1,"transfer count")
+    count=int(transfers[0])
+    need(3<=count<2**32,"transfer range")
+    prefix=b"[SCANOUT] flip="
+    seen=[tuple(map(int,x)) for x in re.findall(rb"(?m)^\[SCANOUT\] flip=(\d+) page=(\d+)\r?$",log)]
+    ordered=[1,2,3]+[1<<p for p in range(2,count.bit_length())]
+    need(seen==[(v,(v-1)%3+1) for v in ordered] and log.count(prefix)==len(seen),
+         "page milestone readbacks")
+    drained=b"[SERVO] drained="
+    mark=b"[SCANOUT] retired transfers="
+    seal=b"[SERVO] delivery="
+    need(log.count(drained)==log.count(seal)==log.count(CLOSED)==1 and
+         log.index(prefix)<log.index(drained)<log.index(mark)<log.index(prefix+b"2 page=") and
+         log.rindex(prefix)<log.index(seal)<log.index(CLOSED),"postmortem order")
+    receipt=re.findall(rb"(?m)^\[SERVO\] delivery=(\d+) peak=(\d+) marks=(\d+) (\d+) (\d+) (\d+)\r?$",log)
+    need(len(receipt)==1 and bool(rows),"publication seal")
+    n,t,a,b,c,d=map(int,receipt[0])
+    peak=max(rows,key=lambda r:r[3]-r[2])
+    need(n==len(rows) and t==peak[0] and 0<a<=b<=c<=d<2**64,"publication maximum")
+    if show:
+        print("DELIVERY_AUDIT",n,t,peak[3]-peak[2],a,b,c,d,"transfers",count,flush=True)
+
+
+def tail_controls():
+    rows=[[1,6,10,10],[2,10,11,29],[3,29,30,48]]
+    first=b"[SCANOUT] flip=1 page=1\n"
+    data=b"[SERVO] drained=3 after_reap=true\r\n[SCANOUT] retired transfers=9\r\n"
+    bank=b"[SCANOUT] flip=2 page=2\n[SCANOUT] flip=3 page=3\n[SCANOUT] flip=4 page=1\n[SCANOUT] flip=8 page=2\n"
+    tag=b"[SERVO] delivery=3 peak=2 marks=2 3 3 7\r\n"
+    good=first+data+bank+tag+CLOSED+b"\n"
+    tail_evidence(good,rows,False)
+    bad=[good.replace(data,b""), good+tag,good+first,good.replace(bank,b""),
+         good.replace(b"transfers=9",b"transfers=16"),good.replace(b"flip=3 page=3",b"flip=3 page=2"),
+         first+bank+data+tag+CLOSED+b"\n",good.replace(b"delivery=3",b"delivery=2"),
+         good.replace(b"peak=2",b"peak=3"),good.replace(b"peak=2",b"peak=1")]
+    for delta in [b"0 3 3 7",b"2 3 1 7",b"2 3 4 3",b"4 1 3 7",b"2 3 3 18446744073709551616"]:
+        bad.append(good.replace(b"2 3 3 7",delta))
+    for altered in bad:
+        try:
+            tail_evidence(altered,rows,False)
+        except RuntimeError:
+            continue
+        raise RuntimeError("invalid retired evidence accepted")
+    print("RETIRE_CONTROLS good=1 refused=%d"%len(bad),flush=True)
+
+
 def check_servo(run, log):
     source = run / "vision.bin"
     need(0 < source.stat().st_size <= 3*1024*1024, "bounded trace")
@@ -1713,6 +1763,7 @@ def check_servo(run, log):
         print("EYE_CHUNK",off,frozen[off:off+3000])
     input_times(log,ctrl)
     poll_times(log,arm,ctrl)
+    tail_evidence(log,ctrl)
     # All 300 intervals must return a classification to the controller.
     # Exposure 301 is the terminal sample, with no further release due.
     covered = (list(shots)==list(range(1,302)) and confirmed==set(range(1,301))
@@ -1946,6 +1997,7 @@ def simulate(mode, run, media, verify):
     camera_controls()
     input_controls()
     poll_controls()
+    tail_controls()
     timer_controls()
     reserve_controls()
     with workers() as masks:
