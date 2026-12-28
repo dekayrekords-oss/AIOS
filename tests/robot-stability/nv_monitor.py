@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "87ca263d339af7f6fe9b4ab6df3bd4f83be5ed7f3b063df9deb0dc9b6a04b771",
-    "from-fat.efi": "87ca263d339af7f6fe9b4ab6df3bd4f83be5ed7f3b063df9deb0dc9b6a04b771",
-    "base.img": "7d62fef70f9743f1ef625916980b40662a1ebeac5476071807470cfd38e69198"
+    "aios-kernel.efi": "13cffce6f7fa9dc730eb5c5b9fc14d2454cee30854ebf55749bc26a315da64a7",
+    "from-fat.efi": "13cffce6f7fa9dc730eb5c5b9fc14d2454cee30854ebf55749bc26a315da64a7",
+    "base.img": "46cfbc8e642e07246ab6565c2af3a4dc0140e5c082d09a3d003db6836b91fbcb"
 }
 SOURCE = {
     "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
@@ -896,6 +896,12 @@ def retired(run):
     need(len(reads)==raw.count(b"[ONBOARD] bsp_reads=")==1 and int(reads[0])>=1000,
          "expected bounded supervisor activity and restoration")
     print("BSP_READ_WAITS",int(reads[0]),"disabled=true",flush=True)
+    snapshots=re.findall(rb"\[ONBOARD\] poll_budget=\[(\d+), (\d+), (\d+), (\d+), (\d+), (\d+)\]",raw)
+    need(len(snapshots)==raw.count(b"[ONBOARD] poll_budget=")==1,"missing controller snapshot")
+    frame,rate,calls,hints,extra,caps=map(int,snapshots[0])
+    need(0<frame<=301 and 100_000_000<=rate<=10_000_000_000 and 0<hints<=calls
+         and 127*caps<=extra<=127*hints,"controller timing bounds")
+    print("POLL_SNAPSHOT",frame,rate,calls,hints,extra,caps,flush=True)
     startup = re.findall(rb"\[ONBOARD\] startup resumed2=([1-9]\d*) resumed3=([1-9]\d*)", raw)
     loaded = re.findall(rb"\[ONBOARD\] loaded_ms=\[Some\((\d+)\), Some\((\d+)\), Some\((\d+)\)\]", raw)
     need(len(startup) == raw.count(b"[ONBOARD] startup ") == 1 and
@@ -1355,11 +1361,11 @@ def input_times(log,rows,show=True):
             j=min(range(16),key=lambda idx:keep[idx][0])
             if item>keep[j][0]:
                 keep[j]=(item,tick)
-    need(keep==[(v[3]-v[2],v[1]) for v in peaks],"acquisition identity at each index")
     if show:
         print("READ_HZ",hz,"samples",len(rows))
         for entry in peaks:
             print("READ_TSC",*entry)
+    need(keep==[(v[3]-v[2],v[1]) for v in peaks],"acquisition identity at each index")
     return peaks
 
 
