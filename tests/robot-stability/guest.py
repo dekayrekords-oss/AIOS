@@ -34,9 +34,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "d3966f27ffbe2ce02fd0ca89faa84705c06643e86702aec6e9bb289568b800a5",
-    "from-fat.efi": "d3966f27ffbe2ce02fd0ca89faa84705c06643e86702aec6e9bb289568b800a5",
-    "base.img": "fc559fe1b3e081f8e4e2be71722c3e04bc216c7047535468d657334e35a4766e"
+    "aios-kernel.efi": "f419ac5a0ad9724b618b3c4dc2bfcf2c8a081ae2ad37b45b931028ea17c5871e",
+    "from-fat.efi": "f419ac5a0ad9724b618b3c4dc2bfcf2c8a081ae2ad37b45b931028ea17c5871e",
+    "base.img": "bb9f30abef4c24114730d233ae9b07934b191aca88e3f5be712a9611df41cae6"
 }
 SOURCE = {
     "display.py": "3bf7801e9b418b20b2217ce4e01b426dbf77b2691eb9305697b127a60d73d12e",
@@ -370,6 +370,23 @@ def retire(run):
     need(0 <= ctrl <= model <= vision < 3000 and b"[ONBOARD] readiness timeout" not in raw,
          "startup deadline")
     print("STARTUP_IDLE", int(startup[0][0]), int(startup[0][1]), ctrl, model, vision)
+    switches = re.findall(rb"\[ONBOARD\] deferred kept=(\d+) switched=(\d+)", raw)
+    ranked = re.findall(rb"\[ONBOARD\] peak=(\[[0-9, ]+\])", raw)
+    totals = re.findall(rb"\[ONBOARD\] release=(\[[0-9, ]+\])", raw)
+    epochs = re.findall(rb"\[ONBOARD\] armed=(\d+) ", raw)
+    need(len(switches) == len(ranked) == len(totals) == len(epochs) == 1, "dispatch trace")
+    kept, switched = map(int, switches[0])
+    peak = json.loads(ranked[0])
+    counts = json.loads(totals[0])
+    arm = int(epochs[0])
+    need(kept > 0 and len(peak)==7 and len(counts)==15, "bounded early return exercised")
+    tick, due, published, prior, resume, polled, stamp = peak
+    need(tick > 0 and due >= arm and (due-arm)%4_000_000 == 0 and
+         published <= polled and (not prior or published <= prior < due) and
+         (not resume or published <= resume <= polled) and due <= polled <= stamp and
+         stamp-due == counts[12] and due-arm == counts[13], "peak capture chronology")
+    print("CONTROL_RETURN", kept, switched, "peak", tick, "poll_ns", polled-due,
+          "snapshot_ns", stamp-polled)
     pairs = re.findall(rb"\[ONBOARD\] reaped lane=(\d) pid=\d+ rc=0 mask=(\d+) last=(\d+) moves=0 ", raw)
     need(sorted(pairs) == [(b"0", b"2", b"1"), (b"1", b"4", b"2"), (b"2", b"8", b"3")], "lane retirement")
     flips = [(int(n), int(page)) for n, page in re.findall(rb"\[SCANOUT\] flip=(\d+) page=(\d+)", raw)]
