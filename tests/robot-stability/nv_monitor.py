@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "aa68960db483da215a16917841f0617fe6b0ea39fa00402ee9a050ae1d676956",
-    "from-fat.efi": "aa68960db483da215a16917841f0617fe6b0ea39fa00402ee9a050ae1d676956",
-    "base.img": "79f250a1d9699e4fc887f18fc67cdb05747086690e30c164308d00dc85b3a609"
+    "aios-kernel.efi": "d9e47a84212087981723d0deaa4d54606d0d215212525c7c2ce838877dc2bfc3",
+    "from-fat.efi": "d9e47a84212087981723d0deaa4d54606d0d215212525c7c2ce838877dc2bfc3",
+    "base.img": "aedd140b2c25044f07b33191613c609dd224f8b845adef6da1d25eca7f8d40f1"
 }
 SOURCE = {
     "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
@@ -922,6 +922,21 @@ def retired(run):
     need(len(resumed) == 1 and raw.count(b"[ONBOARD] idle ") == 1 and
          b"[ONBOARD] worker " not in raw, "worker resumes and AP wake")
     print("WORKER_IDLE model", int(resumed[0][0]), "vision", int(resumed[0][1]), "restored", 1)
+    seed=b"[SCANOUT] initialized pages=3 before_control=true"
+    note=re.findall(rb"\[ONBOARD\] activation_done=(\d+) deferred=true\r?\n",raw)
+    armed=re.findall(rb"\[ONBOARD\] armed=(\d+) ctrl=(\d+) model=(\d+) stop=(\d+)\r?\n",raw)
+    need(raw.count(seed)==raw.count(b"[SCANOUT] initialized ")==1 and
+         raw.index(seed)<raw.index(b"[SCANOUT] flip=1 page=1")<raw.index(b"[ONBOARD] init=") and
+         len(armed)==len(note)==raw.count(b"[ONBOARD] activation_done=")==1,
+         "virtual boot pages or retired receipt")
+    arm,ctrl,model,until=map(int,armed[0])
+    ready=int(note[0])
+    need(ctrl!=model and until-arm==10_000_000_000 and arm>20_000_000 and
+         arm-20_000_000<=ready<until and raw.count(b"[ONBOARD] reaped lane=")==3 and
+         raw.index(b"[ONBOARD] idle ")<raw.rindex(b"[ONBOARD] reaped lane=")<
+         raw.index(b"[ONBOARD] armed=")<raw.index(b"[ONBOARD] activation_done=")<
+         raw.index(CLOSED),"activation timing or retirement")
+    print("BOOT_HANDOFF",arm,ready,until,arm-ready,flush=True)
     counts = re.findall(rb"\[ONBOARD\] sched hz=(\d+) samples=(\d+) slow=(\d+)", raw)
     events = re.findall(rb"\[ONBOARD\] wait start=(\d+) span=(\d+) owner=(\d+)", raw)
     need(len(counts) == raw.count(b"[ONBOARD] sched ") == 1, "scheduler counters")
