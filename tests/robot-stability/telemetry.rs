@@ -925,6 +925,22 @@ fn reserve_checks_every_delayed_wake_and_preserves_ordinary_advice_errors() {
 }
 
 #[test]
+fn readback_rehearsal_requires_no_grants_and_never_borrows_mission_time() {
+    for _ in 0..16 { assert_eq!(slide_page::rehearse_timing(),Some(())); }
+    let mut cases=0;
+    for margin in [4*MS,12*MS] {
+        for (arm,now) in [(0,0),(20*MS,0),(20*MS,1),(20*MS,20*MS-margin),
+                (20*MS,20*MS-margin+1),(20*MS,20*MS),(20*MS,20*MS+1),
+                (u64::MAX,u64::MAX-margin),(1,u64::MAX)] {
+            let expected=now!=0 && (arm as i128 - now as i128)>=margin as i128;
+            assert_eq!(has_lead(arm,now,margin),expected);
+            cases+=1;
+        }
+    }
+    println!("REHEARSAL banks=16 lead_cases={} live_writes=0",cases);
+}
+
+#[test]
 fn release_probes_are_disjoint_and_keep_exact_ties() {
     use slide_page::{PollLog, PollRank, ServoLog, POLL_PEAKS, SERVO_COUNT, SERVO_PAGES};
     use core::mem::size_of;

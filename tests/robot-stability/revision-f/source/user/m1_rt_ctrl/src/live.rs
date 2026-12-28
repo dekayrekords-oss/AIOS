@@ -123,10 +123,17 @@ fn publish_step(
     Ok(end)
 }
 
+// Rehearsal is never a release. Spending the lead-in is optional,
+// but missing any part of the fixed mission still fails the trial.
+fn has_lead(arm: u64, now: u64, margin: u64) -> bool {
+    now != 0 && arm.checked_sub(now).is_some_and(|left| left >= margin && left != 0)
+}
+
 // Boot-time loopback. It has its own channel, state, safety journal and
 // report. It cannot access the real transmitter or publish a live sample.
 #[inline(never)]
-fn preflight(input: &crate::vision::Input<'_>, rx:&aios_bus::sys::LatestSubscriber) -> Result<(),isize> {
+fn preflight(input: &crate::vision::Input<'_>, rx:&aios_bus::sys::LatestSubscriber,
+             refresh: Option<&bus::Lease>) -> Result<(),isize> {
     use aios_bus::{Region,Config,LatestPublisher};
     use crate::slide_page::{Page, SENSOR_TTL};
     use crate::vision_wire::Journal;
@@ -160,6 +167,11 @@ fn preflight(input: &crate::vision::Input<'_>, rx:&aios_bus::sys::LatestSubscrib
         // Distinct, previously zeroed, 64-byte aligned storage per write.
         let row=unsafe { Page::<15>::mapped(emit.as_mut_ptr() as usize,128) }.ok_or(58isize)?;
         let wake=clock_ns();
+        if let Some(lease)=refresh {
+            if !lease.live(wake) || !has_lead(lease.arm,wake,4*crate::slide_page::MS) {
+                break;
+            }
+        }
         let mut scratch=[0;4];
         let reserve=index%2==1;
         let (_, seen, now)=receive_step(input,rx,wake,reserve,&mut buf,&mut scratch)?;
@@ -209,7 +221,8 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
     let history =
         unsafe { History::mapped(map.base() as usize, map.mapped_len()) }.ok_or(37isize)?;
     if vision && map.mapped_len()==4096*crate::slide_page::SERVO_PAGES as usize {
-        preflight(input.as_ref().ok_or(62isize)?, &rx)?;
+        preflight(input.as_ref().ok_or(62isize)?, &rx,None)?;
+        crate::slide_page::rehearse_timing().ok_or(65isize)?;
     }
     let mut rail = Rail::new();
     rail.data[31] = READY;
@@ -242,6 +255,13 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
         // existing report. No other writer and no I/O from this loop.
         let log=unsafe { ServoLog::mapped(map.base() as usize,map.mapped_len()) }.ok_or(47isize)?;
         let v=input.as_mut().ok_or(48isize)?;
+        // The initial loopback preceded the last peer's address-space
+        // setup. Revisit code on this vCPU only in the existing lead-in.
+        // No access to the live sender, diagnostic pages or camera writer.
+        let before=clock_ns();
+        if has_lead(lease.arm,before,12*MS) && lease.live(before) {
+            preflight(v,&rx,Some(&lease))?;
+        }
         let mut due=lease.arm;
         let mut skipped=0;
         let mut overrun=false;

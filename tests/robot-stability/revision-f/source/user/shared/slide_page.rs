@@ -64,6 +64,12 @@ impl ReadPeaks {
     // dynamic storage, wall clock reads or retry paths in the controller.
     pub fn note(&mut self, log: &ServoLog, tick: u64, wake: u64, now: u64,
                 marks: [u64;4]) -> Option<()> {
+        self.record(&log.1,tick,wake,now,marks)
+    }
+
+    #[inline(never)]
+    fn record(&mut self, cells: &[Page<7>; READ_PEAKS], tick: u64, wake: u64, now: u64,
+              marks: [u64;4]) -> Option<()> {
         let elapsed = now.checked_sub(wake)?;
         if tick != self.tick + 1 || tick > SERVO_COUNT as u64 || wake == 0 ||
             marks[0] == 0 || marks[0] > marks[1] || marks[1] > marks[2] || marks[2] > marks[3] {
@@ -78,7 +84,7 @@ impl ReadPeaks {
             return Some(());
         };
         self.elapsed[i] = elapsed;
-        log.1[i].publish(&[tick,wake,now,marks[0],marks[1],marks[2],marks[3]]);
+        cells[i].publish(&[tick,wake,now,marks[0],marks[1],marks[2],marks[3]]);
         if tick <= READ_PEAKS as u64 {
             if elapsed < self.elapsed[self.minimum] { self.minimum = i; }
         } else {
@@ -138,6 +144,7 @@ pub struct PollRank {
 impl PollRank {
     // Do not affect the control path on a malformed diagnostic. The seal
     // then stays short and the independent observer rejects the trial.
+    #[inline(never)]
     pub fn note(&mut self, log: &PollLog, row: [u64; 15]) -> Option<()> {
         let [tick, due, wake, finished, first, count, a, t, b, c, d, call, gap, total, jump] = row;
         let delay = wake.checked_sub(due)?;
@@ -172,6 +179,44 @@ impl PollRank {
     }
 
     pub fn seal(&self, log: &PollLog) { log.1.publish(&[self.tick]); }
+}
+
+// Exercise both recording paths before the first deadline. This routine
+// takes no grants and cannot access or seal the actual evidence banks.
+// The inputs are private test vectors, never sensor data or clock reads.
+#[cfg(not(target_os = "uefi"))]
+#[inline(never)]
+pub fn rehearse_timing() -> Option<()> {
+    fn blank<const N: usize>() -> Page<N> {
+        Page { revision: AtomicU64::new(0), data: core::array::from_fn(|_| AtomicU64::new(0)) }
+    }
+    let cells=core::array::from_fn(|_| blank());
+    let mut reads=ReadPeaks::default();
+    let log=PollLog(core::array::from_fn(|_| blank()),blank());
+    let mut rank=PollRank::default();
+    for tick in 1..=18u64 {
+        let due=MS*tick;
+        let lag=if tick==18 { 0 } else { tick };
+        let wake=due+lag;
+        let start=tick*10_000_000;
+        let prev=if tick==1 { 0 } else { start-1024 };
+        reads.record(&cells,tick,wake,wake+lag,[start,start+1,start+2,start+3])?;
+        let row=if tick%2==0 {
+            [tick,due,wake,prev,start,1,0,0,0,start,start+5,5,0,5,lag]
+        } else {
+            [tick,due,wake,prev,start,2,start,due-1,start+5,
+             start+8,start+13,5,3,10,lag+1]
+        };
+        rank.note(&log,row)?;
+    }
+    rank.seal(&log);
+    // Tick 17 must have replaced the first read. The seven
+    // retained delays at completion are 11 through 17 in slot order
+    // 15,16,17,11,12,13,14. Tick 18 must not displace a peak.
+    if cells[0].read()?[0]!=17 || cells[15].read()?[0]!=16 ||
+        log.0[0].read()?[0]!=15 || log.0[2].read()?[0]!=17 ||
+        log.0[3].read()?[0]!=11 || log.1.read()?[0]!=18 { return None; }
+    Some(())
 }
 
 pub const SERVO_PAGES:u64 = 1 + (core::mem::size_of::<ServoLog>() as u64).div_ceil(4096);

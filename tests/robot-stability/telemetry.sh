@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "8bee2f197c59e6106f302b7b7d74fad5efd1f021ae80324b2d4ef4f5d50a3bcc  telemetry.rs" | sha256sum --check
+echo "2b2b41f571c05e904e85784bd21624696c1cd9d16a4d3cd132f7878202465c2d  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -88,6 +88,11 @@ ctrl=Path("revision-f/source/user/m1_rt_ctrl/src/live.rs").read_text()
 ordinary=ctrl[ctrl.index("'run: loop {"):]
 assert ordinary.index("let sensed = input") < ordinary.index("let now = if vision") < ordinary.index("grid.release_after_sample") < ordinary.index("history.record(") < ordinary.index("source.note_delay(") < ordinary.index("watch.published(")
 assert ctrl.index("preflight(input.as_ref()") < ctrl.index("bus::Lease::open(") < ctrl.index("if lease.servo()")
+assert ctrl.index("preflight(input.as_ref()") < ctrl.index("rehearse_timing()") < ctrl.index("bus::Lease::open(")
+assert ctrl.index("if lease.servo()") < ctrl.index("has_lead(lease.arm,before,12*MS)") < ctrl.index("preflight(v,&rx,Some(&lease))") < ctrl.index("let mut due=lease.arm;")
+assert "if !lease.live(wake) || !has_lead(lease.arm,wake,4*crate::slide_page::MS)" in ctrl
+j=ctrl.index("fn has_lead(")
+code+=ctrl[j:ctrl.index("\n}",j)+2]+"\n"
 assert ctrl.index("let (sample,next,now)=receive_step") < ctrl.index("Release::at(due,now)") < ctrl.index("let end=publish_step(")
 sample=ctrl[ctrl.index("fn receive_step("):]
 sample=sample[:sample.index("\n}")]
@@ -139,6 +144,7 @@ PY
 rustc --edition=2021 --test -Dwarnings "${flags[@]}" telemetry.rs -o "$out/wire"
 "$out/wire" --nocapture --test-threads=1 | tee "$out/wire.log"
 grep -Fq 'ADVICE_RESERVE wakes=1000001 ordinary=750000 flags=160 extremes=6' "$out/wire.log"
+grep -Fq 'REHEARSAL banks=16 lead_cases=18 live_writes=0' "$out/wire.log"
 grep -Fq 'POLL_TRACE windows=10000 retained=7 suffix_bytes=960 guards=4' "$out/wire.log"
 grep -Fq 'POLL_REFUSALS invalid=19 duplicate=1 sealed=1' "$out/wire.log"
 grep -Fq 'READ_PEAKS windows=10000 kept=16 pages=314 mapping_rejections=5' "$out/wire.log"
