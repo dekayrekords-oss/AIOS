@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "1ec2e28ece0c557d070d456614aabc966297e04d3532e2436635711b90226cf9",
-    "from-fat.efi": "1ec2e28ece0c557d070d456614aabc966297e04d3532e2436635711b90226cf9",
-    "base.img": "5a3c50f4c821fd77ba256c9f6b6abea75feb4ac78e7131f02c2a7d0d8b9b1f5a"
+    "aios-kernel.efi": "f305d591e55fcc6dd3a43872fe7d31154dfba7703af6466a5bf29d06c49e91dc",
+    "from-fat.efi": "f305d591e55fcc6dd3a43872fe7d31154dfba7703af6466a5bf29d06c49e91dc",
+    "base.img": "9dd9f04e467bd5d75ab35332723e234361360f641a3e71be68be145effa12f9e"
 }
 SOURCE = {
     "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
@@ -687,6 +687,69 @@ def restore_observer(shared):
     need(os.sched_getaffinity(0)==shared,"observer not restored")
 
 
+def controller_core(mask,layout,shared,lanes):
+    # Check the four original roles before assigning the two physical cores.
+    # Only the one control thread may run on the pair outside the service
+    # core. The desktop's logical CPU hosts QEMU's I/O pool.
+    home=distinct_lanes(mask,layout,shared,lanes)
+    desk,pair,model,vision=separate_camera(mask,layout,shared,home)
+    need(len(mask)==4 and mask==set(range(4)) and 0 in shared and pair==home[1]|home[3]
+         and desk==home[0] and model==home[2] and vision==shared
+         and len(desk)==len(model)==1 and len(pair)==2 and desk|model==shared
+         and pair.isdisjoint(shared),"unverified controller core")
+    return (desk,pair,model,vision),set(desk)
+
+
+def last_cpu(record,tid,allowed):
+    # /proc/<pid>/task/<tid>/stat field 39 is the last processor.
+    # comm can contain spaces and ')'. Field 3 starts after the last ')'.
+    need(type(record) is str and 0<len(record)<8192 and record.startswith(str(tid)+" (")
+         and ") " in record and type(tid) is int and tid>0,"bad stat header")
+    fields=record.rsplit(") ",1)[1].split()
+    need(len(fields)>=37 and len(fields[0])==1 and fields[0] in "RSDTtWPI"
+         and re.fullmatch("[0-9]{1,4}",fields[36]),"bad processor record")
+    cpu=int(fields[36])
+    need(cpu in allowed,"last CPU outside controller core")
+    return cpu
+
+
+def controller_core_tests():
+    import itertools
+    ok=bad=0
+    for shape in ((0,0,1,1),(0,1,0,1),(0,1,1,0)):
+        layout={i:(0,v) for i,v in enumerate(shape)}
+        for order in itertools.permutations(range(4)):
+            rank={i:(j,1,1) for j,i in enumerate(order)}
+            shared,base=balanced_services(set(layout),layout,rank)
+            lanes,io=controller_core(set(layout),layout,shared,base)
+            assert lanes[1]=={i for i in layout if shape[i]!=shape[0]}
+            assert lanes[3]==shared==lanes[0]|lanes[2] and io==lanes[0]
+            ok+=1
+            for i in range(4):
+                shifted=list(base)
+                shifted[i]=set(base[(i+1)%4])
+                try:
+                    controller_core(set(layout),layout,shared,shifted)
+                except RuntimeError:
+                    bad+=1
+                else:
+                    raise AssertionError("overlapping physical core")
+    line="43 (worker ) 1) S "+"0 "*35
+    for cpu in (2,3):
+        need(last_cpu(line+str(cpu)+" 18 30\n",43,{2,3})==cpu,"comm parsing")
+    denied=0
+    for s in [line+"1",line+"-3",line+"2x",line, line+"3.0",
+              line.replace("43 (","44 (")+"3",line.replace(") S ",") X ")+"2",None]:
+        try:
+            last_cpu(s,43,{2,3})
+        except RuntimeError:
+            denied+=1
+        else:
+            raise AssertionError("invalid control task status")
+    need((ok,bad,denied)==(72,288,8),"control core tests")
+    print("CORE_CONTROLS valid=72 refused=288 stat=2 denied=8",flush=True)
+
+
 @contextlib.contextmanager
 def workers():
     before = os.sched_getaffinity(0)
@@ -699,6 +762,7 @@ def workers():
     reserved_controls()
     distinct_controls()
     engine_controls()
+    controller_core_tests()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
     time.sleep(12)
@@ -714,8 +778,8 @@ def workers():
     ctrl, = lanes[1]
     need(shared and all(layout[c] != layout[ctrl] for c in shared),
          "auxiliary work on controller core")
-    lanes = distinct_lanes(before,layout,shared,lanes)
-    print("DISTINCT_LANES",ctrl,"vision",min(lanes[3]),"services",sorted(shared),flush=True)
+    lanes,io=controller_core(before,layout,shared,lanes)
+    print("CORE_LANES",ctrl,"control",sorted(lanes[1]),"services",sorted(shared),flush=True)
     print("OBSERVER_MASK physical_core_excluded=true ram_prefaulted=true planned",
           sorted(shared), "servo",sorted(lanes[1]), "camera",sorted(lanes[3]), flush=True)
     print("CONTROL_AFFINITY avoid_cpu0=true checked_layouts=96", flush=True)
@@ -723,7 +787,7 @@ def workers():
     try:
         os.sched_setaffinity(0, shared)
         need(os.sched_getaffinity(0)==shared, "harness placement")
-        yield shared, lanes, engine_mask(before,layout,shared,lanes)
+        yield shared, lanes, io
     finally:
         os.sched_setaffinity(0, before)
         need(os.sched_getaffinity(0)==before, "harness placement restore")
@@ -788,6 +852,7 @@ class Placement:
         self.child = child
         self.shared, self.lanes, self.io = masks
         self.tasks = {}
+        self.residence = []
         self.base = Path("/proc",str(child.pid),"task")
 
     def owned(self, tid):
@@ -928,14 +993,18 @@ class Placement:
                        if s.startswith(("voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:")))
         voluntary = int(changes["voluntary_ctxt_switches"])
         involuntary = int(changes["nonvoluntary_ctxt_switches"])
+        cpu=last_cpu((base/"stat").read_text(),tid,self.lanes[1])
         need(min(voluntary,involuntary)>=0 and self.child.poll() is None, "switch counters")
         stamp = time.monotonic_ns()
         need(os.path.samestat(key,base.stat()) and len(counters)==3 and min(counters)>=0
              and stamp>=now, "control scheduler sample")
+        need(len(self.residence)==len(samples),"controller sample alignment")
         samples.append((now, stamp, *counters, voluntary, involuntary, int(dense)))
+        self.residence.append(cpu)
 
     def report(self):
         after = self.snapshot()
+        print("CONTROL_RESIDENCE",len(self.residence),"".join(map(str,self.residence)),flush=True)
         for lane in (1,0,2,3):
             self.fair(False, lane=lane)
         self.fair(False, leader=True)
