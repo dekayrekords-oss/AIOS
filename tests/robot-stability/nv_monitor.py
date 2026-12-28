@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "a86632f41be5a0e258bfb1ddea44ec17e2b5aae0d4fab3b6cb6c8550437af379",
+    "runner.py": "3f6e4d0e71e09b696a087de4f873fae4c0d85ce067ac60bad40f99ccffd5ae1a",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -1341,6 +1341,34 @@ def timer_controls():
     print("PHASE_CONTROLS valid=4 refused=%d"%len(bad),flush=True)
 
 
+def supervisor_stats(raw,waits):
+    m=re.findall(rb"^\[ONBOARD\] bsp_tick groups=([1-9]\d{0,15}) samples=([1-9]\d{0,15}) changes=(0|[1-9]\d{0,15})\r?$",raw,re.M)
+    need(raw.count(b"[ONBOARD] bsp_tick ")==len(m)==1,"bad BSP receipt")
+    g,n,c=map(int,m[0])
+    need(0<waits<=g<=waits*256 and 0<=c<=waits and
+         8*g-7*c<=n<=8*g,"BSP counts")
+    return g,n,c,waits+g-c
+
+
+def supervisor_controls():
+    def record(g,n,c):
+        return ("[ONBOARD] bsp_tick groups=%d samples=%d changes=%d\r\n"%(g,n,c)).encode()
+    row=record(400,3200,0)
+    need(supervisor_stats(row,100)==(400,3200,0,500) and
+         supervisor_stats(record(100,100,100),100)==(100,100,100,100) and
+         supervisor_stats(record(25600,204800,100),100)==(25600,204800,100,25600),
+         "BSP control")
+    rejected=0
+    for change in (b"",row+row,b"x"+row,row[:-2]+b" ",record(99,792,0),record(25601,204808,0),
+                   record(400,3201,0),record(400,3199,0),record(400,3192,1),record(400,3200,101),
+                   record(400,3200,-1),record(400,3200,10**16)):
+        try: supervisor_stats(change,100)
+        except RuntimeError: rejected+=1
+        else: raise AssertionError("invalid BSP stats")
+    need(rejected==12,"BSP control count")
+    print("BSP_CONTROLS valid=3 denied=12",flush=True)
+
+
 def worker_costs(raw, loaded):
     # The loader and the capture snapshots share the kernel clock.
     # Each capture is floored to whole milliseconds by the kernel.
@@ -1774,6 +1802,7 @@ def retired(run):
     need(len(reads)==raw.count(b"[ONBOARD] bsp_reads=")==1 and int(reads[0])>=1000,
          "expected bounded supervisor activity and restoration")
     print("BSP_READ_WAITS",int(reads[0]),"disabled=true",flush=True)
+    print("BSP_ACTIVITY",*supervisor_stats(raw,int(reads[0])),flush=True)
     snapshots=re.findall(rb"\[ONBOARD\] poll_budget=\[(\d+), (\d+), (\d+), (\d+), (\d+), (\d+)\]",raw)
     need(len(snapshots)==raw.count(b"[ONBOARD] poll_budget=")==1,"missing controller snapshot")
     frame,rate,calls,hints,extra,caps=map(int,snapshots[0])
@@ -2815,6 +2844,7 @@ def simulate(mode, run, media, verify):
     exit_controls()
     hint_controls()
     worker_cost_controls()
+    supervisor_controls()
     reserve_controls()
     with workers() as masks:
         EVIDENCE.append(operate(run, media, verify, masks))

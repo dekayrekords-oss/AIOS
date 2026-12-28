@@ -176,6 +176,39 @@ fn fresh_supervisor_mirrors_match_original_per_page_and_refuse_in_place() {
 }
 
 #[test]
+fn controller_core_never_enters_desktop_tick_burst() {
+    assert_eq!(lab_bsp_budget(1,12,2,1,42,2_700_000_000),0);
+    let mut cases=0;
+    // For each possible tick-change point, use a real counter budget
+    // through wrap and compare against a separate integer bound.
+    for start in [0u64,u64::MAX] {
+        for stop in [0u64,1,2,7,16,255,256,257,1024] {
+            for at in 1u64..=2049 {
+                let mut count=[0u64;3];
+                let (mut ticks,mut probes)=(0u64,0u64);
+                let served=lab_bsp_poll(stop,start,
+                    ||lab_bsp_tick(start,||{
+                        ticks+=1;
+                        if ticks==at {start.wrapping_add(1)} else {start}
+                    },&mut count),
+                    ||{let r=u64::MAX.wrapping_sub(3).wrapping_add(probes);probes+=1;r});
+                assert_eq!(served,stop>0);
+                let cap=stop.min(256)*8;
+                let seen=at.min(cap);
+                let changed=u64::from(at<=cap);
+                let groups=seen.div_ceil(8);
+                assert_eq!(count,[groups,seen,changed]);
+                assert_eq!(ticks,seen);
+                assert_eq!(probes,u64::from(served)+groups-changed);
+                cases+=1;
+            }
+        }
+    }
+    assert_eq!(cases,36882);
+    println!("BSP_TICK cases={cases} max_groups=256 max_reads=2048");
+}
+
+#[test]
 fn private_mirror_batches_only_absent_required_tables_and_falls_back() {
     use mirror_pages::{PAGE_SIZE as P,flags::{PRESENT as R,WRITABLE as W,NXE as N}};
     let mut pool:Vec<_>=(0..520).map(|_|mm::Slot([0;512])).collect();
