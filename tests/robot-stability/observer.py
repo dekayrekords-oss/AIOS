@@ -458,6 +458,13 @@ class DispatchTrace:
         except BaseException as exc:
             self.error = exc
 
+    def profile(self):
+        spans = sorted((b-a)//1000 for _,_,a,b in self.pictures)
+        if spans:
+            print("CAPTURE_PROFILE",len(spans),"us_median_p95_max",
+                  [spans[i] for i in (len(spans)//2,len(spans)*95//100,-1)],
+                  "at_least_4ms",sum(v>=4000 for v in spans),flush=True)
+
     def summarize(self, pairs, origin, joints, bins):
         from bisect import bisect_left, bisect_right
         from statistics import median
@@ -521,7 +528,6 @@ class DispatchTrace:
             due = origin+(prev+1)*4*MS
             at,width = estimate(due)
             end = at+round(4*MS*rate)
-            center = (at+end)//2
             j = bisect_left(ends, at-2*MS)
             overlap = 0
             record = None

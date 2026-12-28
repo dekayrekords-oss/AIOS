@@ -41,7 +41,7 @@ SOURCE = {
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
-    "observer.py": "8029263c15ee484bee37495a584ae6d9744422f00dbdb0f4ca6ebb9e48942f1f",
+    "observer.py": "73de0e17899d6e64fed7d8d88fd00a8c91f336314bac03a78b8199038f448176",
     "runner.py": "820a960c45250f2b3b9b773587bf9e1b5275cd14a96b86ffa608e63a1ff6d996",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
@@ -306,7 +306,10 @@ def operate(run, media, verify, built):
             need(os.path.samefile("/proc/%d/exe" % child.pid, core.EMULATOR), "owned process")
             with observer.DispatchTrace(child) as dispatch:
                 vm.dispatch = observer_tap.dispatch = dispatch
-                exercise(run, vm, observer_tap, verify, chat)
+                try:
+                    exercise(run, vm, observer_tap, verify, chat)
+                finally:
+                    dispatch.profile()
         finally:
             if child.poll() is None:
                 try:
