@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "88c30bb53e088d475ee31f10e4ce1003142ce338b0b956e4c37aa9ca418ed5f4",
-    "from-fat.efi": "88c30bb53e088d475ee31f10e4ce1003142ce338b0b956e4c37aa9ca418ed5f4",
-    "base.img": "0d15f665ff9128f1fafad899621d8785e3c0d1934b992a7acdc594a8cd45aa95"
+    "aios-kernel.efi": "15cd63f13c98d2ba32b7a8ef6034d11fe2d7f37fb237a675dc0af9fa30106853",
+    "from-fat.efi": "15cd63f13c98d2ba32b7a8ef6034d11fe2d7f37fb237a675dc0af9fa30106853",
+    "base.img": "6479d70da43a398187dc476e6104f246998755c61a43f380fae80c7e6c558f35"
 }
 SOURCE = {
     "nv_capture.py": "22c62c63ecd99fff553853d46f6d5894314d48d3600f022844fec13eaf6e85c6",
@@ -1250,6 +1250,51 @@ def timer_controls():
     print("PHASE_CONTROLS valid=4 refused=%d"%len(bad),flush=True)
 
 
+def worker_costs(raw, loaded):
+    # The loader and the capture snapshots share the kernel clock.
+    # Each capture is floored to whole milliseconds by the kernel.
+    pattern=rb"^\[ONBOARD\] load_ns=([012]) \[(\d{1,20}(?:, \d{1,20}){12})\]\r?$"
+    rows=re.findall(pattern,raw,re.M)
+    need(raw.count(b"[ONBOARD] load_ns=")==len(rows)==3 and
+         [i for i,_ in rows]==[b"0",b"1",b"2"], "incomplete load costs")
+    result=[]
+    prev=0
+    for (_,row),end in zip(rows,loaded):
+        values=list(map(int,row.split(b", ")))
+        need(len(values)==13 and 0<sum(values)<(end-prev+1)*1_000_000
+             and 0<=prev<=end<3000,"load elapsed outside group")
+        result.append(values)
+        prev=end
+    need(len(result)==len(loaded)==3, "load count")
+    return result
+
+
+def worker_cost_controls():
+    def enc(i,values):
+        return ("[ONBOARD] load_ns="+str(i)+" "+str(values)+"\r\n").encode()
+    rows=[enc(i,[1]*13) for i in range(3)]
+    sample=b"".join(rows)
+    good=[0,1,2999]
+    need(worker_costs(sample,good)==[[1]*13]*3,"load parser")
+    # 1 ms is outside a first floor of 0, but 999,999 ns still fits.
+    prefix=enc(0,[999_999]+[0]*12)
+    rest=rows[1]+rows[2]
+    need(worker_costs(prefix+rest,good)[0][0]==999_999,"load upper boundary")
+    faults=[(sample,[]),(sample,[1,0,2]),(sample,[0,1,3000]),
+            (sample,[0,1,2,3]),(sample+rows[1],good),(rest,good),
+            (sample[::-1],good),(rows[1]+rows[0]+rows[2],good),(b"X"+sample,good)]
+    for numbers in ([0]*13, [1]*12, [1]*14, [-1]*13,
+                    [1_000_000]+[0]*12, [1<<64]+[1]*12):
+        faults.append((enc(0,numbers)+rest,good))
+    for raw,loaded in faults:
+        try:
+            worker_costs(raw,loaded)
+        except RuntimeError:
+            continue
+        raise AssertionError("bad load accepted")
+    print("LOAD_CONTROLS valid=2 refused=%d"%len(faults),flush=True)
+
+
 def work_counts(raw,snapshot):
     rows=re.findall(rb"^\[SERVO\] hint_work="+rb"(\d{1,20})"+rb" (\d{1,20})"*5+rb"\r?$",raw,re.M)
     need(raw.count(b"[SERVO] hint_work=")==len(rows)==1,"hint totals")
@@ -1653,6 +1698,10 @@ def retired(run):
     need(0 <= ctrl <= model <= vision < 3000 and b"[ONBOARD] readiness timeout" not in raw,
          "startup deadline")
     print("STARTUP_IDLE", int(startup[0][0]), int(startup[0][1]), ctrl, model, vision)
+    need(raw.index(b"[ONBOARD] idle ") < raw.index(b"[ONBOARD] load_ns="),
+         "load evidence before controller retirement")
+    durations = worker_costs(raw, (ctrl,model,vision))
+    print("LOAD_COST_SUMS", *(sum(n) for n in durations),flush=True)
     need(raw.count(b"[SERVO] khz-v1 duration_ms=10000 simulated_only=true") == 1, "profile")
     return raw
 
@@ -2674,6 +2723,7 @@ def simulate(mode, run, media, verify):
     timer_controls()
     exit_controls()
     hint_controls()
+    worker_cost_controls()
     reserve_controls()
     with workers() as masks:
         EVIDENCE.append(operate(run, media, verify, masks))
