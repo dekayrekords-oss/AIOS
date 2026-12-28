@@ -45,6 +45,15 @@ def ppm(raw, w, h):
     return pixels
 
 
+def initial_surface(spec, size, count, taken):
+    # A newly opened listener can receive QEMU's unchanged initial surface.
+    # Do not dequeue the request for this surface, or accept any of its bytes.
+    if not taken and not count and spec == (640,480,2560,0x20020888) and size==1228800:
+        return True
+    validate(*spec, size)
+    return False
+
+
 def controls():
     fmt = FORMATS[0]
     n = WIDTH * HEIGHT * 4
@@ -57,7 +66,18 @@ def controls():
         except RuntimeError:
             continue
         raise AssertionError("bad scanout passed")
+    boot = (640,480,2560,0x20020888)
+    assert initial_surface(boot,1228800,0,0)
+    assert not initial_surface((WIDTH,HEIGHT,5120,fmt),n,1,0)
+    for case in [(boot,1228800,1,0),(boot,1228800,0,1),(boot,1228799,0,0),
+                 ((640,480,2560,0),1228800,0,0),((640,480,2559,fmt),1228800,0,0)]:
+        try:
+            initial_surface(*case)
+        except RuntimeError:
+            continue
+        raise AssertionError("bad initial surface passed")
     print("SCANOUT_TEST full=1 refused=4", flush=True)
+    print("SURFACE_TEST initial_skipped=1 desktop=1 refused=5", flush=True)
 
 
 def interface():
@@ -94,6 +114,7 @@ class Feed:
         self.stopping = threading.Event()
         self.detached = threading.Event()
         self.received = False
+        self.bootstrap = 0
         self.pending = queue.Queue(4)
         self.completed = queue.SimpleQueue()
         self.thread = None
@@ -170,13 +191,19 @@ class Feed:
     def handle(self, conn, sender, path, iface, method, args, request):
         try:
             if method == "Scanout":
+                spec = tuple(args.get_child_value(i).get_uint32() for i in range(4))
+                size = args.get_child_value(4).get_size()
+                if initial_surface(spec,size,self.bootstrap,self.full):
+                    core.need(self.wanted.is_set() and self.pending.qsize()==1, "unrequested initial surface")
+                    self.bootstrap = 1
+                    request.return_value(GLib.Variant("()", ()))
+                    return
                 self.full += 1
                 try:
                     key = self.pending.get_nowait()
                 except queue.Empty:
                     key = None
                 if key is not None:
-                    spec = tuple(args.get_child_value(i).get_uint32() for i in range(4))
                     data = args.get_child_value(4)
                     validate(*spec, data.get_size())
                     raw = data.get_data_as_bytes().get_data()
@@ -226,6 +253,7 @@ class Feed:
         ns = sorted(z-a for t,s,a,z in self.frames)
         print("SCREEN_IO count",len(ns),"median_ns",ns[0],"p95_ns",ns[0],
               "max_ns",ns[-1],"over_period",sum(d>=4_000_000 for d in ns),flush=True)
+        print("SCANOUT_BOOT discarded", self.bootstrap, "detached", self.detached.is_set(), flush=True)
         print("SCANOUT_COUNTS whole", self.full, "partial", self.damage,
               "captured", self.captured, flush=True)
 

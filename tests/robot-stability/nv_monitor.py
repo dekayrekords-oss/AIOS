@@ -35,7 +35,7 @@ PINS = {
     "base.img": "38238a72c96c264f6821080a58c599b709ba87016ca0648d46241925d49a6101"
 }
 SOURCE = {
-    "nv_capture.py": "14e3e9cb9cb63ed86ad5eafd248c42902ca5ac9baca99ec03d691e1c9c8cb903",
+    "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
     "display.py": "3bf7801e9b418b20b2217ce4e01b426dbf77b2691eb9305697b127a60d73d12e",
     "probe.py": "03bad089f00240fcd13c6fda6afe2c000899ac487159a648ee50734efd8b4a4e",
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
