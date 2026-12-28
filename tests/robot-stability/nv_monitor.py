@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "13cffce6f7fa9dc730eb5c5b9fc14d2454cee30854ebf55749bc26a315da64a7",
-    "from-fat.efi": "13cffce6f7fa9dc730eb5c5b9fc14d2454cee30854ebf55749bc26a315da64a7",
-    "base.img": "46cfbc8e642e07246ab6565c2af3a4dc0140e5c082d09a3d003db6836b91fbcb"
+    "aios-kernel.efi": "525f4b96122bfbcadd9f5229e06bcbc9ce124d1e4dc763597e230ec10ca42706",
+    "from-fat.efi": "525f4b96122bfbcadd9f5229e06bcbc9ce124d1e4dc763597e230ec10ca42706",
+    "base.img": "fe4256ed99e5a580995d1fc847f13e33b782b8e6e0d9ff6f9707bddcc957f3b6"
 }
 SOURCE = {
     "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
@@ -857,6 +857,50 @@ def faults(raw):
         need(msg.lower() not in base, "guest failure " + msg.decode())
 
 
+def timer_samples(raw,hz):
+    totals=re.findall(rb"\[TIMER\] count=(\d+) slow=(\d+) invalid=0 off=true\r?\n",raw)
+    entries=re.findall(rb"\[TIMER\] (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) ([01])\r?\n",raw)
+    need(len(totals)==1 and len(entries)+1==raw.count(b"[TIMER]") and
+         10**8<=hz<=10**10,"timer proof")
+    count,slow=map(int,totals[0])
+    need(1000<count<2**64 and slow<=count and len(entries)==min(64,slow),"timer count")
+    found=[]
+    seq=at=0
+    for row in entries:
+        i,n,old,enter,eoi,done,mode=sample=tuple(map(int,row))
+        need(i==len(found) and seq<n<=count and old>0 and
+             at<=old<=enter<=eoi<=done<2**64 and (done-old)*2000>=hz,
+             "timer row")
+        found.append(sample)
+        seq,at=n,done
+    return count,slow,found
+
+
+def timer_controls():
+    def make(n):
+        return (b"[TIMER] count=48000 slow=%d invalid=0 off=true\r\n"%n+
+                b"".join(b"[TIMER] %d %d %d %d %d %d %d\r\n"%
+                    (i,i+1,1+i*60000,2+i*60000,3+i*60000,50001+i*60000,i%2)
+                    for i in range(min(n,64))))
+    for n in (0,1,64,65):
+        total,slow,rows=timer_samples(make(n),10**8)
+        need((total,slow,len(rows))==(48000,n,min(64,n)),"valid timer fixture")
+    good=make(2)
+    bad=[good+good,good[:-1],good.replace(b"invalid=0",b"invalid=1"),
+         good.replace(b"off=true",b"off=false"),good.replace(b"slow=2",b"slow=1"),
+         good.replace(b"50001 ",b"50000 "),good.replace(b" 2 3 50001",b" 3 2 50001"),
+         good.replace(b"1 2 60001",b"1 1 60001"),good.replace(b"60001 ",b"50000 "),
+         good.replace(b"50001 0",b"50001 2"),good.replace(b"48000",b"1000"),
+         good.replace(b"1 2 60001",b"2 2 60001"),make(65)+make(1).split(b"\n",1)[1]]
+    for item in bad:
+        try:
+            timer_samples(item,10**8)
+        except RuntimeError:
+            continue
+        raise RuntimeError("accepted malformed timer trace")
+    print("PHASE_CONTROLS valid=4 refused=%d"%len(bad),flush=True)
+
+
 def retired(run):
     raw = (run / "serial.log").read_bytes()
     faults(raw)
@@ -887,6 +931,10 @@ def retired(run):
          all(int(start) > 0 and int(span) >= hz // 1000 and int(owner) in (0, 1, 2, 3, 65535)
              for start, span, owner in events), "scheduler accounting")
     print("SCHED_SAMPLE", hz, samples, slow, len(events))
+    count,total,intervals=timer_samples(raw,hz)
+    print("IRQ_TOTAL",count,total,len(intervals))
+    for span in intervals:
+        print("IRQ_INTERVAL",*span)
     solo = re.findall(rb"\[ONBOARD\] solo_irq saved=([1-9]\d*) disabled=true", raw)
     need(len(solo) == raw.count(b"[ONBOARD] solo_irq ") == 1,
          "unobserved timer path or failed restoration")
@@ -1122,7 +1170,7 @@ def operate(run, media, verify, masks):
             log = (run / "serial.log").read_bytes()
             for row in log.splitlines():
                 if row.startswith((b"[DESKTOP] boot screen=", b"[SERVO]", b"[ONBOARD]", b"[VISION]", b"[PANIC]",
-                                   b"[FATAL]", b"[SCANOUT]", b"[TEST:FAIL]", b"[BOOT] ERROR")):
+                                   b"[FATAL]", b"[SCANOUT]", b"[TEST:FAIL]", b"[TIMER]", b"[BOOT] ERROR")):
                     print("SERIAL", re.sub(rb"[^a-zA-Z0-9 ,_:.=/%()\[\]-]", b" ", row[:230]).decode())
         need(rc == 0 and quit_ack and not txt, "clean QMP retirement")
         log = retired(run)
@@ -1822,6 +1870,7 @@ def simulate(mode, run, media, verify):
     camera_controls()
     input_controls()
     poll_controls()
+    timer_controls()
     reserve_controls()
     with workers() as masks:
         EVIDENCE.append(operate(run, media, verify, masks))
