@@ -123,7 +123,95 @@ def job_pressure():
     return tuple(int(stat[k]) for k in ("nr_periods","nr_throttled","throttled_usec")) if "nr_throttled" in stat else None
 
 
-def placement(allowed, layout=None):
+def host_counts(mask, raw):
+    rows = raw.splitlines()
+    need(rows and rows[0] in ("version 15", "version 16", "version 17"), "unknown scheduler format")
+    result = {}
+    for line in rows[1:]:
+        fields = line.split()
+        if not fields or not re.fullmatch(r"cpu[0-9]+", fields[0]):
+            continue
+        cpu = int(fields[0][3:])
+        if cpu not in mask:
+            continue
+        need(cpu not in result and len(fields) == 10 and all(x.isdecimal() for x in fields[1:]),
+             "invalid scheduler counters")
+        result[cpu] = tuple(map(int, fields[7:10]))
+    need(set(result) == mask, "scheduler membership")
+    return result
+
+
+def lane_cost(samples):
+    score = [0, 0, 0]
+    for left, right in zip(samples, samples[1:]):
+        run, waiting, slices = (b-a for a, b in zip(left, right))
+        need(min(run, waiting, slices) >= 0, "scheduler counters went backwards")
+        score[0] = max(score[0], run + waiting)
+        score[1] += run + waiting
+        score[2] += slices
+    return tuple(score)
+
+
+def lane_survey(allowed):
+    # Read aggregate counters for the job's allowed processors once. The
+    # mission uses the chosen masks throughout, even if the host gets busier.
+    history = {cpu: [] for cpu in allowed}
+    t = time.monotonic_ns()
+    for index in range(13):
+        if index:
+            time.sleep(0.100)
+        counts = host_counts(allowed, Path("/proc/schedstat").read_text())
+        for cpu, record in counts.items():
+            history[cpu].append(record)
+    print("SURVEY_TIME", time.monotonic_ns()-t, flush=True)
+    scores = {}
+    for cpu in sorted(allowed):
+        rows = history[cpu]
+        scores[cpu] = lane_cost(rows)
+        deltas = [[b-a for a,b in zip(previous,current)] for previous,current in zip(rows,rows[1:])]
+        print("SURVEY_CPU", cpu, *scores[cpu], json.dumps(deltas, separators=(",",":")), flush=True)
+    return scores
+
+
+def survey_controls():
+    row = "cpu4 0 0 0 0 0 0 12 13 14"
+    for v in (15,16,17):
+        assert host_counts({4}, "version %d\n%s\n" % (v,row)) == {4:(12,13,14)}
+    for bad in ("version 88\n"+row, "version 16", "version 17\n"+row+"\n"+row,
+                "version 17\n"+row[:-3], "version 17\n"+row+" 1",
+                "version 16\n"+row.replace("13", "-1")):
+        try:
+            host_counts({4}, bad)
+        except RuntimeError:
+            continue
+        raise AssertionError("invalid CPU record accepted")
+    for col in range(3):
+        smaller = [7,7,7]
+        smaller[col] -= 1
+        try:
+            lane_cost([(7,7,7),smaller])
+        except RuntimeError:
+            continue
+        raise AssertionError("decreasing CPU counter")
+    assert lane_cost([(0,1,2),(1,4,6),(9,11,17)]) == (15,19,15)
+    import itertools
+    cpus = {0,1,2,3}
+    n = 0
+    for ids in ((0,1,0,1), (0,0,1,1), (2,3,3,2), (0,1,2,3)):
+        for order in itertools.permutations(sorted(cpus)):
+            rank = {cpu:(a,10,2) for a,cpu in enumerate(order)}
+            shared, lanes = placement(cpus, {cpu:(0,ids[cpu]) for cpu in cpus}, rank)
+            c = order[0]
+            d = next(cpu for cpu in order if ids[cpu] != ids[c])
+            assert lanes[1]=={c} and lanes[0]=={d}
+            assert set.union(*lanes)==cpus and shared==cpus-{c,d}
+            assert all(len(lane)==1 for lane in lanes)
+            n += 1
+    assert n == 96
+    print("SURVEY_CONTROLS layouts=96 malformed=6 reversed=3", flush=True)
+
+
+def placement(allowed, layout=None, scores=None):
     mask = set(allowed)
     need(len(mask) >= 4 and all(type(v) is int and v >= 0 for v in mask),
          "four permitted logical CPUs required")
@@ -133,10 +221,14 @@ def placement(allowed, layout=None):
     if layout is None:
         layout = {n:(0,n) for n in allowed}
     need(set(layout)==mask, "incomplete core list")
-    ctrl = allowed[-1]
+    if scores is None:
+        scores = {cpu:(0,0,0) for cpu in mask}
+    need(set(scores)==mask, "incomplete CPU survey")
+    cost = lambda cpu: (scores[cpu], -cpu)
+    ctrl = min(allowed,key=cost)
     # Separate the two busy loops. If there are just two SMT cores, put
     # the sensor that sleeps between exposures beside the controller.
-    desktop = max(allowed[:-1],key=lambda v:(layout[v]!=layout[ctrl],v))
+    desktop = min(mask-{ctrl},key=lambda cpu:(layout[cpu]==layout[ctrl],cost(cpu)))
     services = mask - {desktop, ctrl}
     busy = {layout[desktop],layout[ctrl]}
     model = max(services,key=lambda v:(layout[v] not in busy,layout[v]!=layout[ctrl],-v))
@@ -180,7 +272,8 @@ def placement_controls():
 @contextlib.contextmanager
 def workers():
     before = os.sched_getaffinity(0)
-    shared, lanes = placement(before, core_layout(before))
+    layout = core_layout(before)
+    shared, lanes = placement(before, layout, lane_survey(before))
     pressure = job_pressure()
     try:
         os.sched_setaffinity(0, shared)
@@ -615,6 +708,7 @@ def simulate(mode, run, media, verify):
     display.controls()
     observer.grid_controls()
     placement_controls()
+    survey_controls()
     with workers() as masks:
         audit_data, answers = operate(run, media, verify, built, masks)
     verify()
