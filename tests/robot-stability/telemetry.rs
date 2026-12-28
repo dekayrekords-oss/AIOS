@@ -77,6 +77,7 @@ pub mod mm {
     pub struct Slot(pub [u64;512]);
     pub struct Frame { pub start:u64 }
     thread_local! {
+        static BATCH:Cell<(bool,usize,usize,usize)> = const { Cell::new((true,0,0,0)) };
         static SPAN:Cell<(usize,usize,usize)> = const { Cell::new((0,0,0)) };
     }
     pub fn reset(p:&mut [Slot], limit:usize) {
@@ -89,6 +90,24 @@ pub mod mm {
         if start==0 || i>=limit {return None;}
         SPAN.set((start,i+1,limit));
         Some(Frame{start:(start+i*4096) as u64})
+    }
+    // The fake allocator can reject runs while single pages remain
+    // available, and records both failed and successful requests.
+    pub fn alloc_frame_range(pages:u64) -> Option<Frame> {
+        assert!((2..=16).contains(&pages));
+        let n=pages as usize;
+        let (start,i,limit)=SPAN.get();
+        let (allow,attempts,runs,pages)=BATCH.get();
+        BATCH.set((allow,attempts+1,runs,pages));
+        if !allow || start==0 || i+n>limit { return None; }
+        SPAN.set((start,i+n,limit));
+        BATCH.set((allow,attempts+1,runs+1,pages+n));
+        Some(Frame{start:(start+i*4096) as u64})
+    }
+    pub fn allow_runs(allow:bool) { BATCH.set((allow,0,0,0)); }
+    pub fn counts() -> (usize,usize,usize) {
+        let (_,attempts,runs,pages)=BATCH.get();
+        (attempts,runs,pages)
     }
     pub fn finish() -> usize { SPAN.replace((0,0,0)).1 }
 }
@@ -154,6 +173,77 @@ fn fresh_supervisor_mirrors_match_original_per_page_and_refuse_in_place() {
         assert!(pool.iter().all(|z|z.0.iter().all(|&v|v==0)));
     }
     println!("MIRROR sparse={good} refused=10 allocation_failures={denied}");
+}
+
+#[test]
+fn private_mirror_batches_only_absent_required_tables_and_falls_back() {
+    use mirror_pages::{PAGE_SIZE as P,flags::{PRESENT as R,WRITABLE as W,NXE as N}};
+    let mut pool:Vec<_>=(0..520).map(|_|mm::Slot([0;512])).collect();
+    let run=|pool:&mut [mm::Slot],base:u64,n:u64,limit:usize,seed:bool,fast:bool,allow:bool| {
+        mm::reset(pool,limit);
+        mm::allow_runs(allow);
+        // Physical memory need not initially contain zeroes. Do not
+        // touch an unallocated frame, even on a partial allocation.
+        for x in &mut pool[1..] { x.0.fill(0xeeee_eeee_eeee_eeee); }
+        let root=pool.as_mut_ptr() as u64;
+        let mut result=Ok(());
+        let mut done=0;
+        for (start,pages,attrs) in [(base+P*(n/2),u64::from(seed),R|N),
+                                     (base,n,R|W),(base,n,R|W|N),(base,1,R),
+                                     (base+(n-1)*P,1,R|N)] {
+            if pages==0 {continue}
+            result=if fast {
+                // SAFETY: private, freshly reset mock root. Each allocated
+                // slot belongs only to this invocation until mm::finish.
+                unsafe{mirror_pages::map_unpublished_mirror(root,start,pages,attrs)}
+            } else {
+                (0..pages).try_for_each(|i|{
+                    let va=start+i*P;
+                    mirror_pages::map_page(root,va,va,attrs)
+                })
+            };
+            if result.is_err(){break}
+            done+=1;
+        }
+        let used=mm::finish();
+        let bytes:Vec<_>=pool[..limit].iter().flat_map(|s|s.0.iter().copied()).collect();
+        assert!(pool[limit..].iter().all(|s|s.0.iter().all(|x|*x==0xeeee_eeee_eeee_eeee)));
+        ((result,done,used,bytes),mm::counts())
+    };
+    let mut checks=0;
+    let mut refusals=0;
+    for start in [0,511*P,(1<<30)-P,(1<<30)-8*512*P,(1<<39)-514*P,(1<<39)+P] {
+        for n in [1,2,513,3*512+1,16*512,33*512+1] {
+            for seed in [false,true] {
+                let (want,_)=run(&mut pool[..48],start,n,48,seed,false,false);
+                assert!(want.0.is_ok());
+                for allow in [false,true] {
+                    let (got,(attempts,runs,pages))=run(&mut pool[..48],start,n,48,seed,true,allow);
+                    assert!(got==want,"base {start} count {n} seed {seed} mode {allow}");
+                    if allow { assert_eq!(attempts,runs); assert!(pages<=want.2-1); }
+                    else { assert!(attempts<=1);assert_eq!((runs,pages),(0,0)); }
+                    checks+=1;
+                }
+                for limit in [1,3,5,9,17,19,21,34,want.2-1] {
+                    if limit>=want.2 {continue}
+                    let (expected,_)=run(&mut pool[..48],start,n,limit,seed,false,false);
+                    let (got,_)=run(&mut pool[..48],start,n,limit,seed,true,true);
+                    assert!(expected.0.is_err() && got==expected,"limit {limit} at {start}");
+                    refusals+=1;
+                }
+            }
+        }
+    }
+    let (want,_)=run(&mut pool,0,1<<18,520,false,false,false);
+    let (full,stats)=run(&mut pool,0,1<<18,520,false,true,true);
+    assert!(full==want && full.0.is_ok() && full.2==515);
+    assert_eq!(stats,(32,32,512));
+    let (fragmented,stats)=run(&mut pool,0,1<<18,520,false,true,false);
+    assert!(fragmented==want);
+    assert_eq!(stats,(1,0,0));
+    assert_eq!(checks,144);
+    assert!(refusals>200);
+    println!("PRIVATE_PT cases={checks} pages=512 runs=32 fragmented=1 refusals={refusals}");
 }
 
 #[test]

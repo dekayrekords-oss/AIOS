@@ -529,13 +529,45 @@ pub(super) unsafe fn map_unpublished_mirror(
     if end > 1u64 << 47 {
         return Err("vmm: noncanonical low mirror");
     }
+    let mut try_ranges = true;
     let mut va = start;
     while va < end {
         // Each ancestor update in a run is idempotent for fixed attributes.
         // Traverse again before the first leaf of every new 2 MiB span.
         let pdpt = get_or_create(root as *mut u64, pml4_index(va), attrs)?;
         let pd = get_or_create(pdpt, pdpt_index(va), attrs)?;
-        let pt = get_or_create(pd, pd_index(va), attrs)?;
+        let first_pd = pd_index(va);
+        if try_ranges && unsafe { entry_load(pd, first_pd) } == 0 {
+            // The PMM starts a first-fit search for each request. Combine only
+            // PTs that this extent must allocate in this one private PD. A
+            // partial first or last PT still needs its own full page.
+            let span = PAGE_SIZE * PTE_PER_PAGE as u64;
+            let covered = (end - 1) / span - va / span + 1;
+            let cap = (covered.min(16) as usize).min(PTE_PER_PAGE - first_pd);
+            let mut count = 1usize;
+            while count < cap && unsafe { entry_load(pd, first_pd + count) } == 0 {
+                count += 1;
+            }
+            if count >= 2 {
+                if let Some(run) = crate::mm::alloc_frame_range(count as u64) {
+                    // Each page is fresh and individually reclaimable. Link
+                    // every zeroed table before any subsequent fallible work.
+                    // Parent attributes match get_or_create for USER clear.
+                    for offset in 0..count {
+                        let addr = run.start + offset as u64 * PAGE_SIZE;
+                        unsafe {
+                            core::ptr::write_bytes(addr as *mut PageTable, 0, 1);
+                            entry_store(pd, first_pd + offset, addr | flags::PRESENT | flags::WRITABLE);
+                        }
+                    }
+                } else {
+                    // A fragmented pool may still satisfy individual requests.
+                    // Avoid a second contiguous search for the same extent.
+                    try_ranges = false;
+                }
+            }
+        }
+        let pt = get_or_create(pd, first_pd, attrs)?;
         let first = pt_index(va);
         let count = (PTE_PER_PAGE - first).min(((end - va) / PAGE_SIZE) as usize);
         for index in first..first + count {

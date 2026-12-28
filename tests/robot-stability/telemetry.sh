@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "ff7cc96a03a2e9ea5b18a49bd41574377cd92c7462c6217993d870a187d4523f  telemetry.rs" | sha256sum --check
+echo "fa3e141c9b1ec3c8ef5cef9f7f410ea9100e18dbf4202044c96b771b2675b5ae  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -304,6 +304,7 @@ grep -Fq "RESELECT states=262144 eligible=1 boundaries=11" "$out/wire.log"
 grep -Fq "MID_SLICE states=262144 eligible=1 ages=52 extremes=7" "$out/wire.log"
 grep -Fq "DEFER_ACK states=262144 eligible=1 new_request=kept absent=0" "$out/wire.log"
 grep -Fq "EDGE_CLOCK lengths=8193 first=1 loss=0 malformed=raw" "$out/wire.log"
+grep -Fq "PRIVATE_PT cases=144 pages=512 runs=32 fragmented=1 refusals=" "$out/wire.log"
 grep -Fq "MIRROR sparse=126 refused=10 allocation_failures=" "$out/wire.log"
 grep -Fq "SEED comparison=192 short=3 foreign=6 modes=2" "$out/wire.log"
 grep -Fq "IRQ_RETAIN cases=91 capacity=2048 report=64" "$out/wire.log"
