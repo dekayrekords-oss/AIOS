@@ -20,6 +20,7 @@ if not (__debug__ and sys.flags.isolated and sys.dont_write_bytecode):
     raise RuntimeError("isolated run required")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner as core
+import display
 import witness
 import observer
 import recovery
@@ -37,11 +38,12 @@ PINS = {
     "base.img": "ff6e9caa816c81436a7c19b99038204ff64c40ce38e0eb93b3141d3a2e62a2ff"
 }
 SOURCE = {
+    "display.py": "179338e42e624460b523d75eee3608edd7a1ec31fbbc2ac76160e2869fdbad00",
     "probe.py": "03bad089f00240fcd13c6fda6afe2c000899ac487159a648ee50734efd8b4a4e",
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
-    "observer.py": "73de0e17899d6e64fed7d8d88fd00a8c91f336314bac03a78b8199038f448176",
+    "observer.py": "24002525c7ddeb5d7df328dd58b274c697a3dd11a4f561e2761c356848732715",
     "runner.py": "820a960c45250f2b3b9b773587bf9e1b5275cd14a96b86ffa608e63a1ff6d996",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
@@ -75,6 +77,7 @@ def bind(work):
 def options(media):
     return [str(core.EMULATOR), "-no-user-config", "-machine", "pc", "-accel", "tcg,thread=multi",
             "-S", "-m", "1024", "-smp", "4", "-display", "none", "-vga", "std",
+            "-vnc", "unix:screen.sock,reverse=on",
             "-monitor", "none", "-qmp", "stdio", "-serial", "file:serial.log",
             "-rtc", "base=utc,clock=host", "-no-reboot", "-no-shutdown", "-nic", "none",
             "-fw_cfg", "name=opt/aios.boot,string=desktop",
@@ -185,6 +188,7 @@ def retire(run):
 
 def exercise(run, vm, observer_tap, verify, chat):
     vm.start()
+    vm.dispatch.pictures = vm.display.frames
     original = [24, 42, 49, 71, 114, 150, 216, 235, 242, 270, 298, 327, 364, 406,
                     439, 508, 560, 620, 624, 629, 679, 687, 695, 704,
                     807, 827, 850, 880, 958, 973, 990, 1000, 1100, 1115, 1140, 1180,
@@ -207,6 +211,7 @@ def exercise(run, vm, observer_tap, verify, chat):
             if not observer_tap.starting and seq >= 3 and b"[ONBOARD] armed=" in data:
                 print("LIVE camera", seq, "wall", round(now-vm.started,3), flush=True)
                 observer_tap.start()
+                vm.display.start()
             observer_tap.check()
             if ending is not None:
                 need(now < ending, "stop deadline")
@@ -227,6 +232,7 @@ def exercise(run, vm, observer_tap, verify, chat):
             if (not report and seq) or seq >= report + 360:
                 print("EXPOSURE", seq, "wall", round(now-vm.started, 3), flush=True)
                 report = seq
+            vm.display.drain(chat)
             snapshot = observer_tap.live.last
             sample = snapshot[0]
             chat.probe.update(observer_tap.joints, snapshot)
@@ -240,18 +246,14 @@ def exercise(run, vm, observer_tap, verify, chat):
                 verify()
                 p = run / ("sim%04d.ppm" % target)
                 need(not os.path.lexists(p), "display output exists")
-                before = time.monotonic_ns()
-                vm.command("screendump", filename=p.name)
-                vm.dispatch.pictures.append((target,seq,before,time.monotonic_ns()))
-                core.ident(p)
-                need(p.stat().st_size == 3072016, "unexpected dimensions")
-                chat.picture(p.read_bytes(),seq)
+                vm.display.request(target, seq, p)
                 shots += 1
                 while target <= seq:
                     target = next(targets, 1 << 40)
             if seq >= 2118 and not observer_tap.delay_tail.is_set():
                 # Roughly 100 control periods before the unchanged stop.
                 need(shots == 171, "last screen capture not complete")
+                need(vm.display.captured == shots, "display still pending")
                 observer_tap.delay_tail.set()
             if seq >= 2130 and ending is None:
                 observer_tap.retire()
@@ -293,6 +295,7 @@ def operate(run, media, verify, built):
         verify()
         core.census("launch", run, 3072)
         verify()
+        listener = stack.enter_context(display.endpoint(run))
         core.put(run / "started", b"one\n")
         child = sp.Popen(launch, cwd=run, env=env, pass_fds=tuple(f for f, _, _ in media.fds),
                          close_fds=True, start_new_session=True, stdin=sp.PIPE, stdout=sp.PIPE, stderr=err,
@@ -304,6 +307,8 @@ def operate(run, media, verify, built):
             handle = os.pidfd_open(child.pid)
             stack.callback(os.close, handle)
             need(os.path.samefile("/proc/%d/exe" % child.pid, core.EMULATOR), "owned process")
+            vm.display = display.Reader(listener, child)
+            stack.callback(vm.display.close)
             with observer.DispatchTrace(child) as dispatch:
                 vm.dispatch = observer_tap.dispatch = dispatch
                 try:
@@ -364,6 +369,7 @@ def simulate(mode, run, media, verify):
     key = core.ident(exe, 0o700), core.sha(exe)
     bind(work)
     built=probe.prepare(work,run,bind,verify)
+    display.controls()
     observer.grid_controls()
     audit_data, answers = operate(run, media, verify, built)
     verify()
