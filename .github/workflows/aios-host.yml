@@ -1,5 +1,5 @@
 name: AIOS public host checks
-run-name: B141G · Recheck the camera age fix and cross build the controller
+run-name: B145 - Check full classifier readiness before the simulated servo starts
 'on':
   workflow_dispatch:
 permissions:
@@ -10,26 +10,39 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/robot-b141g-clock-20261227'
-    name: B141G host / ${{ matrix.check }}
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/servo-145-warm145'
+    name: B145 host / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        check: [host-tests, bridge-worker-kernel, physical-ranges, reservations]
+        check: [wire-checked, wire-optimized, package, bgra, servo-profile]
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
+      SOURCE_SHA: '0a8b2ab7d73121a410ab83467a468d7de5e94c28'
       REVISION: desktop-boot
     steps:
+      - name: Install Ubuntu software emulation and FAT tools
+        if: matrix.check == 'package'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS" = Linux
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" != 0
+          sudo -n apt-get -q update
+          sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -qy --no-install-recommends install qemu-system-x86 ovmf mtools python3-gi qemu-system-modules-opengl
+          dpkg-query -W qemu-system-x86 ovmf mtools python3-gi qemu-system-modules-opengl
+          echo "b1e1b3e8864d032baf3d562a77017a9b47f3b30a13f072f1f502f241ee50c6d2  /usr/lib/x86_64-linux-gnu/qemu/ui-dbus.so" | sha256sum --check
+          sha256sum /usr/bin/qemu-system-x86_64 /usr/share/OVMF/OVMF_{CODE,VARS}_4M.fd
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
+          ref: '0a8b2ab7d73121a410ab83467a468d7de5e94c28'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -41,36 +54,40 @@ jobs:
           rustup show active-toolchain
           rustc -Vv
           test "$(rustc -V | cut -d' ' -f2)" = 1.98.0
-          echo "B141G portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Exercise 3024 timing traces and all 97 controller, vision and desktop tests
-        if: matrix.check == 'host-tests'
+          echo "B145 portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Fetch the pinned NVDriver Rust sources and notices
+        if: matrix.check == 'package'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: nvdriver/nvdriver
+          ref: '84225abe7d4097cf51fb43c7fbe33441f9d38603'
+          path: nv-upstream
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /src/common/abi/
+            /src/nvidia/
+            /Cargo.toml
+            /LICENSE
+            /NOTICE.txt
+            /rust-toolchain.toml
+            /licenses/
+      - name: Verify and run the selected isolated check
         shell: bash
+        env:
+          MODE: ${{ matrix.check }}
         run: |
           set -euo pipefail
-          for part in receipt-age host-tests; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Compile 33 programs, link UEFI and verify all 34 embeddings
-        if: matrix.check == 'bridge-worker-kernel'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in bridge-worker-kernel; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Train on procedural images and test 3480 obstruction sequences
-        if: matrix.check == 'physical-ranges'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in physical-ranges; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Exercise concurrent inference and ROS plus two simulated hours
-        if: matrix.check == 'reservations'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in concurrent endurance; do
-            bash tests/robot-stability/run.sh "$part"
-          done
+          case "$MODE" in
+          wire-checked|wire-optimized)
+            echo "8a6164ea20f1054d937c691767b0bcf84b4e28968bb48a33d375135f9d410fa8  tests/robot-stability/telemetry.sh" | sha256sum --check
+          bash tests/robot-stability/telemetry.sh "$MODE" ;;
+          package)
+            echo "9963989639124d10bb37a6a7cc6a788120a50b7fb79f910c43f5b645a5a895f7  tests/robot-stability/media.sh" | sha256sum --check
+          bash tests/robot-stability/media.sh "$MODE" ;;
+          bgra|servo-profile)
+            echo "3afe09f784e6e62c5967252195d828e9a81c65ed1c2246ec40e5202ac52e56b1  tests/robot-stability/panel.sh" | sha256sum --check
+          bash tests/robot-stability/panel.sh "$MODE" ;;
+          *) exit 2 ;;
+          esac
