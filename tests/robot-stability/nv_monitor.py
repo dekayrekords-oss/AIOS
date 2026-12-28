@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "525f4b96122bfbcadd9f5229e06bcbc9ce124d1e4dc763597e230ec10ca42706",
-    "from-fat.efi": "525f4b96122bfbcadd9f5229e06bcbc9ce124d1e4dc763597e230ec10ca42706",
-    "base.img": "fe4256ed99e5a580995d1fc847f13e33b782b8e6e0d9ff6f9707bddcc957f3b6"
+    "aios-kernel.efi": "aa68960db483da215a16917841f0617fe6b0ea39fa00402ee9a050ae1d676956",
+    "from-fat.efi": "aa68960db483da215a16917841f0617fe6b0ea39fa00402ee9a050ae1d676956",
+    "base.img": "79f250a1d9699e4fc887f18fc67cdb05747086690e30c164308d00dc85b3a609"
 }
 SOURCE = {
     "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
@@ -932,6 +932,11 @@ def retired(run):
              for start, span, owner in events), "scheduler accounting")
     print("SCHED_SAMPLE", hz, samples, slow, len(events))
     count,total,intervals=timer_samples(raw,hz)
+    bank=re.findall(rb"\[TIMER_BANK\] observed=(\d+) stored=(\d+) selected=(\d+)\r?\n",raw)
+    need(len(bank)==raw.count(b"[TIMER_BANK]")==1 and
+         tuple(map(int,bank[0]))==(total,min(total,2048),len(intervals)),
+         "retired timer coverage")
+    print("IRQ_BANK",total,min(total,2048),len(intervals),flush=True)
     print("IRQ_TOTAL",count,total,len(intervals))
     for span in intervals:
         print("IRQ_INTERVAL",*span)
@@ -976,6 +981,8 @@ def exercise(run, vm, verify):
     vm.start()
     samples = []
     capture_mark = None
+    last_short = None
+    request_time = submit_time = observed_time = None
     capture = Capture()
     requested = False
     feed = run / "vision.bin"
@@ -992,6 +999,7 @@ def exercise(run, vm, verify):
             if b"[DESKTOP] boot screen=" in log:
                 need(b"[SERVO] khz-v1 duration_ms=10000 simulated_only=true" in log, "profile")
             if capture.result is None:
+                reading = time.monotonic_ns()
                 buf += stream.read(65536)
                 while len(buf) >= 6:
                     need(buf[:4] == b"EYE1", "stream tag")
@@ -1007,8 +1015,11 @@ def exercise(run, vm, verify):
                         capture_mark = time.monotonic_ns()
                     elif not requested:
                         need(chunk[4:5] == b"A" and chunk[5] == 6 and not seq, "late screen request")
+                if not seq and not buf:
+                    last_short = reading
                 vm.display.drain(capture)
                 if capture.result is not None:
+                    observed_time = time.monotonic_ns()
                     # The entire camera backlog is still private to the live guest.
                     # Only the six-word arm and two-word marker may be on the wire.
                     live_bytes = os.fstat(stream.fileno()).st_size
@@ -1022,11 +1033,17 @@ def exercise(run, vm, verify):
                         and time.monotonic_ns()-capture_mark >= 3_200_000_000):
                     target = run/"sim0120.ppm"
                     need(not os.path.lexists(target) and seq<240, "fresh screen request")
+                    request_time = time.monotonic_ns()
                     vm.display.request(120,seq,target)
+                    submit_time = time.monotonic_ns()
                     requested = True
             if CLOSED in log and b"[ONBOARD] idle " in log:
                 need(capture.result is not None, "missing display frame")
                 vm.frame = capture.result
+                need(last_short and 0 < last_short <= capture_mark <= request_time <= submit_time <= observed_time
+                     and request_time-capture_mark >= 3_200_000_000, "photo time order")
+                print("PHOTO_CLOCK",capture_mark-last_short,request_time-capture_mark,
+                      submit_time-capture_mark,observed_time-capture_mark,flush=True)
                 vm.observations = (capture_mark,samples)
                 verify()
                 return
@@ -1170,7 +1187,7 @@ def operate(run, media, verify, masks):
             log = (run / "serial.log").read_bytes()
             for row in log.splitlines():
                 if row.startswith((b"[DESKTOP] boot screen=", b"[SERVO]", b"[ONBOARD]", b"[VISION]", b"[PANIC]",
-                                   b"[FATAL]", b"[SCANOUT]", b"[TEST:FAIL]", b"[TIMER]", b"[BOOT] ERROR")):
+                                   b"[FATAL]", b"[SCANOUT]", b"[TEST:FAIL]", b"[TIMER]", b"[TIMER_BANK]", b"[BOOT] ERROR")):
                     print("SERIAL", re.sub(rb"[^a-zA-Z0-9 ,_:.=/%()\[\]-]", b" ", row[:230]).decode())
         need(rc == 0 and quit_ack and not txt, "clean QMP retirement")
         log = retired(run)
