@@ -751,6 +751,25 @@ def fair_quantum(current, lane, leader):
     return current if not leader and lane == 1 else shared
 
 
+def equal_fair(current,lane,leader):
+    # Compare against the inherited servo policy, changing only the fair
+    # service interval. Apply the existing upper bound to all four vCPUs.
+    previous=fair_quantum(current,lane,leader)
+    return shorter_slice(previous)
+
+def equal_controls():
+    count=0
+    for lane in range(4):
+        for leader in (False,True):
+            for duration in (100000,250000,700000,2100000,2800000):
+                for weight in (-20,0,10,19):
+                    raw=(56,os.SCHED_OTHER,0,weight,0,duration,0,0,0,1024)
+                    result=equal_fair(raw,lane,leader)
+                    assert result==(*raw[:5],min(duration,250000),*raw[6:])
+                    count+=1
+    assert count==160
+    print("FAIR_CONTROLS checked=160 cap_ns=250000",flush=True)
+
 def slice_controls():
     good = (56, os.SCHED_OTHER, 0, 0, 0, 2800000, 0, 0, 0, 1024)
     cases = 0
@@ -846,10 +865,11 @@ class Placement:
         if start:
             current = get()
             print(prefix+"SLICE_OBSERVED", os.uname().release.split("-")[0], *current, flush=True)
-            self.scheduling[tid] = fair_quantum(current, lane, leader)
+            self.scheduling[tid] = equal_fair(current, lane, leader)
             if not leader and lane == 1:
-                need(current==self.scheduling[tid], "controller scheduling inherited")
-                print("CONTROL_INHERITED",current[5],"policy",current[1],flush=True)
+                target=self.scheduling[tid]
+                need(target==(*current[:5],min(current[5],250000),*current[6:]), "controller fair interval")
+                print("CONTROL_FAIR",current[5],"requested",target[5],"policy",current[1],flush=True)
             if current != self.scheduling[tid]:
                 raw = ct.create_string_buffer(record.pack(*self.scheduling[tid]), record.size)
                 identity()
@@ -2198,6 +2218,7 @@ def simulate(mode, run, media, verify):
     placement_controls()
     survey_controls()
     slice_controls()
+    equal_controls()
     audit_controls()
     camera_controls()
     input_controls()
