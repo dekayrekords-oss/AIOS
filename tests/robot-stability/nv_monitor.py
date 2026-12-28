@@ -689,12 +689,13 @@ def restore_observer(shared):
 
 def controller_core(mask,layout,shared,lanes):
     # Check the four original roles before assigning the two physical cores.
-    # Only the one control thread may run on the pair outside the service
-    # core. The desktop's logical CPU hosts QEMU's I/O pool.
+    # The controller may move to the camera's logical CPU. Every other
+    # job thread stays off the primary, including the emulator I/O pool.
     home=distinct_lanes(mask,layout,shared,lanes)
-    desk,pair,model,vision=separate_camera(mask,layout,shared,home)
+    desk,pair,model,vision=control_pair(mask,layout,shared,home)
     need(len(mask)==4 and mask==set(range(4)) and 0 in shared and pair==home[1]|home[3]
-         and desk==home[0] and model==home[2] and vision==shared
+         and desk==home[0] and model==home[2] and vision==home[3]
+         and len(vision)==1 and pair-vision==home[1]
          and len(desk)==len(model)==1 and len(pair)==2 and desk|model==shared
          and pair.isdisjoint(shared),"unverified controller core")
     return (desk,pair,model,vision),set(desk)
@@ -723,7 +724,8 @@ def controller_core_tests():
             shared,base=balanced_services(set(layout),layout,rank)
             lanes,io=controller_core(set(layout),layout,shared,base)
             assert lanes[1]=={i for i in layout if shape[i]!=shape[0]}
-            assert lanes[3]==shared==lanes[0]|lanes[2] and io==lanes[0]
+            assert lanes[3]==base[3] and len(lanes[3])==1 and lanes[3]<lanes[1]
+            assert lanes[1]-lanes[3]==base[1] and io==lanes[0] and lanes[0]|lanes[2]==shared
             ok+=1
             for i in range(4):
                 shifted=list(base)
@@ -779,7 +781,7 @@ def workers():
     need(shared and all(layout[c] != layout[ctrl] for c in shared),
          "auxiliary work on controller core")
     lanes,io=controller_core(before,layout,shared,lanes)
-    print("CORE_LANES",ctrl,"control",sorted(lanes[1]),"services",sorted(shared),flush=True)
+    print("CAM_LANES",ctrl,"control",sorted(lanes[1]),"services",sorted(shared),flush=True)
     print("OBSERVER_MASK physical_core_excluded=true ram_prefaulted=true planned",
           sorted(shared), "servo",sorted(lanes[1]), "camera",sorted(lanes[3]), flush=True)
     print("CONTROL_AFFINITY avoid_cpu0=true checked_layouts=96", flush=True)
@@ -933,6 +935,13 @@ class Placement:
             self.tasks[tid] = n,key
         for tid, (n,key) in self.tasks.items():
             need(os.path.samestat(key,self.owned(tid)), "changed vCPU")
+            if n==1:
+                home=self.lanes[1]-self.lanes[3]
+                need(len(home)==1 and not home&self.shared,"control home")
+                os.sched_setaffinity(tid,home)
+                need(os.path.samestat(key,self.owned(tid)) and os.sched_getaffinity(tid)==home,
+                     "controller bootstrap placement")
+                print("INITIAL_HOME",next(iter(home)),flush=True)
             os.sched_setaffinity(tid,self.lanes[n])
             need(os.path.samestat(key,self.owned(tid)), "vCPU disappeared")
         self.leader_key = self.owned_leader()
