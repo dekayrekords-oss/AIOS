@@ -34,9 +34,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "f0bc632a609faad677857c80ffec3ec045baf4cf43b068f7b4bbc7de99a0842e",
-    "from-fat.efi": "f0bc632a609faad677857c80ffec3ec045baf4cf43b068f7b4bbc7de99a0842e",
-    "base.img": "3b6092d35cbf88e224e766020aee9aa5e3f5c6b5edd1b61cfc96a16c511f6557"
+    "aios-kernel.efi": "9e162b76db897f0f30866c6e8cff4a963a902c465a08f18d49ee254f46e9f496",
+    "from-fat.efi": "9e162b76db897f0f30866c6e8cff4a963a902c465a08f18d49ee254f46e9f496",
+    "base.img": "07c85e59620c086dc8f91bcd768e7bb88bef7a3422af5898c2b2a930eb2149b8"
 }
 SOURCE = {
     "display.py": "3bf7801e9b418b20b2217ce4e01b426dbf77b2691eb9305697b127a60d73d12e",
@@ -589,6 +589,17 @@ def retire(run):
          and max_ns>0 and groups>0 and 0<pubs<=last_source and not errs and slow>0,
          "bounded empty model waits")
     print("MODEL_WAIT",combined,ticks,delayed,max_ns,"issued",pubs,"source",last_source)
+    poll_rows = re.findall(rb"\[ONBOARD\] poll_budget=(\[[0-9, ]+\])", raw)
+    freq_rows = re.findall(rb"\[ONBOARD\] sched hz=(\d+) samples=", raw)
+    ctrl_rows = re.findall(rb"\[ONBOARD\] ticks=(\d+) start=", raw)
+    need(len(poll_rows) == len(freq_rows) == len(ctrl_rows) == 1, "poll counters")
+    snapshot, rate, canonical, budgeted, groups_saved, limits = json.loads(poll_rows[0])
+    ref_hz, commands = int(freq_rows[0]), int(ctrl_rows[0])
+    need(0 < snapshot <= commands and canonical >= snapshot + budgeted
+         and 100_000_000 <= rate <= 10_000_000_000 and 100 * abs(rate - ref_hz) <= ref_hz
+         and budgeted > 0 and 0 < groups_saved <= 127 * budgeted
+         and limits * 127 <= groups_saved, "nonempty bounded rechecks")
+    print("POLL_BUDGET", snapshot, rate, canonical, budgeted, groups_saved, limits)
     pairs = re.findall(rb"\[ONBOARD\] reaped lane=(\d) pid=\d+ rc=0 mask=(\d+) last=(\d+) moves=0 ", raw)
     need(sorted(pairs) == [(b"0", b"2", b"1"), (b"1", b"4", b"2"), (b"2", b"8", b"3")], "lane retirement")
     flips = [(int(n), int(page)) for n, page in re.findall(rb"\[SCANOUT\] flip=(\d+) page=(\d+)", raw)]
