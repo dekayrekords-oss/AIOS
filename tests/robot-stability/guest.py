@@ -34,9 +34,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "be5d58ac6b4cd3168bc19659d05e7c375c4dd72a0cae33bd65cc7795b375245d",
-    "from-fat.efi": "be5d58ac6b4cd3168bc19659d05e7c375c4dd72a0cae33bd65cc7795b375245d",
-    "base.img": "b43cb5fd1da0a1ac15953fa4d684037376a19488f2a7e61a32aacfe82a01f044"
+    "aios-kernel.efi": "d3966f27ffbe2ce02fd0ca89faa84705c06643e86702aec6e9bb289568b800a5",
+    "from-fat.efi": "d3966f27ffbe2ce02fd0ca89faa84705c06643e86702aec6e9bb289568b800a5",
+    "base.img": "fc559fe1b3e081f8e4e2be71722c3e04bc216c7047535468d657334e35a4766e"
 }
 SOURCE = {
     "display.py": "3bf7801e9b418b20b2217ce4e01b426dbf77b2691eb9305697b127a60d73d12e",
@@ -242,6 +242,12 @@ class Placement:
                 need(tid not in self.tasks,"lost worker")
                 continue
             if tid not in self.tasks:
+                if not actual or not actual <= self.shared:
+                    # The task path comes only from the owned live child's task list.
+                    # Preserve the original refusal. No helper is moved or signalled.
+                    print("AUX_MASK_FAILURE", "member", (self.base/name).is_dir(),
+                          "main", tid == self.child.pid, "seen", sorted(actual),
+                          "allowed", sorted(self.shared), flush=True)
                 need(actual and actual <= self.shared, "unexpected QEMU placement")
                 continue
             n,key = self.tasks[tid]
@@ -356,6 +362,14 @@ def retire(run):
          all(int(start) > 0 and int(span) >= hz // 1000 and int(owner) in (0, 1, 2, 3, 65535)
              for start, span, owner in events), "scheduler accounting")
     print("SCHED_SAMPLE", hz, samples, slow, len(events))
+    startup = re.findall(rb"\[ONBOARD\] startup resumed2=([1-9]\d*) resumed3=([1-9]\d*)", raw)
+    loaded = re.findall(rb"\[ONBOARD\] loaded_ms=\[Some\((\d+)\), Some\((\d+)\), Some\((\d+)\)\]", raw)
+    need(len(startup) == raw.count(b"[ONBOARD] startup ") == 1 and
+         len(loaded) == raw.count(b"[ONBOARD] loaded_ms=") == 1, "startup missing")
+    ctrl, model, vision = map(int, loaded[0])
+    need(0 <= ctrl <= model <= vision < 3000 and b"[ONBOARD] readiness timeout" not in raw,
+         "startup deadline")
+    print("STARTUP_IDLE", int(startup[0][0]), int(startup[0][1]), ctrl, model, vision)
     pairs = re.findall(rb"\[ONBOARD\] reaped lane=(\d) pid=\d+ rc=0 mask=(\d+) last=(\d+) moves=0 ", raw)
     need(sorted(pairs) == [(b"0", b"2", b"1"), (b"1", b"4", b"2"), (b"2", b"8", b"3")], "lane retirement")
     flips = [(int(n), int(page)) for n, page in re.findall(rb"\[SCANOUT\] flip=(\d+) page=(\d+)", raw)]
