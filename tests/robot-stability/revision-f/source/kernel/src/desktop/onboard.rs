@@ -56,12 +56,14 @@ impl Drop for Region {
 struct Owned {
     pid: u16,
     generation: u32,
+    captured: u64,
 }
 impl Owned {
     fn capture(pid: u16) -> Result<Self, &'static str> {
         Ok(Self {
             pid,
             generation: proc::pid_generation(pid).ok_or("lost child")?,
+            captured: clock(),
         })
     }
     fn matches(self) -> bool {
@@ -187,6 +189,16 @@ struct Pair {
     bad: bool,
     check: u64,
 }
+// Loading later workers can take longer than an earlier worker's first
+// scheduling window. A process can first run only after its own spawn.
+// The enclosing lease still bounds the whole group, including ELF loads.
+fn affinity_fault(mask: u32, expected: u32, armed: bool, captured: u64, now: u64) -> bool {
+    if mask != 0 {
+        return mask != expected;
+    }
+    armed || captured == 0 || now < captured || now - captured > 1_000 * MS
+}
+
 impl Pair {
     fn create(lab: bool) -> Result<Self, &'static str> {
         let vision = super::robot_port::vision();
@@ -385,7 +397,7 @@ impl Pair {
             self.publish_window();
         }
     }
-    fn maintain(&mut self, now: u64) -> bool {
+    fn maintain(&mut self, mut now: u64) -> bool {
         if now < self.check && !self.stopping {
             return false;
         }
@@ -436,6 +448,15 @@ impl Pair {
                 crate::kprintln!("[ONBOARD] spawn failed: {}", e);
                 self.bad = true;
                 self.revoke();
+            } else {
+                // The service timestamp predates the spawns. Check the
+                // original group deadline against fresh time instead.
+                now = clock();
+                let origin = self.limits[1].saturating_sub(3_000 * MS);
+                let loaded_ms = self
+                    .live
+                    .map(|entry| entry.map(|id| id.captured.saturating_sub(origin) / MS));
+                crate::kprintln!("[ONBOARD] loaded_ms={:?}", loaded_ms);
             }
         }
         if now >= self.limits[1] {
@@ -467,10 +488,16 @@ impl Pair {
                 }
                 continue;
             };
-            if (t.cpu_mask != 0 && t.cpu_mask != (2 << i))
-                || (t.cpu_mask == 0
-                    && (self.masks_seen || now > self.limits[1].saturating_sub(2000 * MS)))
-            {
+            if affinity_fault(t.cpu_mask, 2 << i, self.masks_seen, id.captured, now) {
+                if !self.stopping {
+                    crate::kprintln!(
+                        "[ONBOARD] affinity fault lane={} mask={} elapsed_ns={} armed={}",
+                        i,
+                        t.cpu_mask,
+                        now.saturating_sub(id.captured),
+                        self.masks_seen
+                    );
+                }
                 self.bad = true;
                 self.revoke();
             }
