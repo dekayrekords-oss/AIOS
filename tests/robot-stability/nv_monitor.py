@@ -714,6 +714,61 @@ def last_cpu(record,tid,allowed):
     return cpu
 
 
+def handoff_layout(lanes,services,engine):
+    desk,pair,model,cam=lanes
+    need(len(services)==2 and 0 in services and desk==engine and len(engine)==1
+         and len(model)==1 and desk|model==services and pair==set(range(4))-services
+         and len(cam)==1 and cam<pair, "camera handoff plan")
+    return desk,pair,model,set(services)
+
+
+def camera_loaded(log):
+    stamp=rb"\[ONBOARD\] loaded_ms=\[Some\((\d+)\), Some\((\d+)\), Some\((\d+)\)\]"
+    found=re.findall(stamp,log)
+    if not found:
+        return None
+    need(len(found)==log.count(b"[ONBOARD] loaded_ms=")==1,"ambiguous load")
+    values=[int(t) for t in found[0]]
+    need(values==sorted(values) and values[-1]<3000,"late load")
+    return values
+
+
+def handoff_controls():
+    import itertools
+    ok=bad=0
+    for a,b,c,d in itertools.permutations(range(4)):
+        if 0 not in {a,b}:
+            continue
+        lanes=({a},{c,d},{b},{d})
+        service={a,b}
+        plan=handoff_layout(lanes,service,{a})
+        need(plan[:3]==lanes[:3] and plan[3]==service and
+             lanes[3]=={d} and plan[3].isdisjoint(plan[1]),"camera isolation")
+        ok+=1
+        for i in range(4):
+            wrong=list(lanes)
+            wrong[i]=wrong[(i+1)%4]
+            try:
+                handoff_layout(wrong,service,{a})
+            except RuntimeError:
+                bad+=1
+            else:
+                raise AssertionError("invalid transition accepted")
+    prefix=b"[ONBOARD] loaded_ms="
+    good=prefix+b"[Some(0), Some(1), Some(2999)]"
+    need((ok,bad)==(12,48) and camera_loaded(good)==[0,1,2999] and
+         camera_loaded(good[:-1]) is None and camera_loaded(prefix+b"[None]") is None,
+         "load or mapping controls")
+    for data in (good+good,good.replace(b"2999",b"3000"),good.replace(b"(0)",b"(2)")):
+        try:
+            camera_loaded(data)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("unsafe camera transition")
+    print("HANDOFF_CONTROLS valid=12 refused=48 parse=6",flush=True)
+
+
 def controller_core_tests():
     import itertools
     ok=bad=0
@@ -765,6 +820,7 @@ def workers():
     distinct_controls()
     engine_controls()
     controller_core_tests()
+    handoff_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
     time.sleep(12)
@@ -855,6 +911,7 @@ class Placement:
         self.shared, self.lanes, self.io = masks
         self.tasks = {}
         self.residence = []
+        self.released = False
         self.base = Path("/proc",str(child.pid),"task")
 
     def owned(self, tid):
@@ -953,6 +1010,23 @@ class Placement:
         print("CPU_MAP guest", [sorted(x) for x in self.lanes],
               "shared",sorted(self.shared),flush=True)
 
+    def release_camera(self, feed, loaded):
+        # Relocate the already running camera once, never the controller.
+        # No receipt is allowed on the wire before this move is complete.
+        plan=handoff_layout(self.lanes,self.shared,self.io)
+        tid,key=next((t,k) for t,(n,k) in self.tasks.items() if n==3)
+        def check(mask):
+            need(os.path.samestat(key,self.owned(tid)) and os.sched_getaffinity(tid)==mask
+                 and os.fstat(feed.fileno()).st_size==0 and not self.released,
+                 "missed pre-arm camera boundary")
+        check(self.lanes[3])
+        os.sched_setaffinity(tid,plan[3])
+        check(plan[3])
+        self.lanes=plan
+        self.released=True
+        print("CAMERA_HANDOFF",loaded,"prearm_bytes",0,
+              "steady",[sorted(x) for x in plan],flush=True)
+
     def snapshot(self):
         need(self.child.poll() is None and os.sched_getaffinity(0)==self.shared,
              "private processors")
@@ -1013,6 +1087,8 @@ class Placement:
 
     def report(self):
         after = self.snapshot()
+        if self.released:
+            print("STEADY_MAP",[sorted(x) for x in self.lanes],flush=True)
         print("CONTROL_RESIDENCE",len(self.residence),"".join(map(str,self.residence)),flush=True)
         for lane in (1,0,2,3):
             self.fair(False, lane=lane)
@@ -1286,6 +1362,10 @@ def exercise(run, vm, verify):
             need(port.stat().st_size < 2**20, "serial bounds")
             log = port.read_bytes()
             faults(log)
+            if not vm.cpu_policy.released:
+                loaded=camera_loaded(log)
+                if loaded is not None:
+                    vm.cpu_policy.release_camera(stream,loaded)
             if b"[DESKTOP] boot screen=" in log:
                 need(b"[SERVO] khz-v1 duration_ms=10000 simulated_only=true" in log, "profile")
             if capture.result is None:
@@ -1305,7 +1385,7 @@ def exercise(run, vm, verify):
                         capture_mark = time.monotonic_ns()
                     elif not requested:
                         need(chunk[4:5] == b"A" and chunk[5] == 6 and not seq, "late screen request")
-                        need(dense_until is None, "second arm")
+                        need(dense_until is None and vm.cpu_policy.released, "arm order")
                         dense_until=time.monotonic_ns()+11_000_000_000
                 if not seq and not buf:
                     last_short = reading
@@ -1339,7 +1419,8 @@ def exercise(run, vm, verify):
                 vm.observations = (capture_mark,samples)
                 verify()
                 return
-            time.sleep(.003 if requested and capture.result is None else .005 if dense else .04)
+            loading=not vm.cpu_policy.released and b"[ONBOARD] init=" in log
+            time.sleep(.003 if loading or (requested and capture.result is None) else .005 if dense else .04)
     raise RuntimeError("no retirement before deadline")
 
 
