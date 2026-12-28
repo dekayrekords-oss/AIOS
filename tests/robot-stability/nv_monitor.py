@@ -672,6 +672,14 @@ def exercise(run, vm, verify):
                     elif not requested:
                         need(chunk[4:5] == b"A" and chunk[5] == 6 and not seq, "late screen request")
                 vm.display.drain(capture)
+                if capture.result is not None:
+                    # The entire camera backlog is still private to the live guest.
+                    # Only the six-word arm and two-word marker may be on the wire.
+                    live_bytes = os.fstat(stream.fileno()).st_size
+                    need(requested and capture.result[1] == seq and not buf and
+                         live_bytes == (1+6+1+2)*8 and CLOSED not in log,
+                         "display readback must precede camera and controller drain")
+                    print("NV_LIVE_CAPTURE marker=%d bytes=%d before_drain=true" % (seq,live_bytes))
                 if not requested and seq >= 120:
                     target = run/"sim0120.ppm"
                     need(not os.path.lexists(target) and seq<240, "fresh screen request")
