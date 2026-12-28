@@ -41,7 +41,7 @@ SOURCE = {
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
-    "observer.py": "a2ef6198367cbb2ed416c744a20ba4b75dfaa94e077c78712c61ccd39dd8540a",
+    "observer.py": "58d90a760ef158273ddc0d5e9a90817ddf6d800fc11501bafab9171fe220cd4b",
     "runner.py": "820a960c45250f2b3b9b773587bf9e1b5275cd14a96b86ffa608e63a1ff6d996",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
@@ -258,7 +258,48 @@ def exercise(run, vm, observer_tap, verify, chat):
             time.sleep(0.027 if not seq or target-seq > 3 else 0.012)
 
 
-def operate(run, media, verify, built):
+
+def placement(allowed):
+    eligible = frozenset(allowed)
+    if len(eligible) < 4 or any(type(cpu) is not int or cpu < 0 for cpu in eligible):
+        raise RuntimeError("four permitted logical CPUs required")
+    # Keep the control worker off CPU zero, which usually services interrupts.
+    rt = max(eligible)
+    return {rt}, set(eligible-{rt})
+
+
+def placement_controls():
+    for mask in ({0,1,2,3}, {2,6,8,10}, {0,1,3,5,7,9,11,13}):
+        ctrl, shared = placement(mask)
+        assert len(ctrl)==1 and len(shared)>=3 and not ctrl&shared and ctrl|shared == mask
+        assert 0 not in ctrl and ctrl == {max(mask)}
+    for mask in ([],[2],[0,1,2],[0,1,1,2],[0,1,2,-1],[0,1,2,None]):
+        try:
+            placement(mask)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("invalid placement allowed")
+    print("ISOLATION_CONTROLS verified=3 refused=6", flush=True)
+
+
+@contextlib.contextmanager
+def workers():
+    # This scope begins before spawning the model, emulator, and observer.
+    # No adjustment to the desktop PC, system policy or another job.
+    before = os.sched_getaffinity(0)
+    ctrl, shared = placement(before)
+    try:
+        os.sched_setaffinity(0, shared)
+        need(os.sched_getaffinity(0)==shared, "harness placement")
+        yield (ctrl, shared)
+    finally:
+        os.sched_setaffinity(0, before)
+        need(os.sched_getaffinity(0)==before, "harness placement restore")
+        print("ISOLATION_RESTORED",sorted(before),flush=True)
+
+
+def operate(run, media, verify, built, placement):
     flags = os.O_NONBLOCK | os.O_RDWR | os.O_NOFOLLOW
     launch = options(media)
     env = {"PATH": "/usr/bin:/bin", "HOME": str(run), "TMPDIR": str(run), "LC_ALL": "C", "TZ": "UTC"}
@@ -303,8 +344,10 @@ def operate(run, media, verify, built):
             stack.callback(os.close, handle)
             need(os.path.samefile("/proc/%d/exe" % child.pid, core.EMULATOR), "owned process")
             with observer.DispatchTrace(child) as dispatch:
+                dispatch.placement = placement
                 vm.dispatch = observer_tap.dispatch = dispatch
                 exercise(run, vm, observer_tap, verify, chat)
+                dispatch.verify_cpu("after-stop")
         finally:
             if child.poll() is None:
                 try:
@@ -359,7 +402,10 @@ def simulate(mode, run, media, verify):
     key = core.ident(exe, 0o700), core.sha(exe)
     bind(work)
     built=probe.prepare(work,run,bind,verify)
-    audit_data, answers = operate(run, media, verify, built)
+    observer.grid_controls()
+    placement_controls()
+    with workers() as masks:
+        audit_data, answers = operate(run, media, verify, built, masks)
     verify()
     core.census("replay", run, 3072)
     need(key == (core.ident(exe, 0o700), core.sha(exe)), "replay binary changed")
@@ -370,6 +416,7 @@ def simulate(mode, run, media, verify):
     rgb = witness.validate(run, work / "revision-f/source", answers, audit_data.joints)
     verify()
     bind(work)
+    print("GRID_VERDICT", "ZERO" if audit_data.zero_grid else "MISSED", flush=True)
     EVIDENCE.append(rgb)
 
 

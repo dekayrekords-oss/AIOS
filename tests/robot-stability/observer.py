@@ -437,11 +437,44 @@ class DispatchTrace:
                 fields = dict(s.rstrip().split(":", 1) for s in f if s.startswith(("Tgid:","Pid:","Uid:")))
             assert int(fields["Tgid"]) == pid and int(fields["Pid"]) == t
             assert int(fields["Uid"].split()[0]) == os.getuid()
+        ctrl, shared = self.placement
+        assert self.child.poll() is None and os.getuid() != 0
+        assert all(os.sched_getaffinity(t) == shared for t in tasks.values())
+        marker = os.stat(root+str(tid))
+        assert self.child.poll() is None and ctrl.isdisjoint(shared) and len(ctrl)==1
+        os.sched_setaffinity(tid, ctrl)
+        assert os.path.samestat(marker, os.stat(root+str(tid)))
+        self.ids = tasks
+        self.verify_cpu("prelaunch")
         print("DISPATCH_HOST allowed", sorted(os.sched_getaffinity(0)),
               "workers", [sorted(os.sched_getaffinity(tasks[i])) for i in range(4)], flush=True)
         self.thread = threading.Thread(target=self.run, args=(root+str(tid)+"/schedstat",),
                                        name="controller-times", daemon=True)
         self.thread.start()
+
+
+    def verify_cpu(self, stage):
+        assert self.child.poll() is None
+        ctrl, shared = self.placement
+        assert os.sched_getaffinity(0)==shared
+        root = "/proc/%d/task" % self.child.pid
+        found = set()
+        for name in os.listdir(root):
+            tid = int(name)
+            # Workers can finish between directory enumeration and lookup.
+            try:
+                actual = os.sched_getaffinity(tid)
+            except ProcessLookupError:
+                assert tid not in self.ids.values()
+                continue
+            if not os.path.isdir(root+"/"+name):
+                assert tid not in self.ids.values()
+                continue
+            assert actual == (ctrl if tid==self.ids[1] else shared)
+            found.add(tid)
+        assert set(self.ids.values()) <= found
+        print("ISOLATION_CHECK",stage,"controller",sorted(ctrl),"other",sorted(shared),
+              "tasks",len(found),flush=True)
 
     def run(self, filename):
         try:
@@ -791,6 +824,51 @@ class Tap:
 
 
 
+
+def exact_grid(origin, stamps):
+    # Rebuild independently from tick 1, not relative to the previous
+    # sample. A late start, missing period, phase reset or duplicate loses.
+    if not (origin > 0 and stamps):
+        return False
+    return all(origin + i * 4_000_000 <= stamp < origin + (i + 1) * 4_000_000
+               for i, stamp in enumerate(stamps))
+
+
+def grid_controls():
+    epoch = 1234567
+    assert exact_grid(epoch, [epoch, epoch+7999999, epoch+8000000])
+    assert exact_grid(epoch, [epoch+3999999])
+    cases = ([], [-1], [4000000], [0,8000000], [0,3999999],
+             [0,0], [0,5000000,4500000], [10,4000010,12000000])
+    for offsets in cases:
+        assert not exact_grid(epoch,[epoch+x for x in offsets])
+    print("GRID_CONTROLS positives=2 refusals=8",flush=True)
+
+
+def release_report(tap, log, origin, bins, missed):
+    arms = re.findall(rb"\[ONBOARD\] armed=(\d+) ctrl=1 model=2 stop=(\d+)", log)
+    assert len(arms)==1 and int(arms[0][0])==origin
+    counters = re.findall(rb"\[ONBOARD\] release=(\[[0-9, ]+\])",log)
+    assert len(counters) == 1
+    counter = json.loads(counters[0])
+    times = [tap.joints[i][0] for i in range(1,len(bins)+1)]
+    due = [origin + (b+1)*4*MS for b in [-1]+bins[:-1]]
+    latency = [t-d for t,d in zip(times,due)]
+    assert min(latency)>=0 and max(latency)==counter[12]
+    assert due[latency.index(max(latency))]-origin==counter[13]
+    assert sum(x//4000000 for x in latency)==missed
+    ordered = sorted(latency)
+    gaps = [b-a for a,b in zip(times,times[1:])]
+    assert min(gaps)>0
+    exact = exact_grid(origin,times)
+    assert exact == (missed==0 and max(latency)<4000000)
+    tap.zero_grid = exact
+    print("GRID_RELEASE samples",len(times),"first_ns",latency[0],
+          "elapsed_ns",times[-1]-origin,"p95_ns",ordered[len(times)*95//100],
+          "p99_ns",ordered[len(times)*99//100],"max_ns",max(latency),
+          "interval_ns",max(gaps),"valid",int(exact),flush=True)
+
+
 def audit(run, tap):
     tap.check()
     log = (run/"serial.log").read_bytes()
@@ -810,6 +888,7 @@ def audit(run, tap):
     assert sum(length*times for length,times in gaps.items()) == missed
     print("SLOTS measured", n, "scheduled", bins[-1]+1, "missed", missed,
           "max_consecutive", max(gaps), "duplicates=0", flush=True)
+    release_report(tap,log,origin,bins,missed)
     tap.dispatch.summarize(tap.alignment, origin, joints, bins)
     stamp = age = 0
     for seq, exposure, digest, source, u in events["C"]:
