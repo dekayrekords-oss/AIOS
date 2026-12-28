@@ -1544,3 +1544,79 @@ fn publication_receipt_keeps_first_longest_and_refuses_gaps() {
     assert_eq!(log.count(),Some(10_000));
     println!("SEND_AUDIT attempts=10000 invalid=7 first_tie=9");
 }
+
+#[test]
+fn fresh_camera_reads_are_bounded_and_recheck_the_lease() {
+    use CameraIdle::*;
+    let end=100+PERIOD;
+    let at=end-10_000_000;
+    for (servo,lab,arm,now,id,done) in [
+        (false,true,100,at,1,1),(true,false,100,at,1,1),(true,true,0,at,1,1),
+        (true,true,100,99,1,1),(true,true,100,at,0,0),(true,true,100,at,1,0),
+        (true,true,100,at-1,1,1)] {
+        assert_eq!(tail_wait(servo,lab,arm,now,id,done,||panic!(),||panic!()),Sleep);
+    }
+    for boundary in 1..=2048 {
+        let (mut polls,mut checks)=(0,0);
+        let r=tail_wait(true,true,100,at,1,1,|| {
+            polls+=1;
+            if polls==boundary { 2 } else { 1 }
+        },||{checks+=1;true});
+        assert_eq!((r,polls,checks),(Retry,boundary,1+(boundary-1)/256));
+    }
+    for revocation in 1..=8 {
+        let (mut polls,mut checks)=(0,0);
+        let r=tail_wait(true,true,100,end-1,1,1,||{polls+=1;1},
+                        ||{checks+=1;checks!=revocation});
+        assert_eq!((r,polls,checks),(Revoked,(revocation-1)*256,revocation));
+    }
+    let mut polls=0;
+    assert_eq!(tail_wait(true,true,100,end,1,1,||{polls+=1;1},||true),Retry);
+    assert_eq!(polls,2048);
+    assert_eq!(tail_wait(true,true,100,end,1,1,||0,||true),Retry);
+    println!("CAMERA_EDGE changing=2048 revoked=8 guards=7 cap=2048");
+}
+
+#[test]
+fn wire_report_agrees_with_bitwise_reference_and_retained_history() {
+    use slide_page::{History,cdr_check};
+    fn bitwise(bytes:&[u8])->u16 {
+        let mut check=0xffffu16;
+        for &byte in bytes {
+            check^=u16::from(byte)<<8;
+            for _ in 0..8 {
+                let feedback=if check&0x8000!=0 { 0x1021 } else { 0 };
+                check=(check<<1)^feedback;
+            }
+        }
+        check
+    }
+    assert_eq!(cdr_check(&[]),0xffff);
+    for n in 0..=u16::MAX {
+        let bytes=n.to_be_bytes();
+        assert_eq!(cdr_check(&bytes),bitwise(&bytes));
+    }
+    #[repr(C,align(4096))]
+    struct Bank([u8;4096]);
+    let mut a=Bank([0;4096]);
+    let mut b=Bank([0;4096]);
+    // SAFETY: test-owned zeroed distinct banks, never moved after mapping.
+    let one=unsafe { History::mapped(a.0.as_mut_ptr() as usize,4096) }.unwrap();
+    let two=unsafe { History::mapped(b.0.as_mut_ptr() as usize,4096) }.unwrap();
+    for t in 1..=10_000u64 {
+        let now=t*1_000_000+t%100;
+        let position=20_000+(t*673%460_001);
+        let speed=(t%321) as i64-160;
+        let wire=slide_cdr::encode(now,position,speed).unwrap();
+        let check=one.record_cdr(t,now,position,speed,&wire);
+        two.record(t,now,position,speed,&wire);
+        assert_eq!(check,bitwise(&wire));
+        assert_eq!(one.sample(t),Some([t,now,position,speed as u64,u64::from(check)]));
+        for earlier in [0,47,48,95,96,143] {
+            if t>earlier {
+                assert_eq!(one.retained(t-earlier),two.retained(t-earlier));
+            }
+        }
+    }
+    println!("WIRE_REUSE words=65536 histories=10000");
+}

@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "8d41026c1d647a50fab7261d83578f6a1586cf220c951c103ba7f45a6e8d4e08  telemetry.rs" | sha256sum --check
+echo "5aa51791642825f96161fa83bf77e5d28f4c613b05778eb2586594fabbc3a74d  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -69,6 +69,9 @@ assert "let seq = (now - self.armed_at) / PERIOD + 1;" in Path("revision-f/sourc
 i=vision.index("fn camera_wait_ticks(")
 assert "pub const PERIOD: u64 = 33_333_333;" in wire
 code+=vision[i:vision.index("\n}",i)+2]+"\n"
+code+=vision[vision.index("// camera tail begin"):vision.index("// camera tail end")]+"\n"
+assert vision.index("if !lease.live(ns)")<vision.index("let observed = camera.sequence()")<vision.index("match tail_wait(")<vision.index("CameraIdle::Revoked => break")<vision.index("sleep_ticks(camera_wait_ticks(")<vision.index("camera.newer(seen, &mut pixels)")<vision.index("!camera.confirms(id)")
+assert "||camera.sequence(),||lease.live(ns)" in vision
 wait=proc[proc.index("fn idle_spin() {"):]
 wait=wait[:wait.index("\n}")]
 assert wait.index('asm!("cli"') < wait.index("let runnable =") < wait.index("runq_has_runnable_for") < wait.index("if !runnable && tick_now() == before") < wait.index('asm!("sti", "hlt"') < wait.index("LAB_RESUMES")
@@ -197,7 +200,8 @@ code+=device[ms:device.index("\n}",ms)+2]+"\n"
 assert device.index("LOCKED.try_lock()?.submit(")<device.index("MILESTONES[i].compare_exchange(")
 assert src.index("proc::servo_irq_report();")<src.index("scanout_device::retire_flips();")<src.index("polls.delivery()")
 tx=ctrl[ctrl.index("fn publish_step("):ctrl.index("fn has_lead(")]
-assert tx.index("let encoded=read_stamp();")<tx.index("tx.publish_polled(")<tx.index("let delivered=read_stamp();")<tx.index("let sent=clock_ns();")<tx.index("let confirmed=read_stamp();")<tx.index("history.record(")<tx.index("let end=clock_ns();")
+assert tx.index("let encoded=read_stamp();")<tx.index("tx.publish_polled(")<tx.index("let delivered=read_stamp();")<tx.index("let sent=clock_ns();")<tx.index("let confirmed=read_stamp();")<tx.index("let check=history.record_cdr(")<tx.index("page.publish(&rail.data)")<tx.index("let end=clock_ns();")
+assert tx.count("history.record_cdr(")==1 and "cdr_check(" not in tx and "check as u64" in tx
 assert lab.index("let after=read_stamp();")<lab.index("rank.note(")<lab.index("rank.sent(")<lab.index("rank.seal(")
 assert device.index("LOCKED.try_lock()?.submit(")<device.index("SEEDED.store(true,")<device.index("SEEDED.swap(false,")
 vm=Path("revision-f/source/kernel/src/mm/vmm.rs").read_text()
@@ -229,6 +233,8 @@ grep -Fq 'POLL_TRACE windows=10000 retained=7 suffix_bytes=960 guards=4' "$out/w
 grep -Fq 'POLL_REFUSALS invalid=19 duplicate=1 sealed=1' "$out/wire.log"
 grep -Fq 'SEND_AUDIT attempts=10000 invalid=7 first_tie=9' "$out/wire.log"
 grep -Fq 'FLIP_SLOTS indices=32 small=65536' "$out/wire.log"
+grep -Fq 'CAMERA_EDGE changing=2048 revoked=8 guards=7 cap=2048' "$out/wire.log"
+grep -Fq 'WIRE_REUSE words=65536 histories=10000' "$out/wire.log"
 grep -Fq 'READ_PEAKS windows=10000 kept=16 pages=314 mapping_rejections=5' "$out/wire.log"
 grep -Fq 'READ_PEAK_REFUSALS rejected=9 sealed=1' "$out/wire.log"
 grep -Fq 'WIRE_BATCH rows=903 bytes=86688 marker=120' "$out/wire.log"

@@ -121,7 +121,7 @@ fn publish_step(
     let sent=clock_ns();
     let confirmed=read_stamp();
     if sent<now { return Err(51); }
-    history.record(rail.tick,now,rail.um as u64,rail.speed,&wire);
+    let check=history.record_cdr(rail.tick,now,rail.um as u64,rail.speed,&wire);
     for (slot,src) in rail.data[16..26].iter_mut().zip(wire.chunks_exact(8)) {
         *slot=u64::from_le_bytes(core::array::from_fn(|i|src[i]));
     }
@@ -131,7 +131,7 @@ fn publish_step(
     let (frame,cap,why)=v.servo_state();
     let d=&rail.data;
     crate::slide_page::ServoLog::put(row,rail.tick,&[rail.tick,wake,now,sent,end,d[2],d[3],flags,d[6],d[7],d[8],d[9],
-                    frame,cap|(why<<16),crate::slide_page::cdr_check(&wire) as u64]).ok_or(52isize)?;
+                    frame,cap|(why<<16),check as u64]).ok_or(52isize)?;
     Ok((end,sent,[encoded,delivered,confirmed]))
 }
 

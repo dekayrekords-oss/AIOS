@@ -372,11 +372,24 @@ const _: () = assert!(
 // Only the bare-metal publisher and its host tests need the write path.
 #[cfg(any(target_os = "none", test))]
 pub fn cdr_check(wire: &[u8]) -> u16 {
-    let mut crc = 0xffffu16;
+    // Same CRC-16/CCITT-FALSE, using a read-only 512-byte byte table.
+    // Generate the table at compile time. No initialization race, heap
+    // or extra memory grant. The observer still checks the actual bytes.
+    const fn table() -> [u16;256] {
+        let mut out=[0u16;256];
+        let mut i=0;
+        while i<256 {
+            let x=i as u16;
+            let x=x ^ (x >> 4);
+            out[i]=(x << 12) ^ (x << 5) ^ x;
+            i+=1;
+        }
+        out
+    }
+    static STEP:[u16;256]=table();
+    let mut crc=0xffffu16;
     for &b in wire {
-        let x = (crc >> 8) ^ b as u16;
-        let x = x ^ (x >> 4);
-        crc = (crc << 8) ^ (x << 12) ^ (x << 5) ^ x;
+        crc=(crc << 8) ^ STEP[((crc >> 8) as u8 ^ b) as usize];
     }
     crc
 }
@@ -405,6 +418,14 @@ impl History {
     const LAYOUT: u64 = 0xA2401;
     #[cfg(any(target_os = "none", test))]
     pub fn record(&self, tick: u64, stamp: u64, um: u64, speed: i64, wire: &[u8; 80]) {
+        self.record_cdr(tick,stamp,um,speed,wire);
+    }
+
+    // The writer and its per-release trace must name the same publication.
+    // Return the computed checksum, never trust one supplied by a caller.
+    #[cfg(any(target_os = "none", test))]
+    pub fn record_cdr(&self,tick:u64,stamp:u64,um:u64,speed:i64,wire:&[u8;80])->u16 {
+        let check=cdr_check(wire);
         let slot = &self.slots[tick as usize % DEPTH];
         let mut next = [0; 7];
         next[0] = tick;
@@ -416,7 +437,7 @@ impl History {
         {
             next[1] = stamp;
             next[2] = (Self::LAYOUT << 44)
-                | ((cdr_check(wire) as u64) << 28)
+                | ((check as u64) << 28)
                 | (((speed + 160) as u64) << 19)
                 | um;
         }
@@ -434,6 +455,7 @@ impl History {
             }
         }
         slot.publish(&next);
+        check
     }
 
     fn index(newest: u64, tick: u64) -> Option<usize> {

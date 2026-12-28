@@ -24,6 +24,30 @@ fn camera_wait_ticks(lab: bool, arm: u64, now: u64, observed: u64, published: u6
     8 // About 1.6 ms at the existing nominal 200 us tick.
 }
 
+// camera tail begin
+#[derive(Debug,PartialEq,Eq)]
+enum CameraIdle { Sleep, Retry, Revoked }
+
+// This CPU owns only the simulated RGB reader. Long rests and startup
+// still park. Near the next exposure, observe just the sequence word for
+// a bounded number of reads. No new clock domain or sampling authority.
+// Retry always returns through clock_ns, the lease and camera.newer.
+fn tail_wait(servo:bool,lab:bool,arm:u64,now:u64,seen:u64,published:u64,
+             mut sequence:impl FnMut()->u64,mut live:impl FnMut()->bool) -> CameraIdle {
+    if !servo || !lab || arm==0 || now<arm || seen==0 || seen!=published ||
+        camera_wait_ticks(lab,arm,now,seen,published)!=1 {
+        return CameraIdle::Sleep;
+    }
+    for _ in 0..8 {
+        if !live() { return CameraIdle::Revoked; }
+        for _ in 0..256 {
+            if sequence()!=seen { return CameraIdle::Retry; }
+        }
+    }
+    CameraIdle::Retry
+}
+// camera tail end
+
 // classifier preflight begin
 // Keep the hot path identical for the readiness exercise and the camera.
 #[inline(never)]
@@ -98,7 +122,13 @@ pub fn run(argc: isize, argv: *const *const u8, servo: bool) -> Result<(), isize
         let observed = camera.sequence();
         if observed <= seen {
             let published = if state[0] == seen { seen } else { 0 };
-            sleep_ticks(camera_wait_ticks(lease.lab, lease.arm, ns, observed, published));
+            match tail_wait(servo,lease.lab,lease.arm,ns,observed,published,
+                            ||camera.sequence(),||lease.live(ns)) {
+                CameraIdle::Revoked => break,
+                CameraIdle::Retry => (),
+                CameraIdle::Sleep =>
+                    sleep_ticks(camera_wait_ticks(lease.lab, lease.arm, ns, observed, published)),
+            }
             continue;
         }
         let Some(id) = camera.newer(seen, &mut pixels) else {
