@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "daffdc2ac668239ca3a9b1b2a0ac6d223751b192853217c730b668c609401e07",
-    "from-fat.efi": "daffdc2ac668239ca3a9b1b2a0ac6d223751b192853217c730b668c609401e07",
-    "base.img": "d33deff682e58f108931d9e8905a85de37d73798d76f00bd8c83d4da41429811"
+    "aios-kernel.efi": "cee6c575d23d8a1098df1c3dd03992a5d92ac02085f971738225736e9fecd0b1",
+    "from-fat.efi": "cee6c575d23d8a1098df1c3dd03992a5d92ac02085f971738225736e9fecd0b1",
+    "base.img": "c52396eb29990f572937f3c3b35f6984c98b801ca99a2352239c185dd1328e36"
 }
 SOURCE = {
     "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
@@ -1238,6 +1238,43 @@ def timer_controls():
     print("PHASE_CONTROLS valid=4 refused=%d"%len(bad),flush=True)
 
 
+def acknowledged(raw):
+    seen=b"[ONBOARD] deferred_ack="
+    shifts=b"[ONBOARD] deferred kept="
+    marker=b"[ONBOARD] continued="
+    bill=b"[ONBOARD] in_place="
+    a=re.findall(rb"(?m)^\[ONBOARD\] deferred_ack=(\d{1,20}) observed=(\d{1,20})\r?$",raw)
+    b=re.findall(rb"(?m)^\[ONBOARD\] deferred kept=\d{1,20} switched=(\d{1,20})\r?$",raw)
+    need(len(a)==len(b)==raw.count(seen)==raw.count(shifts)==raw.count(marker)==raw.count(bill)==1
+         and raw.index(shifts)<raw.index(marker)<raw.index(seen)<raw.index(bill),
+         "deferred request receipt order")
+    ack,observed=map(int,a[0]);switched=int(b[0])
+    need(0<=ack<=observed<=switched<2**64,"deferred request accounting")
+    return ack,observed,switched
+
+
+def ack_controls():
+    def make(n,v,k):
+        return (b"[ONBOARD] deferred kept=1 switched=%d\r\n[ONBOARD] continued=5 min_age=9 max_age=11\r\n"
+                b"[ONBOARD] deferred_ack=%d observed=%d\r\n[ONBOARD] in_place=5 charged=250 quantum=50\r\n"%(k,n,v))
+    for row in ((0,0,0),(1,1,5),(0,1,2),(2,3,3),(2**64-1,)*3):
+        need(acknowledged(make(*row))==row,"deferred positive")
+    r=make(1,2,3)
+    invalid=[make(-1,1,1),make(2,1,3),make(1,3,2),make(0,0,2**64),make(0,0,10**21),
+             r+r,r.split(b"\n",1)[1],b"\n".join(reversed(r.split(b"\n"))),
+             r.replace(b"ack=",b"ack=x"),r.replace(b"observed=",b"seen="),
+             r.replace(b"deferred_ack=",b"removed="),r.replace(b"continued=",b"replaced="),
+             r.replace(b"in_place=",b"invalid="),r.replace(b"observed=2",b"observed=2 "),
+             r+b"[ONBOARD] deferred_ack=foo"]
+    for x in invalid:
+        try:
+            acknowledged(x)
+        except RuntimeError:
+            continue
+        raise RuntimeError("false deferred receipt")
+    print("ACK_CONTROLS valid=5 refused=%d"%len(invalid),flush=True)
+
+
 def continued_slice(raw):
     key=b"[ONBOARD] continued="
     activation=b"[ONBOARD] activation_done="
@@ -1417,6 +1454,7 @@ def retired(run):
     need(len(billing)==raw.count(b"[ONBOARD] in_place=")==1 and
          raw.index(b"[ONBOARD] activation_done=")<raw.index(b"[ONBOARD] in_place=")<
          raw.index(CLOSED),"retired billing")
+    print("ACK_RECORD",*acknowledged(raw),flush=True)
     continued,youngest,oldest=continued_slice(raw)
     print("MID_RECORD",continued,youngest,oldest,flush=True)
     need(continued>0,"continuation was not exercised")
@@ -2475,6 +2513,7 @@ def simulate(mode, run, media, verify):
     input_controls()
     poll_controls()
     tail_controls()
+    ack_controls()
     continuation_controls()
     edge_controls()
     timer_controls()
