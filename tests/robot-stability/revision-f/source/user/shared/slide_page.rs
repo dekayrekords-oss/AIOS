@@ -95,6 +95,85 @@ impl ReadPeaks {
         log.2.publish(&[self.tick]);
     }
 }
+
+// Separate region immediately following ServoLog in the same allocation.
+// Each slot holds the two probes straddling a release, plus maxima over
+// every call and pacing interval since the preceding completed report.
+pub const POLL_PEAKS: usize = 7;
+#[repr(C)]
+pub struct PollLog([Page<15>; POLL_PEAKS], Page<1>);
+const POLL_OFFSET: usize = 4096 + core::mem::size_of::<ServoLog>();
+const _: () = assert!(POLL_OFFSET % core::mem::align_of::<PollLog>() == 0
+    && core::mem::size_of::<PollLog>() == 960
+    && POLL_OFFSET + 960 == SERVO_PAGES as usize * 4096);
+
+impl PollLog {
+    /// # Safety
+    /// Same live backing and exclusivity contract as ServoLog::mapped.
+    /// This disjoint suffix must also be initially zero and owned by the
+    /// sole controller writer. Readers take snapshots after retirement.
+    pub unsafe fn mapped<'a>(base: usize, len: usize) -> Option<&'a Self> {
+        if base == 0 || base % 4096 != 0 || len != 4096 * SERVO_PAGES as usize {
+            return None;
+        }
+        base.checked_add(len)?;
+        Some(unsafe { &*((base + POLL_OFFSET) as *const Self) })
+    }
+
+    #[cfg(any(target_os = "uefi", test))]
+    pub fn count(&self) -> Option<u64> { self.1.read().map(|v| v[0]) }
+    #[cfg(any(target_os = "uefi", test))]
+    pub fn row(&self, i: usize) -> Option<[u64; 15]> { self.0.get(i)?.read() }
+}
+
+#[cfg(not(target_os = "uefi"))]
+#[derive(Default)]
+pub struct PollRank {
+    delays: [u64; POLL_PEAKS],
+    tick: u64,
+    minimum: usize,
+}
+
+#[cfg(not(target_os = "uefi"))]
+impl PollRank {
+    // Do not affect the control path on a malformed diagnostic. The seal
+    // then stays short and the independent observer rejects the trial.
+    pub fn note(&mut self, log: &PollLog, row: [u64; 15]) -> Option<()> {
+        let [tick, due, wake, finished, first, count, a, t, b, c, d, call, gap, total, jump] = row;
+        let delay = wake.checked_sub(due)?;
+        if tick != self.tick + 1 || tick > SERVO_COUNT as u64 || due == 0 ||
+            (finished == 0) != (tick == 1) || first == 0 || finished > first ||
+            count == 0 || first > c || c > d || call < d - c || total < call ||
+            total > d - first || gap > d - first - total || jump > wake {
+            return None;
+        }
+        if count == 1 {
+            if [a, t, b] != [0; 3] || first != c || gap != 0 || call != total { return None; }
+        } else if first > a || a > b || b > c || t == 0 || t >= due ||
+            gap < c - b || call < b - a || jump < wake - t {
+            return None;
+        }
+        self.tick = tick;
+        let i = if tick <= POLL_PEAKS as u64 {
+            tick as usize - 1
+        } else if delay > self.delays[self.minimum] {
+            self.minimum
+        } else {
+            return Some(());
+        };
+        log.0[i].publish(&row);
+        self.delays[i] = delay;
+        // Lowest slot wins equal minima. Equal new values never replace.
+        self.minimum = 0;
+        for j in 1..POLL_PEAKS.min(tick as usize) {
+            if self.delays[j] < self.delays[self.minimum] { self.minimum = j; }
+        }
+        Some(())
+    }
+
+    pub fn seal(&self, log: &PollLog) { log.1.publish(&[self.tick]); }
+}
+
 pub const SERVO_PAGES:u64 = 1 + (core::mem::size_of::<ServoLog>() as u64).div_ceil(4096);
 const _: () = assert!(SERVO_PAGES <= 1024);
 impl ServoLog {

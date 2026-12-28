@@ -923,3 +923,96 @@ fn reserve_checks_every_delayed_wake_and_preserves_ordinary_advice_errors() {
     assert_eq!(flags_cases,160);
     println!("ADVICE_RESERVE wakes=1000001 ordinary={} flags={} extremes=6",calls,flags_cases);
 }
+
+#[test]
+fn release_probes_are_disjoint_and_keep_exact_ties() {
+    use slide_page::{PollLog, PollRank, ServoLog, POLL_PEAKS, SERVO_COUNT, SERVO_PAGES};
+    use core::mem::size_of;
+    #[repr(C, align(4096))]
+    #[derive(Clone)]
+    struct Block([u8; 4096]);
+    let mut pages=vec![Block([0;4096]); SERVO_PAGES as usize+2];
+    let base=pages.as_mut_ptr() as usize+4096;
+    let len=SERVO_PAGES as usize*4096;
+    let split=4096+size_of::<ServoLog>();
+    assert_eq!((split,len-split,size_of::<PollLog>(),POLL_PEAKS),(1285184,960,960,7));
+    pages[0].0.fill(0x77);
+    pages.last_mut().unwrap().0.fill(0xbb);
+    pages[1].0.fill(0x11);
+    pages[SERVO_PAGES as usize].0[..split%4096].fill(0x55);
+    for (addr,n) in [(base,len-1),(base,len+1),(base+1,len),(0,len),(usize::MAX&!4095,len)] {
+        assert!(unsafe {PollLog::mapped(addr,n)}.is_none());
+    }
+    {
+        // SAFETY: first and last guard pages are outside the claimed
+        // region. Only the zero-initialized suffix is accessed as PollLog.
+        let log=unsafe {PollLog::mapped(base,len)}.unwrap();
+        assert_eq!(log as *const PollLog as usize,base+split);
+        assert_eq!(log.count(),None);
+        assert!(log.row(0).is_none() && log.row(7).is_none());
+        let mut rank=PollRank::default();
+        let mut expected=Vec::<[u64;15]>::new();
+        for tick in 1..=SERVO_COUNT as u64 {
+            let due=tick*4_000_000;
+            let late=match tick {
+                1..=14=>0,
+                2000..=2021=>880_000,
+                3001|5001|9999|10_000=>2_300_000,
+                _=>tick*11113%800_000,
+            };
+            let start=tick*10_000_000;
+            let prev=if tick==1 { 0 } else { start-1024 };
+            let mut row=[tick,due,due+late,prev,start,2,start,due-100,start+8,
+                         start+32,start+55,23,24,31,late+100];
+            if tick%11==0 {
+                row[5..14].copy_from_slice(&[1,0,0,0,start,start+12,12,0,12]);
+            }
+            rank.note(log,row).unwrap();
+            if expected.len()<7 { expected.push(row); } else {
+                let smallest=expected.iter().map(|p|p[2]-p[1]).min().unwrap();
+                if late>smallest {
+                    *expected.iter_mut().find(|p|p[2]-p[1]==smallest).unwrap()=row;
+                }
+            }
+        }
+        for (i,expected) in expected.into_iter().enumerate() {
+            assert_eq!(log.row(i),Some(expected));
+        }
+        assert_eq!(log.count(),None);
+        rank.seal(log);
+        assert_eq!(log.count(),Some(10_000));
+    }
+    assert_eq!(pages[0].0,[0x77;4096]);
+    assert_eq!(pages.last().unwrap().0,[0xbb;4096]);
+    assert_eq!(pages[1].0,[0x11;4096]);
+    assert_eq!(pages[SERVO_PAGES as usize].0[..3136],[0x55;3136]);
+    println!("POLL_TRACE windows=10000 retained=7 suffix_bytes=960 guards=4");
+}
+
+#[test]
+fn invalid_probe_sequences_cannot_seal_a_complete_report() {
+    use slide_page::{PollLog, PollRank, SERVO_PAGES};
+    #[repr(C,align(4096))]
+    #[derive(Clone)]
+    struct Block([u8;4096]);
+    let mut pages=vec![Block([0;4096]);SERVO_PAGES as usize];
+    let log=unsafe { PollLog::mapped(pages.as_mut_ptr() as usize, pages.len()*4096) }.unwrap();
+    let mut rank=PollRank::default();
+    let row=[1,100,200,0,20,2,20,99,30,50,70,20,20,30,101];
+    let cases=[(0,2),(1,0),(2,99),(3,1),(4,0),(5,0),(5,1),(6,31),(7,100),
+               (8,51),(9,29),(10,49),(11,19),(12,0),(12,21),(13,19),(13,u64::MAX),
+               (14,100),(14,201)];
+    for (i,v) in cases {
+        let mut bad=row;
+        bad[i]=v;
+        assert_eq!(rank.note(log,bad),None,"index {i}");
+    }
+    assert!(log.row(0).is_none());
+    rank.note(log,row).unwrap();
+    assert_eq!(rank.note(log,row),None);
+    rank.seal(log);
+    assert_eq!(log.count(),Some(1));
+    assert_eq!(log.row(0),Some(row));
+    assert!(log.row(1).is_none());
+    println!("POLL_REFUSALS invalid={} duplicate=1 sealed=1",cases.len());
+}

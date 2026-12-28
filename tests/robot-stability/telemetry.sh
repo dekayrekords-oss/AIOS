@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "ff4f57d726f5fb2c8f5fe09efb4fe16dc22b8f57a9d6b2b202578b5683e66017  telemetry.rs" | sha256sum --check
+echo "8bee2f197c59e6106f302b7b7d74fad5efd1f021ae80324b2d4ef4f5d50a3bcc  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -97,6 +97,10 @@ assert sample.index("bus::newest(") < sample.index("let advice=read_stamp()") < 
 lab=ctrl[ctrl.index("if lease.servo()"):ctrl.index("'run: loop {")]
 assert lab.index("let end=publish_step(") < lab.index("due=edge.next_ns;") < lab.index("peaks.note(") < lab.index("peaks.seal(") < lab.index("tx.socket.close()")
 assert lab.count("peaks.note(")==1 and "kprintln!" not in lab
+assert lab.index("let a=read_stamp();") < lab.index("let t=clock_ns();") < lab.index("let b=read_stamp();")
+assert lab.index("if !lease.live(t)") < lab.index("if t>=due") < lab.index("let reserve=reserve_due(wake,due)")
+assert lab.index("let end=publish_step(") < lab.index("let after=read_stamp();") < lab.index("rank.note(") < lab.index("rank.seal(") < lab.index("tx.socket.close()")
+assert src.index("trace(b'X',") < src.index("polls.count()") < src.index("polls.row(i)") < src.index("[POLL]")
 assert lab.index("let reserve=reserve_due(wake,due)")<lab.index("receive_step(v,&rx,wake,reserve,")<lab.index("if !lease.live(now)")<lab.index("Release::at(due,now)")
 assert lab.index("edge.skipped+u64::from(overrun),reserve)?") < lab.index("due=edge.next_ns;")
 assert "optional_advice(reserve,||bus::newest(rx,wake,buf))?" in sample
@@ -135,6 +139,8 @@ PY
 rustc --edition=2021 --test -Dwarnings "${flags[@]}" telemetry.rs -o "$out/wire"
 "$out/wire" --nocapture --test-threads=1 | tee "$out/wire.log"
 grep -Fq 'ADVICE_RESERVE wakes=1000001 ordinary=750000 flags=160 extremes=6' "$out/wire.log"
+grep -Fq 'POLL_TRACE windows=10000 retained=7 suffix_bytes=960 guards=4' "$out/wire.log"
+grep -Fq 'POLL_REFUSALS invalid=19 duplicate=1 sealed=1' "$out/wire.log"
 grep -Fq 'READ_PEAKS windows=10000 kept=16 pages=314 mapping_rejections=5' "$out/wire.log"
 grep -Fq 'READ_PEAK_REFUSALS rejected=9 sealed=1' "$out/wire.log"
 grep -Fq 'WIRE_BATCH rows=903 bytes=86688 marker=120' "$out/wire.log"

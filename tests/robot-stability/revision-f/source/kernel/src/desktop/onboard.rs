@@ -931,6 +931,22 @@ impl Lab {
                         crate::kprintln!("[SERVO] drained={} after_reap=true",dumped);
                         // The measured interval has ended and the three writers
                         // are reaped. Do not emit from an IRQ or a live worker.
+                        // SAFETY: the same size and physical report base
+                        // were checked above. No live writers remain.
+                        if let Some(polls)=unsafe {
+                            super::slide_page::PollLog::mapped(pair.report,SERVO_PAGES as usize*4096)
+                        } {
+                            if let Some(count)=polls.count() {
+                                crate::kprintln!("[SERVO] polled={} retained={}",count,super::slide_page::POLL_PEAKS);
+                                for i in 0..super::slide_page::POLL_PEAKS {
+                                    if let Some(v)=polls.row(i) {
+                                        crate::kprintln!("[POLL] {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                                            i,v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],
+                                            v[9],v[10],v[11],v[12],v[13],v[14]);
+                                    }
+                                }
+                            }
+                        }
                         if let Some(count)=log.reads() {
                             crate::kprintln!("[SERVO] sampled={} retained={}",count,super::slide_page::READ_PEAKS);
                             for i in 0..super::slide_page::READ_PEAKS {

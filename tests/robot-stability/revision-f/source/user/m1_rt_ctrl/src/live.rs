@@ -246,12 +246,40 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
         let mut skipped=0;
         let mut overrun=false;
         let mut peaks=crate::slide_page::ReadPeaks::default();
+        // SAFETY: same unique 314-page grant as log. PollLog covers only
+        // the final 960 bytes, disjoint from the report, K and read peaks.
+        let polls_log=unsafe {
+            crate::slide_page::PollLog::mapped(map.base() as usize,map.mapped_len())
+        }.ok_or(47isize)?;
+        let mut rank=crate::slide_page::PollRank::default();
+        let mut finished=0;
+        let mut previous_end=0;
         'ticks: while due<lease.end {
-            let wake=loop {
+            // Bracket each real probe. Diagnostics never select a clock,
+            // release, lease, command or pacing budget.
+            let mut first=0;
+            let mut count=0u64;
+            let mut last=[0u64;3];
+            let (mut slow,mut gap,mut total,mut jump)=(0u64,0u64,0u64,0u64);
+            let (wake,enter,exit)=loop {
                 let start=userlib::rdtsc();
+                let a=read_stamp();
                 let t=clock_ns();
+                let b=read_stamp();
                 if !lease.live(t) { break 'ticks; }
-                if t>=due { break t; }
+                if count==0 {
+                    first=a;
+                    if previous_end!=0 { jump=t.saturating_sub(previous_end); }
+                } else {
+                    gap=gap.max(a.saturating_sub(last[2]));
+                    jump=jump.max(t.saturating_sub(last[1]));
+                }
+                count=count.saturating_add(1);
+                let cost=b.saturating_sub(a);
+                slow=slow.max(cost);
+                total=total.saturating_add(cost);
+                if t>=due { break (t,a,b); }
+                last=[a,t,b];
                 // Preserve the existing bounded probe and revocation
                 // checks. Only the final 12 us need tight clock syscalls.
                 let cycles=poll_wait_cycles(polls[0],(due-t).saturating_add(60_000 - 12_000));
@@ -281,11 +309,18 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
             let row=log.output(rail.tick+1).ok_or(52isize)?;
             let end=publish_step(v,&mut rail,&mut tx.socket,page,history,row,
                 sample,wake,now,skipped,polls,edge.skipped+u64::from(overrun),reserve)?;
+            let after=read_stamp();
             overrun=end>=edge.next_ns;
+            let expected=due;
             due=edge.next_ns;
             let _=peaks.note(log,rail.tick,wake,now,marks);
+            let _=rank.note(polls_log,[rail.tick,expected,wake,finished,first,count,
+                last[0],last[1],last[2],enter,exit,slow,gap,total,jump]);
+            finished=after;
+            previous_end=end;
         }
         peaks.seal(log);
+        rank.seal(polls_log);
         tx.socket.close();
         return Ok(());
     }
