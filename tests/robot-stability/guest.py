@@ -34,9 +34,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "9e162b76db897f0f30866c6e8cff4a963a902c465a08f18d49ee254f46e9f496",
-    "from-fat.efi": "9e162b76db897f0f30866c6e8cff4a963a902c465a08f18d49ee254f46e9f496",
-    "base.img": "07c85e59620c086dc8f91bcd768e7bb88bef7a3422af5898c2b2a930eb2149b8"
+    "aios-kernel.efi": "1f464aa1181ac021f5bc0d12695383a06b334a67d4bedd899f2a4c0f68537a58",
+    "from-fat.efi": "1f464aa1181ac021f5bc0d12695383a06b334a67d4bedd899f2a4c0f68537a58",
+    "base.img": "9726d4a6befb0cb8ad8c949d7988fde704bfa9a5f6f79903f85d612671f05109"
 }
 SOURCE = {
     "display.py": "3bf7801e9b418b20b2217ce4e01b426dbf77b2691eb9305697b127a60d73d12e",
@@ -600,6 +600,9 @@ def retire(run):
          and budgeted > 0 and 0 < groups_saved <= 127 * budgeted
          and limits * 127 <= groups_saved, "nonempty bounded rechecks")
     print("POLL_BUDGET", snapshot, rate, canonical, budgeted, groups_saved, limits)
+    need(all(counts[k] == 0 for k in (0,1,2,4,11,14)) and resume == 0,
+         "reserved controller entered a timer wait")
+    print("CONTROL_RESIDENT", commands, "timer_waits", counts[0], "parked_releases", counts[14])
     pairs = re.findall(rb"\[ONBOARD\] reaped lane=(\d) pid=\d+ rc=0 mask=(\d+) last=(\d+) moves=0 ", raw)
     need(sorted(pairs) == [(b"0", b"2", b"1"), (b"1", b"4", b"2"), (b"2", b"8", b"3")], "lane retirement")
     flips = [(int(n), int(page)) for n, page in re.findall(rb"\[SCANOUT\] flip=(\d+) page=(\d+)", raw)]
