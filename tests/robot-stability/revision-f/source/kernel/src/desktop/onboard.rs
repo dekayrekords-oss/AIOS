@@ -622,6 +622,9 @@ impl Pair {
             if self.limits[2] != 0 {
                 if let Some(v) = &self.sight {
                     if let Some(log) = unsafe { Journal::mapped(v.book, 4096) } {
+                        if let Some(row) = log.poll_snapshot() {
+                            crate::kprintln!("[ONBOARD] poll_budget={:?}", row);
+                        }
                         if let Some(row) = log.peak_delay() {
                             crate::kprintln!("[ONBOARD] peak={:?}", row);
                         }

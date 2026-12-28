@@ -53,7 +53,7 @@ impl Input<'_> {
     pub fn observation(&self) -> Option<[u64; 12]> {
         self.result.read()
     }
-    pub fn step(&mut self, raw: Option<[u64; 12]>, rail: &mut Rail, now: u64, missed: u64) {
+    pub fn step(&mut self, raw: Option<[u64; 12]>, rail: &mut Rail, now: u64, missed: u64, polls: [u64; 5]) {
         let changed = self.gate.check(raw, self.camera, now);
         let prior = rail.speed;
         let normal = rail.step_with_limit(now, missed, self.gate.cap as i64);
@@ -78,7 +78,7 @@ impl Input<'_> {
                 self.gate.frames,
                 self.gate.skipped,
             ]);
-            self.journal.push(&row);
+            self.journal.push_observed(&row, polls);
         }
     }
 }

@@ -298,12 +298,15 @@ pub const WIDTH: usize = 23;
 pub type Entry = [u64; WIDTH];
 #[repr(C, align(64))]
 pub struct Journal {
-    head: Page<1>,
+    // The receipt number stays in word zero. Snapshot controller poll
+    // counters alongside it in the same cache line.
+    head: Page<6>,
     slots: [Page<WIDTH>; RECEIPTS],
     // Separate from all sixteen camera receipts. Used only after the run.
     timing: Page<7>,
 }
 const _: () = assert!(core::mem::size_of::<Journal>() <= 4096);
+const _: () = assert!(core::mem::size_of::<Page<6>>() == core::mem::size_of::<Page<1>>());
 impl Journal {
     /// # Safety
     /// As for Camera::mapped. Only the isolated controller may write.
@@ -312,8 +315,16 @@ impl Journal {
     }
     #[cfg(not(target_os = "uefi"))]
     pub fn push(&self, data: &Entry) {
+        self.push_observed(data, [0; 5]);
+    }
+    #[cfg(not(target_os = "uefi"))]
+    pub fn push_observed(&self, data: &Entry, [hz, polls, waits, extra, caps]: [u64; 5]) {
         self.slots[data[0] as usize % RECEIPTS].publish(data);
-        self.head.publish(&[data[0]])
+        self.head.publish(&[data[0], hz, polls, waits, extra, caps]);
+    }
+    #[cfg(any(target_os = "uefi", test))]
+    pub fn poll_snapshot(&self) -> Option<[u64; 6]> {
+        self.head.read().filter(|row| row[0] != 0)
     }
     #[cfg(not(target_os = "uefi"))]
     pub fn note_delay(&self, row: &[u64; 7]) {

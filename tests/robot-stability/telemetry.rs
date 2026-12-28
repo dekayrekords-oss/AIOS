@@ -550,3 +550,65 @@ fn model_idle_saves_turns_only_inside_the_consumed_grid_window() {
     assert_eq!(cases, 30_996);
     println!("WIRE_MODEL_WAIT cases={cases} boundaries=8");
 }
+
+#[test]
+fn counter_hint_only_postpones_probes_with_room_and_an_iteration_limit() {
+    let mut rates = 0;
+    for stamp in [0u64, 1, 7, 20_000, 999_999_999, 1_000_000_000, 4_545_008_765,
+                  72_000_000_000, u64::MAX - 1, u64::MAX] {
+        for raw in [0u64, 1, 99_999_999, 100_000_000, 2_000_000_000, 10_000_000_000,
+                    182_750_002_316, u64::MAX] {
+            let freq = poll_ratio(raw, stamp);
+            let ticks = u128::from(raw) * 1_000_000_000;
+            let interval = u128::from(stamp) + 1;
+            if stamp == 0 || ticks < 100_000_000 * interval || ticks >= 10_000_000_001 * interval {
+                assert_eq!(freq, 0);
+            } else {
+                assert!(u128::from(freq) * interval <= ticks);
+                assert!(ticks < u128::from(freq + 1) * interval);
+            }
+            rates += 1;
+        }
+    }
+    let mut windows = 0;
+    let mut probes = 0;
+    for hz in [0u64, 1, 99_999_999, 100_000_000, 1_999_999_993, 2_403_778_889,
+               10_000_000_000, 10_000_000_001, u64::MAX] {
+        for left in [0u64, 59_999, 60_000, 60_001, 80_000, 187_999, 188_000, 188_001,
+                     4_000_000, u64::MAX] {
+            let cycles = poll_wait_cycles(hz, left);
+            let room = if hz < 100_000_000 || hz > 10_000_000_000 || left <= 60_000 {
+                0
+            } else if left > 188_000 { 128_000 } else { left - 60_000 };
+            let raw = room as u128 * hz as u128;
+            assert!(cycles as u128 * 1_000_000_000 <= raw);
+            assert!(raw < (cycles as u128 + 1) * 1_000_000_000);
+            windows += 1;
+            for start in [0, 700u64, u64::MAX - 1, u64::MAX] {
+                for count in [1, 127, 128, u64::MAX] {
+                    for now in [start, start.wrapping_sub(1), start.wrapping_add(cycles.saturating_sub(1)),
+                                start.wrapping_add(cycles), start.wrapping_add(cycles + 1)] {
+                        let delta = now as i128 - start as i128;
+                        assert_eq!(poll_again(start, now, cycles, count),
+                                   (0..cycles as i128).contains(&delta) && count <= 127);
+                        probes += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!((rates, windows, probes), (80, 90, 7200));
+    let mem = Ram::zeroed();
+    // A fresh page, no other writers and no alias with a live report.
+    let j = unsafe { vision_wire::Journal::mapped(mem.0.as_ptr() as usize, 4096) }.unwrap();
+    assert_eq!(j.poll_snapshot(), None);
+    for seq in 1u64..=2048 {
+        let counters = [2_000_000_000, seq * 3, seq * 2, seq * 5, seq / 16];
+        j.push_observed(&[seq; vision_wire::WIDTH], counters);
+        assert_eq!(j.poll_snapshot().unwrap()[1..], counters);
+        assert_eq!(j.total(), seq);
+        assert_eq!(j.get(seq), Some([seq; vision_wire::WIDTH]));
+        if seq > 16 { assert_eq!(j.get(seq - 16), None); }
+    }
+    println!("WIRE_BUDGET rates=80 windows=90 probes=7200 snapshots=2048");
+}

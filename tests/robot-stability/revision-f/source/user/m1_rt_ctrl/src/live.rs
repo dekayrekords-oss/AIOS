@@ -8,6 +8,31 @@ use crate::{
 use aios_bus::sys::{clock_ns, Mapping};
 use userlib::{sleep_ticks, SHM_PROT_RW};
 
+// The kernel computes ns = floor(tsc * 1e9 / hz), then applies its
+// global monotonic floor. Pair an earlier local counter with a later
+// canonical read to estimate a pacing rate. Round elapsed time up by one
+// nanosecond to cover kernel rounding. A delayed calibration can only shorten this hint.
+fn poll_ratio(counter: u64, ns: u64) -> u64 {
+    if ns == 0 {
+        return 0;
+    }
+    let hz = counter as u128 * 1_000_000_000 / (ns as u128 + 1);
+    if (100_000_000..=10_000_000_000).contains(&hz) { hz as u64 } else { 0 }
+}
+
+// No issue timestamp, deadline or lease is derived from the hint.
+fn poll_wait_cycles(hz: u64, left: u64) -> u64 {
+    if !(100_000_000..=10_000_000_000).contains(&hz) {
+        return 0;
+    }
+    let nanos = left.saturating_sub(60_000).min(128_000);
+    hz * nanos / 1_000_000_000
+}
+
+fn poll_again(start: u64, counter: u64, cycles: u64, groups: u64) -> bool {
+    groups < 128 && counter >= start && counter - start < cycles
+}
+
 pub(super) fn init(argc: isize, argv: *const *const u8) -> Result<(), isize> {
     let [observation, advice] = bus::args(argc, argv)?;
     bus::initialize(observation, bus::CDR)?;
@@ -50,8 +75,17 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
     let mut publication = 0;
     let mut resume = 0;
     let mut peak = None;
+    // Rate, canonical polls, budgeted waits, additional groups, caps hit.
+    let mut polls = [0u64; 5];
+    if vision && lease.lab {
+        let counter = userlib::rdtsc();
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        polls[0] = poll_ratio(counter, clock_ns());
+    }
     'run: loop {
+        let start = if polls[0] != 0 { userlib::rdtsc() } else { 0 };
         let now = clock_ns();
+        polls[1] += 1;
         if !lease.live(now) {
             break;
         }
@@ -71,11 +105,22 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
                 // Probe revocation in guest memory instead of yielding the
                 // vCPU with PAUSE. This timestamp can only stop the loop.
                 // Re-read both clock and lease above before any release.
-                for _ in 0..16 {
-                    if !lease.live(now) {
-                        break 'run;
+                let cycles = poll_wait_cycles(polls[0], due - now);
+                let mut groups = 0;
+                loop {
+                    for _ in 0..16 {
+                        if !lease.live(now) {
+                            break 'run;
+                        }
+                    }
+                    groups += 1;
+                    if cycles == 0 || !poll_again(start, userlib::rdtsc(), cycles, groups) {
+                        break;
                     }
                 }
+                polls[2] += (cycles != 0) as u64;
+                polls[3] += groups - 1;
+                polls[4] += (groups == 128) as u64;
             }
             continue;
         }
@@ -108,7 +153,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
             rail.accept(a, now);
         }
         if let Some(v) = input.as_mut() {
-            v.step(sensed, &mut rail, now, grid.missed);
+            v.step(sensed, &mut rail, now, grid.missed, polls);
         } else {
             rail.step(now, grid.missed);
         }
