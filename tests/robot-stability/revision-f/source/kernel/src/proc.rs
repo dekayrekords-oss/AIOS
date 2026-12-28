@@ -4229,13 +4229,104 @@ fn sched_step_pick(pin: Option<u16>) -> StepOutcome {
     }
 }
 
+// Only the four-vCPU virtual vision lab may opt its two non-RT workers into
+// interruptible idle. CPU 0 remains awake to supervise both local AP timers.
+// Bit 1 belongs to the controller and is never part of this mask.
+const LAB_WORKERS: u32 = 0b1100;
+static LAB_IDLE: AtomicU32 = AtomicU32::new(0);
+static LAB_RESUMES: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+fn lab_idle_allowed(
+    cpu: usize, flags: u64, mask: u32, rt: u32, scheduling: bool, timer: bool, ticks: u64,
+) -> bool {
+    matches!(cpu, 2 | 3) && flags & 0x200 == 0 && mask == LAB_WORKERS && rt == 2
+        && scheduling && timer && ticks != 0
+}
+
+fn lab_ticks_advanced(previous: [u64; 2], current: [u64; 2]) -> bool {
+    current[0] > previous[0] && current[1] > previous[1]
+}
+
+fn lab_timer_sample() -> Option<[u64; 2]> {
+    if this_cpu() != 0 || sched_cpus() != 4 || rt_isolated_cpus() != 2 {
+        return None;
+    }
+    let mut sample = [0; 2];
+    for cpu in [2, 3] {
+        let slot = percpu::cpu_slot(cpu);
+        let ticks = slot.ticks();
+        if !slot.is_scheduling() || !slot.timer_running() || ticks == 0 {
+            return None;
+        }
+        sample[cpu - 2] = ticks;
+    }
+    Some(sample)
+}
+
+pub(crate) struct LabIdle {
+    active: bool,
+    checked: u64,
+    ticks: [u64; 2],
+    initial: [u32; 2],
+}
+
+impl LabIdle {
+    pub(crate) fn start(now: u64) -> Option<Self> {
+        let ticks = lab_timer_sample()?;
+        let initial = core::array::from_fn(|i| LAB_RESUMES[i].load(Ordering::Acquire));
+        LAB_IDLE.compare_exchange(0, LAB_WORKERS, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        Some(Self { active: true, checked: now, ticks, initial })
+    }
+
+    pub(crate) fn healthy(&mut self, now: u64) -> bool {
+        if !self.active || LAB_IDLE.load(Ordering::Acquire) != LAB_WORKERS || now < self.checked {
+            return false;
+        }
+        let Some(ticks) = lab_timer_sample() else { return false };
+        if now - self.checked >= 100_000_000 {
+            if !lab_ticks_advanced(self.ticks, ticks) {
+                return false;
+            }
+            self.checked = now;
+            self.ticks = ticks;
+        }
+        true
+    }
+
+    pub(crate) fn finish(&mut self) -> bool {
+        if !self.active {
+            return true;
+        }
+        self.active = false;
+        // Disable new waits first. If a worker has passed its last check with
+        // IF clear, the IPI will be pending when STI/HLT reenables interrupts.
+        let owned = LAB_IDLE.swap(0, Ordering::AcqRel) == LAB_WORKERS;
+        let wake2 = crate::arch::x86_64::smp::reschedule(2);
+        let wake3 = crate::arch::x86_64::smp::reschedule(3);
+        let resumed: [u32; 2] = core::array::from_fn(|i| {
+            LAB_RESUMES[i].load(Ordering::Acquire).wrapping_sub(self.initial[i])
+        });
+        crate::kprintln!(
+            "[ONBOARD] idle resumed2={} resumed3={} restored={} ipi2={} ipi3={}",
+            resumed[0], resumed[1], owned, wake2, wake3
+        );
+        owned && wake2 && wake3
+    }
+}
+
+impl Drop for LabIdle {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
 /// The idle thread.
 ///
 /// It has no user context, so the scheduler loop *is* the idle thread: it
 /// spins here, on the kernel stack, with interrupts on, until a woken thread
-/// lands on the runqueue or one tick has passed. It uses `pause` rather than
-/// `hlt` so that a stopped timer can never hang the boot; switching it to
-/// `hlt` is §3 work, once the wakeup path is the scheduler's own.
+/// lands on the runqueue or one tick has passed. Boot and ordinary sessions
+/// keep bounded PAUSE polling. Only the explicitly supervised lab worker
+/// pair may wait for a timer or reschedule interrupt.
 ///
 /// The `sti`/`cli` pair is what makes "with interrupts on" true. The loop is
 /// re-entered from `aios_resume_kernel`, which runs `cli` and — by design, on
@@ -4274,6 +4365,17 @@ fn idle_spin() {
     let deadline = before.saturating_add(1);
     let mut rounds = 0u64;
     while rounds < IDLE_PAUSE_ROUNDS {
+        let mask = LAB_IDLE.load(Ordering::Acquire);
+        let lab_wait = mask != 0 && {
+            let slot = percpu::cpu_slot(cpu);
+            lab_idle_allowed(cpu, flags_in, mask, rt_isolated_cpus(), slot.is_scheduling(),
+                slot.timer_running(), slot.ticks())
+        };
+        if lab_wait {
+            // SAFETY: keep IF clear from the queue check through the wake
+            // decision. The scheduler guard restores the IF it acquires.
+            unsafe { core::arch::asm!("cli", options(nostack)) };
+        }
         let runnable = {
             let mut sg = lock_sched();
             // A cross-CPU wake that put a thread on this queue also sent a
@@ -4287,6 +4389,23 @@ fn idle_spin() {
             expire_recv_deadlines(&mut sg);
             runq_has_runnable_for(&mut sg, cpu)
         };
+        if lab_wait {
+            // No scheduler lock is held. A timer or a reschedule IPI arriving
+            // since the queue check is pending. The STI interrupt shadow makes
+            // the HLT immediately following it part of a single wait.
+            if !runnable && tick_now() == before && LAB_IDLE.load(Ordering::Acquire) == LAB_WORKERS
+                && percpu::cpu_slot(cpu).timer_running()
+            {
+                // SAFETY: the BSP independently checks both workers' tick
+                // progress and sends both IPIs when revoking this lab lease.
+                unsafe { core::arch::asm!("sti", "hlt", options(nostack)) };
+                LAB_RESUMES[cpu - 2].fetch_add(1, Ordering::Release);
+            } else {
+                // SAFETY: reopen the idle interrupt window before accounting.
+                unsafe { core::arch::asm!("sti", options(nostack)) };
+            }
+            break;
+        }
         if runnable {
             break;
         }

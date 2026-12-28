@@ -166,6 +166,7 @@ impl Sight {
     }
 }
 struct Pair {
+    idle: Option<proc::LabIdle>,
     sight: Option<Sight>,
     scheduler_start: [u64; 5],
     sensor: Region,
@@ -278,6 +279,7 @@ impl Pair {
             lab
         );
         Ok(Self {
+            idle: None,
             scheduler_start,
             sensor,
             advice,
@@ -395,6 +397,9 @@ impl Pair {
             self.revoke_at = clock();
             self.limits[3] = 1;
             self.publish_window();
+            if let Some(mut idle) = self.idle.take() {
+                self.bad |= !idle.finish();
+            }
         }
     }
     fn maintain(&mut self, mut now: u64) -> bool {
@@ -402,6 +407,11 @@ impl Pair {
             return false;
         }
         self.check = now.saturating_add(20 * MS);
+        if self.idle.as_mut().is_some_and(|idle| !idle.healthy(now)) {
+            self.bad = true;
+            self.revoke();
+            crate::kprintln!("[ONBOARD] worker timer stalled");
+        }
         if self.init.is_some() && now >= self.init_deadline && !self.stopping {
             self.bad = true;
             self.revoke();
@@ -544,6 +554,15 @@ impl Pair {
                 self.revoke();
                 return false;
             };
+            if self.limits[2] != 0 && self.sight.is_some() {
+                self.idle = proc::LabIdle::start(start);
+                if self.idle.is_none() {
+                    self.bad = true;
+                    self.revoke();
+                    crate::kprintln!("[ONBOARD] worker idle refused");
+                    return false;
+                }
+            }
             self.limits[0] = start + 20 * MS;
             self.limits[1] = end;
             self.publish_window();

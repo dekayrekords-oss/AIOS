@@ -12,6 +12,38 @@ use slide_page::MS;
 include!(env!("AFFINITY_SOURCE"));
 
 #[test]
+fn idle_is_exclusive_to_supervised_live_worker_aps() {
+    let mut checks = 0;
+    for cpu in [0usize, 1, 2, 3, 4, usize::MAX] {
+        for flags in [0x2, 0x202] {
+            for mask in 0..16 {
+                for rt in 0..16 {
+                    for scheduling in [false, true] {
+                        for timer in [false, true] {
+                            for ticks in [0, 1] {
+                                let want = (2..=3).contains(&cpu) && flags == 2
+                                    && (mask, rt) == (12, 2) && scheduling && timer && ticks == 1;
+                                assert_eq!(lab_idle_allowed(cpu, flags, mask, rt, scheduling, timer, ticks), want);
+                                checks += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checks, 24_576);
+    assert!(!lab_idle_allowed(2, 0, 12 | (1 << 31), 2, true, true, 1));
+    for a in 8..=12 {
+        for b in 13..=17 {
+            assert_eq!(lab_ticks_advanced([10, 15], [a, b]), a >= 11 && b >= 16);
+        }
+    }
+    assert!(!lab_ticks_advanced([u64::MAX, 12], [0, 13]));
+    println!("WIRE_IDLE checks={checks} supervision=26");
+}
+
+#[test]
 fn first_dispatch_is_charged_to_its_own_worker() {
     let group = 27 * MS;
     let cutoff = group + 3_000 * MS;
