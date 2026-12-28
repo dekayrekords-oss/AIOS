@@ -473,6 +473,7 @@ class Tap:
         blocked = False
         turn = since = resume = fresh = 0
         rejoined = []
+        quiet_at = quiet_head = quiet_first = quiet_join = 0
         trace = bytearray()
         poll_at = time.monotonic_ns()
         widest = this_gap = max_read = max_parse = max_reply = max_sensor = 0
@@ -531,6 +532,7 @@ class Tap:
                     self.final, suffix = answer
                     self.append(suffix)
                     self.live.finish()
+                    assert quiet_at and quiet_join >= quiet_first > quiet_head >= 6600
                     assert rejoined == [2, 4, 6] and not since
                     print("CREDIT_RETIRE outstanding", waiting, "stop", final,
                           "suffix", len(suffix), flush=True)
@@ -595,6 +597,13 @@ class Tap:
                     blocked = False
                     head_end = head
                     assert pauses >= 4
+                if quiet_at and not quiet_first:
+                    # No credit was in flight during the consumer outage.
+                    # The very first new credit obeys the usual deadline.
+                    quiet_first = head
+                    assert issued - quiet_at >= 320*MS and 60 <= head-quiet_head <= 120
+                    print("CREDIT_RESUME through", quiet_head, "first", head,
+                          "quiet_ns", issued-quiet_at, "reply_ns", elapsed, flush=True)
                 # Repeat the delayed-history exercise across real model
                 # questions. Only the contiguous cursor stops advancing.
                 if joined and self.challenge > turn:
@@ -616,6 +625,15 @@ class Tap:
                     since = resume = fresh = 0
                 if head_end and not joined and head == cursor:
                     joined = head
+                if joined and not quiet_at and head == cursor and head >= 6600 and current['speed']:
+                    assert not waiting and not final and head < 6900
+                    quiet_head, quiet_at = head, received
+                    due = max(due, quiet_at + 320*MS)
+                elif quiet_first and not quiet_join and head == cursor:
+                    quiet_join = head
+                    assert quiet_join > quiet_first
+                    print("CREDIT_CAUGHT_UP first", quiet_first, "joined", quiet_join,
+                          "samples", quiet_join-quiet_head, flush=True)
 
 
 

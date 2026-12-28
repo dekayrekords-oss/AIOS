@@ -49,6 +49,20 @@ def prepare(work,run,bind,verify):
     return exe,same
 
 
+def usable(issued, packed_age, now):
+    return (0 < issued <= now and 0 <= packed_age <= 40_000_000 and
+            now-issued+packed_age < 120_000_000)
+
+
+def freshness_controls():
+    assert usable(1, 0, 1) and usable(1, 40_000_000, 80_000_000)
+    assert not usable(1, 40_000_000, 80_000_001)
+    assert not usable(1, 0, 120_000_001)
+    assert not usable(0, 0, 0) and not usable(2, 0, 1)
+    assert not usable(1, -1, 1) and not usable(1, 40_000_001, 1)
+    print("LIVE_FRESHNESS valid=2 refusals=6", flush=True)
+
+
 class Reader:
     def __init__(self,proc):
         self.proc=proc
@@ -58,6 +72,9 @@ class Reader:
         self.positions=None
         self.ahead = []
         self.live_answers = {}
+        self.suspended = None
+        self.resumed = []
+        self.suppressed = 0
 
     def line(self,budget):
         deadline=time.monotonic()+budget
@@ -100,6 +117,18 @@ class Reader:
         # A24 retains 144 slots. Even with a delayed archive, this older
         # endpoint already exists and never has to be approximated.
         through = len(joints)
+        now = time.monotonic_ns()
+        if not usable(issued, packed_age, now):
+            self.positions = None
+            if self.suspended is None:
+                self.suspended = (tick, now, len(self.samples))
+            self.suppressed += 1
+            return
+        if self.suspended is not None:
+            prior, since, count = self.suspended
+            assert tick > prior and len(self.samples) == count
+            self.resumed.append((prior, tick, now-since, tick-through))
+            self.suspended = None
         assert tick - 160 <= through
         old = joints[tick - 160][1]
         gap = max(0, tick - through)
@@ -111,9 +140,12 @@ class Reader:
         self.positions = (tick, old, position, gap, issued, packed_age)
 
     def ask(self, tick, u, turn):
+        assert self.positions is not None, "model input unavailable"
         live, old, position, gap, issued, packed_age = self.positions
         assert (tick, u) == (live, position)
-        age = time.monotonic_ns() - issued + packed_age
+        now = time.monotonic_ns()
+        assert usable(issued, packed_age, now)
+        age = now - issued + packed_age
         assert 0 <= age < 120_000_000, ("old answer input", turn, tick, age)
         if turn != 5:
             self.live_answers[turn] = (tick, gap, age)
@@ -133,6 +165,14 @@ class Reader:
             if turn:answers.append(turn)
             if start<tick<stop:during+=1
         assert answers==[2,4,5,6] and counts['invalid']==1
+        gaps = [r for r in self.resumed if 6600 <= r[0] < 6900]
+        assert len(gaps) == 1 and self.suppressed > 0 and self.suspended is None
+        prior, tick, duration, ahead = gaps[0]
+        assert start < prior < tick < stop and duration >= 120_000_000 and ahead > 0
+        assert any(t > prior and t <= tick and gap > 0 for t,gap in self.ahead)
+        assert any(joints[i][2] for i in range(prior+1,tick+1))
+        print("LIVE_SILENCE prior",prior,"fresh",tick,"ahead",ahead,
+              "suppressed",self.suppressed,"stale_ns",duration,"stale_predictions=0",flush=True)
         assert len(self.ahead) >= 8 and max(gap for _,gap in self.ahead) >= 48
         assert sorted(self.live_answers) == [2,4,6]
         assert all(gap >= 1 for _, gap, _ in self.live_answers.values()), self.live_answers
@@ -149,6 +189,7 @@ class Reader:
 
 @contextlib.contextmanager
 def start(run,env,built):
+    freshness_controls()
     exe,same=built
     same()
     core.census('pair-launch',run,3072)
