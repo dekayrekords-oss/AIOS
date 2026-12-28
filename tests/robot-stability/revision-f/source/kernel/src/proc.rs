@@ -821,14 +821,14 @@ static SCHED_LOCK: crate::sync_diag::IrqDiagSpinLock<
 /// Acquire the scheduler lock. The guard restores this CPU's interrupt flag on
 /// drop.
 fn lock_sched() -> SchedGuard {
-    if LAB_IDLE.load(Ordering::Relaxed) != LAB_WORKERS || this_cpu() != 1 {
+    if WAIT_ACTIVE.load(Ordering::Relaxed) == 0 || this_cpu() != 1 {
         return SCHED_LOCK.lock();
     }
     let owner = SCHED_LOCK.diag().owner();
     let start = crate::arch::x86_64::apic::rdtsc();
     let guard = SCHED_LOCK.lock();
     let end = crate::arch::x86_64::apic::rdtsc();
-    if LAB_IDLE.load(Ordering::Acquire) == LAB_WORKERS {
+    if WAIT_ACTIVE.load(Ordering::Acquire) != 0 {
         lab_record_wait(start, end, owner);
     }
     guard
@@ -4251,6 +4251,7 @@ static LAB_RESUMES: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 // preemption in the interval. The owner is only a snapshot before acquisition.
 use core::sync::atomic::AtomicU64 as LabWord;
 
+static WAIT_ACTIVE: AtomicU32 = AtomicU32::new(0);
 static WAIT_HZ: LabWord = LabWord::new(0);
 static WAIT_TOTAL: LabWord = LabWord::new(0);
 static WAIT_LONG: LabWord = LabWord::new(0);
@@ -4335,7 +4336,15 @@ fn lab_timer_sample() -> Option<[u64; 2]> {
     Some(sample)
 }
 
+// Separate warmup from mission wakes. No three-second startup can see
+// half the 32-bit range of wakeups. Reject zero or ambiguous progress.
+fn lab_loaded(before: [u32; 2], after: [u32; 2]) -> Option<[u32; 2]> {
+    let delta: [u32; 2] = core::array::from_fn(|i| after[i].wrapping_sub(before[i]));
+    delta.iter().all(|&n| n != 0 && n < (1 << 31)).then_some(delta)
+}
+
 pub(crate) struct LabIdle {
+    warmup: Option<[u32; 2]>,
     active: bool,
     checked: u64,
     ticks: [u64; 2],
@@ -4349,10 +4358,22 @@ impl LabIdle {
         if LAB_IDLE.load(Ordering::Acquire) != 0 {
             return None;
         }
-        lab_begin_waits();
         let initial = core::array::from_fn(|i| LAB_RESUMES[i].load(Ordering::Acquire));
         LAB_IDLE.compare_exchange(0, LAB_WORKERS, Ordering::AcqRel, Ordering::Acquire).ok()?;
-        Some(Self { active: true, checked: now, ticks, initial })
+        Some(Self { warmup: None, active: true, checked: now, ticks, initial })
+    }
+
+    pub(crate) fn arm(&mut self, now: u64) -> bool {
+        if self.warmup.is_some() || !self.healthy(now) {
+            return false;
+        }
+        let current = core::array::from_fn(|i| LAB_RESUMES[i].load(Ordering::Acquire));
+        let Some(resumed) = lab_loaded(self.initial, current) else { return false };
+        self.warmup = Some(resumed);
+        self.initial = current;
+        lab_begin_waits();
+        WAIT_ACTIVE.store(1, Ordering::Release);
+        true
     }
 
     pub(crate) fn healthy(&mut self, now: u64) -> bool {
@@ -4377,6 +4398,7 @@ impl LabIdle {
         self.active = false;
         // Disable new waits first. If a worker has passed its last check with
         // IF clear, the IPI will be pending when STI/HLT reenables interrupts.
+        WAIT_ACTIVE.store(0, Ordering::Release);
         let owned = LAB_IDLE.swap(0, Ordering::AcqRel) == LAB_WORKERS;
         let wake2 = crate::arch::x86_64::smp::reschedule(2);
         let wake3 = crate::arch::x86_64::smp::reschedule(3);
@@ -4387,7 +4409,10 @@ impl LabIdle {
             "[ONBOARD] idle resumed2={} resumed3={} restored={} ipi2={} ipi3={}",
             resumed[0], resumed[1], owned, wake2, wake3
         );
-        lab_report_waits();
+        if let Some(warmup) = self.warmup {
+            crate::kprintln!("[ONBOARD] startup resumed2={} resumed3={}", warmup[0], warmup[1]);
+            lab_report_waits();
+        }
         owned && wake2 && wake3
     }
 }

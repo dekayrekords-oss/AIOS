@@ -324,11 +324,21 @@ impl Pair {
             w.publish(&self.limits);
         }
     }
+    fn check_loading(&mut self) -> Result<(), &'static str> {
+        if self.idle.as_mut().is_some_and(|idle| !idle.healthy(clock())) {
+            return Err("worker timer stalled while loading");
+        }
+        Ok(())
+    }
     fn start(&mut self) -> Result<(), &'static str> {
         // Loading ELFs is outside the control epoch. All workers initially
         // receive an unarmed lease and must acknowledge their mappings.
-        self.limits[1] = clock().checked_add(3000 * MS).ok_or("startup overflow")?;
+        let origin = clock();
+        self.limits[1] = origin.checked_add(3000 * MS).ok_or("startup overflow")?;
         self.publish_window();
+        if self.limits[2] != 0 && self.sight.is_some() {
+            self.idle = Some(proc::LabIdle::start(origin).ok_or("worker idle refused")?);
+        }
         let (ctrl, _) = if let Some(v) = &self.sight {
             proc::spawn_with_grants_affinity_and_class(
                 "m1_rt_ctrl",
@@ -360,6 +370,7 @@ impl Pair {
             )
         }?;
         self.live[0] = Some(Owned::capture(ctrl)?);
+        self.check_loading()?;
         let (model, _) = proc::spawn_with_grants_affinity_and_class(
             "m1_ai_worker",
             &["slide", "$0", "$1", "$2", "$3"],
@@ -373,6 +384,7 @@ impl Pair {
             SchedClass::BestEffort,
         )?;
         self.live[1] = Some(Owned::capture(model)?);
+        self.check_loading()?;
         if let Some(v) = &self.sight {
             let (id, _) = proc::spawn_with_grants_affinity_and_class(
                 "m1_ai_worker",
@@ -386,6 +398,7 @@ impl Pair {
                 SchedClass::BestEffort,
             )?;
             self.live[2] = Some(Owned::capture(id)?);
+            self.check_loading()?;
             crate::kprintln!("[VISION] worker={} camera=ro result=rw lease=ro", id);
         }
         crate::kprintln!("[ONBOARD] spawned ctrl={} model={}", ctrl, model);
@@ -555,8 +568,7 @@ impl Pair {
                 return false;
             };
             if self.limits[2] != 0 && self.sight.is_some() {
-                self.idle = proc::LabIdle::start(start);
-                if self.idle.is_none() {
+                if !self.idle.as_mut().is_some_and(|idle| idle.arm(start)) {
                     self.bad = true;
                     self.revoke();
                     crate::kprintln!("[ONBOARD] worker idle refused");

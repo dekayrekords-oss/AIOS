@@ -360,3 +360,25 @@ fn wait_rank_retains_the_sixteen_longest_even_with_ties() {
     assert_eq!(lab_wait_rank(&[u64::MAX; 16], u64::MAX), None);
     println!("WIRE_RANK cases=1024");
 }
+
+#[test]
+fn both_loading_workers_must_make_forward_progress() {
+    let values = [0u32, 1, 2, 1<<30, 1<<31, u32::MAX - 1, u32::MAX];
+    let mut cases = 0;
+    for a in values {
+        for b in values {
+            for c in values {
+                for d in values {
+                    let diff = |old: u32, new: u32| (new as i64 - old as i64).rem_euclid(1i64 << 32);
+                    let x = diff(a, c);
+                    let y = diff(b, d);
+                    let expected = ((1..1i64<<31).contains(&x) && (1..1i64<<31).contains(&y))
+                        .then_some([x as u32, y as u32]);
+                    assert_eq!(lab_loaded([a, b], [c, d]), expected);
+                    cases += 1;
+                }
+            }
+        }
+    }
+    println!("WIRE_LOAD cases={cases}");
+}

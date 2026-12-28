@@ -147,7 +147,7 @@ b0c8a5015cd34fd6755c0c6d818777ae613162655bb406cd5d46bce35e012a99  revision-f/sou
 6c72d0bf8f25821725c9c37a487ac22584de82cfb75ff6941f856714c000903c  revision-f/source/kernel/src/desktop/local_wire.rs
 33c8ffca2256c97f58cebca95de250789e8f3875766d48ac1ed574c2f986b544  revision-f/source/kernel/src/desktop/look.rs
 14a46dab6667a4b04ece94ad3e0f718fe7c02db460b45aa6a702adbe382a4f49  revision-f/source/kernel/src/desktop/mod.rs
-21ae662aa9ad8632d6d840995f09a54965aa22396707ca44c6edf3cb8a66f54b  revision-f/source/kernel/src/desktop/onboard.rs
+61391b3a5cf8878f7fa2ee4ea2a5b34ad97ba5fea489646170477a23d19c3215  revision-f/source/kernel/src/desktop/onboard.rs
 66bb70ed60b7dd703f156cbadd4da869892d74d83bd09a5dcb2d81a6a56d5759  revision-f/source/kernel/src/desktop/onboard_wire.rs
 34ab038ec10994f4215dd56b400962af5e93474ee7d7577c2ce05505c9070141  revision-f/source/kernel/src/desktop/pmm_pixels.rs
 febd6a4918c29fff94a245b6ab4b98c4328f82e8336ccc9c0ba7834cc2dc4f07  revision-f/source/kernel/src/desktop/robot_packet.rs
@@ -260,7 +260,7 @@ e0241ae22cc3471a3b7bbc364ecc26761403b51cf32c287eede21266406916f1  revision-f/sou
 26f990aea825d3a9df45ba9e08926cfb2fe635d922e96c75fc6c54638e7e36fd  revision-f/source/kernel/src/percpu/mod.rs
 c0f0765f6667f416a8bad5135e5d4804f926e16d9874ebd4bc0f87eabae59278  revision-f/source/kernel/src/persist.rs
 15258d3acbe5376a876ae91542488f4326e40fd793062594c9fa630ed6e7b1ae  revision-f/source/kernel/src/pkgmgr.rs
-934de2b6c3f892b8705d8ac4a99a8207dbeb6db5b4d79b8cc4732c0244161737  revision-f/source/kernel/src/proc.rs
+99ede93ddb0f0ce8b06051c11ca2ed666c93c65d5a51c659169b4dd6d1bb497f  revision-f/source/kernel/src/proc.rs
 a533412bdc00f791f8e6c44006b71758cf2c02775e07af05fe1f7a9504491ebc  revision-f/source/kernel/src/reap_storage.rs
 f399415a88e0bcb6d36d3fbb6fc0de66bd0cf43b857c5de52349658131fd3769  revision-f/source/kernel/src/resilience.rs
 d9c4f092accfa2b14afca32a2d8e340018c69f94190971315a2c161f68a0f93a  revision-f/source/kernel/src/ring3_test.rs

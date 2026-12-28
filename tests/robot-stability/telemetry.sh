@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "7dfde798ac9772b6b50ad2fee3d6f9dca379dfbf4029718fc8aba961979b116d  telemetry.rs" | sha256sum --check
+echo "aacc6f574a307bdc18526abdc8f8769b913098e7f23a3d1bf7cdc18c50b723d5  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -33,7 +33,7 @@ a=src.index("fn affinity_fault(")
 b=src.index("\n}",a)+2
 code=src[a:b]
 proc=Path("revision-f/source/kernel/src/proc.rs").read_text()
-for token in ["const LAB_WORKERS: u32 = ", "fn lab_idle_allowed(", "fn lab_ticks_advanced(", "fn lab_wait_rank("]:
+for token in ["const LAB_WORKERS: u32 = ", "fn lab_idle_allowed(", "fn lab_ticks_advanced(", "fn lab_wait_rank(", "fn lab_loaded("]:
     assert proc.count(token)==1
     i=proc.index(token)
     j=proc.index(";",i)+1 if token.startswith("const ") else proc.index("\n}",i)+2
@@ -50,6 +50,9 @@ wait=proc[proc.index("fn idle_spin() {"):]
 wait=wait[:wait.index("\n}")]
 assert wait.index('asm!("cli"') < wait.index("let runnable =") < wait.index("runq_has_runnable_for") < wait.index("if !runnable && tick_now() == before") < wait.index('asm!("sti", "hlt"') < wait.index("LAB_RESUMES")
 assert "self.limits[2] != 0 && self.sight.is_some()" in src
+assert src.index("origin.checked_add(3000 * MS)") < src.index("LabIdle::start(origin)") < src.index("let (ctrl, _)") < src.index("idle.arm(start)") < src.index("self.limits[0] = start + 20 * MS")
+assert src.count("self.check_loading()?;")==3
+assert proc.index("let Some(resumed) = lab_loaded") < proc.index("self.initial = current;") < proc.index("WAIT_ACTIVE.store(1,")
 assert "self.idle.take()" in src and "!idle.healthy(now)" in src and "!idle.finish()" in src
 release=proc[proc.index("pub(crate) fn finish(&mut self) -> bool {"):]
 assert release.index("LAB_IDLE.swap(0,") < release.index("smp::reschedule(2)") < release.index("smp::reschedule(3)")
@@ -61,6 +64,7 @@ rustc --edition=2021 --test -Dwarnings "${flags[@]}" telemetry.rs -o "$out/wire"
 "$out/wire" --nocapture --test-threads=1 | tee "$out/wire.log"
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
 grep -Fq "WIRE_IDLE checks=24576 supervision=26" "$out/wire.log"
+grep -Fq "WIRE_LOAD cases=2401" "$out/wire.log"
 grep -Fq "WIRE_RANK cases=1024" "$out/wire.log"
 grep -Fq "WIRE_EXPOSURE windows=2130 cases=191700" "$out/wire.log"
 grep -Eq 'test result: ok. [1-9][0-9]+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$out/wire.log"
