@@ -41,7 +41,7 @@ SOURCE = {
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
-    "observer.py": "6ef74b57be24d479e467b31ed383da0f1938ebcf9e6ad2a56772df384a3e0fbc",
+    "observer.py": "5c94d2721dc3813c30c73b34f1263379be68f8a2328130e0f367f9f5727ec052",
     "runner.py": "820a960c45250f2b3b9b773587bf9e1b5275cd14a96b86ffa608e63a1ff6d996",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
@@ -124,6 +124,7 @@ class Screen:
              and fcntl.fcntl(self.fd, fcntl.F_GET_SEALS) == mask, "scanout descriptor")
         self.st = st
         self.pending = []
+        self.times = []
 
     def controls(self):
         def reject():
@@ -145,6 +146,13 @@ class Screen:
         self.reset()
         reject()
         print("SCANOUT_TEST full=1 refused=4", flush=True)
+
+    def report(self):
+        ns = sorted(d for _,_,d in self.times)
+        need(len(ns)==171 and min(ns)>0 and all(t<=s for t,s,_ in self.times)
+             and all(a[1]<b[0] for a,b in zip(self.times,self.times[1:])), "snapshot sequence")
+        print("SCREEN_IO count",len(ns),"median_ns",ns[85],"p95_ns",ns[162],
+              "max_ns",ns[-1],"over_period",sum(d>=4_000_000 for d in ns),flush=True)
 
     def reset(self):
         need(os.path.samestat(self.st, os.fstat(self.fd))
@@ -205,7 +213,6 @@ class Monitor:
         need(sorted(c["cpu-index"] for c in cpus) == list(range(4)), "cpu topology")
         need(len({c["thread-id"] for c in cpus}) == 4, "MTTCG workers")
         print("TCG virtual_cpus=4 threads=4 network=none COM2=GGUF_fixture", flush=True)
-        self.dispatch.begin(cpus)
         self.command("cont")
         need(self.command("query-status")["running"], "resume state")
 
@@ -307,7 +314,7 @@ def exercise(run, vm, observer_tap, verify, chat):
                 vm.screen.reset()
                 before = time.monotonic_ns()
                 vm.command("screendump", filename="/dev/fdset/%d" % Screen.SET)
-                vm.dispatch.pictures.append((target,seq,before,time.monotonic_ns()))
+                vm.screen.times.append((target, seq, time.monotonic_ns()-before))
                 need(len(vm.screen.pending) < 171, "capture count")
                 snapshot = vm.screen.take()
                 chat.picture(snapshot,seq)
@@ -376,12 +383,7 @@ def operate(run, media, verify, built):
             handle = os.pidfd_open(child.pid)
             stack.callback(os.close, handle)
             need(os.path.samefile("/proc/%d/exe" % child.pid, core.EMULATOR), "owned process")
-            with observer.DispatchTrace(child) as dispatch:
-                vm.dispatch = observer_tap.dispatch = dispatch
-                try:
-                    exercise(run, vm, observer_tap, verify, chat)
-                finally:
-                    dispatch.profile()
+            exercise(run, vm, observer_tap, verify, chat)
         finally:
             if child.poll() is None:
                 try:
@@ -423,6 +425,7 @@ def operate(run, media, verify, built):
             core.put(path, snapshot)
             need(path.stat().st_size == 3072016, "unexpected dimensions")
         screen.pending.clear()
+        screen.report()
         chat.verify(observer_tap.joints)
         return observer_tap, chat.answers
 
@@ -454,7 +457,7 @@ def simulate(mode, run, media, verify):
     verify()
     bind(work)
     print("GRID_VERDICT", "ZERO" if audit_data.zero_grid else "MISSED", flush=True)
-    EVIDENCE.append(rgb)
+    EVIDENCE.append((rgb, audit_data.zero_grid))
 
 
 def main():
@@ -463,7 +466,7 @@ def main():
     finally:
         print("LOCK_ABSENT", not os.path.lexists(core.LOCK), flush=True)
     need(len(EVIDENCE) == 1 and not os.path.lexists(core.LOCK), "no display proof")
-    raw = EVIDENCE[0]
+    raw, zero = EVIDENCE[0]
     need(len(raw) == 1280*800*3, "RGB extent")
     payload = zlib.compress(raw, 9)
     need(len(payload) <= 125000 and zlib.decompress(payload) == raw, "visual fixture limit")
@@ -471,6 +474,8 @@ def main():
     print("RGB_SHA", hashlib.sha256(raw).hexdigest(), len(encoded))
     for i in range(0, len(encoded), 1800):
         print("RGB_TEST", i, encoded[i:i+1800])
+    # The mission and observer must retire before a timing fault fails CI.
+    need(zero, "control release missed its absolute four millisecond window")
     print("SIMULATION_CHECKED synthetic_only=true hardware=false hosted=true", flush=True)
 
 

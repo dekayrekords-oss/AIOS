@@ -405,178 +405,6 @@ def live_controls():
     print("LIVE_CONTROLS capacity", DEEP_DEPTH, "refusals", 8, flush=True)
 
 
-
-class DispatchTrace:
-    """Observe only our own QMP-selected controller vCPU, while the child lives."""
-    def __init__(self, child):
-        self.child = child
-        self.stop = threading.Event()
-        self.snapshots = []
-        self.thread = self.error = None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        if self.thread is not None:
-            self.stop.set()
-            self.thread.join(2)
-            assert not self.thread.is_alive()
-            if self.error is not None:
-                raise RuntimeError("controller timing sampler failed") from self.error
-
-    def begin(self, cpus):
-        assert self.thread is None and self.child.poll() is None
-        tasks = {c["cpu-index"]: c["thread-id"] for c in cpus}
-        assert sorted(tasks) == [0, 1, 2, 3] and len(set(tasks.values())) == 4
-        pid, tid = self.child.pid, tasks[1]
-        root = "/proc/%d/task/" % pid
-        for t in tasks.values():
-            assert type(t) is int and t > 0 and t != pid
-            with open(root+str(t)+"/status") as f:
-                fields = dict(s.rstrip().split(":", 1) for s in f if s.startswith(("Tgid:","Pid:","Uid:")))
-            assert int(fields["Tgid"]) == pid and int(fields["Pid"]) == t
-            assert int(fields["Uid"].split()[0]) == os.getuid()
-        self.pictures = []
-        print("DISPATCH_HOST allowed", sorted(os.sched_getaffinity(0)),
-              "workers", [sorted(os.sched_getaffinity(tasks[i])) for i in range(4)], flush=True)
-        self.thread = threading.Thread(target=self.run, args=(root+str(tid)+"/schedstat",),
-                                       name="controller-times", daemon=True)
-        self.thread.start()
-
-
-    def run(self, filename):
-        try:
-            with open(filename, "rb", buffering=0) as stream:
-                while not self.stop.is_set():
-                    data = os.pread(stream.fileno(), 160, 0)
-                    at = time.monotonic_ns()
-                    used, waited, slices = map(int, data.split())
-                    self.snapshots.append((at, used, waited, slices))
-                    assert len(self.snapshots) < 225000
-                    self.stop.wait(.001)
-        except BaseException as exc:
-            self.error = exc
-
-    def profile(self):
-        spans = sorted((b-a)//1000 for _,_,a,b in self.pictures)
-        if spans:
-            print("CAPTURE_PROFILE",len(spans),"us_median_p95_max",
-                  [spans[i] for i in (len(spans)//2,len(spans)*95//100,-1)],
-                  "at_least_4ms",sum(v>=4000 for v in spans),flush=True)
-
-    def summarize(self, pairs, origin, joints, bins):
-        from bisect import bisect_left, bisect_right
-        from statistics import median
-        samples = self.snapshots
-        assert len(samples)>100 and len(pairs)>200 and not self.thread.is_alive()
-        assert all(t[0]>s[0] and t[1]>=s[1] and t[2]>=s[2] and t[3]>=s[3]
-                   for s,t in zip(samples, samples[1:]))
-        # At each echoed nonce the guest pack lies between host write and
-        # first byte. Estimate relative clock rate from far-apart narrow pairs.
-        assert all(a<=b for g,a,b in pairs)
-        def narrow(group):
-            return min(group, key=lambda row: row[2]-row[1])
-        def mid(pair):
-            return (pair[1]+pair[2])//2
-        step = len(pairs)//20
-        anchors = [narrow(pairs[i*step:(i+1)*step]) for i in range(20)]
-        rate = median((mid(b)-mid(a))/(b[0]-a[0])
-                      for i,a in enumerate(anchors) for b in anchors[i+10:])
-        assert .90 < rate < 1.10
-        guest = [p[0] for p in pairs]
-        assert guest == sorted(guest)
-        def estimate(tick):
-            at = bisect_left(guest, tick)
-            recent = pairs[max(0,at-65):at+65]
-            low = max(i+round((tick-g)*rate) for g,i,r in recent)
-            high = min(r+round((tick-g)*rate) for g,i,r in recent)
-            # This is a correlation aid only. Never alter the raw guest clock.
-            return (low+high)//2, high-low
-        stamps = [v[0] for v in samples]
-        left = max(0,bisect_left(stamps,estimate(origin)[0])-1)
-        right = min(len(samples)-1,bisect_left(stamps,estimate(joints[len(bins)][0])[0]))
-        region = samples[left:right+1]
-        waits = [b[2]-a[2] for a,b in zip(region,region[1:])]
-        probes = [b[0]-a[0] for a,b in zip(region,region[1:])]
-        print("DISPATCH_SUMMARY probes",len(probes),"run_ms", (region[-1][1]-region[0][1])//MS,
-              "ready_wait_ms",(region[-1][2]-region[0][2])//MS,"slices",region[-1][3]-region[0][3],
-              "max_wait_us",max(waits)//1000,"max_probe_us",max(probes)//1000,
-              "clock_ppm",round((rate-1)*1000000),flush=True)
-        print("DISPATCH_TAIL ge_us", [500,1000,2000,3000,4000,5000],
-              "wait", [sum(t>=v*1000 for t in waits) for v in (500,1000,2000,3000,4000,5000)],
-              "probe_gap", [sum(t>=v*1000 for t in probes) for v in (500,1000,2000,3000,4000,5000)],
-              flush=True)
-        # Bookend the complete monitor round trip. The emulator may hold
-        # shared resources for only part of this interval. Keep it separate
-        # from any judgement made on the original guest timestamps.
-        assert len(self.pictures)==171
-        assert all(a<=b and t<=s for t,s,a,b in self.pictures)
-        assert all(x[3]<y[2] for x,y in zip(self.pictures,self.pictures[1:]))
-        starts = [r[2] for r in self.pictures]
-        ends = [r[3] for r in self.pictures]
-        elapsed = sorted((b-a)//1000 for _,_,a,b in self.pictures)
-        epoch = estimate(origin)[0]
-        print("CAPTURE_DURATION count",len(elapsed),"us_min_median_p95_max",
-              [elapsed[i] for i in (0,len(elapsed)//2,len(elapsed)*95//100,-1)],flush=True)
-        for i in range(0,len(starts),15):
-            print("CAPTURE_RAW",i,[[t,s,(a-epoch)//1000,(b-epoch)//1000]
-                  for t,s,a,b in self.pictures[i:i+15]],flush=True)
-        groups = [[0]*4 for _ in range(2)]
-        for k,(prev,curr) in enumerate(zip([-1]+bins,bins),1):
-            skipped = curr-prev-1
-            due = origin+(prev+1)*4*MS
-            at,width = estimate(due)
-            end = at+round(4*MS*rate)
-            j = bisect_left(ends, at-2*MS)
-            overlap = 0
-            record = None
-            for t,s,a,b in self.pictures[j:j+2]:
-                length = min(end,b)-max(at,a)
-                if record is None or length>overlap:
-                    overlap = length
-                    record = [t,s,(a-at)//1000,(b-at)//1000,width//1000]
-            hit = groups[int(bool(skipped))]
-            hit[0]+=1
-            if record:
-                hit[1]+=int(overlap>0)
-                hit[2]+=int(overlap>=2*MS)
-                hit[3]+=int(overlap>=4*MS*rate-1)
-            if skipped and hit[0]<=48:
-                print("CAPTURE_GAP",k,"target_seq_start_end_uncertainty_us",record,flush=True)
-        print("CAPTURE_MATCH intervals_any_half_full healthy",groups[0],"miss",groups[1],flush=True)
-        def context(at):
-            center, width = estimate(at)
-            # Include one sample after the release to cover a dispatch
-            # charged on switch-in, and use the same window for controls.
-            a = max(0, bisect_right(stamps, center-5*MS)-1)
-            b = min(len(stamps)-1, bisect_left(stamps, center+MS))
-            return [width//1000, (samples[b][2]-samples[a][2])//1000,
-                    (samples[b][1]-samples[a][1])//1000, (stamps[b]-stamps[a])//1000]
-        counts = [0,0,0,0]
-        healthy = [0,0,0,0]
-        def add(row, bucket):
-            bucket[0] += 1
-            for j, threshold in enumerate([1000,2000,4000],1):
-                bucket[j] += int(row[1] >= threshold)
-        missing = 0
-        for index, (prev, curr) in enumerate(zip([-1]+bins,bins),1):
-            point = joints[index][0]
-            skipped = curr-prev-1
-            if skipped:
-                missing += skipped
-                row = context(point)
-                add(row, counts)
-                if counts[0] <= 48:
-                    print("DISPATCH_SKIP tick",index,"lost",skipped,"late_us",
-                          (point-origin-(prev+1)*4*MS)//1000,
-                          "alignment_wait_run_span_us",row,flush=True)
-            elif index % 37 == 0:
-                add(context(point),healthy)
-        print("DISPATCH_MATCH lost",missing,"events_ge1_ge2_ge4",counts,
-              "control_ge1_ge2_ge4",healthy,flush=True)
-
-
 class Tap:
     def __init__(self, tx, rx):
         self.tx, self.rx = tx, rx
@@ -586,7 +414,6 @@ class Tap:
         self.abort = threading.Event()
         self.error = None
         self.joints = {}
-        self.alignment = []
         self.live = LiveHead()
         # Foreground sets a monotonic turn number. Only the ROS reader
         # manages the history cursor and verifies reassembly.
@@ -696,7 +523,6 @@ class Tap:
                     break
                 assert block, "invalid record"
                 received = time.monotonic_ns()
-                first_byte = timing.first
                 timing.complete(block, issued, received, head, cursor)
                 if block[:4] == PRESENT:
                     assert self.clock.receive(block, received)
@@ -754,7 +580,6 @@ class Tap:
                     self.live.publish(current, cursor, issued)
                     print("CREDIT_INFLIGHT nonce", current["nonce"], "us", (received-issued)//1000, flush=True)
                     continue   # suffix includes everything after the same cursor
-                self.alignment.append((current["sent"], issued, first_byte))
                 elapsed = received-issued
                 sensor = current["sent"]-current["sample"]
                 gap = max(this_gap, read_at-poll_at)
@@ -838,7 +663,6 @@ class Tap:
 
 
 
-
 def exact_grid(origin, stamps):
     # Rebuild independently from tick 1, not relative to the previous
     # sample. A late start, missing period, phase reset or duplicate loses.
@@ -862,6 +686,8 @@ def grid_controls():
 def release_report(tap, log, origin, bins, missed):
     arms = re.findall(rb"\[ONBOARD\] armed=(\d+) ctrl=1 model=2 stop=(\d+)", log)
     assert len(arms)==1 and int(arms[0][0])==origin
+    # Include the slot of the last required exposure, even on a perfect prefix.
+    assert bins[-1] >= ((2130 - 1) * 33_333_333) // 4_000_000
     counters = re.findall(rb"\[ONBOARD\] release=(\[[0-9, ]+\])",log)
     assert len(counters) == 1
     counter = json.loads(counters[0])
@@ -912,7 +738,6 @@ def audit(run, tap):
     print("SLOTS measured", n, "scheduled", bins[-1]+1, "missed", missed,
           "max_consecutive", max(gaps), "duplicates=0", flush=True)
     release_report(tap,log,origin,bins,missed)
-    tap.dispatch.summarize(tap.alignment, origin, joints, bins)
     stamp = age = 0
     for seq, exposure, digest, source, u in events["C"]:
         measured, position, v = joints[source]
