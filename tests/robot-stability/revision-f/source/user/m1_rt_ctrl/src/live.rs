@@ -40,6 +40,17 @@ fn controller_can_sleep(vision: bool, lab: bool, rate: u64, retry: bool, slack: 
     retry && slack && !(vision && lab && (100_000_000..=10_000_000_000).contains(&rate))
 }
 
+// The remote pages are read-only. Preflight can exercise the same
+// acquire path while the model is still waiting for the common arm.
+#[inline(never)]
+fn receive_step(v: &crate::vision::Input<'_>, rx: &aios_bus::sys::LatestSubscriber,
+    wake:u64, buf:&mut [u8;40])
+    -> Result<(Option<[u64;12]>,Option<aios_bus::SampleInfo>,u64),isize> {
+    let sample=v.observation();
+    let next=bus::newest(rx,wake,buf)?;
+    Ok((sample,next,clock_ns()))
+}
+
 // Keep one machine-code path for startup verification and real releases.
 // The clock and the caller's destination pages remain distinct.
 #[inline(never)]
@@ -70,7 +81,7 @@ fn publish_step(
 // Boot-time loopback. It has its own channel, state, safety journal and
 // report. It cannot access the real transmitter or publish a live sample.
 #[inline(never)]
-fn preflight(input: &crate::vision::Input<'_>) -> Result<(),isize> {
+fn preflight(input: &crate::vision::Input<'_>, rx:&aios_bus::sys::LatestSubscriber) -> Result<(),isize> {
     use aios_bus::{Region,Config,LatestPublisher};
     use crate::slide_page::{Page, SENSOR_TTL};
     use crate::vision_wire::Journal;
@@ -79,10 +90,10 @@ fn preflight(input: &crate::vision::Input<'_>) -> Result<(),isize> {
         topic: [u8;8192],
         report: [u8;4096],
         receipts: [u8;4096],
-        row: [u8;128],
+        rows: [[u8;128];16],
     }
     let mut local = Scratch {
-        topic:[0;8192], report:[0;4096], receipts:[0;4096], row:[0;128],
+        topic:[0;8192], report:[0;4096], receipts:[0;4096], rows:[[0;128];16],
     };
     // All fields are exclusive, initialized and 64-byte aligned. History
     // occupies the disjoint final 3072 bytes of the report, as in operation.
@@ -93,19 +104,35 @@ fn preflight(input: &crate::vision::Input<'_>) -> Result<(),isize> {
     let page=unsafe { Report::mapped(base,4096) }.ok_or(55isize)?;
     let hist=unsafe { History::mapped(base,4096) }.ok_or(56isize)?;
     let journal=unsafe { Journal::mapped(local.receipts.as_mut_ptr() as usize,4096) }.ok_or(57isize)?;
-    let row=unsafe { Page::<15>::mapped(local.row.as_mut_ptr() as usize,128) }.ok_or(58isize)?;
+    let mut buf=[0;40];
     let mut rail=Rail::new();
     let mut raw=[0u64;12];
     raw[11]=crate::vision_wire::READY;
     let start=clock_ns();
     let mut v=input.rehearsal(journal,start);
-    let stop=publish_step(&mut v,&mut rail,&mut shadow,page,hist,row,
-                           Some(raw),start,start,0,[0;5],0)?;
-    let r=row.read().ok_or(59isize)?;
-    let sealed=page.read().ok_or(60isize)?;
-    if start==0 || stop<start || r[..3]!=[1,start,start] || r[4]!=stop ||
-        r[6]!=0 || r[7]&1==0 || r[12]!=0 || sealed!=rail.data ||
-        sealed[0]!=1 || sealed[1]!=start || sealed[3]!=0 { return Err(61); }
+    let mut previous=start;
+    for (index, emit) in local.rows.iter_mut().enumerate() {
+        // Distinct, previously zeroed, 64-byte aligned storage per write.
+        let row=unsafe { Page::<15>::mapped(emit.as_mut_ptr() as usize,128) }.ok_or(58isize)?;
+        let wake=clock_ns();
+        let (_, seen, now)=receive_step(input,rx,wake,&mut buf)?;
+        if start==0 || wake<previous || now<wake || seen.is_some() { return Err(63); }
+        let tick=index as u64+1;
+        if tick>1 {
+            let hint=Advice { seq:tick-1,tick:tick-1,sensed:previous,finished:previous,offset:0 };
+            // Acceptance is deliberately subject to the real age bound.
+            // The no-frame gate keeps the private rail stopped either way.
+            rail.accept_servo(Advice::parse(&hint.bytes()),now);
+        }
+        let stop=publish_step(&mut v,&mut rail,&mut shadow,page,hist,row,
+                               Some(raw),wake,now,0,[0;5],0)?;
+        let r=row.read().ok_or(59isize)?;
+        let sealed=page.read().ok_or(60isize)?;
+        if stop<now || r[..3]!=[tick,wake,now] || r[4]!=stop ||
+            r[6]!=0 || (tick==1 && r[7]&1==0) || r[12]!=0 || sealed!=rail.data ||
+            sealed[0]!=tick || sealed[1]!=now || sealed[3]!=0 { return Err(61); }
+        previous=now;
+    }
     Ok(())
 }
 
@@ -135,7 +162,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
     let history =
         unsafe { History::mapped(map.base() as usize, map.mapped_len()) }.ok_or(37isize)?;
     if vision && map.mapped_len()==4096*crate::slide_page::SERVO_PAGES as usize {
-        preflight(input.as_ref().ok_or(62isize)?)?;
+        preflight(input.as_ref().ok_or(62isize)?, &rx)?;
     }
     let mut rail = Rail::new();
     rail.data[31] = READY;
@@ -177,7 +204,9 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
                 let t=clock_ns();
                 if !lease.live(t) { break 'ticks; }
                 if t>=due { break t; }
-                let cycles=poll_wait_cycles(polls[0],due-t);
+                // Preserve the existing bounded probe and revocation
+                // checks. Only the final 12 us need tight clock syscalls.
+                let cycles=poll_wait_cycles(polls[0],(due-t).saturating_add(60_000 - 12_000));
                 let mut groups=0;
                 loop {
                     for _ in 0..16 {
@@ -187,9 +216,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
                     if !poll_again(start,userlib::rdtsc(),cycles,groups) { break; }
                 }
             };
-            let sample=v.observation();
-            let next=bus::newest(&rx,wake,&mut buf)?;
-            let now=clock_ns();
+            let (sample,next,now)=receive_step(v,&rx,wake,&mut buf)?;
             if !lease.live(now) { break; }
             if now<wake { return Err(49); }
             // Start is the actual decision instant. If taking the sensor

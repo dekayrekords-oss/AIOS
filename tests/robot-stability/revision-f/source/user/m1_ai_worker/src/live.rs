@@ -85,7 +85,11 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
             // The servo has a new decision every millisecond. Do not
             // predict its next sample with the ordinary 4 ms schedule.
             if fast {
-                for _ in 0..64 {
+                // A read of the notification word is enough to end this
+                // bounded idle scan. Do not enter the kernel every 64
+                // loads while this dedicated worker waits. Recheck the
+                // actual clock and lease before inspecting any payload.
+                for _ in 0..512 {
                     if rx.region().notify() != hint { break; }
                 }
                 progress[3]+=1;
