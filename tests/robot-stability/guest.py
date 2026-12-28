@@ -34,9 +34,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "cee062fe3ea222eca1772953ea8c5631fd3027f4484ecc063bec1a7b47023fe6",
-    "from-fat.efi": "cee062fe3ea222eca1772953ea8c5631fd3027f4484ecc063bec1a7b47023fe6",
-    "base.img": "ff6e9caa816c81436a7c19b99038204ff64c40ce38e0eb93b3141d3a2e62a2ff"
+    "aios-kernel.efi": "1b17d859d06ada81cd1caa2cdf617b85f015375a985ed883ba43e79b34ac9f40",
+    "from-fat.efi": "1b17d859d06ada81cd1caa2cdf617b85f015375a985ed883ba43e79b34ac9f40",
+    "base.img": "8f8ae1210e870ea662fca494ca833d351cc747ddc24bd4d365c58cc1a03dc99a"
 }
 SOURCE = {
     "display.py": "3bf7801e9b418b20b2217ce4e01b426dbf77b2691eb9305697b127a60d73d12e",
@@ -290,6 +290,10 @@ def retire(run):
                    b"[DESKTOP] boot screen=1280x800", b"[ONBOARD] invalid=0 double=0 concurrent=0 ",
                    *[b"[CPU] CPU%d scheduling (Gate 5A)" % n for n in (1, 2, 3)], CLOSED):
         need(phrase in raw, "guest marker " + phrase.decode())
+    resumed = re.findall(rb"\[ONBOARD\] idle resumed2=([1-9]\d*) resumed3=([1-9]\d*) restored=true ipi2=true ipi3=true", raw)
+    need(len(resumed) == 1 and raw.count(b"[ONBOARD] idle ") == 1 and
+         b"[ONBOARD] worker " not in raw, "worker resumes and AP wake")
+    print("WORKER_IDLE model", int(resumed[0][0]), "vision", int(resumed[0][1]), "restored", 1)
     pairs = re.findall(rb"\[ONBOARD\] reaped lane=(\d) pid=\d+ rc=0 mask=(\d+) last=(\d+) moves=0 ", raw)
     need(sorted(pairs) == [(b"0", b"2", b"1"), (b"1", b"4", b"2"), (b"2", b"8", b"3")], "lane retirement")
     flips = [(int(n), int(page)) for n, page in re.findall(rb"\[SCANOUT\] flip=(\d+) page=(\d+)", raw)]
