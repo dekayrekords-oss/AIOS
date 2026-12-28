@@ -858,7 +858,7 @@ def paired_controls():
                     else:
                         raise AssertionError("changed role admitted")
     need((ok,bad)==(12,672),"unchanged vCPU plan coverage")
-    print("PAIR_COVER valid=12 refused=672",flush=True)
+    print("PAIR_CONTROLS valid=12 refused=672",flush=True)
 
 
 def camera_loaded(log):
@@ -990,7 +990,8 @@ def workers():
          "auxiliary work on controller core")
     lanes,io=controller_core(before,layout,shared,lanes)
     paired_plan(lanes,shared,io,lanes,ctrl)
-    need(lanes[1]-lanes[3]=={ctrl},"surveyed home")
+    lanes=sole_start(lanes,shared,io)
+    need(lanes[1]=={ctrl},"surveyed home")
     need(io==lanes[2] and io.isdisjoint(lanes[0]|lanes[1]) and
          io|lanes[0]==shared, "unexpected service pairing")
     print("SERVICE_PAIR desktop",next(iter(lanes[0])),"model_io",next(iter(io)),flush=True)
@@ -1180,8 +1181,8 @@ class Placement:
         for tid, (n,key) in self.tasks.items():
             need(os.path.samestat(key,self.owned(tid)), "changed vCPU")
             if n==1:
-                home=self.lanes[1]-self.lanes[3]
-                need(sole_start(self.lanes,self.shared,self.io)[1]==home and
+                home=self.lanes[1]
+                need(sole_handoff(self.lanes,self.shared,self.io)[1]==home and
                      home.isdisjoint(self.shared|self.io|self.lanes[3]),"control home")
                 os.sched_setaffinity(tid,home)
                 need(os.path.samestat(key,self.owned(tid)) and os.sched_getaffinity(tid)==home,
@@ -1213,7 +1214,8 @@ class Placement:
             masks[lane]=os.sched_getaffinity(tid)
             need(os.path.samestat(anchor,self.owned(tid)),"changed vCPU at arm")
         need(set(masks)==set(range(4)),"worker count at arm")
-        plan=paired_plan(self.lanes,self.shared,self.io,tuple(masks[i] for i in range(4)),self.primary)
+        plan=keep_camera(self.lanes,self.shared,self.io,tuple(masks[i] for i in range(4)))
+        need(plan[1]=={self.primary}, "surveyed home at arm")
         pending()
         self.released=True
         print("CAMERA_CONFIRMED",loaded,"prearm_bytes",0,
@@ -1309,7 +1311,7 @@ class Placement:
             need(len(sample)==3 and all(x<=y for x,y in zip(prior,sample)), "camera rewind")
             packed.append((idx,t1,t2,t3,t4,*(x-y for x,y in zip(a+b,epoch*2)),*rest[6:9],
                            *(x-y for x,y in zip(sample,baseline))))
-        print("COHORT_PAIR two_cpus=2 workers=2 stride=64",flush=True)
+        print("COHORT_SPLIT two_cpus=2 workers=2 stride=64",flush=True)
         raw=json.dumps(packed,separators=(",",":")).encode("ascii")
         buf=base64.b64encode(zlib.compress(raw,9)).decode("ascii")
         print("COHORT_HOST",len(rows),digest(raw),len(buf))
@@ -1331,13 +1333,13 @@ class Placement:
             peer=self.base/str(cam)
             need(os.path.samestat(cam_key,peer.stat()),"camera scheduler identity")
             start=time.monotonic_ns()
-            left=core_totals(self.lanes[1])
+            left=core_totals(self.lanes[1]|self.lanes[3])
             pre=time.monotonic_ns()
         counters = tuple(int(x) for x in (base/"schedstat").read_text().split())
         if dense:
             camera=tuple(int(x) for x in (peer/"schedstat").read_text().split())
             post=time.monotonic_ns()
-            right=core_totals(self.lanes[1])
+            right=core_totals(self.lanes[1]|self.lanes[3])
             end=time.monotonic_ns()
             need(len(camera)==3 and min(camera)>=0 and os.path.samestat(cam_key,peer.stat())
                  and os.sched_getaffinity(cam)==self.lanes[3],"camera scheduler counters")
