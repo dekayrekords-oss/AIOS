@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "ec0374e5d56737ddc33c8ab85987a5a6911942151fff288eb37228654c459b9f  telemetry.rs" | sha256sum --check
+echo "7fba27168221dfadf104afc8ae9929f118a3bc4730223d084622e116000eb704  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -201,6 +201,10 @@ assert "let sight = vision.then(|| Sight::new(fast)).transpose()?;" in src
 assert "feed: if servo { Feed::for_servo()? } else { Feed::new()? }" in src
 assert feed.count("self.record(")==3 and feed.count("trace(b'L',")==1
 assert feed.index("let Some(batch)=self.backlog.take()") < feed.index("emit_trace(batch.bytes());") < feed.index("trace(b'D',")
+assert feed.count("timed_trace(b'A',")==1 and "timed_trace(b'A'," in decl and "batch.arm_stamp" in decl
+assert feed.count("timed_trace(b'L',")==1 and "Some(&mut batch.image_stamp)" in feed
+assert feed.index("let Some(batch)=self.backlog.take()") < feed.index("timed_emit_trace(batch.bytes());") < feed.index("trace(b'D',") < feed.index("[SYNC_MARKS]")
+assert feed.count("[SYNC_MARKS]")==1 and "stamp_first(bytes, crate::syscall::clock_ns_now, emit_trace)" in feed
 code+="\nuse vision_wire::WIDTH;\n"+feed[feed.index("const TRACE_CAP:"):feed.index("pub(super) fn trace(")]
 i=src.index("fn defer_arm_log(")
 code+="\n"+src[i:src.index("\n}",i)+2]+"\n"
@@ -259,6 +263,7 @@ grep -Fq "VIRGIN_BANK pages=313 rows=10000 branches=7" "$out/wire.log"
 grep -Fq "ARM_REPORT modes=32 deferred=1" "$out/wire.log"
 grep -Fq "RESELECT states=262144 eligible=1 boundaries=11" "$out/wire.log"
 grep -Fq "MID_SLICE states=262144 eligible=1 ages=52 extremes=7" "$out/wire.log"
+grep -Fq "EDGE_CLOCK lengths=8193 first=1 loss=0 malformed=raw" "$out/wire.log"
 grep -Fq "MIRROR sparse=126 refused=10 allocation_failures=" "$out/wire.log"
 grep -Fq "SEED comparison=192 short=3 foreign=6 modes=2" "$out/wire.log"
 grep -Fq "IRQ_RETAIN cases=91 capacity=2048 report=64" "$out/wire.log"

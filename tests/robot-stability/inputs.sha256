@@ -161,7 +161,7 @@ d8f949fade38f02d7f77b3871138feb45d14fa391eb77197b0733626c7c8365c  revision-f/sou
 488b544597df18ced7cf36c1f4f30647eba996f43b77db4c10a2059bf5398466  revision-f/source/kernel/src/desktop/terminal.rs
 d1a6be0a978a36ff033417641456bdfbfe9a8e78952f871ef77d5f7ef7d6dc36  revision-f/source/kernel/src/desktop/termwin.rs
 99e246098cb963c850d6407ff2a7c166a6c6362ca8ebe34f92937fa269ba83be  revision-f/source/kernel/src/desktop/topbar.rs
-786ca146bfcfd8b156cd1cadd78d4a473321a033f3e8ef522473989381a1403f  revision-f/source/kernel/src/desktop/vision_feed.rs
+c98aa74daff9480c166f4f467880a13f2410d659187ade4d2fd9fc75e8be0e30  revision-f/source/kernel/src/desktop/vision_feed.rs
 6a27c663a2b54cb61ffd86ccfbe645c2ba08057e09c048a8f890a6e8550f844f  revision-f/source/kernel/src/desktop/vision_scene.rs
 2046ae6bd2171a312a455c97bebef176e1a797bd2b667d9883f2714fd6682858  revision-f/source/kernel/src/desktop/vt_policy.rs
 37e292bc1727238c830494a160dc4c0feebecb9e8d612cd7b08a55cdc468b2e9  revision-f/source/kernel/src/desktop/wall_clock.rs

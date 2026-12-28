@@ -33,13 +33,15 @@ struct TraceBatch {
     records: u64,
     rejected: u64,
     marker: u64,
+    arm_stamp: [u64; 2],
+    image_stamp: [u64; 2],
 }
 impl TraceBatch {
     fn reserve() -> Result<Self, &'static str> {
         let mut storage = Vec::new();
         storage.try_reserve_exact(TRACE_CAP).map_err(|_| "camera trace RAM")?;
         storage.resize(TRACE_CAP, 0);
-        Ok(Self { storage, used:0, records:0, rejected:0, marker:0 })
+        Ok(Self { storage, used:0, records:0, rejected:0, marker:0, arm_stamp:[0;2], image_stamp:[0;2] })
     }
     fn push(&mut self, kind:u8, values:&[u64]) -> Option<[u64;2]> {
         let valid = match kind {
@@ -72,6 +74,20 @@ impl TraceBatch {
     }
 }
 
+// Sample around the first byte only. The receiver may observe that byte
+// before it can see a complete packet, especially for the retired backlog.
+// These diagnostics cannot supply credits to any consumer.
+fn stamp_first(bytes: &[u8], mut now: impl FnMut() -> u64, mut emit: impl FnMut(&[u8])) -> [u64; 2] {
+    let Some((first, rest)) = bytes.split_first() else { return [0; 2] };
+    let lo = now();
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    emit(core::slice::from_ref(first));
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    let hi = now();
+    if !rest.is_empty() { emit(rest); }
+    [lo, hi]
+}
+
 pub(super) fn trace(kind: u8, values: &[u64]) {
     let mut msg = [0u8; 8 + WIDTH * 8];
     if let Some(n)=encode_trace(kind,values,&mut msg) {
@@ -88,6 +104,21 @@ fn emit_trace(bytes:&[u8]) {
         unsafe {
             core::arch::asm!("out dx, al",in("dx")0xe9u16,in("al")octet,options(nomem,nostack,preserves_flags))
         }
+    }
+}
+
+fn timed_emit_trace(bytes: &[u8]) -> [u64; 2] {
+    stamp_first(bytes, crate::syscall::clock_ns_now, emit_trace)
+}
+
+fn timed_trace(kind: u8, values: &[u64], pair: Option<&mut [u64; 2]>) {
+    if let Some(slot) = pair {
+        let mut msg = [0u8; 8 + WIDTH * 8];
+        if let Some(n) = encode_trace(kind, values, &mut msg) {
+            *slot = timed_emit_trace(&msg[..n]);
+        }
+    } else {
+        trace(kind, values);
     }
 }
 
@@ -164,7 +195,7 @@ impl Feed {
         if let Some(batch)=self.backlog.as_mut() {
             // A live exposure trigger for the optional software screenshot.
             // Match it to this same exposure in the complete retired stream.
-            if let Some(marker)=batch.push(kind,values) { trace(b'L',&marker); }
+            if let Some(marker)=batch.push(kind,values) { timed_trace(b'L', &marker, Some(&mut batch.image_stamp)); }
         } else {
             trace(kind,values);
         }
@@ -174,7 +205,8 @@ impl Feed {
     // still requires the original clock, sequence and freshness checks.
     pub(super) fn announce(&mut self, arm:u64, lab:bool) {
         if first_arm(&mut self.armed_at,arm) {
-            trace(b'A', &[arm, PERIOD, TTL, W as u64, H as u64, lab as u64]);
+            timed_trace(b'A', &[arm, PERIOD, TTL, W as u64, H as u64, lab as u64],
+                self.backlog.as_mut().map(|batch| &mut batch.arm_stamp));
         }
     }
     pub fn service(
@@ -319,8 +351,11 @@ impl Feed {
     pub fn finish(&mut self, book: &Journal, state: Option<[u64; 12]>) {
         self.drain(book);
         if let Some(batch)=self.backlog.take() {
-            emit_trace(batch.bytes());
+            let end_stamp = timed_emit_trace(batch.bytes());
             trace(b'D', &batch.summary());
+            crate::kprintln!("[SYNC_MARKS] {} {} {} {} {} {}",
+                batch.arm_stamp[0], batch.arm_stamp[1],
+                batch.image_stamp[0], batch.image_stamp[1], end_stamp[0], end_stamp[1]);
         }
         let s = state.unwrap_or([0; 12]);
         trace(

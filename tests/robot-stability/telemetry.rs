@@ -157,6 +157,42 @@ fn fresh_supervisor_mirrors_match_original_per_page_and_refuse_in_place() {
 }
 
 #[test]
+fn sampled_bytes_are_the_identical_stream_and_only_the_first_is_bracketed() {
+    use std::cell::Cell;
+    let buf: Vec<u8> = (0..8192usize).map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8).collect();
+    let mut received = Vec::with_capacity(buf.len());
+    let batch = TraceBatch::reserve().unwrap();
+    assert_eq!((batch.arm_stamp, batch.image_stamp), ([0; 2], [0; 2]));
+    for n in 0..=buf.len() {
+        received.clear();
+        let count = Cell::new(0usize);
+        let sampled = Cell::new(0usize);
+        let marks = stamp_first(&buf[..n], || {
+            let i = sampled.get();
+            assert!(i < 2);
+            assert_eq!(count.get(), i);
+            sampled.set(i + 1);
+            [17, 19][i]
+        }, |part| {
+            assert!(!part.is_empty());
+            if count.get() == 0 {
+                assert_eq!((part.len(), sampled.get()), (1, 1));
+            } else {
+                assert_eq!((count.get(), sampled.get()), (1, 2));
+            }
+            received.extend_from_slice(part);
+            count.set(count.get() + part.len());
+        });
+        assert_eq!(&received[..], &buf[..n]);
+        assert_eq!(marks, if n == 0 { [0; 2] } else { [17, 19] });
+        assert_eq!(sampled.get(), if n == 0 { 0 } else { 2 });
+    }
+    let mut bad = [u64::MAX, 0].into_iter();
+    assert_eq!(stamp_first(b"x", || bad.next().unwrap(), |_| {}), [u64::MAX, 0]);
+    println!("EDGE_CLOCK lengths=8193 first=1 loss=0 malformed=raw");
+}
+
+#[test]
 fn solo_controller_finishes_the_original_slice_without_renewal() {
     use sched_model::SchedClass::{Normal,Rt};
     let mut eligible=0;
