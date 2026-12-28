@@ -883,3 +883,43 @@ fn invalid_samples_leave_a_visible_gap_without_overwriting_valid_data() {
     assert_eq!(memory[0].0,[0;4096]);
     println!("READ_PEAK_REFUSALS rejected=9 sealed=1");
 }
+
+#[test]
+fn reserve_checks_every_delayed_wake_and_preserves_ordinary_advice_errors() {
+    let mut calls=0u64;
+    for late in 0..=1_000_000u64 {
+        let due=59_000_008;
+        let wake=due+late;
+        let remaining=1_000_000-late;
+        let reserve=reserve_due(wake,due);
+        assert_eq!(reserve,remaining<=250_000);
+        let sample=optional_advice(reserve,||{calls+=1; Ok::<_,u8>(Some(wake))});
+        assert_eq!(sample,Ok(if remaining<=250_000 { None } else { Some(wake) }));
+    }
+    assert_eq!(calls,750_000);
+    assert!(reserve_due(0,1));
+    assert!(reserve_due(u64::MAX,0));
+    assert!(reserve_due(u64::MAX,u64::MAX-750_000));
+    assert!(!reserve_due(u64::MAX,u64::MAX-749_999));
+    assert!(!reserve_due(u64::MAX,u64::MAX));
+    assert!(reserve_due(3_997_810_170,3_997_000_000));
+    assert_eq!(optional_advice::<u64,u8>(false,||Err(31)),Err(31));
+    assert_eq!(optional_advice::<u64,u8>(false,||Ok(None)),Ok(None));
+    assert_eq!(optional_advice::<u64,u8>(true,||panic!("advice read on reserve")),Ok(None));
+    let mut flags_cases=0;
+    for value in 0..=15 {
+        for v in [i64::MIN,-48,0,48,i64::MAX] {
+            for hold in [false,true] {
+                let expected=match (value,v,hold) {
+                    (1|3,0,true)=>Some(value+4),
+                    (1|3,0,false)|(0|2,_,false)=>Some(value),
+                    _=>None,
+                };
+                assert_eq!(diagnostic_flags(value,v,hold),expected);
+                flags_cases+=1;
+            }
+        }
+    }
+    assert_eq!(flags_cases,160);
+    println!("ADVICE_RESERVE wakes=1000001 ordinary={} flags={} extremes=6",calls,flags_cases);
+}

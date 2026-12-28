@@ -55,16 +55,37 @@ fn read_stamp() -> u64 {
     (u64::from(hi)<<32) | u64::from(lo)
 }
 
+// Keep the last quarter of a delayed slot for the mandatory vision
+// gate and a stationary publication. This is the original scheduled due,
+// never rounded forward after a late wake. Do not use profiling cycles.
+fn reserve_due(wake: u64, due: u64) -> bool {
+    !matches!(wake.checked_sub(due), Some(ns) if ns < 750_000)
+}
+
+fn optional_advice<T,E>(reserve: bool, fetch: impl FnOnce() -> Result<Option<T>,E>)
+    -> Result<Option<T>,E> {
+    if reserve { Ok(None) } else { fetch() }
+}
+
+// The extra bit belongs only to retired, simulated K rows. The live
+// packet, screen snapshot and safety journal retain HOLD and VETO.
+fn diagnostic_flags(flags: u64, speed: i64, reserve: bool) -> Option<u64> {
+    if flags > 3 || (flags & 1 != 0 && speed != 0) || (reserve && flags & 1 == 0) {
+        return None;
+    }
+    Some(flags | (u64::from(reserve) << 2))
+}
+
 // The remote pages are read-only. Preflight can exercise the same
 // acquire path while the model is still waiting for the common arm.
 #[inline(never)]
 fn receive_step(v: &crate::vision::Input<'_>, rx: &aios_bus::sys::LatestSubscriber,
-    wake:u64, buf:&mut [u8;40], marks:&mut [u64;4])
+    wake:u64, reserve:bool, buf:&mut [u8;40], marks:&mut [u64;4])
     -> Result<(Option<[u64;12]>,Option<aios_bus::SampleInfo>,u64),isize> {
     let start=read_stamp();
     let sample=v.observation();
     let vision=read_stamp();
-    let next=bus::newest(rx,wake,buf)?;
+    let next=optional_advice(reserve,||bus::newest(rx,wake,buf))?;
     let advice=read_stamp();
     let now=clock_ns();
     *marks=[start,vision,advice,read_stamp()];
@@ -77,9 +98,13 @@ fn receive_step(v: &crate::vision::Input<'_>, rx: &aios_bus::sys::LatestSubscrib
 fn publish_step(
     v: &mut crate::vision::Input<'_>, rail: &mut Rail, tx: &mut aios_bus::LatestPublisher,
     page: &Report, history: &History, row: &crate::slide_page::Page<15>,
-    sample: Option<[u64;12]>, wake: u64, now: u64, skipped: u64, polls: [u64;5], lost: u64,
+    sample: Option<[u64;12]>, wake: u64, now: u64, skipped: u64, polls: [u64;5], lost: u64, reserve: bool,
 ) -> Result<u64,isize> {
-    v.step(sample,rail,now,skipped,polls,Some(lost));
+    // Nonzero inhibits motion through the same safety gate. The real
+    // cumulative count stays in skipped, independent of a reserve hold.
+    let inhibit=lost | u64::from(reserve);
+    v.step(sample,rail,now,skipped,polls,Some(inhibit));
+    let flags=diagnostic_flags(rail.data[5],rail.speed,reserve).ok_or(64isize)?;
     let wire=slide_cdr::encode(now,rail.um as u64,rail.speed).ok_or(39isize)?;
     if tx.publish_polled(&wire,now,rail.tick)!=Ok(rail.tick) { return Err(40); }
     let sent=clock_ns();
@@ -93,7 +118,7 @@ fn publish_step(
     let end=clock_ns();
     let (frame,cap,why)=v.servo_state();
     let d=&rail.data;
-    crate::slide_page::ServoLog::put(row,rail.tick,&[rail.tick,wake,now,sent,end,d[2],d[3],d[5],d[6],d[7],d[8],d[9],
+    crate::slide_page::ServoLog::put(row,rail.tick,&[rail.tick,wake,now,sent,end,d[2],d[3],flags,d[6],d[7],d[8],d[9],
                     frame,cap|(why<<16),crate::slide_page::cdr_check(&wire) as u64]).ok_or(52isize)?;
     Ok(end)
 }
@@ -136,21 +161,22 @@ fn preflight(input: &crate::vision::Input<'_>, rx:&aios_bus::sys::LatestSubscrib
         let row=unsafe { Page::<15>::mapped(emit.as_mut_ptr() as usize,128) }.ok_or(58isize)?;
         let wake=clock_ns();
         let mut scratch=[0;4];
-        let (_, seen, now)=receive_step(input,rx,wake,&mut buf,&mut scratch)?;
+        let reserve=index%2==1;
+        let (_, seen, now)=receive_step(input,rx,wake,reserve,&mut buf,&mut scratch)?;
         if start==0 || wake<previous || now<wake || seen.is_some() { return Err(63); }
         let tick=index as u64+1;
-        if tick>1 {
+        if tick>1 && !reserve {
             let hint=Advice { seq:tick-1,tick:tick-1,sensed:previous,finished:previous,offset:0 };
             // Acceptance is deliberately subject to the real age bound.
             // The no-frame gate keeps the private rail stopped either way.
             rail.accept_servo(Advice::parse(&hint.bytes()),now);
         }
         let stop=publish_step(&mut v,&mut rail,&mut shadow,page,hist,row,
-                               Some(raw),wake,now,0,[0;5],0)?;
+                               Some(raw),wake,now,0,[0;5],0,reserve)?;
         let r=row.read().ok_or(59isize)?;
         let sealed=page.read().ok_or(60isize)?;
         if stop<now || r[..3]!=[tick,wake,now] || r[4]!=stop ||
-            r[6]!=0 || (tick==1 && r[7]&1==0) || r[12]!=0 || sealed!=rail.data ||
+            r[6]!=0 || (r[7]&4!=0)!=reserve || (tick==1 && r[7]&1==0) || r[12]!=0 || sealed!=rail.data ||
             sealed[0]!=tick || sealed[1]!=now || sealed[3]!=0 { return Err(61); }
         previous=now;
     }
@@ -239,7 +265,8 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
                 }
             };
             let mut marks=[0;4];
-            let (sample,next,now)=receive_step(v,&rx,wake,&mut buf,&mut marks)?;
+            let reserve=reserve_due(wake,due);
+            let (sample,next,now)=receive_step(v,&rx,wake,reserve,&mut buf,&mut marks)?;
             if !lease.live(now) { break; }
             if now<wake { return Err(49); }
             // Start is the actual decision instant. If taking the sensor
@@ -253,7 +280,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
             }
             let row=log.output(rail.tick+1).ok_or(52isize)?;
             let end=publish_step(v,&mut rail,&mut tx.socket,page,history,row,
-                sample,wake,now,skipped,polls,edge.skipped+u64::from(overrun))?;
+                sample,wake,now,skipped,polls,edge.skipped+u64::from(overrun),reserve)?;
             overrun=end>=edge.next_ns;
             due=edge.next_ns;
             let _=peaks.note(log,rail.tick,wake,now,marks);

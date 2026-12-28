@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "e4ba132771c8fe64d968312d4501d21f11a41677bc25a227825778b737311fb7  telemetry.rs" | sha256sum --check
+echo "ff4f57d726f5fb2c8f5fe09efb4fe16dc22b8f57a9d6b2b202578b5683e66017  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -97,6 +97,12 @@ assert sample.index("bus::newest(") < sample.index("let advice=read_stamp()") < 
 lab=ctrl[ctrl.index("if lease.servo()"):ctrl.index("'run: loop {")]
 assert lab.index("let end=publish_step(") < lab.index("due=edge.next_ns;") < lab.index("peaks.note(") < lab.index("peaks.seal(") < lab.index("tx.socket.close()")
 assert lab.count("peaks.note(")==1 and "kprintln!" not in lab
+assert lab.index("let reserve=reserve_due(wake,due)")<lab.index("receive_step(v,&rx,wake,reserve,")<lab.index("if !lease.live(now)")<lab.index("Release::at(due,now)")
+assert lab.index("edge.skipped+u64::from(overrun),reserve)?") < lab.index("due=edge.next_ns;")
+assert "optional_advice(reserve,||bus::newest(rx,wake,buf))?" in sample
+assert "let inhibit=lost | u64::from(reserve);" in ctrl
+assert ctrl.index("v.step(sample,rail,now,skipped,polls,Some(inhibit))") < ctrl.index("let flags=diagnostic_flags(rail.data[5],rail.speed,reserve)") < ctrl.index("tx.publish_polled(")
+assert "now,sent,end,d[2],d[3],flags,d[6]" in ctrl and "let reserve=index%2==1;" in ctrl
 assert src.index("pair.live.iter().all(Option::is_none)") < src.index("trace(b'X',") < src.index("log.reads()") < src.index("log.peak(i)") < src.index("[ACQUIRE]")
 assert "seen.is_some()" in ctrl and "let mut shadow=" in ctrl and "r[6]!=0" in ctrl
 model=Path("revision-f/source/user/m1_ai_worker/src/live.rs").read_text()
@@ -108,7 +114,7 @@ assert "if !lease.live(check)" in model and "if !fresh(sensed, finished, if fast
 assert "progress[8 + bin(finished - sensed)] += 1;" in model
 assert "model_wait combined={}" in src
 assert ctrl.count("if controller_can_sleep(")==1 and "vision, lease.lab, polls[0], watch.allow_timer(now), pace.can_park(due - now)," in ctrl
-for signature in ["fn controller_can_sleep(", "fn poll_wait_cycles(", "fn poll_ratio(", "fn poll_again("]:
+for signature in ["fn reserve_due(", "fn optional_advice<", "fn diagnostic_flags(", "fn controller_can_sleep(", "fn poll_wait_cycles(", "fn poll_ratio(", "fn poll_again("]:
     assert ctrl.count(signature)==1
     ix=ctrl.index(signature)
     code+=ctrl[ix:ctrl.index("\n}",ix)+2]+"\n"
@@ -128,6 +134,7 @@ print("WIRE_SOURCE",hashlib.sha256(code.encode()).hexdigest())
 PY
 rustc --edition=2021 --test -Dwarnings "${flags[@]}" telemetry.rs -o "$out/wire"
 "$out/wire" --nocapture --test-threads=1 | tee "$out/wire.log"
+grep -Fq 'ADVICE_RESERVE wakes=1000001 ordinary=750000 flags=160 extremes=6' "$out/wire.log"
 grep -Fq 'READ_PEAKS windows=10000 kept=16 pages=314 mapping_rejections=5' "$out/wire.log"
 grep -Fq 'READ_PEAK_REFUSALS rejected=9 sealed=1' "$out/wire.log"
 grep -Fq 'WIRE_BATCH rows=903 bytes=86688 marker=120' "$out/wire.log"
