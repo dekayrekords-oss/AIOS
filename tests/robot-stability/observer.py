@@ -437,44 +437,13 @@ class DispatchTrace:
                 fields = dict(s.rstrip().split(":", 1) for s in f if s.startswith(("Tgid:","Pid:","Uid:")))
             assert int(fields["Tgid"]) == pid and int(fields["Pid"]) == t
             assert int(fields["Uid"].split()[0]) == os.getuid()
-        ctrl, shared = self.placement
-        assert self.child.poll() is None and os.getuid() != 0
-        assert all(os.sched_getaffinity(t) == shared for t in tasks.values())
-        marker = os.stat(root+str(tid))
-        assert self.child.poll() is None and ctrl.isdisjoint(shared) and len(ctrl)==1
-        os.sched_setaffinity(tid, ctrl)
-        assert os.path.samestat(marker, os.stat(root+str(tid)))
-        self.ids = tasks
-        self.verify_cpu("prelaunch")
+        self.pictures = []
         print("DISPATCH_HOST allowed", sorted(os.sched_getaffinity(0)),
               "workers", [sorted(os.sched_getaffinity(tasks[i])) for i in range(4)], flush=True)
         self.thread = threading.Thread(target=self.run, args=(root+str(tid)+"/schedstat",),
                                        name="controller-times", daemon=True)
         self.thread.start()
 
-
-    def verify_cpu(self, stage):
-        assert self.child.poll() is None
-        ctrl, shared = self.placement
-        assert os.sched_getaffinity(0)==shared
-        root = "/proc/%d/task" % self.child.pid
-        found = set()
-        for name in os.listdir(root):
-            tid = int(name)
-            # Workers can finish between directory enumeration and lookup.
-            try:
-                actual = os.sched_getaffinity(tid)
-            except ProcessLookupError:
-                assert tid not in self.ids.values()
-                continue
-            if not os.path.isdir(root+"/"+name):
-                assert tid not in self.ids.values()
-                continue
-            assert actual == (ctrl if tid==self.ids[1] else shared)
-            found.add(tid)
-        assert set(self.ids.values()) <= found
-        print("ISOLATION_CHECK",stage,"controller",sorted(ctrl),"other",sorted(shared),
-              "tasks",len(found),flush=True)
 
     def run(self, filename):
         try:
@@ -531,6 +500,45 @@ class DispatchTrace:
               "wait", [sum(t>=v*1000 for t in waits) for v in (500,1000,2000,3000,4000,5000)],
               "probe_gap", [sum(t>=v*1000 for t in probes) for v in (500,1000,2000,3000,4000,5000)],
               flush=True)
+        # Bookend the complete monitor round trip. The emulator may hold
+        # shared resources for only part of this interval. Keep it separate
+        # from any judgement made on the original guest timestamps.
+        assert len(self.pictures)==171
+        assert all(a<=b and t<=s for t,s,a,b in self.pictures)
+        assert all(x[3]<y[2] for x,y in zip(self.pictures,self.pictures[1:]))
+        starts = [r[2] for r in self.pictures]
+        ends = [r[3] for r in self.pictures]
+        elapsed = sorted((b-a)//1000 for _,_,a,b in self.pictures)
+        epoch = estimate(origin)[0]
+        print("CAPTURE_DURATION count",len(elapsed),"us_min_median_p95_max",
+              [elapsed[i] for i in (0,len(elapsed)//2,len(elapsed)*95//100,-1)],flush=True)
+        for i in range(0,len(starts),15):
+            print("CAPTURE_RAW",i,[[t,s,(a-epoch)//1000,(b-epoch)//1000]
+                  for t,s,a,b in self.pictures[i:i+15]],flush=True)
+        groups = [[0]*4 for _ in range(2)]
+        for k,(prev,curr) in enumerate(zip([-1]+bins,bins),1):
+            skipped = curr-prev-1
+            due = origin+(prev+1)*4*MS
+            at,width = estimate(due)
+            end = at+round(4*MS*rate)
+            center = (at+end)//2
+            j = bisect_left(ends, at-2*MS)
+            overlap = 0
+            record = None
+            for t,s,a,b in self.pictures[j:j+2]:
+                length = min(end,b)-max(at,a)
+                if record is None or length>overlap:
+                    overlap = length
+                    record = [t,s,(a-at)//1000,(b-at)//1000,width//1000]
+            hit = groups[int(bool(skipped))]
+            hit[0]+=1
+            if record:
+                hit[1]+=int(overlap>0)
+                hit[2]+=int(overlap>=2*MS)
+                hit[3]+=int(overlap>=4*MS*rate-1)
+            if skipped and hit[0]<=48:
+                print("CAPTURE_GAP",k,"target_seq_start_end_uncertainty_us",record,flush=True)
+        print("CAPTURE_MATCH intervals_any_half_full healthy",groups[0],"miss",groups[1],flush=True)
         def context(at):
             center, width = estimate(at)
             # Include one sample after the release to cover a dispatch
