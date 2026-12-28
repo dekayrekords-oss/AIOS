@@ -1,7 +1,8 @@
 """Read the lab's virtual display without doing synchronous PPM conversion in QMP.
 
 Use the emulator's reverse RFB connection. No TCP, guest network, listening
-QEMU server, input events, clipboard, scaling, deltas or lossy encodings.
+QEMU server, input events, clipboard, scaling or lossy encodings. Background updates are
+discarded. Only an independently requested full screen can be evidence.
 """
 import contextlib
 import os
@@ -42,6 +43,21 @@ def handshake(conn):
     receive(conn, length)
     # SetPixelFormat, then SetEncodings with only encoding 0 (raw).
     conn.sendall(bytes(4) + PIXEL + struct.pack(">BBHi", 2, 0, 1, 0))
+
+
+def discard(read, w, h):
+    """Drain one live update. Never use its pixels for a capture."""
+    kind, _, count = struct.unpack(">BBH", read(4))
+    core.need(kind == 0 and 0 < count <= w*h//16, "invalid background update")
+    pixels = 0
+    for _ in range(count):
+        x, y, width, height, encoding = struct.unpack(">HHHHi", read(12))
+        pixels += width*height
+        core.need(encoding == 0 and width > 0 and height > 0 and
+                  x+width <= w and y+height <= h and pixels <= w*h, "bad damage")
+        n = width*height*4
+        core.need(len(read(n)) == n, "short damage")
+    return pixels
 
 
 def frame(read, w, h):
@@ -90,7 +106,15 @@ def controls():
         except (RuntimeError, struct.error):
             continue
         raise AssertionError("bad scanout accepted")
-    print("READBACK_CONTROLS strips=2 refused",len(bad),flush=True)
+    valid = struct.pack(">BBH",0,0,1) + rect(1,x=4)
+    assert discard(io.BytesIO(valid).read,16,2)==2
+    for wire in (valid[:-1], first+rect(1,encoding=1), first+rect(2), first+rect(1,x=15)):
+        try:
+            discard(io.BytesIO(wire).read,16,2)
+        except (RuntimeError,struct.error):
+            continue
+        raise AssertionError("bad damage accepted")
+    print("READBACK_CONTROLS strips=2 damage=1 refused",len(bad)+4,flush=True)
 
 
 @contextlib.contextmanager
@@ -128,7 +152,7 @@ class Reader:
         self.pending = queue.Queue(4)
         self.done = queue.SimpleQueue()
         self.frames = []
-        self.captured = 0
+        self.captured = self.background = self.longest = 0
 
     def start(self):
         handshake(self.conn)
@@ -139,7 +163,17 @@ class Reader:
     def pull(self):
         try:
             while True:
-                task = self.pending.get()
+                try:
+                    task = self.pending.get_nowait()
+                except queue.Empty:
+                    # A passive client makes the server back off its display
+                    # refresh interval. Keep one incremental request pending.
+                    # Only this worker can send a request and it always drains
+                    # the entire reply before sending another one.
+                    self.conn.sendall(struct.pack(">BBHHHH",3,1,0,0,*SIZE))
+                    discard(lambda n: receive(self.conn,n), *SIZE)
+                    self.background += 1
+                    continue
                 if task is None:
                     return
                 target, seq, path, asked = task
@@ -147,6 +181,7 @@ class Reader:
                 self.conn.sendall(UPDATE)
                 pixels = frame(lambda n: receive(self.conn,n), *SIZE)
                 end = time.monotonic_ns()
+                self.longest = max(self.longest, end-asked)
                 core.need(end-asked < 400_000_000, "display queue behind")
                 core.put(path, ppm(pixels, *SIZE))
                 self.done.put((target, seq, path, asked, before, end))
@@ -166,6 +201,16 @@ class Reader:
             chat.picture(path.read_bytes(), seq)
             self.frames.append((target, seq, before, end))
             self.captured += 1
+            if self.captured == 171:
+                self.pending.put_nowait(None)
+
+    def finish(self):
+        self.worker.join(2)
+        core.need(not self.worker.is_alive() and self.failure is None
+                  and self.background > 0 and self.done.empty(), "display retirement")
+        self.worker = None
+        print("READBACK_LIVE discarded",self.background,"whole",self.captured,
+              "max_request_ns",self.longest,flush=True)
 
     def close(self):
         try:

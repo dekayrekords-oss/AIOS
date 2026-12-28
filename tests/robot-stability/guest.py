@@ -38,7 +38,7 @@ PINS = {
     "base.img": "ff6e9caa816c81436a7c19b99038204ff64c40ce38e0eb93b3141d3a2e62a2ff"
 }
 SOURCE = {
-    "display.py": "179338e42e624460b523d75eee3608edd7a1ec31fbbc2ac76160e2869fdbad00",
+    "display.py": "093e84248a591d3349edbf62277af6bb890e9f1c5a229f6d33c0c6e0f99c3c46",
     "probe.py": "03bad089f00240fcd13c6fda6afe2c000899ac487159a648ee50734efd8b4a4e",
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
@@ -313,6 +313,7 @@ def operate(run, media, verify, built):
                 vm.dispatch = observer_tap.dispatch = dispatch
                 try:
                     exercise(run, vm, observer_tap, verify, chat)
+                    vm.display.finish()
                 finally:
                     dispatch.profile()
         finally:
