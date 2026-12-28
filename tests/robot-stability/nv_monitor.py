@@ -76,6 +76,7 @@ def bind(work):
 
 def options(media, monitor):
     return [str(core.EMULATOR), "-no-user-config", "-machine", "pc", "-accel", "tcg,thread=multi",
+            "-object", "main-loop,id=aiosloop,thread-pool-min=4",
             "-S", "-m", "1024", "-mem-prealloc", "-smp", "4", "-display", "dbus,p2p=on,gl=off", "-vga", "std",
             "-monitor", "none",
             "-chardev", f"socket,id=control,fd={monitor},server=off",
@@ -995,6 +996,10 @@ class Monitor:
         self.command("qmp_capabilities")
         need(not self.command("query-kvm")["enabled"], "TCG required")
         need(self.command("query-status")["status"] == "prelaunch", "prelaunch")
+        floor,ceil = (self.command("qom-get",path="/objects/aiosloop",property=prop)
+                      for prop in ("thread-pool-min","thread-pool-max"))
+        need((floor,ceil)==(4,64),"initial pool attributes")
+        print("ENGINE_POOL minimum",floor,"maximum",ceil,"prelaunch",True,flush=True)
         cpus = self.command("query-cpus-fast")
         need(sorted(c["cpu-index"] for c in cpus) == list(range(4)), "cpu topology")
         need(len({c["thread-id"] for c in cpus}) == 4, "MTTCG workers")
