@@ -920,6 +920,7 @@ def workers():
     handoff_controls()
     sole_controls()
     retained_controls()
+    cohort_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
     time.sleep(12)
@@ -1009,12 +1010,43 @@ def slice_controls():
     print("SLICE_CONTROLS verified=16 refused=10", flush=True)
 
 
+def cohort_member(status, pid, tid, cpu, uid):
+    # The fixed four-vCPU pilot uses only singleton masks. Check the
+    # kernel's list directly on the owned task path, not by global TID.
+    expected={"Tgid":str(pid), "Pid":str(tid), "Uid":" ".join([str(uid)]*4),
+              "Cpus_allowed_list":str(cpu)}
+    actual={}
+    for line in status.splitlines():
+        key,sep,raw=line.partition(":")
+        if key in expected:
+            need(sep and key not in actual, "duplicate cohort field")
+            actual[key]=" ".join(raw.split())
+    need(actual==expected, "owned cohort identity or affinity")
+
+
+def cohort_controls():
+    good="Tgid:\t71\nPid:\t73\nUid:\t44 44 44 44\nCpus_allowed_list:\t3\n"
+    cohort_member(good,71,73,3,44)
+    bad=[good+good,good.replace("71","72"),good.replace("73","72"),
+         good.replace("44 44","44 45"),good.replace("\t3","\t2"),
+         good.replace("\t3","\t2-3"),good.split("Cpus_allowed_list")[0]]
+    for x in bad:
+        try:
+            cohort_member(x,71,73,3,44)
+        except RuntimeError:
+            continue
+        raise RuntimeError("unexpected cohort admission")
+    print("COHORT_CONTROLS accepted 1 rejected",len(bad),flush=True)
+
+
 class Placement:
     def __init__(self, child, masks):
         self.child = child
         self.shared, self.lanes, self.io = masks
         self.tasks = {}
         self.residence = []
+        self.cohort = []
+        self.dense_count = 0
         self.released = False
         self.base = Path("/proc",str(child.pid),"task")
 
@@ -1169,6 +1201,63 @@ class Placement:
         print("ENGINE_CENSUS",next(iter(self.io)),helpers,flush=True)
         return stats
 
+    def sample_members(self):
+        pid=self.child.pid
+        uid=os.getuid()
+        need(self.child.poll() is None and uid>0 and self.released and
+             os.sched_getaffinity(0)==self.shared and
+             self.lanes[1].isdisjoint(self.shared|self.io), "cohort context")
+        names=os.listdir(self.base)
+        need(5<=len(names)<=128, "owned thread count")
+        stable=set()
+        gone=0
+        for name in names:
+            tid=int(name)
+            base=self.base/name
+            anchor=None
+            mask=self.io
+            if tid in self.tasks:
+                lane,anchor=self.tasks[tid]
+                mask=self.lanes[lane]
+            elif tid==pid:
+                anchor=self.leader_key
+            cpu,=mask
+            try:
+                key=base.stat()
+                status=(base/"status").read_text()
+                after=base.stat()
+            except (FileNotFoundError,ProcessLookupError):
+                need(anchor is None, "missing fixed member")
+                gone+=1
+                continue
+            need(os.path.samestat(key,after) and (anchor is None or os.path.samestat(anchor,key)),
+                 "cohort membership changed")
+            cohort_member(status,pid,tid,cpu,uid)
+            stable.add(tid)
+        need(self.child.poll() is None and set(self.tasks)|{pid}<=stable and
+             len(stable)+gone==len(names), "incomplete cohort census")
+        return len(stable)-len(self.tasks),gone
+
+    def export_cohort(self):
+        rows=self.cohort
+        need(2<=len(rows)<=8192 and len(rows)==self.dense_count, "cohort count")
+        # Emit deltas from a common first observation, never task IDs,
+        # absolute clocks, CPU totals, names or any raw process records.
+        epoch=rows[0][5:8]
+        packed=[]
+        for i,(idx,t1,t2,t3,t4,*rest) in enumerate(rows):
+            need(i==0 or rows[i-1][0]+1==idx,"cohort gap")
+            a,b=rest[:3],rest[3:6]
+            need(all(0<=x<=y<=z for x,y,z in zip(epoch,a,b)), "processor totals")
+            if i:
+                need(all(x<=y for x,y in zip(rows[i-1][8:11],a)), "processor rewind")
+            packed.append((idx,t1,t2,t3,t4,*(x-y for x,y in zip(a+b,epoch*2)),*rest[6:]))
+        raw=json.dumps(packed,separators=(",",":")).encode("ascii")
+        buf=base64.b64encode(zlib.compress(raw,9)).decode("ascii")
+        print("COHORT_HOST",len(rows),digest(raw),len(buf))
+        for offset in range(0,len(buf),3000):
+            print("COHORT_TRACE",offset,buf[offset:offset+3000])
+
     def track_control(self, samples, dense):
         # Owned emulator only. Reuse an existing poll and never wake a guest.
         now = time.monotonic_ns()
@@ -1179,7 +1268,16 @@ class Placement:
         base = self.base/str(tid)
         need(os.path.samestat(key,base.stat()) and os.sched_getaffinity(tid)==self.lanes[1],
              "pinned controller identity")
+        if dense:
+            home,=self.lanes[1]
+            start=time.monotonic_ns()
+            left=host_counts({home},Path("/proc/schedstat").read_text())[home]
+            pre=time.monotonic_ns()
         counters = tuple(int(x) for x in (base/"schedstat").read_text().split())
+        if dense:
+            post=time.monotonic_ns()
+            right=host_counts({home},Path("/proc/schedstat").read_text())[home]
+            end=time.monotonic_ns()
         changes = dict(s.split(":",1) for s in (base/"status").read_text().splitlines()
                        if s.startswith(("voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:")))
         voluntary = int(changes["voluntary_ctxt_switches"])
@@ -1192,9 +1290,18 @@ class Placement:
         need(len(self.residence)==len(samples),"controller sample alignment")
         samples.append((now, stamp, *counters, voluntary, involuntary, int(dense)))
         self.residence.append(cpu)
+        if dense:
+            need(now<=start<=pre<=post<=end<=stamp, "counter bracketing")
+            audit=time.monotonic_ns()
+            helpers,gone=self.sample_members() if self.dense_count%8==0 else (0,0)
+            cost=time.monotonic_ns()-audit
+            self.cohort.append((len(samples)-1,start-now,pre-now,post-now,end-now,
+                                *left,*right,helpers,gone,cost))
+            self.dense_count+=1
 
     def report(self):
         after = self.snapshot()
+        self.export_cohort()
         if self.released:
             print("STEADY_MAP",[sorted(x) for x in self.lanes],flush=True)
         print("CONTROL_RESIDENCE",len(self.residence),"".join(map(str,self.residence)),flush=True)
