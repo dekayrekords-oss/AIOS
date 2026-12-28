@@ -256,7 +256,9 @@ impl Panel {
             && self.stage(
                 previous,
                 |rect| super::wm::damage_window_rect(window, rect),
-                || super::wm::with_window_surface(window, |s| self.draw(s)) == Some(true),
+                || super::wm::with_window_surface(window, |s| {
+                    self.active && robot_paint::refresh(self, s, previous)
+                }) == Some(true),
             );
         if self.native {
             // Always invalidate the live line on loss, including a refused

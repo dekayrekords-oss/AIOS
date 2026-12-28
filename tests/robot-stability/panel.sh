@@ -10,7 +10,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the reviewed and pinned preparation only. No old suites run.
 source <(sed -n '1,46p' tests/robot-stability/run.sh)
-echo "983d18095843674200d74a4cd5d8e7618943d04f1594434e38801141e7e2daa8  panel.rs" | sha256sum --check
+echo "3a1b61fcd02d04132ed48da28fc3898a2bbd56f30cdf88693fbb23144bf24321  panel.rs" | sha256sum --check
 echo "2e1f30b8d14557f2a8c6911ff9bc87a82982ef0afaccffec722b1745b31fdf26  revision-f/checks/check.rs" | sha256sum --check
 sha256sum panel.rs revision-f/source/kernel/src/desktop/{robot_paint,vision_feed,scanout}.rs
 train
@@ -40,6 +40,7 @@ if [[ "$1" == servo-profile ]]; then
 fi
 export FORMAT="$1"
 timeout 85 "$out/panel" --test-threads=1 --exact end_to_end::frames_survive_worker_and_page_loss --nocapture | tee "$out/panel.log"
+grep -E '^PANEL_BANDS clients=1125 fresh=[0-9]+ cached=[0-9]+ changed=64592 original=97600$' "$out/panel.log"
 grep -Fx 'PANEL_VERIFIED' "$out/panel.log"
 grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;' "$out/panel.log"
 grep -F 'PIPELINE steps=1500 ' "$out/panel.log"

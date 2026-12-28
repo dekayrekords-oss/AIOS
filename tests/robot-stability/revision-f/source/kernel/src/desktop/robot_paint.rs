@@ -127,7 +127,7 @@ fn content(_panel: &Panel) -> Content<'_> {
     Content::History
 }
 
-// The client surface is still drawn in full. Restrict only composition and
+// Ordinary clients still draw the complete surface. Restrict only composition and
 // framebuffer writes, after one accepted observation on a clean native panel.
 // The previous graph differs by one shift and at most one dropped sample.
 #[cfg(any(test, target_os = "uefi"))]
@@ -136,8 +136,38 @@ pub(super) fn damage(
     prior: Option<(Frame, u16)>,
     mark: impl FnMut(super::wm::Rect) -> bool,
 ) -> bool {
+    if super::robot_port::servo() {
+        return servo_damage_for(panel, prior, content(panel), mark);
+    }
     damage_for(panel, prior, content(panel), mark)
 }
+
+// Retain ordinary camera semantics for every other profile. Split only
+// the exact fresh-photo request. A missing baseline, loss, stale image,
+// or failed earlier presentation still gets the original recovery area.
+pub(super) fn servo_damage_for(
+    panel: &Panel,
+    prior: Option<(Frame, u16)>,
+    mode: Content<'_>,
+    mut mark: impl FnMut(super::wm::Rect) -> bool,
+) -> bool {
+    use super::wm::Rect;
+    let sensor = Rect::new(0, 324, WIDTH as u32, (HEIGHT - 324) as u32);
+    damage_for(panel, prior, mode, |r| {
+        if r != sensor || !matches!(mode, Content::Camera(Some(f)) if f.view().is_some()) {
+            return mark(r);
+        }
+        // Clear the entire image including old brackets, then the frame
+        // ID (18 cells), all right-hand readouts and the full live footer.
+        // The rule and permanent headings are unchanged. At most four
+        // camera and eight motion regions are staged before drawing.
+        mark(Rect::new(16, 350, 196, 132))
+            && mark(Rect::new(326, 332, 144, 8))
+            && mark(Rect::new(230, 354, (WIDTH - 230) as u32, 120))
+            && mark(Rect::new(16, 499, (WIDTH - 16) as u32, 14))
+    })
+}
+
 pub(super) fn damage_for(
     panel: &Panel,
     prior: Option<(Frame, u16)>,
@@ -361,16 +391,7 @@ fn camera_panel(s: &mut Surface<'_>, feed: Option<&super::vision_feed::Feed>, da
         block(s, 230, 383, 238, 24, GRID);
         block(s, 230, 383, 3, 24, ink);
         label(s, 241, 389, cap.as_str(), ink);
-        let mut latency = TextBuf::<29>::new();
-        latency.push_str("AI  ");
-        let micro = (v.reading.end - v.reading.start) / 1000;
-        latency.push_dec(micro / 1000);
-        latency.push_byte(b'.');
-        latency.push_dec(micro / 100 % 10);
-        latency.push_str(" ms   Age ");
-        latency.push_dec(v.age / 1_000_000);
-        latency.push_str(" ms");
-        label(s, 230, 420, latency.as_str(), TEXT);
+        age_line(s, &v);
         let mut decision = TextBuf::<29>::new();
         decision.push_str("Decision tick  ");
         decision.push_dec(v.tick);
@@ -399,6 +420,23 @@ fn camera_panel(s: &mut Surface<'_>, feed: Option<&super::vision_feed::Feed>, da
             label(s, 230, 436, "Controller on hold", GOLD)
         }
     }
+    camera_footer(s, data);
+}
+
+fn age_line(s: &mut Surface<'_>, v: &super::vision_feed::Display<'_>) {
+    let mut latency = TextBuf::<29>::new();
+    latency.push_str("AI  ");
+    let micro = (v.reading.end - v.reading.start) / 1000;
+    latency.push_dec(micro / 1000);
+    latency.push_byte(b'.');
+    latency.push_dec(micro / 100 % 10);
+    latency.push_str(" ms   Age ");
+    latency.push_dec(v.age / 1_000_000);
+    latency.push_str(" ms");
+    label(s, 230, 420, latency.as_str(), TEXT);
+}
+
+fn camera_footer(s: &mut Surface<'_>, data: Option<Frame>) {
     let mut line = TextBuf::<56>::new();
     if let Some(f) = data {
         line.push_str("ROS 2  ");
@@ -417,12 +455,36 @@ fn camera_panel(s: &mut Surface<'_>, feed: Option<&super::vision_feed::Feed>, da
 pub(super) fn draw(p: &Panel, s: &mut Surface<'_>) -> bool {
     draw_for(p, s, content(p))
 }
+#[cfg(target_os = "uefi")]
+pub(super) fn refresh(p: &Panel, s: &mut Surface<'_>, prior: Option<(Frame, u16)>) -> bool {
+    if super::robot_port::servo() {
+        return servo_draw_for(p, s, content(p), prior);
+    }
+    draw(p, s)
+}
+
+// Only the same accepted picture on top of a clean acknowledged window
+// can be kept. An earlier failed display invalidates the caller's prior.
+pub(super) fn servo_draw_for(
+    p: &Panel, s: &mut Surface<'_>, mode: Content<'_>, prior: Option<(Frame, u16)>,
+) -> bool {
+    let repeat = matches!((prior, p.current, mode),
+        (Some((old, _)), Some(new), Content::Camera(Some(f)))
+            if p.native && !p.gap && p.used != 0 && new.tick > old.tick && f.repeats_picture());
+    render(p, s, mode, repeat)
+}
+
 pub(super) fn draw_for(p: &Panel, s: &mut Surface<'_>, mode: Content<'_>) -> bool {
+    servo_draw_for(p, s, mode, None)
+}
+
+fn render(p: &Panel, s: &mut Surface<'_>, mode: Content<'_>, repeat: bool) -> bool {
     if s.width() < WIDTH || s.height() < HEIGHT {
         return false;
     }
     let camera = matches!(mode, Content::Camera(_));
-    block(s, 0, BASE, WIDTH, HEIGHT - BASE, BG);
+    let clear_end = if repeat { 324 } else { HEIGHT };
+    block(s, 0, BASE, WIDTH, clear_end - BASE, BG);
     block(s, 0, BASE, WIDTH, 1, EDGE);
     value(
         s,
@@ -501,6 +563,15 @@ pub(super) fn draw_for(p: &Panel, s: &mut Surface<'_>, mode: Content<'_>) -> boo
         }
     }
     if let Content::Camera(feed) = mode {
+        if repeat {
+            if let Some(v) = feed.and_then(|f| f.view()) {
+                block(s, 228, 418, WIDTH - 228, 14, BG);
+                age_line(s, &v);
+                block(s, 16, 499, WIDTH - 16, 14, BG);
+                camera_footer(s, data);
+                return true;
+            }
+        }
         camera_panel(s, feed, data);
         return true;
     }

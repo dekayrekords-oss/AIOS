@@ -6,7 +6,7 @@ pub mod scanout;
 mod end_to_end {
     use super::*;
     use aios_text_render::PixelFormat;
-    use robot_paint::{damage_for, draw_for, motion_line, Content};
+    use robot_paint::{damage_for, draw_for, motion_line, servo_damage_for, servo_draw_for, Content};
     use robot_view::Panel;
     use scanout::{Chain, Device, Rect as Patch, WIDTH as SW, HEIGHT as SH};
     use wm::{Compositor, Rect, ScreenInfo};
@@ -65,10 +65,12 @@ mod end_to_end {
                 let _ = self.wm.set_pointer((n * 73 % 1280) as i32, (n * 29 % 800) as i32);
             }
             let mode = Content::Camera(Some(feed));
-            assert_eq!(self.wm.with_window_surface(self.cam, |s| draw_for(p, s, mode)), Some(true));
+            assert_eq!(self.wm.with_window_surface(self.cam, |s| {
+                if incremental { servo_draw_for(p, s, mode, old) } else { draw_for(p, s, mode) }
+            }), Some(true));
             let foot = self.wm.with_window_surface(self.side, |s| motion_line(s, 33, p.current)).unwrap().unwrap();
             if incremental {
-                assert!(damage_for(p, old, mode, |r| self.wm.damage_window_rect(self.cam, r)));
+                assert!(servo_damage_for(p, old, mode, |r| self.wm.damage_window_rect(self.cam, r)));
                 assert!(self.wm.damage_window_rect(self.side, foot));
             } else {
                 self.wm.damage_all();
@@ -105,6 +107,12 @@ mod end_to_end {
         p.native = true;
         p.used = 1;
         p.gap = false;
+        const PITCH: usize = 495;
+        const CANARY: u32 = 0xcafe1711;
+        const CLIENT: usize = PITCH * 524 + 13;
+        let mut clients = [PixelFormat::GOP_BGR, PixelFormat::GOP_RGB, PixelFormat::Bgra8888]
+            .map(|fmt| (fmt, vec![CANARY; CLIENT], vec![CANARY; CLIENT]));
+        let (mut checked, mut cached, mut segmented) = (0, 0, 0);
         let mut fast = Desktop::new(format);
         let mut full = Desktop::new(format);
         let mut old = None;
@@ -207,6 +215,64 @@ mod end_to_end {
             let frame = onboard_wire::screen(&rail.data,0,now).unwrap();
             p.current = Some(frame);
             p.history[0] = frame.position;
+            // Validate the full unclipped client before the occluding status
+            // window, including stride padding, tail and the area above BASE.
+            let mode = Content::Camera(Some(&feed));
+            let mut regular = vec![];
+            assert!(damage_for(&p, old, mode, |r| { regular.push(r); true }));
+            let mut patches = vec![];
+            assert!(servo_damage_for(&p, old, mode, |r| { patches.push(r); true }));
+            assert!(!patches.is_empty() && patches.len() <= 12);
+            for r in &patches {
+                assert!(r.x >= 0 && r.y >= 128 && r.w > 0 && r.h > 0);
+                assert!(r.right() <= 488 && r.bottom() <= 524);
+            }
+            if old.is_some() && !repeat && feed.view().is_some() {
+                assert_eq!(regular[0], Rect::new(0, 324, 488, 200));
+                assert_eq!(patches[4..], regular[1..]);
+                let work: u32 = patches[..4].iter().map(|r| r.w*r.h).sum();
+                assert_eq!(work, 64_592);
+                assert!(work * 3 < 488 * 200 * 2);
+                segmented += 1;
+                // Refusing any region must terminate staging immediately.
+                for at in 1..=patches.len() {
+                    let mut calls = 0;
+                    assert!(!servo_damage_for(&p, old, mode, |r| {
+                        assert_eq!(r, patches[calls]);
+                        calls += 1;
+                        calls != at
+                    }));
+                    assert_eq!(calls, at);
+                }
+            } else {
+                assert_eq!(patches, regular);
+                if old.is_some() && repeat { cached += 1; }
+            }
+            for (fmt, live, previous) in &mut clients {
+                let mut reference = vec![CANARY; CLIENT];
+                let mut surface = aios_text_render::Surface::new(
+                    &mut reference, 488, 524, PITCH, *fmt).unwrap();
+                assert!(draw_for(&p, &mut surface, mode));
+                let mut surface = aios_text_render::Surface::new(
+                    live, 488, 524, PITCH, *fmt).unwrap();
+                assert!(servo_draw_for(&p, &mut surface, mode, old));
+                for r in &patches {
+                    for y in r.y..r.bottom() {
+                        let left = y as usize * PITCH + r.x as usize;
+                        let row = left..left + r.w as usize;
+                        previous[row.clone()].copy_from_slice(&live[row]);
+                    }
+                }
+                if let Some(k) = previous.iter().zip(&reference).position(|(a,b)|a!=b) {
+                    panic!("uncovered pixel at step {i} {},{}", k%PITCH, k/PITCH);
+                }
+                if let Some(k) = live.iter().zip(&reference).position(|(a,b)|a!=b) {
+                    panic!("client mismatch at step {i} {},{}", k%PITCH, k/PITCH);
+                }
+                assert!(live[..128*PITCH].iter().chain(live[524*PITCH..].iter()).all(|&x| x==CANARY));
+                assert!(live.chunks_exact(PITCH).all(|row| row[488..].iter().all(|&x| x==CANARY)));
+                checked += 1;
+            }
             fast.draw(&p, old, &feed, n, true);
             full.draw(&p, None, &feed, n, false);
             let cut = n % 17 == 7 || n == 99 || n == 202;
@@ -256,6 +322,9 @@ mod end_to_end {
         println!("PIPELINE steps=1500 classified={classified} displayed={seen} holds={held:?} stale={stale:?} motion={moved:?} blocked={center_holds}");
         fast.wm.dispose();
         full.wm.dispose();
+        assert_eq!(checked, 1125);
+        assert!(segmented > 100 && cached > 70);
+        println!("PANEL_BANDS clients={checked} fresh={segmented} cached={cached} changed=64592 original=97600");
         println!("PANEL_VERIFIED");
     }
 }
