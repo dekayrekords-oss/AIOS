@@ -173,6 +173,96 @@ def lane_survey(allowed):
     return scores
 
 
+def dispatch_scores(mask,layout,prior,probes):
+    # The boot core remains the service core. Its score is deliberately
+    # unchanged relative to its sibling. Only the choice between the two
+    # eligible control CPUs uses the extra, actively scheduled probes.
+    need(len(mask)==4 and 0 in mask and set(layout)==set(prior)==mask
+         and len(set(layout.values()))==2,"expected survey geometry")
+    eligible={cpu for cpu in mask if layout[cpu]!=layout[0]}
+    need(len(eligible)==2 and set(probes)==eligible,"incomplete candidate probes")
+    result={n:(0,0,0,prior[n]) for n in mask}
+    for cpu,blocks in probes.items():
+        need(len(blocks)==4 and all(len(row)==5 and all(type(x) is int and x>=0 for x in row)
+             for row in blocks),"probe layout")
+        for count,worst,severe,tail,span in blocks:
+            need(count>0 and severe<=count and 0<worst<=span and tail<=span
+                 and span>=250_000_000 and (worst>=250_000)==(severe>0)
+                 and (worst>=50_000)==(tail>0) and (not tail or worst<=tail),
+                 "inconsistent probe")
+        result[cpu]=(max(v[1] for v in blocks),sum(v[2] for v in blocks),
+                     sum(v[3] for v in blocks),prior[cpu])
+    return result
+
+
+def service_probe(mask,layout,prior):
+    need(os.sched_getaffinity(0)==mask and len(mask)==4 and 0 in mask and set(layout)==mask,
+         "probe ownership")
+    pair=sorted(c for c in mask if layout[c]!=layout[0])
+    need(len(pair)==2 and layout[pair[0]]==layout[pair[1]], "probe pair")
+    reports={n:[] for n in pair}
+    stamp=time.monotonic_ns
+    try:
+        for n in (*pair,*reversed(pair),*reversed(pair),*pair):
+            os.sched_setaffinity(0,{n})
+            need(os.sched_getaffinity(0)=={n},"observer placement")
+            prev=start=stamp()
+            count=worst=severe=tail=0
+            while prev-start<250_000_000:
+                now=stamp()
+                gap=now-prev
+                if gap>worst:
+                    worst=gap
+                if gap>=50_000:
+                    tail+=gap
+                    severe+=int(gap>=250_000)
+                count+=1
+                prev=now
+            need(os.sched_getaffinity(0)=={n},"observer moved")
+            reports[n].append((count,worst,severe,tail,prev-start))
+    finally:
+        os.sched_setaffinity(0,mask)
+        need(os.sched_getaffinity(0)==mask,"observer restore")
+    scores=dispatch_scores(mask,layout,prior,reports)
+    for cpu in pair:
+        print("DISPATCH_SURVEY",cpu,*scores[cpu][:3],json.dumps(reports[cpu],separators=(",",":")),flush=True)
+    print("DISPATCH_RESTORED",sorted(mask),flush=True)
+    return scores
+
+
+def dispatch_controls():
+    tests=0
+    for cores in ((0,0,1,1),(0,1,1,0),(0,1,0,1)):
+        layout=dict(enumerate(cores))
+        mask=set(layout)
+        a,b=[v for v in mask if layout[v]]
+        c,d=[v for v in mask if not layout[v]]
+        prior={v:(v,2,3) for v in mask}
+        fast=(1000,5_000,0,0,250_000_000)
+        for x,y in [(fast,(500,60000,0,60000,250_000_000)),
+                    ((600,250000,1,250000,250_000_000),(700,250000,2,500000,250_000_000)),
+                    ((800,60000,0,60000,250_000_000),(900,60000,0,116000,250_000_000))]:
+            for good,bad in ((a,b),(b,a)):
+                v=dispatch_scores(mask,layout,prior,{good:[x]*4,bad:[y]*4})
+                shared,lanes=balanced_services(mask,layout,v)
+                need(lanes[1]=={good} and shared=={c,d} and lanes[0]=={c},"probe ranking")
+                tests+=1
+        v=dispatch_scores(mask,layout,prior,{a:[fast]*4,b:[fast]*4})
+        need(balanced_services(mask,layout,v)[1][1]=={min(a,b)},"original tie break")
+        tests+=1
+    refused=0
+    for p in [{}, {a:[fast]*4},{a:[fast]*3,b:[fast]*4},{c:[fast]*4,b:[fast]*4},
+              {a:[(0,1000,0,0,250000000)]*4,b:[fast]*4},
+              {a:[(2,50000,0,0,250000000)]*4,b:[fast]*4},
+              {a:[(5,250000,0,250000,250000000)]*4,b:[fast]*4},
+              {a:[(1,5,0,0,1)]*4,b:[fast]*4}]:
+        try: dispatch_scores(mask,layout,prior,p)
+        except RuntimeError: refused+=1
+        else: raise AssertionError("invalid probe admitted")
+    need((tests,refused)==(21,8),"probe controls")
+    print("DISPATCH_CONTROLS good=21 refused=8",flush=True)
+
+
 def survey_controls():
     row = "cpu4 0 0 0 0 0 0 12 13 14"
     for v in (15,16,17):
@@ -483,12 +573,17 @@ def workers():
     pair_controls()
     separate_camera_controls()
     dedicated_controls()
+    dispatch_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
-    time.sleep(1)
+    time.sleep(12)
     free = re.findall(r"^MemAvailable: +([0-9]+) kB$", Path("/proc/meminfo").read_text(), re.M)
     need(len(free)==1 and int(free[0]) >= 3*1024*1024, "insufficient software runner memory")
-    shared, lanes = balanced_services(before, layout, lane_survey(before))
+    prior = lane_survey(before)
+    service = service_probe(before,layout,prior)
+    shared, lanes = balanced_services(before, layout, service)
+    need(lanes[1]=={min((n for n in before if n not in shared),key=lambda n:(service[n],-n))},
+         "live probe selection")
     print("SERVICE_CPU",sorted(shared),"prealloc_mib",1024,"available_kib",free[0],flush=True)
     need(0 not in lanes[1], "boot CPU isolation")
     ctrl, = lanes[1]
