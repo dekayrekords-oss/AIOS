@@ -370,7 +370,7 @@ const _: () = assert!(
 );
 
 // Only the bare-metal publisher and its host tests need the write path.
-#[cfg(any(target_os = "none", test))]
+#[cfg(any(target_os = "none", target_os = "linux", test))]
 pub fn cdr_check(wire: &[u8]) -> u16 {
     // Same CRC-16/CCITT-FALSE, using a read-only 512-byte byte table.
     // Generate the table at compile time. No initialization race, heap
@@ -423,7 +423,7 @@ impl History {
 
     // The writer and its per-release trace must name the same publication.
     // Return the computed checksum, never trust one supplied by a caller.
-    #[cfg(any(target_os = "none", test))]
+    #[cfg(any(target_os = "none", target_os = "linux", test))]
     pub fn record_cdr(&self,tick:u64,stamp:u64,um:u64,speed:i64,wire:&[u8;80])->u16 {
         let check=cdr_check(wire);
         let slot = &self.slots[tick as usize % DEPTH];

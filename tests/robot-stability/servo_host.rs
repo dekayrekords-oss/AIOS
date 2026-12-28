@@ -23,6 +23,16 @@ const MODEL: &[u8;vision_pixels::PARAM_BYTES] =
 struct Ram([u64;2048]);
 impl Ram {
     fn new()->Self { Self([0;2048]) }
+    #[cfg(servo_complete)]
+    fn journal(&mut self) -> (&slide_page::Report, &slide_page::History) {
+        // The mapped types cover distinct bytes [0,1024) and [1024,4096).
+        // Keep both borrows tied to this worker's exclusive backing storage.
+        let base = self.0.as_mut_ptr() as usize;
+        unsafe {
+            (slide_page::Report::mapped(base,4096).unwrap(),
+             slide_page::History::mapped(base,4096).unwrap())
+        }
+    }
     fn camera(&mut self)->&Camera {
         // The exclusive borrow retains the aligned, zero-filled storage for
         // this entire scope. Only the camera thread writes through this view.
@@ -147,6 +157,27 @@ fn eyes(clock:&Clock,cpu:usize,topic:&ResultPage,camera:&Camera,view:&ResultPage
     rows
 }
 
+#[cfg(servo_complete)]
+fn confirm(ctrl:&mut Controller, topic:&ResultPage, sent:u64, stamp:u64,
+           page:&slide_page::Report, history:&slide_page::History) -> [u64;7] {
+    let packet = topic.read().unwrap();
+    let wire: [u8;80] = core::array::from_fn(|i| packet[1+i/8].to_le_bytes()[i%8]);
+    let (s, um, speed) = slide_cdr::decode(&wire).unwrap();
+    let rail = &mut ctrl.rail;
+    assert_eq!((packet[0],s,um,speed,packet[11]),
+               (rail.tick,stamp,rail.um as u64,rail.speed,rail.data[5]));
+    let check = history.record_cdr(rail.tick, stamp, um, speed, &wire) as u64;
+    rail.data[16..26].copy_from_slice(&packet[1..11]);
+    rail.data[29] = rail.data[29].max(sent.checked_sub(stamp).unwrap());
+    page.publish(&rail.data);
+    let actual = page.read().unwrap();
+    let stored = history.sample(rail.tick).unwrap();
+    assert_eq!(actual,rail.data);
+    assert_eq!(stored,[actual[0],actual[1],actual[2],actual[3],check]);
+    assert_eq!(&actual[16..26],&packet[1..11]);
+    [stored[0],sent,stored[1],stored[2],stored[3],actual[5],stored[4]]
+}
+
 fn boundary_checks() {
     use slide_control::{Rail,Advice,HOLD};
     let mut r=Rail::new();
@@ -183,7 +214,13 @@ fn main() {
     let (mut a,mut b,mut c,mut d)=(Ram::new(),Ram::new(),Ram::new(),Ram::new());
     let (camera,topic,reply,view)=(a.camera(),b.page(),c.page(),d.page());
     let mut trace = ready_rows::<19>(WINDOWS);
+    #[cfg(servo_complete)]
+    let mut reports = ready_rows::<7>(WINDOWS);
     let (start,inference,objects) = thread::scope(|scope| {
+        #[cfg(servo_complete)]
+        let mut bank = Ram::new();
+        #[cfg(servo_complete)]
+        let (page, history) = bank.journal();
         let model=scope.spawn(||brain(clock,lanes[1],topic,reply));
         let vision=scope.spawn(||eyes(clock,lanes[2],topic,camera,view));
         pin(lanes[0]);
@@ -207,6 +244,11 @@ fn main() {
             let proposal=reply.read();
             let decide=clock.now();
             ctrl.issue(edge,decide,sample,proposal,camera,topic).unwrap();
+            #[cfg(servo_complete)]
+            {
+                let sent = clock.now();
+                reports[n] = confirm(&mut ctrl,topic,sent,decide,page,history);
+            }
             let done=clock.now();
             let data=&ctrl.rail.data;
             let actual=topic.read().and_then(observation).unwrap();
@@ -223,6 +265,8 @@ fn main() {
     });
     save("servo-window.bin",&[[start,PERIOD_NS,WINDOWS as u64]]);
     save("servo-control.bin",&trace);
+    #[cfg(servo_complete)]
+    save("servo-report.bin",&reports[..trace.len()]);
     save("servo-brain.bin",&inference);
     save("servo-eyes.bin",&objects);
     println!("SERVO_RAW windows={} issues={} neural={} vision={} hardware=false",

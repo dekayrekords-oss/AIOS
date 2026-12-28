@@ -71,7 +71,7 @@ def lane_survey(allowed):
 
 
 def main():
-    need(len(sys.argv)==2 or (len(sys.argv)==3 and sys.argv[2]=="minute"), "profile")
+    need(len(sys.argv)==2 or (len(sys.argv)==3 and sys.argv[2] in ("minute","complete")), "profile")
     allowed = os.sched_getaffinity(0)
     need(len(allowed)>=3 and max(allowed)<1024, "three permitted vCPUs required")
     layout = core_layout(allowed)
