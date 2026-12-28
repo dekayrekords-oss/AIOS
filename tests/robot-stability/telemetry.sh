@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "4bc4f066036b74edc391749b6b211eaa2072f194a6fb727bfd78823956a67ae6  telemetry.rs" | sha256sum --check
+echo "587ea18c3dc1cb6f96d58c0e82378b8cfeb974a3714c693da2bf5e4ce9275580  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -106,12 +106,21 @@ for signature in ["fn controller_can_sleep(", "fn poll_wait_cycles(", "fn poll_r
 loop=ctrl[ctrl.index("'run: loop {"):]
 assert loop.index("let now = clock_ns();") < loop.index("if !lease.live(now)") < loop.index("if now < due") < loop.index("let cycles = poll_wait_cycles(") < loop.index("for _ in 0..16") < loop.index("break 'run;") < loop.index("!poll_again(") < loop.index("continue;") < loop.index("let sensed = input") < loop.index("if vision && !lease.live(now)") < loop.index("grid.release_after_sample")
 assert 'if vision && lease.lab {' in ctrl and 'poll_budget={:?}' in src
+feed=Path("revision-f/source/kernel/src/desktop/vision_feed.rs").read_text()
+assert "pub const WIDTH: usize = 23;" in wire
+assert "let sight = vision.then(|| Sight::new(fast)).transpose()?;" in src
+assert "feed: if servo { Feed::for_servo()? } else { Feed::new()? }" in src
+assert feed.count("self.record(")==3 and feed.count("trace(b'L',")==1
+assert feed.index("let Some(batch)=self.backlog.take()") < feed.index("emit_trace(batch.bytes());") < feed.index("trace(b'D',")
+code+="\nuse vision_wire::WIDTH;\n"+feed[feed.index("const TRACE_CAP:"):feed.index("pub(super) fn trace(")]
 with Path(os.environ["AFFINITY_SOURCE"]).open("x") as f:
     f.write(code)
 print("WIRE_SOURCE",hashlib.sha256(code.encode()).hexdigest())
 PY
 rustc --edition=2021 --test -Dwarnings "${flags[@]}" telemetry.rs -o "$out/wire"
 "$out/wire" --nocapture --test-threads=1 | tee "$out/wire.log"
+grep -Fq 'WIRE_BATCH rows=903 bytes=86688 marker=120' "$out/wire.log"
+grep -Fq 'WIRE_BATCH_REFUSAL shapes=6 short=192 full=1 oversized=1' "$out/wire.log"
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
 grep -Fq "WIRE_IDLE checks=24576 supervision=26" "$out/wire.log"
 grep -Fq "WIRE_RESIDENT cases=112 preserved=100 active=12" "$out/wire.log"

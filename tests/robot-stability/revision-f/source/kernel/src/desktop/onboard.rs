@@ -98,7 +98,7 @@ struct Sight {
     mask: u8,
 }
 impl Sight {
-    fn new() -> Result<Self, &'static str> {
+    fn new(servo: bool) -> Result<Self, &'static str> {
         let image = Region::new(FRAME_PAGES)?;
         let result = Region::new(1)?;
         let journal = Region::new(1)?;
@@ -127,7 +127,7 @@ impl Sight {
             base,
             found,
             book,
-            feed: Feed::new()?,
+            feed: if servo { Feed::for_servo()? } else { Feed::new()? },
             mask: 0,
         })
     }
@@ -245,7 +245,7 @@ impl Pair {
         {
             return Err("bad backing");
         }
-        let sight = vision.then(Sight::new).transpose()?;
+        let sight = vision.then(|| Sight::new(fast)).transpose()?;
         scheduler::set_active_cpus(cpus);
         if smp::start_scheduler_on_all_cpus(cpus) != cpus - 1 {
             return Err("AP startup");

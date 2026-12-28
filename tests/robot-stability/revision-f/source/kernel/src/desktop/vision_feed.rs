@@ -7,22 +7,83 @@ use alloc::vec::Vec;
 
 // One-way telemetry in the explicit QEMU profile. No receiver, instruction,
 // host-buffer mapping or physical device. Never used by an AP or IRQ.
-pub(super) fn trace(kind: u8, values: &[u64]) {
-    if values.len() > WIDTH {
-        return;
-    }
-    let mut msg = [0u8; 8 + WIDTH * 8];
+// The servo lab has exactly ten seconds and normally records about
+// 87 KiB of C/R/P packets. Allocate and touch a fixed backlog before
+// launch. Never wait on the display or a consumer to make space.
+const TRACE_CAP: usize = 256 * 1024;
+
+fn encode_trace(kind: u8, values: &[u64], dst: &mut [u8]) -> Option<usize> {
+    if values.len() > WIDTH { return None; }
+    let n = 6 + 8 * values.len();
+    let msg = dst.get_mut(..n + 2)?;
     msg[..4].copy_from_slice(b"EYE1");
     msg[4] = kind;
     msg[5] = values.len() as u8;
-    let n = 6 + 8 * values.len();
     for (out, v) in msg[6..n].chunks_exact_mut(8).zip(values) {
         out.copy_from_slice(&v.to_le_bytes())
     }
     let check = robot_packet::crc(&msg[..n]);
     msg[n..n + 2].copy_from_slice(&check.to_le_bytes());
+    Some(n+2)
+}
+
+struct TraceBatch {
+    storage: Vec<u8>,
+    used: usize,
+    records: u64,
+    rejected: u64,
+    marker: u64,
+}
+impl TraceBatch {
+    fn reserve() -> Result<Self, &'static str> {
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(TRACE_CAP).map_err(|_| "camera trace RAM")?;
+        storage.resize(TRACE_CAP, 0);
+        Ok(Self { storage, used:0, records:0, rejected:0, marker:0 })
+    }
+    fn push(&mut self, kind:u8, values:&[u64]) -> Option<[u64;2]> {
+        let valid = match kind {
+            b'C' | b'P' => values.len()==5,
+            b'R' => values.len()==WIDTH,
+            _ => false,
+        };
+        // Preserve the complete prefix on any error. A missing marker or
+        // a nonzero rejection count invalidates the whole measurement.
+        if self.rejected==0 && valid {
+            if let Some(n)=encode_trace(kind,values,&mut self.storage[self.used..]) {
+                self.used+=n;
+                self.records+=1;
+                if kind==b'C' && self.marker==0 && values[0]>=120 {
+                    self.marker=values[0];
+                    return Some([values[0],values[1]]);
+                }
+                return None;
+            }
+        }
+        self.rejected=self.rejected.saturating_add(1);
+        None
+    }
+    fn bytes(&self) -> &[u8] { &self.storage[..self.used] }
+    fn summary(&self) -> [u64;5] {
+        // Order-sensitive transport checksum, computed only after capture.
+        let sum=self.bytes().iter().fold(0u64, |v,&b|
+            v.rotate_left(7).wrapping_mul(257).wrapping_add(u64::from(b)));
+        [self.records,self.used as u64,self.rejected,self.marker,sum]
+    }
+}
+
+pub(super) fn trace(kind: u8, values: &[u64]) {
+    let mut msg = [0u8; 8 + WIDTH * 8];
+    if let Some(n)=encode_trace(kind,values,&mut msg) {
+        emit_trace(&msg[..n]);
+    }
+}
+
+fn emit_trace(bytes:&[u8]) {
+    #[cfg(not(target_os = "uefi"))]
+    let _=bytes;
     #[cfg(target_os = "uefi")]
-    for &octet in &msg[..n + 2] {
+    for &octet in bytes {
         // Opt-in virtual debug console, configured as an output-only file.
         unsafe {
             core::arch::asm!("out dx, al",in("dx")0xe9u16,in("al")octet,options(nomem,nostack,preserves_flags))
@@ -39,6 +100,7 @@ pub struct Display<'a> {
     pub pixels: &'a Rgb,
 }
 pub struct Feed {
+    backlog: Option<TraceBatch>,
     frames: Vec<u16>,
     ids: [Id; FRAME_SLOTS],
     armed_at: u64,
@@ -63,6 +125,7 @@ impl Feed {
             .map_err(|_| "camera RAM")?;
         frames.resize(FRAME_SLOTS * PIXELS, 0);
         Ok(Self {
+            backlog: None,
             frames,
             ids: [Id::default(); FRAME_SLOTS],
             armed_at: 0,
@@ -77,6 +140,20 @@ impl Feed {
             presented: 0,
             visible: 0,
         })
+    }
+    pub fn for_servo() -> Result<Self, &'static str> {
+        let mut feed=Self::new()?;
+        feed.backlog=Some(TraceBatch::reserve()?);
+        Ok(feed)
+    }
+    fn record(&mut self,kind:u8,values:&[u64]) {
+        if let Some(batch)=self.backlog.as_mut() {
+            // A live exposure trigger for the optional software screenshot.
+            // Match it to this same exposure in the complete retired stream.
+            if let Some(marker)=batch.push(kind,values) { trace(b'L',&marker); }
+        } else {
+            trace(kind,values);
+        }
     }
     pub fn service(
         &mut self,
@@ -129,7 +206,7 @@ impl Feed {
                     self.last_source = [tick, s[1]];
                     self.captured += 1;
                     self.ids[idx] = id;
-                    trace(b'C', &[seq, now, id.check, tick, um]);
+                    self.record(b'C', &[seq, now, id.check, tick, um]);
                 }
             }
         }
@@ -148,7 +225,7 @@ impl Feed {
         }
         for i in self.sent + 1..=total {
             let Some(row) = book.get(i) else { break };
-            trace(b'R', &row);
+            self.record(b'R', &row);
             self.sent = i;
         }
     }
@@ -220,10 +297,14 @@ impl Feed {
             return;
         }
         self.presented = self.sample[0];
-        trace(b'P', &[self.presented, seq, tick, self.draw, ns])
+        self.record(b'P', &[self.presented, seq, tick, self.draw, ns])
     }
     pub fn finish(&mut self, book: &Journal, state: Option<[u64; 12]>) {
         self.drain(book);
+        if let Some(batch)=self.backlog.take() {
+            emit_trace(batch.bytes());
+            trace(b'D', &batch.summary());
+        }
         let s = state.unwrap_or([0; 12]);
         trace(
             b'Z',

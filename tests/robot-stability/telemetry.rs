@@ -716,3 +716,68 @@ fn invalidation_is_idempotent_and_cannot_rearm() {
     }
     println!("WIRE_SOLO_REVOKE states=5 teardown=2");
 }
+
+// This module uses the unmodified production encoder and backlog. Construct
+// expected packets byte by byte in their own buffer and compare the whole log.
+#[test]
+fn trace_batch_is_lossless_and_never_grows() {
+    let mut b=TraceBatch::reserve().unwrap();
+    let address=b.storage.as_ptr();
+    let capacity=b.storage.capacity();
+    let mut oracle=Vec::new();
+    let mut signal=Vec::new();
+    for seq in 1..=301u64 {
+        for (kind,len) in [(b'C',5usize),(b'R',23),(b'P',5)] {
+            let mut row:Vec<u64>=(0..len).map(|i|seq.wrapping_mul(!0u64).rotate_left(i as u32)).collect();
+            row[0]=seq;
+            row[1]=seq*33_333_333;
+            if let Some(marker)=b.push(kind,&row) { signal.push((kind,marker)); }
+            let mut one=b"EYE1".to_vec();
+            one.extend([kind,len as u8]);
+            for item in row { one.extend(item.to_le_bytes()); }
+            one.extend(robot_packet::crc(&one).to_le_bytes());
+            oracle.extend(one);
+        }
+    }
+    assert_eq!(signal,vec![(b'C',[120,120*33_333_333])]);
+    assert_eq!(b.bytes(),oracle);
+    assert_eq!(b.storage.as_ptr(),address);
+    assert_eq!(b.storage.capacity(),capacity);
+    let mut sum=0u64;
+    for octet in &oracle {
+        let rotated=(sum<<7)|(sum>>57);
+        sum=((rotated as u128)*257+u128::from(*octet)) as u64;
+    }
+    assert_eq!(b.summary(),[903,86688,0,120,sum]);
+    println!("WIRE_BATCH rows=903 bytes=86688 marker=120");
+}
+
+#[test]
+fn trace_batch_refuses_damage_without_partial_writes() {
+    for (tag,n) in [(b'X',1),(b'R',24),(b'P',0),(b'C',4),(b'R',22),(b'P',6)] {
+        let mut b=TraceBatch::reserve().unwrap();
+        assert!(b.push(b'C', &[119;5]).is_none());
+        let before=b.bytes().to_vec();
+        assert!(b.push(tag,&vec![8;n]).is_none());
+        assert!(b.push(b'C', &[121;5]).is_none());
+        assert_eq!(&b.summary()[..4],&[1,48,2,0]);
+        assert_eq!(b.bytes(),before);
+    }
+    let mut b=TraceBatch::reserve().unwrap();
+    b.storage.truncate(240);
+    assert!(b.push(b'R', &[9;23]).is_none());
+    assert_eq!(b.push(b'C', &[122;5]),Some([122,122]));
+    let prefix=b.bytes().to_vec();
+    assert!(b.push(b'P', &[123;5]).is_none());
+    assert_eq!(&b.summary()[..4],&[2,240,1,122]);
+    assert_eq!(b.bytes(),prefix);
+    for size in 0..192 {
+        let mut short=vec![0xa5;size];
+        assert!(encode_trace(b'R',&[0;23],&mut short).is_none());
+        assert_eq!(short,vec![0xa5;size]);
+    }
+    let mut guard=[19;255];
+    assert!(encode_trace(b'R',&[0;24],&mut guard).is_none());
+    assert_eq!(guard,[19;255]);
+    println!("WIRE_BATCH_REFUSAL shapes=6 short=192 full=1 oversized=1");
+}

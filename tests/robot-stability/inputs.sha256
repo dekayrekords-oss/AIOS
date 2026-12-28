@@ -147,7 +147,7 @@ b0c8a5015cd34fd6755c0c6d818777ae613162655bb406cd5d46bce35e012a99  revision-f/sou
 6c72d0bf8f25821725c9c37a487ac22584de82cfb75ff6941f856714c000903c  revision-f/source/kernel/src/desktop/local_wire.rs
 33c8ffca2256c97f58cebca95de250789e8f3875766d48ac1ed574c2f986b544  revision-f/source/kernel/src/desktop/look.rs
 14a46dab6667a4b04ece94ad3e0f718fe7c02db460b45aa6a702adbe382a4f49  revision-f/source/kernel/src/desktop/mod.rs
-10ca052e46917b8a5fa9a6b0c287fd8a20f30d2707a25a4365fb763def652c8b  revision-f/source/kernel/src/desktop/onboard.rs
+a08cfb62949a86502ba9817f0d81cf4037ad3da2a26ff8c342c0b20c1dad411e  revision-f/source/kernel/src/desktop/onboard.rs
 8aec1b7e5cfee8ee71983b1dd1fe220f1907eb9cbb1f28dfd389a54c60bcf4d3  revision-f/source/kernel/src/desktop/onboard_wire.rs
 34ab038ec10994f4215dd56b400962af5e93474ee7d7577c2ce05505c9070141  revision-f/source/kernel/src/desktop/pmm_pixels.rs
 febd6a4918c29fff94a245b6ab4b98c4328f82e8336ccc9c0ba7834cc2dc4f07  revision-f/source/kernel/src/desktop/robot_packet.rs
@@ -161,7 +161,7 @@ d8f949fade38f02d7f77b3871138feb45d14fa391eb77197b0733626c7c8365c  revision-f/sou
 488b544597df18ced7cf36c1f4f30647eba996f43b77db4c10a2059bf5398466  revision-f/source/kernel/src/desktop/terminal.rs
 d1a6be0a978a36ff033417641456bdfbfe9a8e78952f871ef77d5f7ef7d6dc36  revision-f/source/kernel/src/desktop/termwin.rs
 99e246098cb963c850d6407ff2a7c166a6c6362ca8ebe34f92937fa269ba83be  revision-f/source/kernel/src/desktop/topbar.rs
-636b174684efa29c18c8cb472737b9fbee86760bbf3b27c7076d492a6e20eaf6  revision-f/source/kernel/src/desktop/vision_feed.rs
+8ec41d3ea27985dc900a94e1362b3561559b51a27dfb877d4c86c4bbad32193f  revision-f/source/kernel/src/desktop/vision_feed.rs
 6a27c663a2b54cb61ffd86ccfbe645c2ba08057e09c048a8f890a6e8550f844f  revision-f/source/kernel/src/desktop/vision_scene.rs
 2046ae6bd2171a312a455c97bebef176e1a797bd2b667d9883f2714fd6682858  revision-f/source/kernel/src/desktop/vt_policy.rs
 37e292bc1727238c830494a160dc4c0feebecb9e8d612cd7b08a55cdc468b2e9  revision-f/source/kernel/src/desktop/wall_clock.rs
