@@ -7,11 +7,11 @@ case "${1-}" in
 esac
 test "$#" -eq 1
 cd "$GITHUB_WORKSPACE"
-echo "7dbe5ba167c91a0e825e5b4247a27100a18b1ed4223878f854e9904c5574b500  tests/robot-stability/run.sh" | sha256sum --check
+echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the reviewed and pinned preparation only. No old suites run.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
 echo "d2cabe48cc911aab34098d28d6ac4b95b6c58385f8aa8c15a68133e306541f42  limits.rs" | sha256sum --check
-echo "e3fd1ec62afc8c030641a312486c12a2919352872d432f9b808c2971e06c9a9b  turns.sh" | sha256sum --check
+echo "a6c833c93e8c1eb2c3df483b22616dc7a13efc9041f593285d9c0c521aa3723d  turns.sh" | sha256sum --check
 sha256sum limits.rs revision-f/source/sdk/m2_gguf/src/model.rs
 if [[ "$1" == "bounds-debug" ]]; then
     r=(rustc --edition=2021 -C opt-level=0 -C overflow-checks=on -C debug-assertions=yes)

@@ -7,7 +7,7 @@ case "${1-}" in
 esac
 test "$#" -eq 1
 cd "$GITHUB_WORKSPACE"
-echo "7dbe5ba167c91a0e825e5b4247a27100a18b1ed4223878f854e9904c5574b500  tests/robot-stability/run.sh" | sha256sum --check
+echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
 echo "70c8c57110b12f10dadf58cb06180ecf079a30d599c5456076e950815d3375e4  geometry.rs" | sha256sum --check
 echo "bfc8aea0fefbb5ad606176168686aacea173a619c48d6bc77fa7ea431a64ca4c  fixtures.py" | sha256sum --check
@@ -32,5 +32,5 @@ sha256sum --check "$out/margin.sha256"
 check_inputs
 echo "752 inputs verified after $1"
 if [[ "$rc" != 0 ]]; then exit "$rc"; fi
-grep -F 'test result: ok. 98 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$out/result"
+grep -F 'test result: ok. 100 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$out/result"
 grep -F 'GEOMETRY valid_boxes=84078540 ' "$out/result" >> "$GITHUB_STEP_SUMMARY"

@@ -242,7 +242,55 @@ unsafe fn at<'a, T>(p: usize, n: usize) -> Option<&'a T> {
     }
     Some(unsafe { &*(p as *const T) })
 }
-pub type ResultPage = Page<12>;
+// One camera worker publishes a result. Readers must never wait on a
+// preempted writer. Build the next result in the inactive bank and commit
+// its publication number only after the entire bank is stable. The prior
+// observation retains its original ID and timestamp, so it neither votes
+// again nor postpones the controller's expiry check.
+#[repr(C, align(64))]
+pub struct ResultPage {
+    published: AtomicU64,
+    banks: [Page<12>; 2],
+}
+const _: () = assert!(core::mem::size_of::<ResultPage>() <= 4096);
+
+impl ResultPage {
+    /// # Safety
+    /// The caller holds a live, aligned, zero-initialized normal-memory
+    /// page. All access uses this atomic layout and only one writer exists.
+    pub unsafe fn mapped<'a>(p: usize, n: usize) -> Option<&'a Self> {
+        unsafe { at(p, n) }
+    }
+
+    #[cfg(not(target_os = "uefi"))]
+    pub fn publish(&self, values: &[u64; 12]) {
+        // Never reuse the empty sentinel or an earlier publication number.
+        // Exhaustion cannot refresh the last observation.
+        let Some(next) = self.published.load(Relaxed).checked_add(1) else {
+            return;
+        };
+        self.banks[(next & 1) as usize].publish(values);
+        self.published.store(next, Release);
+    }
+
+    pub fn read(&self) -> Option<[u64; 12]> {
+        for _ in 0..3 {
+            let n = self.published.load(Acquire);
+            if n == 0 {
+                return None;
+            }
+            let sample = self.banks[(n & 1) as usize].read();
+            fence(Acquire);
+            if self.published.load(Relaxed) == n {
+                // Never fall back to an older bank if the committed one
+                // is unreadable. Validation and the hold remain with Gate.
+                return sample;
+            }
+        }
+        None
+    }
+}
+
 // Each controller receipt is self-contained. A paused display can lose
 // receipts but can never block a release or modify the result.
 pub const RECEIPTS: usize = 16;

@@ -101,7 +101,10 @@ fn interrupted_single_slot_is_rejected_without_moving() {
         let image = Ram::zeroed();
         let memory = Ram::zeroed();
         let camera = image.camera();
-        let page: &slide_page::Page<12> = memory.result();
+        // The unmodified single-slot type is the retained negative control.
+        let page = unsafe {
+            slide_page::Page::<12>::mapped(memory.0.as_ptr() as usize, 4096).unwrap()
+        };
         let mut gate = Gate::new(ARM);
         for seq in 1..=3 {
             let words = expose(camera, seq);
@@ -129,4 +132,152 @@ fn interrupted_single_slot_is_rejected_without_moving() {
     }
     assert_eq!(holds, 13);
     println!("WIRE_LEGACY interrupted={holds} invalid={holds} unsafe_releases=0");
+}
+
+#[test]
+fn either_bank_can_stop_at_every_word_without_tearing_the_committed_result() {
+    use vision_policy::LOST;
+    use vision_wire::{BLIND, TTL};
+    assert_eq!(core::mem::size_of::<ResultPage>(), 320);
+    let mut cuts = 0;
+    for seq in [3, 4] {
+        for cut in 0..=12 {
+            let image = Ram::zeroed();
+            let memory = Ram::zeroed();
+            let camera = image.camera();
+            let page = memory.result();
+            let mut gate = Gate::new(ARM);
+            let mut expiry = Gate::new(ARM);
+            assert_eq!(page.read(), None);
+            for n in 1..=seq {
+                let w = expose(camera, n);
+                page.publish(&w);
+                assert!(gate.check(page.read(), camera, w[4]));
+                assert!(expiry.check(page.read(), camera, w[4]));
+                for _ in 0..8 {
+                    assert!(!gate.check(page.read(), camera, w[4]+1));
+                }
+                assert_eq!(gate.cap, if n < 3 { 0 } else { OPEN });
+            }
+            let last = page.read().unwrap();
+            let mut w = expose(camera, seq + 1);
+            w[5] = BLIND;
+            w[7] = 0;
+            // Repr(C): the publication occupies the first cache line.
+            // Each Page<12> has one revision, 12 words and alignment padding.
+            let index = 8 + (1 - (seq as usize & 1)) * 16;
+            let bank = &memory.0[index..index+13];
+            let rev = bank[0].load(Relaxed);
+            assert_eq!(memory.0[0].load(Relaxed), seq);
+            assert_eq!(rev & 1, 0);
+            assert_eq!(bank[1].load(Relaxed), seq-1);
+            bank[0].store(rev + 1, Relaxed);
+            fence(Release);
+            for i in 0..cut {
+                bank[i+1].store(w[i], Relaxed);
+            }
+            assert_eq!(page.read(), Some(last));
+            assert!(!gate.check(page.read(), camera, w[4]));
+            assert_eq!((gate.frames, gate.cap), (seq, OPEN));
+            // A stopped producer cannot extend the last exposure by even
+            // one nanosecond, including when the next bank is fully written.
+            assert!(!expiry.check(page.read(), camera, last[1] + TTL - 1));
+            assert!(expiry.check(page.read(), camera, last[1] + TTL));
+            assert_eq!((expiry.cap, expiry.reason), (0, vision_policy::STALE));
+            for i in cut..12 {
+                bank[i+1].store(w[i], Relaxed);
+            }
+            bank[0].store(rev+2, Release);
+            assert_eq!(page.read(), Some(last));
+            memory.0[0].store(seq+1, Release);
+            assert_eq!(page.read(), Some(w));
+            assert!(gate.check(page.read(), camera, w[4]+1));
+            assert_eq!((gate.cap, gate.reason), (0, LOST));
+            cuts += 1;
+        }
+    }
+    assert_eq!(cuts, 26);
+    println!("WIRE_BANK interruptions={cuts} premature_reads=0 expiry_holds={cuts} blind_holds={cuts}");
+}
+
+#[test]
+fn no_fallback_from_bad_commits_and_no_renewal_at_wrap() {
+    let image = Ram::zeroed();
+    let memory = Ram::zeroed();
+    let camera = image.camera();
+    let page = memory.result();
+    let mut gate = Gate::new(ARM);
+    let p = memory.0.as_ptr() as usize;
+    // No dereference for these rejected views of the test allocation.
+    unsafe {
+        assert!(ResultPage::mapped(0,4096).is_none());
+        assert!(ResultPage::mapped(p+1,4096).is_none());
+        assert!(ResultPage::mapped(p,319).is_none());
+        assert!(ResultPage::mapped(p,usize::MAX).is_none());
+    }
+    for n in 1..=3 {
+        let w = expose(camera,n);
+        page.publish(&w);
+        assert!(gate.check(page.read(),camera,w[4]));
+    }
+    assert_eq!(gate.cap,OPEN);
+    let old = page.read().unwrap();
+    let mut bad = expose(camera,4);
+    bad[5] = u64::MAX;
+    page.publish(&bad);
+    assert_eq!(page.read(),Some(bad));
+    assert!(gate.check(page.read(),camera,bad[4]));
+    assert_eq!((gate.cap,gate.reason),(0,INVALID));
+    memory.0[8].store(11,Release);
+    assert_eq!(page.read(),None);
+    memory.0[0].store(u64::MAX,Release);
+    page.publish(&bad);
+    assert_eq!(memory.0[0].load(Relaxed),u64::MAX);
+    assert_eq!(page.read(),Some(old));
+    assert!(!gate.check(page.read(),camera,bad[4]+1));
+    assert_eq!(gate.cap,0);
+    println!("WIRE_BAD refused_mappings=4 corrupt_hold=1 unreadable=1 exhaustion=1");
+}
+
+#[test]
+fn new_result_is_coherent_under_three_independent_readers() {
+    fn pattern(i: u64) -> [u64; 12] {
+        core::array::from_fn(|k| i.rotate_left(k as u32 * 3) ^ (k as u64 * 12345))
+    }
+    let mem = Ram::zeroed();
+    let bus = mem.result();
+    let barrier = std::sync::Barrier::new(4);
+    bus.publish(&pattern(1));
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                let mut last = 1;
+                let mut good = true;
+                for group in 0..=1 {
+                    barrier.wait();
+                    for _ in 0..30_000 {
+                        if let Some(row) = bus.read() {
+                            good &= row[0] >= last && row == pattern(row[0]);
+                            last = row[0];
+                        }
+                    }
+                    barrier.wait();
+                    let target = (group+1)*30_000+1;
+                    good &= bus.read() == Some(pattern(target));
+                    barrier.wait();
+                }
+                assert!(good);
+            });
+        }
+        for group in 0..=1 {
+            barrier.wait();
+            for n in 2..=30_001 {
+                bus.publish(&pattern(n+group*30_000));
+            }
+            barrier.wait();
+            barrier.wait();
+        }
+    });
+    assert_eq!(bus.read(),Some(pattern(60_001)));
+    println!("WIRE_SHARED writers=1 readers=3 updates=60000 probes=180000 torn=0");
 }

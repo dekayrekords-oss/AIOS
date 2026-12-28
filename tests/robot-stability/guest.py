@@ -42,8 +42,8 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "dcb1910f3b31a2eff06b8c2ce1f34f91c7aa6bfd994400fb09840628453dbde5",
-    "runner.py": "92552753ea206ebe9453c649233eadf64d272b0f4738103dc66049ef10abd6bd",
-    "witness.py": "12f059d5358eb79cd5e8872c918e06a85dca25c694bbc98f664883480e831828",
+    "runner.py": "820a960c45250f2b3b9b773587bf9e1b5275cd14a96b86ffa608e63a1ff6d996",
+    "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
 FAILED = (b"[ONBOARD] refused:", b"[ONBOARD] abort:", b"[ONBOARD] closed clean=false",

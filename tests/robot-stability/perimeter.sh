@@ -7,7 +7,7 @@ case "${1-}" in
 esac
 test "$#" -eq 1
 cd "$GITHUB_WORKSPACE"
-echo "7dbe5ba167c91a0e825e5b4247a27100a18b1ed4223878f854e9904c5574b500  tests/robot-stability/run.sh" | sha256sum --check
+echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
 echo "9eaecc0668e119874ccf782af0140962ae2c8421e059d602e2c2d36f09e2f891  perimeter.rs" | sha256sum --check
 echo "bfc8aea0fefbb5ad606176168686aacea173a619c48d6bc77fa7ea431a64ca4c  fixtures.py" | sha256sum --check

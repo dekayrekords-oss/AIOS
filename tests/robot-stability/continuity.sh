@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 cd "$GITHUB_WORKSPACE"
 test "$#" -eq 1
-echo "2e2fbb13256da83ea03d0b89ada03989b4fa42435cb464951b42c3cc77d5b880  tests/robot-stability/limits.sh" | sha256sum --check
+echo "dd303fe8cdc5315c1495508cba010403efda24e4ab238427acf8bf62bfad178b  tests/robot-stability/limits.sh" | sha256sum --check
 echo "409e3bddd98628a4264a2b6cd75c08bc750d6e3b576303f06f2e8446ac30c3e2  sdk/m2_gguf/src/model.rs" | sha256sum --check
 case "$1" in
   bounds-debug)   worker=checked ;;
@@ -13,7 +13,7 @@ case "$1" in
 esac
 bash tests/robot-stability/limits.sh "$1"
 bash tests/robot-stability/limits.sh "worker-$worker"
-echo "7dbe5ba167c91a0e825e5b4247a27100a18b1ed4223878f854e9904c5574b500  tests/robot-stability/run.sh" | sha256sum --check
+echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
 echo "fee86a0f29c866925a6dc056bfdfc0f8c8a8e310bcd9678331c92fa8e7ab70f1  multipair.rs" | sha256sum --check
 if [[ "$1" = bounds-debug ]]; then

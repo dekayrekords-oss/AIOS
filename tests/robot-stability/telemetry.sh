@@ -8,10 +8,10 @@ case "$1" in
     *) exit 2 ;;
 esac
 cd "$GITHUB_WORKSPACE"
-echo "7dbe5ba167c91a0e825e5b4247a27100a18b1ed4223878f854e9904c5574b500  tests/robot-stability/run.sh" | sha256sum --check
+echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "9d7aa0a5c4805d8cc756a4cd7243313889e7cbf08b85242268028f08df08a1f6  telemetry.rs" | sha256sum --check
+echo "eca32da94944b0f9c469cc149ae0d79c8f8f4a05bfb6e78e77d880409273cc47  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -44,5 +44,8 @@ grep -Fq 'split_telemetry_orders_marks_at_packet_edges_with_four_fifos_only ... 
 grep -Fq 'WIRE_TURN combinations=5460' "$out/wire.log"
 grep -Fq 'WIRE_COST modeled_before_ms=125 modeled_after_ms=100' "$out/wire.log"
 grep -Fq 'WIRE_LEGACY interrupted=13 invalid=13 unsafe_releases=0' "$out/wire.log"
+grep -Fq 'WIRE_BANK interruptions=26 premature_reads=0 expiry_holds=26 blind_holds=26' "$out/wire.log"
+grep -Fq 'WIRE_BAD refused_mappings=4 corrupt_hold=1 unreadable=1 exhaustion=1' "$out/wire.log"
+grep -Fq 'WIRE_SHARED writers=1 readers=3 updates=60000 probes=180000 torn=0' "$out/wire.log"
 check_inputs
 echo "752 inputs verified after $1"

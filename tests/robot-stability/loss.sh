@@ -7,7 +7,7 @@ case "${1-}" in
 esac
 test "$#" -eq 1
 cd "$GITHUB_WORKSPACE"
-echo "7dbe5ba167c91a0e825e5b4247a27100a18b1ed4223878f854e9904c5574b500  tests/robot-stability/run.sh" | sha256sum --check
+echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the reviewed and pinned preparation only. No old suites run.
 source <(sed -n '1,46p' tests/robot-stability/run.sh)
 echo "28c036a7b7c3ddaa85e426081feca7d042b429f7bdb6f30dc12935150c87960f  process_loss.rs" | sha256sum --check

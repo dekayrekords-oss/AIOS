@@ -208,6 +208,16 @@ def validate(run, source, answers, joints):
   reason_counts[why]+=1
   decisions[serial]=a;caps[step]=(cap,why,ts,seq)
   previous_step=step;prev_release=release
+ print("VISION_POLICY accepted",count,"first_cap",caps[1][0],"rises",len(rises),
+       "invalid",len(invalid),"first_invalid",invalid[:4],"reasons",dict(reason_counts),flush=True)
+ if invalid:
+  samples=[a for a in by['R'] if a[10]==7]
+  for a in samples[:4]:
+   serial,seq,stamp=a[:3]
+   prior=decisions.get(serial-1)
+   print("VISION_INVALID seq",seq,"step",a[11],"prior_reason",prior[10] if prior else None,
+         "prior_seq",prior[1] if prior else None,"age_ns",a[12]-stamp,
+         "speed",signed(a[16]),"cap",a[9],flush=True)
  assert count>100 and caps[1][0]==0 and rises and not invalid
  assert not summary["false_clear"] and summary["central_images"] and summary["correct"]
  assert stops and tapers and opening

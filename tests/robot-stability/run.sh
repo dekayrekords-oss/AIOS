@@ -68,7 +68,7 @@ case "$1" in
             --extern aios_bus="$out/libaios_bus.rlib" --extern m1_infer="$out/libm1_infer.rlib" \
             --extern aios_text_render="$out/libaios_text_render.rlib" \
             --extern aios_ps2kbd="$out/libaios_ps2kbd.rlib" -o "$out/original"
-        suite original 97
+        suite original 99
         ;;
     bridge-worker-kernel)
         summary "Compile-only Linux cross-build with synthetic camera inputs."
