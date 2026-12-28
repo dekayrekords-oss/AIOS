@@ -323,6 +323,56 @@ def control_pair(allowed, layout, services, lanes):
     return desktop,siblings,model,vision
 
 
+def dedicated_control(allowed, layout, services, lanes):
+    # A single home for the servo. Camera may share the same physical
+    # core or a service CPU, but never the servo's logical thread.
+    mask=set(allowed)
+    need(len(mask)==4 and 0 in services and len(services)==2
+         and set(layout)==mask and services<=mask and len(lanes)==4
+         and all(len(v)==1 for v in lanes) and set.union(*lanes)==mask,
+         "invalid processor survey")
+    desktop,ctrl,model,camera=lanes
+    other=mask-services
+    need(desktop|model==services and ctrl|camera==other
+         and len({layout[n] for n in mask})==2
+         and len({layout[n] for n in services})==len({layout[n] for n in other})==1,
+         "expected two complete SMT pairs")
+    return desktop,ctrl,model,mask-ctrl
+
+
+def dedicated_controls():
+    import itertools
+    passed=0
+    for numbers in ((0,1,2,3),(0,7,11,18)):
+        pool=set(numbers)
+        for ids in ((0,1,0,1),(0,0,1,1),(0,1,1,0)):
+            topology={n:(0,i) for n,i in zip(numbers,ids)}
+            for order in itertools.permutations(numbers):
+                scores={n:(i,1,0) for i,n in enumerate(order)}
+                service,lanes=balanced_services(pool,topology,scores)
+                original=[s.copy() for s in lanes]
+                plan=dedicated_control(pool,topology,service,lanes)
+                assert list(lanes)==original and list(plan[:3])==original[:3]
+                assert plan[1]=={next(n for n in order if topology[n]!=topology[0])}
+                assert plan[3]==pool-plan[1] and not plan[1]&(plan[0]|plan[2]|plan[3]|service)
+                assert service=={n for n in pool if topology[n]==topology[0]}
+                passed+=1
+    base=({0},{2},{1},{3})
+    bad=[((0,0,1,1),{0},base), ((0,0,1,1),{0,1},({0},{2},{1},{2})),
+         ((0,0,1,1),{0,1},({0},{2,3},{1},{3})), ((0,0,1,1),{2,3},base),
+         ((0,1,0,1),{0,1},base), ((0,0,1,2),{0,1},base),
+         ((0,0,0,0),{0,1},base), ((0,0,1),{0,1},base),
+         ((0,0,1,1),{0,1},({0},{2},{1},{4})), ((0,0,1,1),{0,1},base[:3])]
+    for ids,servers,pins in bad:
+        try:
+            dedicated_control({0,1,2,3},dict(enumerate(ids)),servers,pins)
+        except RuntimeError:
+            continue
+        raise AssertionError("invalid dedicated topology accepted")
+    assert passed==144
+    print("DEDICATED_CONTROL layouts=144 refused=10",flush=True)
+
+
 def separate_camera(allowed, layout, services, lanes):
     # Require a complete two-core SMT layout and the original four
     # different pins. The controller keeps the same choice of siblings.
@@ -432,6 +482,7 @@ def workers():
     servo_placement_controls()
     pair_controls()
     separate_camera_controls()
+    dedicated_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
     time.sleep(1)
@@ -443,7 +494,7 @@ def workers():
     ctrl, = lanes[1]
     need(shared and all(layout[c] != layout[ctrl] for c in shared),
          "auxiliary work on controller core")
-    lanes = control_pair(before,layout,shared,lanes)
+    lanes = dedicated_control(before,layout,shared,lanes)
     print("OBSERVER_MASK physical_core_excluded=true ram_prefaulted=true planned",
           sorted(shared), "servo",sorted(lanes[1]), "camera",sorted(lanes[3]), flush=True)
     print("CONTROL_AFFINITY avoid_cpu0=true checked_layouts=96", flush=True)
