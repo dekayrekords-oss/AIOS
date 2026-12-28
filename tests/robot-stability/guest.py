@@ -141,6 +141,8 @@ class Monitor:
             if "event" in rec:
                 need(rec["event"] not in {"GUEST_PANICKED", "BLOCK_IO_ERROR", "WATCHDOG"}, "bad event")
                 continue
+            if "error" in rec:
+                print("MONITOR_ERROR", name, re.sub("[^a-zA-Z0-9 _./-]", " ", str(rec["error"])[:160]), flush=True)
             need(rec.get("id") == self.seq and "return" in rec, "QMP command " + name)
             return rec["return"]
 
@@ -156,7 +158,7 @@ class Monitor:
         print("TCG virtual_cpus=4 threads=4 network=none COM2=GGUF_fixture", flush=True)
         with self.display_peer as peer:
             self.command("getfd", screen=peer, fdname="screen")
-            self.command("add_client", protocol="dbus-display", fdname="screen")
+            self.command("add_client", protocol="@dbus-display", fdname="screen")
         self.display.start()
         self.command("cont")
         need(self.command("query-status")["running"], "resume state")
