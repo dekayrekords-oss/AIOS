@@ -509,3 +509,44 @@ fn post_transfer_only_continues_one_partial_vision_reply() {
     assert_eq!((cases, blocked, refused), (315, 210, 10786));
     println!("WIRE_DRAIN cases={cases} busy={blocked} refused={refused}");
 }
+
+#[test]
+fn model_idle_saves_turns_only_inside_the_consumed_grid_window() {
+    assert_eq!(slide_page::PERIOD, 4_000_000);
+    assert_eq!(core::mem::size_of::<slide_page::ModelStats>(), 256);
+    let mut cases = 0;
+    for arm in [1u64, 6_007_123_456, u64::MAX - 16_000_000] {
+        for slot in 0..3 {
+            let base = arm + slot * 4_000_000;
+            for from in 0..=40 {
+                for to in 0..=41 {
+                    let seen = base + from * 100_000;
+                    let now = base + to * 100_000;
+                    for lab in [false, true] {
+                        let mut expected = 1;
+                        let next = arm as u128 + (1 + (seen as u128 - arm as u128) / 4_000_000) * 4_000_000;
+                        if lab && seen <= now {
+                            for steps in 2..=6 {
+                                if now as u128 + steps * 200_000 + 2_000_000 <= next {
+                                    expected = steps as u64;
+                                }
+                            }
+                        }
+                        assert_eq!(model_wait_ticks(lab, arm, seen, now), expected);
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(model_wait_ticks(true, 0, 0, 0), 1);
+    assert_eq!(model_wait_ticks(true, 99, 98, 99), 1);
+    assert_eq!(model_wait_ticks(true, 99, 99, 98), 1);
+    assert_eq!(model_wait_ticks(true, u64::MAX - 1, u64::MAX - 1, u64::MAX), 1);
+    assert_eq!(model_wait_ticks(true, 1, 1, 1_600_001), 2);
+    assert_eq!(model_wait_ticks(true, 1, 1, 1_600_002), 1);
+    assert_eq!(model_wait_ticks(true, 1, 1, 4_000_001), 1);
+    assert_eq!(model_wait_ticks(true, 1, 1, 1), 6);
+    assert_eq!(cases, 30_996);
+    println!("WIRE_MODEL_WAIT cases={cases} boundaries=8");
+}

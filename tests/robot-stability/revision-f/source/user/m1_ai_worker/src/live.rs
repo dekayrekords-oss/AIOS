@@ -12,6 +12,24 @@ use userlib::sleep_ticks;
 mod observation_window;
 use observation_window::Window;
 
+// The only publisher runs on an absolute 4 ms grid. On the first
+// permitted park after consumption, combine empty turns only while the
+// next possible publication is still at least 2 ms beyond the wake target.
+// This is a hint. It never creates an observation or authorizes inference.
+fn model_wait_ticks(lab: bool, arm: u64, seen: u64, now: u64) -> u64 {
+    let period = crate::slide_page::PERIOD;
+    if !lab || arm == 0 || seen < arm || now < seen
+        || (seen - arm) / period != (now - arm) / period
+    {
+        return 1;
+    }
+    let remaining = period - (now - arm) % period;
+    if now.checked_add(remaining).is_none() {
+        return 1;
+    }
+    (remaining.saturating_sub(2_000_000) / 200_000).clamp(1, 6)
+}
+
 pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
     let [observation, advice, window, report] = bus::args(argc, argv)?;
     let rx = bus::subscriber(observation, bus::CDR)?;
@@ -28,12 +46,13 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
     // Only this process may write model statistics. The map outlives page.
     let page =
         unsafe { ModelStats::mapped(map.base() as usize, map.mapped_len()) }.ok_or(45isize)?;
-    let mut progress = [0u64; 24];
+    let mut progress = [0u64; 28];
     progress[0] = READY;
     let lease = bus::Lease::open(window, || page.publish(&progress))?;
     let window = Window::new(lease.lab, lease.arm);
     let mut schedule = PollCadence::new(lease.arm);
     let mut seen = 0;
+    let mut first_empty = None;
     let mut count = 0;
     loop {
         let now = clock_ns();
@@ -53,10 +72,30 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
         let hint = rx.region().notify();
         if rx.latest_seq() <= seen {
             if schedule.park(now) {
+                let (begin, ticks) = if let Some(stamp) = first_empty.take() {
+                    let check = clock_ns();
+                    if !lease.live(check) {
+                        break;
+                    }
+                    if rx.latest_seq() > seen || !schedule.park(check) {
+                        continue;
+                    }
+                    (check, model_wait_ticks(lease.lab, lease.arm, stamp, check))
+                } else {
+                    (now, 1)
+                };
                 progress[2] += 1;
-                sleep_ticks(1);
-                if schedule.resumed(now, clock_ns()) {
+                sleep_ticks(ticks);
+                let end = clock_ns();
+                let late = schedule.resumed(begin, end);
+                if late {
                     progress[4] += 1;
+                }
+                if ticks > 1 {
+                    progress[24] += 1;
+                    progress[25] += ticks;
+                    progress[26] += late as u64;
+                    progress[27] = progress[27].max(end.saturating_sub(begin));
                 }
             } else {
                 progress[3] += 1;
@@ -83,6 +122,9 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
         }
         seen = i.seq;
         schedule.consumed(sensed);
+        if lease.lab {
+            first_empty = Some(sensed);
+        }
         // A notification may race the clock sampled at the loop entrance.
         // Exclude observations from the pause even on the first poll after it.
         let started = clock_ns();

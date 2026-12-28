@@ -314,7 +314,7 @@ impl Pair {
         // The borrow is confined to this call and the owner holds _report.
         unsafe { Report::mapped(self.report, 4096) }?.read()
     }
-    fn model_stats(&self) -> Option<[u64; 24]> {
+    fn model_stats(&self) -> Option<[u64; 28]> {
         // _model retains the memory until the sole writer has exited.
         unsafe { ModelStats::mapped(self.model_report, 4096) }?.read()
     }
@@ -632,6 +632,8 @@ impl Pair {
         if let Some(m) = self.model_stats() {
             crate::kprintln!("[ONBOARD] published={} poll_parks={} poll_groups={} poll_late={} errors={} slowest={} source={}",m[1],m[2],m[3],m[4],m[5],m[6],m[7]);
             crate::kprintln!("[ONBOARD] response={:?}", &m[8..24]);
+            crate::kprintln!("[ONBOARD] model_wait combined={} ticks={} late={} max_ns={}",
+                m[24], m[25], m[26], m[27]);
         }
     }
 }

@@ -28,7 +28,11 @@ pub fn usable_at(source: u64, stamp: u64, step: u64, now: u64) -> bool {
 pub const READY: u64 = 0x5245_4144_5931;
 // Tail counters 112..127 fit exactly below the independent history.
 pub const REPORT_WORDS: usize = 127;
-pub type ModelStats = Page<24>;
+// The first 24 counters keep their layout. The trailing four occupy
+// existing cache-line padding and describe model empty-queue waits.
+pub type ModelStats = Page<28>;
+const _: () = assert!(core::mem::size_of::<ModelStats>() == core::mem::size_of::<Page<24>>()
+    && core::mem::size_of::<ModelStats>() == 256);
 pub const HW_BINS: [u64; 15] = [
     50, 100, 200, 350, 500, 750, 1000, 1500, 2000, 3000, 4000, 5000, 6000, 8000, 20000,
 ];

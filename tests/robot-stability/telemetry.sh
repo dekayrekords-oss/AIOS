@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "bc5a0c79eeb7127bd1ae709acf203482c67b354e62e8333be1f2aecfce61a7fa  telemetry.rs" | sha256sum --check
+echo "5d4fa59df8af7317bcf51f1be1a8dac4f8a0e90dd0d4df3711023016ed67207c  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -68,6 +68,14 @@ assert "other.present" in deferred and "cpu_admits_class(other.affinity, 1, othe
 assert "LAB_IDLE.load(Ordering::Acquire) != LAB_WORKERS" in deferred and "current.kill_requested" in deferred
 ctrl=Path("revision-f/source/user/m1_rt_ctrl/src/live.rs").read_text()
 assert ctrl.index("let sensed = input") < ctrl.index("let now = if vision") < ctrl.index("grid.release_after_sample") < ctrl.index("history.record(") < ctrl.index("source.note_delay(") < ctrl.index("watch.published(")
+model=Path("revision-f/source/user/m1_ai_worker/src/live.rs").read_text()
+assert model.count("fn model_wait_ticks(")==1
+ix=model.index("fn model_wait_ticks(")
+code+=model[ix:model.index("\n}",ix)+2]+"\n"
+assert model.index("if rx.latest_seq() <= seen") < model.index("if schedule.park(now)") < model.index("first_empty.take()") < model.index("if rx.latest_seq() > seen || !schedule.park(check)") < model.index("sleep_ticks(ticks)") < model.index("schedule.resumed(begin, end)") < model.index("schedule.consumed(sensed)") < model.index("first_empty = Some(sensed)")
+assert "if !lease.live(check)" in model and "if !fresh(sensed, finished, SENSOR_TTL) || !window.permits(sensed, finished)" in model
+assert "progress[8 + bin(finished - sensed)] += 1;" in model
+assert "model_wait combined={}" in src
 with Path(os.environ["AFFINITY_SOURCE"]).open("x") as f:
     f.write(code)
 print("WIRE_SOURCE",hashlib.sha256(code.encode()).hexdigest())
@@ -76,6 +84,7 @@ rustc --edition=2021 --test -Dwarnings "${flags[@]}" telemetry.rs -o "$out/wire"
 "$out/wire" --nocapture --test-threads=1 | tee "$out/wire.log"
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
 grep -Fq "WIRE_IDLE checks=24576 supervision=26" "$out/wire.log"
+grep -Fq "WIRE_MODEL_WAIT cases=30996 boundaries=8" "$out/wire.log"
 grep -Fq "WIRE_DRAIN cases=315 busy=210 refused=10786" "$out/wire.log"
 grep -Fq "WIRE_RETURN cases=4096 kept=3" "$out/wire.log"
 grep -Fq "WIRE_PHASE journal=16 writes=2048 bytes=3200" "$out/wire.log"
