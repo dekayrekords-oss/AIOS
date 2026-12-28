@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "cee6c575d23d8a1098df1c3dd03992a5d92ac02085f971738225736e9fecd0b1",
-    "from-fat.efi": "cee6c575d23d8a1098df1c3dd03992a5d92ac02085f971738225736e9fecd0b1",
-    "base.img": "c52396eb29990f572937f3c3b35f6984c98b801ca99a2352239c185dd1328e36"
+    "aios-kernel.efi": "9989d4e51aabd87aecf28bea3b24b50f6d740f98f8e1418e5cba007caf7b842e",
+    "from-fat.efi": "9989d4e51aabd87aecf28bea3b24b50f6d740f98f8e1418e5cba007caf7b842e",
+    "base.img": "bf9d2b36b838d026d761ff3f184528e591dab69b0b5b2e1e9f8e05c5d7c80737"
 }
 SOURCE = {
     "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
@@ -1238,6 +1238,72 @@ def timer_controls():
     print("PHASE_CONTROLS valid=4 refused=%d"%len(bad),flush=True)
 
 
+def pit_record(raw):
+    tags=(b"[SERVO] ref ",b"[SERVO] median ",b"[APIC] timer:",b"[ONBOARD] sched ")
+    rows=[s for s in raw.splitlines() if s.startswith(tags)]
+    need([raw.count(t) for t in tags]==[3,1,1,1] and len(rows)==6,"clock record counts")
+    def fields(pattern,line):
+        m=re.fullmatch(pattern,line)
+        need(m is not None,"clock record fields")
+        return tuple(map(int,m.groups()))
+    pairs=[]
+    for idx in range(3):
+        i,e,t,b,h,n=fields(rb"\[SERVO\] ref i=(\d) ticks=47727 elapsed=(\d{1,10}) cycles=(\d{1,20}) "
+                           rb"bus=(\d{1,12}) tsc=(\d{1,12}) polls=(\d{1,6})",rows[idx])
+        need(i==idx and 0<e<0xffffff00 and 0<t*1193182<2**64 and 1<=n<=200000
+             and 1000<=b<=10**11 and 10**6<=h<=10**11
+             and (b,h)==(e*1193182//47727,t*1193182//47727),"clock counter derivation")
+        for x,y in pairs:
+            for a,z in [(x,b),(y,h),(x*h,b*y)]:
+                need(200*abs(a-z)<=min(a,z),"unstable paired clocks")
+        pairs.append((b,h))
+    i,b,h,ob,oh=fields(rb"\[SERVO\] median i=(\d) bus=(\d{1,12}) tsc=(\d{1,12}) "
+                       rb"prior_bus=(\d{1,20}) prior_tsc=(\d{1,20})",rows[3])
+    need(i==sorted(range(3),key=lambda j:pairs[j][1])[1] and (b,h)==pairs[i]
+         and 1000<=ob<2**64 and 10**6<=oh<2**64,"paired median")
+    bus,tsc=fields(rb"\[APIC\] timer: mode=(?:periodic|tsc-deadline) period=200us "
+                   rb"bus_hz=(\d{1,12}) tsc_hz=(\d{1,12}) tsc_deadline_cpu=(?:true|false)",rows[4])
+    sched,=fields(rb"\[ONBOARD\] sched hz=(\d{1,12}) samples=\d{1,20} slow=\d{1,20}",rows[5])
+    need((bus,tsc)==(b,h) and h==sched,"programmed median")
+    return i,b,h,ob,oh
+
+
+def pit_controls():
+    def make(steps):
+        def hz(n):return n*1193182//47727
+        rows=[]
+        for i,(e,t) in enumerate(steps):
+            rows.append(b"[SERVO] ref i=%d ticks=47727 elapsed=%d cycles=%d bus=%d tsc=%d polls=123" %
+                        (i,e,t,hz(e),hz(t)))
+        i=sorted(range(3),key=lambda j:steps[j][1])[1]
+        b,h=map(hz,steps[i])
+        return b"\r\n".join(rows+[
+            b"[SERVO] median i=%d bus=%d tsc=%d prior_bus=998000000 prior_tsc=2040000000"%(i,b,h),
+            b"[APIC] timer: mode=periodic period=200us bus_hz=%d tsc_hz=%d tsc_deadline_cpu=false"%(b,h),
+            b"[ONBOARD] sched hz=%d samples=72 slow=0"%h])+b"\r\n"
+    c=(40000000,80000000)
+    x=make([c,(40000010,79999995),(39999990,80000002)])
+    need(pit_record(x)[0]==0 and pit_record(make([c]*3))[0]==1,"paired positives")
+    invalid=[x+x,x.split(b"\n",1)[1],b"\n".join(reversed(x.split(b"\n"))),
+             make([c,c,(40000000,81000000)]),make([c,c,(40200000,79610000)]),
+             make([c,c,(0,80000000)]),make([c,c,(0xffffff00,80000000)]),
+             make([c,c,(40000000,2**64)]),x.replace(b"i=2",b"i=1",1),
+             x.replace(b"47727",b"47726",1),x.replace(b"elapsed=4",b"elapsed=5",1),
+             x.replace(b"cycles=8",b"cycles=9",1),x.replace(b"polls=123",b"polls=0",1),
+             x.replace(b"polls=123",b"polls=200001",1),x.replace(b"median i=0",b"median i=2"),
+             x.replace(b"prior_tsc=2040000000",b"prior_tsc=0"),
+             x.replace(b"bus_hz=",b"bus_hz=1"),x.replace(b"tsc_hz=",b"tsc_hz=1"),
+             x.replace(b"sched hz=",b"sched hz=1"),x.replace(b"200us",b"225us"),
+             x.replace(b"periodic",b"off"),x.replace(b"slow=0",b"slow=0x")]
+    for row in invalid:
+        try:
+            pit_record(row)
+        except RuntimeError:
+            continue
+        raise RuntimeError("false clock receipt")
+    print("PIT_CONTROLS valid=2 refused=%d"%len(invalid),flush=True)
+
+
 def acknowledged(raw):
     seen=b"[ONBOARD] deferred_ack="
     shifts=b"[ONBOARD] deferred kept="
@@ -1454,6 +1520,7 @@ def retired(run):
     need(len(billing)==raw.count(b"[ONBOARD] in_place=")==1 and
          raw.index(b"[ONBOARD] activation_done=")<raw.index(b"[ONBOARD] in_place=")<
          raw.index(CLOSED),"retired billing")
+    print("PIT_RECORD",*pit_record(raw),flush=True)
     print("ACK_RECORD",*acknowledged(raw),flush=True)
     continued,youngest,oldest=continued_slice(raw)
     print("MID_RECORD",continued,youngest,oldest,flush=True)
@@ -1756,7 +1823,7 @@ def operate(run, media, verify, masks):
                 print("QEMU diagnostics", re.sub(rb"[^a-zA-Z0-9 ,_.:=/-]", b" ", txt[:500]).decode())
             log = (run / "serial.log").read_bytes()
             for row in log.splitlines():
-                if row.startswith((b"[DESKTOP] boot screen=", b"[SERVO]", b"[ONBOARD]", b"[VISION]", b"[PANIC]",
+                if row.startswith((b"[DESKTOP] boot screen=", b"[SERVO]", b"[APIC] timer:", b"[ONBOARD]", b"[VISION]", b"[PANIC]",
                                    b"[FATAL]", b"[SCANOUT]", b"[TEST:FAIL]", b"[TIMER]", b"[TIMER_BANK]", b"[SYNC_MARKS]", b"[BOOT] ERROR")):
                     print("SERIAL", re.sub(rb"[^a-zA-Z0-9 ,_:.=/%()\[\]-]", b" ", row[:230]).decode())
         need(rc == 0 and quit_ack and not txt, "clean QMP retirement")
@@ -2513,6 +2580,7 @@ def simulate(mode, run, media, verify):
     input_controls()
     poll_controls()
     tail_controls()
+    pit_controls()
     ack_controls()
     continuation_controls()
     edge_controls()
