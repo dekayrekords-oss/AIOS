@@ -165,7 +165,39 @@ impl Sight {
         }
     }
 }
+// Capture actual identifiers before any worker is reaped. Only
+// serial formatting is deferred, never publication of the lease.
+#[derive(Clone,Copy)]
+struct ArmReceipt {
+    window:[u64;2],
+    pids:[u16;2],
+    masks:[u8;2],
+    camera:Option<u8>,
+    cpu:usize,
+    reserved:u32,
+    after:u64,
+}
+impl ArmReceipt {
+    fn print(&self, retired:bool) {
+        if let Some(mask)=self.camera {
+            crate::kprintln!("[VISION] ready mask={} image_pages={}",mask,FRAME_PAGES);
+        }
+        crate::kprintln!("[ONBOARD] armed={} ctrl={} model={} stop={}",
+            self.window[0],self.pids[0],self.pids[1],self.window[1]);
+        crate::kprintln!("[ONBOARD] running screen={} ctrl_mask={} model_mask={} reserved={}",
+            self.cpu,self.masks[0],self.masks[1],self.reserved);
+        if retired {
+            crate::kprintln!("[ONBOARD] activation_done={} deferred=true",self.after);
+        }
+    }
+}
+
+fn defer_arm_log(lab:u64,servo:bool,camera:bool,armed:bool)->bool {
+    lab==1 && servo && camera && armed
+}
+
 struct Pair {
+    receipt:Option<ArmReceipt>,
     idle: Option<proc::LabIdle>,
     sight: Option<Sight>,
     scheduler_start: [u64; 5],
@@ -299,6 +331,7 @@ impl Pair {
             lab
         );
         Ok(Self {
+            receipt: None,
             idle: None,
             scheduler_start,
             sensor,
@@ -624,23 +657,16 @@ impl Pair {
                 }
             }
             self.masks_seen = true;
-            if let Some(v) = &self.sight {
-                crate::kprintln!("[VISION] ready mask={} image_pages={}", v.mask, FRAME_PAGES);
+            let note=ArmReceipt {
+                window:[self.limits[0],end], pids:[ctrl.pid,model.pid],
+                masks:self.masks, camera:self.sight.as_ref().map(|v| v.mask),
+                cpu:percpu::current_index(), reserved:proc::rt_isolated_cpus(), after:clock(),
+            };
+            if defer_arm_log(self.limits[2],super::robot_port::servo(),note.camera.is_some(),self.masks_seen) {
+                self.receipt=Some(note);
+            } else {
+                note.print(false);
             }
-            crate::kprintln!(
-                "[ONBOARD] armed={} ctrl={} model={} stop={}",
-                self.limits[0],
-                ctrl.pid,
-                model.pid,
-                end
-            );
-            crate::kprintln!(
-                "[ONBOARD] running screen={} ctrl_mask={} model_mask={} reserved={}",
-                percpu::current_index(),
-                self.masks[0],
-                self.masks[1],
-                proc::rt_isolated_cpus()
-            );
         }
         self.stopping && self.live.iter().all(Option::is_none)
     }
@@ -877,6 +903,7 @@ impl Lab {
             }
         }
         if pair.maintain(now) {
+            if let Some(note)=pair.receipt.take() { note.print(true); }
             pair.summarize(self.painted, self.delivered);
             crate::kprintln!("[ONBOARD] transfer={:?}", self.transfer);
             crate::kprintln!("[ONBOARD] transfer_max={}", self.transfer_max);

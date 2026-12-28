@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "8eeaaba3fa46f42118d3fbe24395d4ba8b3be366e487686fdec2e384f3c0995a  telemetry.rs" | sha256sum --check
+echo "a9b1ed1f4b15d9aa1621e09ca481fb1658eff3d3511b876eab1b3359d20cbefb  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -178,6 +178,13 @@ assert "feed: if servo { Feed::for_servo()? } else { Feed::new()? }" in src
 assert feed.count("self.record(")==3 and feed.count("trace(b'L',")==1
 assert feed.index("let Some(batch)=self.backlog.take()") < feed.index("emit_trace(batch.bytes());") < feed.index("trace(b'D',")
 code+="\nuse vision_wire::WIDTH;\n"+feed[feed.index("const TRACE_CAP:"):feed.index("pub(super) fn trace(")]
+i=src.index("fn defer_arm_log(")
+code+="\n"+src[i:src.index("\n}",i)+2]+"\n"
+assert src.count("self.receipt=Some(note);")==1 and src.count("pair.receipt.take()")==1
+assert src.index("v.feed.announce(")<src.index("self.receipt=Some(note);")<src.index("if pair.maintain(now)")<src.index("pair.receipt.take()")<src.index("pair.summarize(")
+device=Path("revision-f/source/kernel/src/desktop/scanout_device.rs").read_text()
+assert device.count("self.seed = super::super::robot_port::servo();")==1
+assert device.index("LOCKED.try_lock()?.submit(")<device.index("SEEDED.store(true,")<device.index("SEEDED.swap(false,")
 with Path(os.environ["AFFINITY_SOURCE"]).open("x") as f:
     f.write(code)
 print("WIRE_SOURCE",hashlib.sha256(code.encode()).hexdigest())
@@ -194,6 +201,8 @@ grep -Fq 'WIRE_BATCH rows=903 bytes=86688 marker=120' "$out/wire.log"
 grep -Fq 'WIRE_BATCH_REFUSAL shapes=6 short=192 full=1 oversized=1' "$out/wire.log"
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
 grep -Fq "CAMERA_ARM sequences=16" "$out/wire.log"
+grep -Fq "ARM_REPORT modes=32 deferred=1" "$out/wire.log"
+grep -Fq "SEED comparison=192 short=3 foreign=6 modes=2" "$out/wire.log"
 grep -Fq "IRQ_RETAIN cases=91 capacity=2048 report=64" "$out/wire.log"
 grep -Fq "IRQ_PHASE rows=64 observed=129 rejected=5" "$out/wire.log"
 grep -Fq "AI_IDLE notifications=4097 revocations=8" "$out/wire.log"

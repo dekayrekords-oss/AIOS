@@ -39,6 +39,8 @@ pub fn allowed(pci: [u32; 4], regs: [u16; 11]) -> bool {
 pub struct Rect(pub usize, pub usize, pub usize, pub usize);
 
 pub trait Device {
+    // Normal users keep the lazy, one-page transfer policy.
+    fn seed_on_boot(&mut self) -> bool { false }
     fn visible_y(&mut self) -> u16;
     fn copy(&mut self, page: usize, rect: Rect) -> usize;
     fn select_y(&mut self, y: u16);
@@ -97,6 +99,25 @@ impl Chain {
             self.uncertain = true;
             return None;
         }
+        // Only the explicitly selected virtual servo display pays for
+        // the two extra full copies, before the workers are started.
+        // All pages use this submit's immutable backbuffer. No extra flip.
+        let seed = self.front == 0 && dev.seed_on_boot();
+        if seed {
+            for hidden in 2..=PAGES {
+                if dev.visible_y() != 0 {
+                    self.uncertain = true;
+                    return None;
+                }
+                if dev.copy(hidden, Rect(0, 0, WIDTH, HEIGHT)) != WIDTH * HEIGHT {
+                    return None;
+                }
+            }
+            if dev.visible_y() != 0 {
+                self.uncertain = true;
+                return None;
+            }
+        }
         let slot = self.front % PAGES;
         let page = slot + 1;
         let dirty = &self.dirt[slot];
@@ -120,13 +141,21 @@ impl Chain {
                 bits &= !(u64::MAX >> (64 - count) << col);
             }
         }
+        if seed && dev.visible_y() != 0 {
+            self.uncertain = true;
+            return None;
+        }
         let y = (page * HEIGHT) as u16;
         dev.select_y(y);
         if dev.visible_y() != y {
             self.uncertain = true;
             return None;
         }
-        self.dirt[slot].fill(0);
+        if seed {
+            self.dirt.fill([0; ROWS]);
+        } else {
+            self.dirt[slot].fill(0);
+        }
         self.front = page;
         Some(page)
     }

@@ -11,6 +11,108 @@ pub mod slide_page;
 use slide_page::MS;
 include!(env!("AFFINITY_SOURCE"));
 
+#[path = "revision-f/source/kernel/src/desktop/scanout.rs"]
+pub mod boot_pages;
+
+#[test]
+fn only_an_active_servo_camera_defers_the_receipt() {
+    let mut count=0;
+    for lab in [0,1,2,u64::MAX] {
+        for flags in 0..8u8 {
+            assert_eq!(defer_arm_log(lab,flags&1!=0,flags&2!=0,flags&4!=0),lab==1 && flags==7);
+            count+=1;
+        }
+    }
+    println!("ARM_REPORT modes={count} deferred=1");
+}
+
+#[test]
+fn preseed_is_atomic_and_later_frames_keep_real_damage() {
+    use boot_pages::{Chain,Device,Rect,WIDTH as W,HEIGHT as H};
+    const N:usize=W*H;
+    const FULL:Rect=Rect(0,0,W,H);
+    struct Display {
+        screen:usize, scene:Vec<u32>, pages:Vec<Vec<u32>>, order:Vec<usize>,
+        seed:bool, short:usize, foreign:usize, calls:usize, flips:usize, pixels:usize,
+    }
+    impl Display {
+        fn new(seed:bool)->Self {
+            Self {screen:0,scene:(0..N as u32).collect(),pages:vec![vec![u32::MAX;N];4],
+                  order:Vec::new(),seed,short:0,foreign:0,calls:0,flips:0,pixels:0}
+        }
+    }
+    impl Device for Display {
+        fn seed_on_boot(&mut self)->bool { self.seed }
+        fn visible_y(&mut self)->u16 {
+            self.calls+=1;
+            if self.calls==self.foreign { self.screen=3; }
+            (self.screen*H) as u16
+        }
+        fn copy(&mut self,p:usize,Rect(x,y,w,h):Rect)->usize {
+            assert!((1..=3).contains(&p) && p!=self.screen && w>0 && h>0 && x+w<=W && y+h<=H);
+            self.order.push(p);
+            if self.short==self.order.len() {
+                self.pages[p][0]=self.scene[0];
+                return w*h-1;
+            }
+            for yy in y..y+h {
+                let lo=yy*W+x;
+                self.pages[p][lo..lo+w].copy_from_slice(&self.scene[lo..lo+w]);
+            }
+            self.pixels+=w*h;
+            w*h
+        }
+        fn select_y(&mut self,y:u16) {
+            assert_eq!(y as usize%H,0);
+            self.screen=y as usize/H;
+            assert_eq!(self.pages[self.screen],self.scene);
+            self.flips+=1;
+        }
+    }
+    for short in 1..=3 {
+        let (mut chain,mut v)=(Chain::new(),Display::new(true));
+        v.short=short;
+        assert_eq!(chain.submit([FULL].into_iter(),N,&mut v),None);
+        assert_eq!(v.flips,0);
+        assert_eq!(v.screen,0);
+        v.order.clear();
+        v.short=0;
+        v.scene[777]=0xbaad;
+        assert_eq!(chain.submit([Rect(777,0,1,1)].into_iter(),1,&mut v),Some(1));
+        assert_eq!(v.order,[2,3,1]);
+        assert!(v.pages[1..].iter().all(|pixels|pixels==&v.scene));
+    }
+    for fault in 1..=6 {
+        let (mut chain,mut v)=(Chain::new(),Display::new(true));
+        v.foreign=fault;
+        assert_eq!(chain.submit([FULL].into_iter(),N,&mut v),None);
+        let at=(v.order.len(),v.flips);
+        assert_eq!(v.calls,fault);
+        assert_eq!(chain.submit([FULL].into_iter(),N,&mut v),None);
+        assert_eq!((v.order.len(),v.flips),at);
+        assert_eq!(v.calls,fault);
+    }
+    for seed in [true,false] {
+        let (mut chain,mut v)=(Chain::new(),Display::new(seed));
+        assert_eq!(chain.submit([FULL].into_iter(),N-1,&mut v),None);
+        assert_eq!(v.calls,0);
+        assert_eq!(chain.submit([FULL].into_iter(),N,&mut v),Some(1));
+        assert_eq!(v.order,if seed {vec![2,3,1]} else {vec![1]});
+        for turn in 1..=96 {
+            let pos=turn*51709%N;
+            v.scene[pos]^=turn as u32;
+            v.pixels=0;
+            let result=chain.submit([Rect(pos%W,pos/W,1,1)].into_iter(),1,&mut v);
+            assert_eq!(result,Some(turn%3+1));
+            if seed || turn>2 { assert!(v.pixels<=3*20*16); }
+            else { assert_eq!(v.pixels,N); }
+        }
+        assert!(v.pages[0].iter().all(|x|*x==u32::MAX));
+        assert_eq!(v.flips,97);
+    }
+    println!("SEED comparison=192 short=3 foreign=6 modes=2");
+}
+
 #[test]
 fn preannouncing_the_actual_arm_is_idempotent_and_never_rebinds_a_run() {
     let mut checks=0;

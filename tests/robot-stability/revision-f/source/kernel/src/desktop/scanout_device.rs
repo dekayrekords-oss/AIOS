@@ -10,6 +10,7 @@ static MAPPING: AtomicU64 = AtomicU64::new(0);
 static LOCKED: crate::sync::SpinLock<Chain> = crate::sync::SpinLock::new(Chain::new());
 static COUNT: AtomicU32 = AtomicU32::new(0);
 static RECEIPT: AtomicU32 = AtomicU32::new(0);
+static SEEDED: AtomicBool = AtomicBool::new(false);
 static FAULT: AtomicBool = AtomicBool::new(false);
 
 fn out(port: u16, word: u16) {
@@ -96,9 +97,15 @@ struct Vga<'a> {
     base: u64,
     desc: graphics::FramebufferDescriptor,
     back: &'a [u32],
+    seed: bool,
 }
 
 impl Device for Vga<'_> {
+    fn seed_on_boot(&mut self) -> bool {
+        self.seed = super::super::robot_port::servo();
+        self.seed
+    }
+
     fn visible_y(&mut self) -> u16 {
         read(9)
     }
@@ -145,9 +152,11 @@ pub(super) fn present(
         if desc.size_bytes != FRAME || desc.phys_addr != BASE {
             return None;
         }
-        let mut vga = Vga { base, desc, back };
+        let mut vga = Vga { base, desc, back, seed:false };
         let damage = report.rects().iter().map(|r| Rect(r.x, r.y, r.w, r.h));
-        LOCKED.try_lock()?.submit(damage, report.pixels, &mut vga)
+        let page = LOCKED.try_lock()?.submit(damage, report.pixels, &mut vga)?;
+        if vga.seed { SEEDED.store(true, Ordering::Release); }
+        Some(page)
     })();
     if let Some(page) = result {
         let n = COUNT.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -166,6 +175,9 @@ pub(super) fn present(
 
 /// Called only after both the compositor and framebuffer locks are released.
 pub(super) fn report() {
+    if SEEDED.swap(false, Ordering::AcqRel) {
+        crate::kprintln!("[SCANOUT] initialized pages={} before_control=true", PAGES);
+    }
     match RECEIPT.swap(0, Ordering::AcqRel) {
         0 => (),
         u32::MAX => crate::kprintln!("[SCANOUT] transfer refused"),
