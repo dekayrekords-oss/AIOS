@@ -288,6 +288,37 @@ def workers():
             print("JOB_PRESSURE periods_throttled_usec", [b-a for a,b in zip(pressure,after)],flush=True)
 
 
+def shorter_slice(attr):
+    size, policy, flags, nice, priority, runtime, deadline, period, umin, umax = attr
+    need(size == 56 and policy == os.SCHED_OTHER and flags == 0 and priority == 0
+         and -20 <= nice <= 19 and not deadline and not period and 0 <= umin <= umax <= 1024,
+         "normal unchanged scheduling attributes required")
+    need(runtime > 0, "runner does not expose a fair scheduling slice")
+    return (*attr[:5], min(runtime, 250_000), *attr[6:])
+
+
+def slice_controls():
+    good = (56, os.SCHED_OTHER, 0, 0, 0, 2800000, 0, 0, 0, 1024)
+    cases = 0
+    for duration in (100000,250000,700000,2800000):
+        for nice in (-20,0,10,19):
+            test = (*good[:3],nice,0,duration,*good[6:])
+            want = shorter_slice(test)
+            assert want[5] == min(250000,duration)
+            assert test[:5]+test[6:] == want[:5]+want[6:]
+            cases += 1
+    for i, value in enumerate((48,1,1,20,1,0,100,100,1025,1025)):
+        bad = list(good)
+        bad[i] = value
+        try:
+            shorter_slice(tuple(bad))
+        except RuntimeError:
+            continue
+        raise AssertionError("invalid scheduling input")
+    assert cases == 16
+    print("SLICE_CONTROLS verified=16 refused=10", flush=True)
+
+
 class Placement:
     def __init__(self, child, masks):
         self.child = child
@@ -307,6 +338,38 @@ class Placement:
              and self.child.poll() is None and os.path.samestat(key,p.stat()), "task owner")
         return key
 
+    def fair(self, start):
+        # Linux x86-64 native ABI. Never change the policy, weight, clamps
+        # or priority. A failed call terminates this run with no retry.
+        import ctypes as ct
+        need(sys.platform=="linux" and os.uname().machine=="x86_64" and
+             struct.calcsize("P")==8 and ct.sizeof(ct.c_long)==8, "scheduler ABI")
+        [tid] = [key for key,(n,_) in self.tasks.items() if n==1]
+        anchor = self.tasks[tid][1]
+        def identity():
+            need(os.path.samestat(anchor,self.owned(tid)) and
+                 os.sched_getaffinity(tid)==self.lanes[1], "owned controller")
+        native = ct.CDLL(None, use_errno=True).syscall
+        native.restype = ct.c_long
+        record = struct.Struct("=IIQiIQQQII")
+        def get():
+            identity()
+            raw = ct.create_string_buffer(record.size)
+            need(native(315, tid, ct.byref(raw), record.size, 0)==0, "sched_getattr")
+            identity()
+            return record.unpack(raw.raw)
+        if start:
+            current = get()
+            print("SLICE_OBSERVED", os.uname().release.split("-")[0], *current, flush=True)
+            self.scheduling = shorter_slice(current)
+            if current != self.scheduling:
+                raw = ct.create_string_buffer(record.pack(*self.scheduling), record.size)
+                identity()
+                need(native(314, tid, ct.byref(raw), 0)==0, "normal scheduling slice refused")
+        actual = get()
+        need(actual == self.scheduling, "changed scheduling attributes")
+        print("SLICE_CHECK", "begin" if start else "end", *actual, flush=True)
+
     def set(self, cpus):
         ids = {v["cpu-index"]:v["thread-id"] for v in cpus}
         need(sorted(ids)==[0,1,2,3] and len(set(ids.values()))==4, "worker identity")
@@ -319,6 +382,7 @@ class Placement:
             need(os.path.samestat(key,self.owned(tid)), "changed vCPU")
             os.sched_setaffinity(tid,self.lanes[n])
             need(os.path.samestat(key,self.owned(tid)), "vCPU disappeared")
+        self.fair(True)
         self.before = self.snapshot()
         print("CPU_MAP guest", [sorted(x) for x in self.lanes],
               "shared",sorted(self.shared),flush=True)
@@ -354,6 +418,7 @@ class Placement:
 
     def report(self):
         after = self.snapshot()
+        self.fair(False)
         for n in range(4):
             delta = [b-a for a,b in zip(self.before[n], after[n])]
             need(delta[0]>0 and min(delta)>=0, "per-worker clock")
@@ -709,6 +774,7 @@ def simulate(mode, run, media, verify):
     observer.grid_controls()
     placement_controls()
     survey_controls()
+    slice_controls()
     with workers() as masks:
         audit_data, answers = operate(run, media, verify, built, masks)
     verify()
