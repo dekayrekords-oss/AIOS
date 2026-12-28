@@ -487,6 +487,44 @@ def reserved_core(allowed,layout,services,lanes):
     return desktop,ctrl,model,camera
 
 
+def distinct_lanes(mask,layout,services,lanes):
+    # Preserve the surveyed controller and service pair. CPU3 (vision)
+    # may share the physical controller core, never its logical CPU.
+    desktop,ctrl,model,_=reserved_core(mask,layout,services,lanes)
+    camera=set(mask)-services-ctrl
+    need(lanes[3]==camera and len(camera)==len(ctrl)==1 and
+         desktop|model==services and ctrl.isdisjoint(services|camera)
+         and set.union(*lanes)==mask and all(len(s)==1 for s in lanes),
+         "distinct virtual CPU targets")
+    return desktop,ctrl,model,camera
+
+
+def distinct_controls():
+    import itertools
+    good=bad=0
+    for ids in ((0,1,0,1),(0,0,1,1),(0,1,1,0)):
+        layout={i:(0,id_) for i,id_ in enumerate(ids)}
+        for order in itertools.permutations(range(4)):
+            rank={i:(j,1,1) for j,i in enumerate(order)}
+            services,orig=balanced_services(set(layout),layout,rank)
+            actual=distinct_lanes(set(layout),layout,services,orig)
+            assert actual==tuple(orig) and len(set.union(*actual))==4
+            assert actual[1]=={next(n for n in order if ids[n]!=ids[0])}
+            assert actual[3]==set(range(4))-services-actual[1]
+            good+=1
+            for target in range(4):
+                changed=list(actual)
+                changed[target]=set(actual[(target+1)%4])
+                try:
+                    distinct_lanes(set(layout),layout,services,changed)
+                except RuntimeError:
+                    bad+=1
+                else:
+                    raise AssertionError("overlapping CPU targets")
+    need(good==72 and bad==288,"four-lane placement")
+    print("DISTINCT_CONTROLS valid=72 refused=288",flush=True)
+
+
 def reserved_controls():
     import itertools
     passed=bad=0
@@ -609,6 +647,7 @@ def workers():
     dedicated_controls()
     dispatch_controls()
     reserved_controls()
+    distinct_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
     time.sleep(12)
@@ -624,8 +663,8 @@ def workers():
     ctrl, = lanes[1]
     need(shared and all(layout[c] != layout[ctrl] for c in shared),
          "auxiliary work on controller core")
-    lanes = reserved_core(before,layout,shared,lanes)
-    print("RESERVED_CORE",sorted(before-shared),"control",ctrl,"services",sorted(shared),flush=True)
+    lanes = distinct_lanes(before,layout,shared,lanes)
+    print("DISTINCT_LANES",ctrl,"vision",min(lanes[3]),"services",sorted(shared),flush=True)
     print("OBSERVER_MASK physical_core_excluded=true ram_prefaulted=true planned",
           sorted(shared), "servo",sorted(lanes[1]), "camera",sorted(lanes[3]), flush=True)
     print("CONTROL_AFFINITY avoid_cpu0=true checked_layouts=96", flush=True)
