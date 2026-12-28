@@ -6,8 +6,9 @@ import base64, hashlib, math, zlib
 
 PERIOD=1_000_000
 import sys
-if sys.argv[1:] not in ([],["minute"]): raise ValueError("profile")
-SECONDS=60 if sys.argv[1:] else 10
+if sys.argv[1:] not in ([],["minute"],["complete"],["soak"]): raise ValueError("profile")
+SECONDS=300 if sys.argv[1:]==["soak"] else 60 if sys.argv[1:] else 10
+COMPLETE=sys.argv[1:] in (["complete"],["soak"])
 WINDOWS=SECONDS*1000
 
 def need(valid, message):
@@ -62,6 +63,54 @@ def cases():
         raise ValueError("failed negative control")
     print("SERVO_AUDIT_CONTROLS pass=8")
 
+# Separate decoder. Use standard binary64 packing and a library CRC, with
+# no Rust codec or links to the controller's internally computed checksum.
+import binascii
+def checksum(t,position,velocity):
+    sec, ns = divmod(t,1_000_000_000)
+    cdr = pack("<4BII",0,1,0,0,sec,ns)
+    cdr += pack("<I12sII8s",10,b"base_link",1,6,b"slide")
+    cdr += pack("<I4xdI4xdI",1,position/1_000_000,1,velocity/1000,0)
+    need(len(cdr)==80,"wire size")
+    return binascii.crc_hqx(cdr,65535)
+
+def report_row(row,receipt,index):
+    tick,sent,stamp,um,v,flags,crc=receipt
+    need(tick==index==row[5] and (stamp,um,v,flags)==(row[2],*row[6:9]),"report identity")
+    need(stamp<=sent<=row[3],"report clock")
+    need(crc==checksum(stamp,um,signed(v)),"report CRC")
+    return pack("<IIhHH",sent-stamp,um,signed(v),flags,crc)
+
+def report_cases():
+    row=(10,11,12,14,0,1,130000,2**64-2,0)
+    receipt=[1,13,12,row[6],row[7],row[8],checksum(12,row[6],-2)]
+    need(len(report_row(row,receipt,1))==14,"report data width")
+    for field,value in enumerate([0,15,11,130001,1,1,receipt[-1]^1]):
+        bad=receipt.copy()
+        bad[field]=value
+        try: report_row(row,bad,1)
+        except ValueError: continue
+        raise ValueError("invalid readback accepted")
+    need(timing([(10,11,12,20,0)],10,10,1)[1]==[(0,0)],"inclusive final timestamp")
+    print("SERVO_REPORT_TESTS valid=1 refused=8")
+
+def report_proof(rows,receipts,start):
+    need(len(rows)==len(receipts)>0,"report coverage")
+    payload=bytearray()
+    late=0
+    for i,(r,p) in enumerate(zip(rows,receipts),1):
+        payload.extend(report_row(r,p,i))
+        boundary=start+((r[1]-start)//PERIOD+1)*PERIOD
+        late+=p[1]>=boundary
+    buf=base64.b64encode(zlib.compress(payload,9)).decode("ascii")
+    print("SERVO_REPORT",len(rows),hashlib.sha256(payload).hexdigest(),len(buf))
+    for offset in range(0,len(buf),3000):
+        print("SERVO_REPORT_CHUNK",offset,buf[offset:offset+3000])
+    print("SERVO_REPORT_GRID checked",len(rows),"sent_late",late,
+          "max_to_send_ns",max(p[1]-p[2] for p in receipts),
+          "max_readback_ns",max(r[3]-p[1] for r,p in zip(rows,receipts)),flush=True)
+
+
 def percentile(v,p):
     return sorted(v)[math.ceil(len(v)*p)-1]
 
@@ -85,6 +134,9 @@ def analyze():
     print("SERVO_CLOCK",len(ctrl),hashlib.sha256(report).hexdigest(),len(buf))
     for n in range(0,len(buf),3000):
         print("SERVO_CHUNK",n,buf[n:n+3000])
+    if COMPLETE:
+        report_cases()
+        report_proof(ctrl,read("report",7),start)
     # Bind every output to its actual source sample, model and image.
     end=start+period*count
     def second(t): return (t-start)//1_000_000_000
@@ -132,14 +184,17 @@ def analyze():
           "max_advice_age_ns",max(ages,default=0),"positions",len(set(x[6] for x in ctrl)),
           "reasons",sorted(Counter(x[17] for x in ctrl).items()),"max_pub_work_ns",max(r[3]-r[1] for r in ctrl))
     need(all(neural[k]>100 and frames[k]>=15 for k in range(SECONDS)),"overlap per second")
-    if SECONDS==60:
+    if SECONDS>=60:
         print("MINUTE_MOTION",*[moving[k] for k in range(SECONDS)],flush=True)
-        need(sum(frames.values())==1800 and all(frames[k]>=29 for k in range(SECONDS)),
+        need(sum(frames.values())==30*SECONDS and all(frames[k]>=29 for k in range(SECONDS)),
              "full camera workload")
         need(all(r[-1]==start+i*33_333_333 for i,r in enumerate(eyes)),
              "camera skipped an exposure")
-        need(all(sum(moving[j] for j in range(k,k+10))>30 for k in range(0,60,10))
-             and len(ages)>9000 and len(sources)>4500,"motion during every block")
+        need(all(sum(moving[j] for j in range(k,k+10))>30 for k in range(0,SECONDS,10))
+             and len(ages)>150*SECONDS and len(sources)>75*SECONDS,"motion during every block")
+    if COMPLETE:
+        need(all(frames[k]==30 and neural[k]==1000 for k in range(SECONDS)),
+             "full per-second inference and vision workload")
     need(len(set(s[6:] for s in net))>500 and len(set(r[2] for r in eyes))>20, "changing inference and pixels")
     need(len(ages)>1500 and len(sources)>750 and sum(moving.values())>30 and
          any(r[17]==3 and not r[7] for r in ctrl),"movement and obstacle controls")

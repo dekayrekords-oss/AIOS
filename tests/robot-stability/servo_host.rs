@@ -23,6 +23,16 @@ const MODEL: &[u8;vision_pixels::PARAM_BYTES] =
 struct Ram([u64;2048]);
 impl Ram {
     fn new()->Self { Self([0;2048]) }
+    #[cfg(servo_complete)]
+    fn journal(&mut self) -> (&slide_page::Report, &slide_page::History) {
+        // The mapped types cover distinct bytes [0,1024) and [1024,4096).
+        // Keep both borrows tied to this worker's exclusive backing storage.
+        let base = self.0.as_mut_ptr() as usize;
+        unsafe {
+            (slide_page::Report::mapped(base,4096).unwrap(),
+             slide_page::History::mapped(base,4096).unwrap())
+        }
+    }
     fn camera(&mut self)->&Camera {
         // The exclusive borrow retains the aligned, zero-filled storage for
         // this entire scope. Only the camera thread writes through this view.
@@ -147,6 +157,27 @@ fn eyes(clock:&Clock,cpu:usize,topic:&ResultPage,camera:&Camera,view:&ResultPage
     rows
 }
 
+#[cfg(servo_complete)]
+fn confirm(ctrl:&mut Controller, topic:&ResultPage, sent:u64, stamp:u64,
+           page:&slide_page::Report, history:&slide_page::History) -> [u64;7] {
+    let packet = topic.read().unwrap();
+    let wire: [u8;80] = core::array::from_fn(|i| packet[1+i/8].to_le_bytes()[i%8]);
+    let (s, um, speed) = slide_cdr::decode(&wire).unwrap();
+    let rail = &mut ctrl.rail;
+    assert_eq!((packet[0],s,um,speed,packet[11]),
+               (rail.tick,stamp,rail.um as u64,rail.speed,rail.data[5]));
+    let check = history.record_cdr(rail.tick, stamp, um, speed, &wire) as u64;
+    rail.data[16..26].copy_from_slice(&packet[1..11]);
+    rail.data[29] = rail.data[29].max(sent.checked_sub(stamp).unwrap());
+    page.publish(&rail.data);
+    let actual = page.read().unwrap();
+    let stored = history.sample(rail.tick).unwrap();
+    assert_eq!(actual,rail.data);
+    assert_eq!(stored,[actual[0],actual[1],actual[2],actual[3],check]);
+    assert_eq!(&actual[16..26],&packet[1..11]);
+    [stored[0],sent,stored[1],stored[2],stored[3],actual[5],stored[4]]
+}
+
 fn boundary_checks() {
     use slide_control::{Rail,Advice,HOLD};
     let mut r=Rail::new();
@@ -175,7 +206,132 @@ fn boundary_checks() {
     println!("SERVO_BOUNDARIES two_ms=true old_grid=true no_catchup=true");
 }
 
+// Replay only after all three live threads have returned. The wide
+// arithmetic, feature construction and two matrix products are separate
+// from the timed M1 implementation. These calls earn no timing credit.
+#[cfg(servo_complete)]
+mod reference {
+    use super::*;
+    const WEIGHTS: &[u8; 256*1024+4*1024] =
+        include_bytes!("revision-f/source/sdk/m1_infer/weights.bin");
+
+    fn rows<const N:usize>(name:&str, capacity:usize)->Vec<[u64;N]> {
+        let file = format!("servo-{name}.bin");
+        let info=std::fs::symlink_metadata(&file).unwrap();
+        let n=usize::try_from(info.len()).unwrap();
+        assert!(info.is_file() && n>0 && n<=capacity*N*8 && n%(N*8)==0);
+        let bytes=std::fs::read(&file).unwrap();
+        assert_eq!(n,bytes.len());
+        bytes.chunks_exact(8*N).map(|part| core::array::from_fn(|k| {
+            u64::from_le_bytes(part[8*k..8*k+8].try_into().unwrap())
+        })).collect()
+    }
+
+    fn scores(tick:u64,velocity:i64) -> [i32;4] {
+        // Position in mm and distance to the 500 mm end sum to 500.
+        // The feature generator observes only the low 31 bits. Compute
+        // modulo 2^31 at each step, including negative velocities.
+        let mask=0x7fff_ffff;
+        let mut x=[0i64;256];
+        let mut s=(tick*0x9e37_79b1+500)
+            .wrapping_add((velocity as u64).wrapping_mul(0x85eb_ca6b)) & mask;
+        for (i,v) in x.iter_mut().enumerate() {
+            s=(s*1_103_515_245 + 12_345 + i as u64) & mask;
+            *v=(s%251) as i64-125;
+        }
+        let (w1,w2)=WEIGHTS.split_at(256*1024);
+        let mut y=[0i64;4];
+        // |dot| <= 256 * 128 * 125. Even a full column of 1,024
+        // such activations times 128 fits exactly in i64.
+        for (h,row) in w1.chunks_exact(256).enumerate() {
+            let mut dot=0i64;
+            for (&w,&a) in row.iter().zip(&x) {
+                dot=dot.wrapping_add((w as i8 as i64).wrapping_mul(a));
+            }
+            if dot>0 {
+                for j in 0..4 { y[j]+=dot*(w2[j*1024+h] as i8 as i64); }
+            }
+        }
+        // The live network accumulates in two's-complement i32.
+        y.map(|z| z as i32)
+    }
+
+    fn check_advice(row:&[u64;10],ctrl:&[u64;19],seq:u64)->bool {
+        if row[0]!=seq || row[1]!=ctrl[5] || row[2]!=ctrl[2] ||
+           !(20_000..=480_000).contains(&ctrl[6]) ||
+           (ctrl[7] as i64).unsigned_abs()>160 || ctrl[5]>WINDOWS as u64 {
+            return false;
+        }
+        let speed=ctrl[7] as i64;
+        let votes=scores(ctrl[5],speed);
+        let dx=ctrl[6] as i64-250_000;
+        let clearance=166_000-dx.abs()-8*(dx.signum()*speed).max(0);
+        let braking=[312,1012,1837,2812,3887,5112,6462,7912,9512,11237]
+            .into_iter().filter(|&cut| clearance<=cut).count() as i64;
+        let influence=i64::from((votes[0].rem_euclid(21)-10).abs());
+        let offset=-dx.signum()*braking.max(influence);
+        row[5]==offset as u64 && row[6..]==votes.map(|v| v as u64)
+    }
+
+    fn check_view(row:&Words,ctrl:&[[u64;19]],seq:u64)->bool {
+        if row[0]!=seq || row[8]>ctrl.len() as u64 { return false; }
+        let pose=if row[8]==0 {
+            if seq!=1 { return false; }
+            (130_000,0)
+        } else {
+            let source=&ctrl[row[8] as usize-1];
+            if source[5]!=row[8] || source[2]>row[1] { return false; }
+            (source[6],source[7])
+        };
+        if (row[9],row[10])!=pose { return false; }
+        let mut img=[0;PIXELS];
+        vision_scene::snapshot(&mut img,seq,pose.0,false);
+        let check=vision_wire::pixel_check(&img);
+        let v=vision_pixels::classify(&img,MODEL);
+        [row[2],row[5],row[6],row[7]]==[check,v.label,v.rect.pack(),v.score]
+    }
+
+    pub(super) fn run() {
+        let ctrl=rows::<19>("control",WINDOWS);
+        let net=rows::<10>("brain",WINDOWS);
+        let expected=WINDOWS/1000*30;
+        let frames=rows::<12>("eyes",expected+1);
+        assert_eq!((ctrl.len(),net.len()),(WINDOWS,WINDOWS));
+        assert!((expected..=expected+1).contains(&frames.len()));
+        for (i,(sample,state)) in net.iter().zip(&ctrl).enumerate() {
+            let seq=i as u64+1;
+            assert_eq!(state[5],seq);
+            assert!(check_advice(sample,state,seq),"advice mismatch at {seq}");
+        }
+        for (i,packet) in frames.iter().enumerate() {
+            assert!(check_view(packet,&ctrl,i as u64+1),"image mismatch at {}",i+1);
+        }
+        let mid=WINDOWS/2;
+        let mut refused=0;
+        for field in [0,1,2,5,6,7,8,9] {
+            let mut bad=net[mid];
+            bad[field]^=1;
+            assert!(!check_advice(&bad,&ctrl[mid],mid as u64+1));
+            refused+=1;
+        }
+        let m=expected/2;
+        for field in [0,2,5,6,7,8,9,10] {
+            let mut bad=frames[m];
+            bad[field]^=if field==8 { u64::MAX } else { 1 };
+            assert!(!check_view(&bad,&ctrl,m as u64+1));
+            refused+=1;
+        }
+        println!("M1_REPLAY decisions={} votes={} offsets={} exposures={} refused={} retired=true",
+                 net.len(),4*net.len(),ctrl.len(),frames.len(),refused);
+    }
+}
+
 fn main() {
+    #[cfg(servo_complete)]
+    if std::env::args().skip(1).eq(["--verify-retired"].map(String::from)) {
+        reference::run();
+        return;
+    }
     boundary_checks();
     let lanes: Vec<_>=std::env::args().skip(1).map(|s|s.parse::<usize>().unwrap()).collect();
     assert!(lanes.len()==3 && lanes[0]!=lanes[1] && lanes[1]!=lanes[2] && lanes[0]!=lanes[2]);
@@ -183,7 +339,13 @@ fn main() {
     let (mut a,mut b,mut c,mut d)=(Ram::new(),Ram::new(),Ram::new(),Ram::new());
     let (camera,topic,reply,view)=(a.camera(),b.page(),c.page(),d.page());
     let mut trace = ready_rows::<19>(WINDOWS);
+    #[cfg(servo_complete)]
+    let mut reports = ready_rows::<7>(WINDOWS);
     let (start,inference,objects) = thread::scope(|scope| {
+        #[cfg(servo_complete)]
+        let mut bank = Ram::new();
+        #[cfg(servo_complete)]
+        let (page, history) = bank.journal();
         let model=scope.spawn(||brain(clock,lanes[1],topic,reply));
         let vision=scope.spawn(||eyes(clock,lanes[2],topic,camera,view));
         pin(lanes[0]);
@@ -207,6 +369,11 @@ fn main() {
             let proposal=reply.read();
             let decide=clock.now();
             ctrl.issue(edge,decide,sample,proposal,camera,topic).unwrap();
+            #[cfg(servo_complete)]
+            {
+                let sent = clock.now();
+                reports[n] = confirm(&mut ctrl,topic,sent,decide,page,history);
+            }
             let done=clock.now();
             let data=&ctrl.rail.data;
             let actual=topic.read().and_then(observation).unwrap();
@@ -223,6 +390,8 @@ fn main() {
     });
     save("servo-window.bin",&[[start,PERIOD_NS,WINDOWS as u64]]);
     save("servo-control.bin",&trace);
+    #[cfg(servo_complete)]
+    save("servo-report.bin",&reports[..trace.len()]);
     save("servo-brain.bin",&inference);
     save("servo-eyes.bin",&objects);
     println!("SERVO_RAW windows={} issues={} neural={} vision={} hardware=false",

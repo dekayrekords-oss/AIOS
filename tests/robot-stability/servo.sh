@@ -10,17 +10,23 @@ mode=()
 if [[ "$#" == 2 && "$1" == servo && "$2" == minute ]]; then
     profile=(--cfg servo_minute)
     mode=(minute)
+elif [[ "$#" == 2 && "$1" == servo && "$2" == complete ]]; then
+    profile=(--cfg servo_minute --cfg servo_complete)
+    mode=(complete)
+elif [[ "$#" == 2 && "$1" == servo && "$2" == soak ]]; then
+    profile=(--cfg servo_soak --cfg servo_complete)
+    mode=(soak)
 else
     test "$#" -eq 1
 fi
 cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "5d9256d52ff4fe09eac8ad07693cb601c808aff6f043f97b12c24793c8c3eb0f  servo.rs" | sha256sum --check
+echo "54c327d0630ca7aed0836d059025b8373659ffad114e4b747d44bc09d5254b50  servo.rs" | sha256sum --check
 echo "75d6d62f0d935a934a24d2d640df580f85051e19c275e830e79c8d6362fba4a1  servo_infer.rs" | sha256sum --check
-echo "34104b722171f4fa8e656d92ace56490673339dbac48cd89eca7b96d8060ee46  servo_host.rs" | sha256sum --check
-echo "e929deefddf4ac76e1678d64da703c855414f2651adb1c1c796c40d4c0d3b37c  servo_check.py" | sha256sum --check
-echo "e82334883c85136b81efe65f5261b8fef3063acc970ddc2ee96c2473918fbcf2  servo_lanes.py" | sha256sum --check
+echo "3d5278bc57c4e78de900dd2ae55489d49206be1ceb90ec2ed78598815ff8559c  servo_host.rs" | sha256sum --check
+echo "19f385f8e68a4c324e27d8c1a48e617a319b71060de8e83e8395a4c73668e2d0  servo_check.py" | sha256sum --check
+echo "1cd1fc4a864a69e003bf81cab8b7db046b4191418a8d1da131b25a5129f70f82  servo_lanes.py" | sha256sum --check
 echo "bfc8aea0fefbb5ad606176168686aacea173a619c48d6bc77fa7ea431a64ca4c  fixtures.py" | sha256sum --check
 echo "2e1f30b8d14557f2a8c6911ff9bc87a82982ef0afaccffec722b1745b31fdf26  revision-f/checks/check.rs" | sha256sum --check
 echo "98fd0c3348b84151601e04b9302858ded74301ee9ff3b76a359c8d7333bd6041  $source_dir/sdk/m1_infer/weights.bin" | sha256sum --check
@@ -36,9 +42,21 @@ check_inputs
 (
     cd "$out"
     python3 -I -B "$work/servo_lanes.py" "$out/servo" "${mode[@]}"
+    protected=(servo-{control,window,eyes,brain}.bin)
+    if [[ "${mode[0]-}" == complete || "${mode[0]-}" == soak ]]; then
+        protected+=(servo-report.bin)
+    fi
+    (set -C; sha256sum "${protected[@]}" > servo-retired.sha256)
     python3 -I -B "$work/servo_check.py" "${mode[@]}" | tee "$out/servo.log"
+    if [[ "${mode[0]-}" == complete || "${mode[0]-}" == soak ]]; then
+        sha256sum --check --quiet servo-retired.sha256
+        timeout 180 "$out/servo" --verify-retired | tee -a "$out/servo.log"
+        grep -Eq '^M1_REPLAY .* refused=16 retired=true$' "$out/servo.log"
+    fi
+    sha256sum --check --quiet servo-retired.sha256
+    echo "SERVO_RETIRED unchanged=${#protected[@]}"
 )
 sha256sum --check --quiet "$out/servo-bind"
 check_inputs
 echo "752 inputs verified after $1"
-grep -E '^(SERVO_GRID |SPACING_NS |SERVO_OVERLAP |SERVO_POLICY |SERVO_PASS )' "$out/servo.log" >> "$GITHUB_STEP_SUMMARY"
+grep -E '^(SERVO_GRID |SPACING_NS |SERVO_OVERLAP |SERVO_POLICY |SERVO_REPORT_GRID |SERVO_PASS |M1_REPLAY )' "$out/servo.log" >> "$GITHUB_STEP_SUMMARY"
