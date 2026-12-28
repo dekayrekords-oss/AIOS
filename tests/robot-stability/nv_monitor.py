@@ -637,6 +637,55 @@ def servo_placement_controls():
     print("SERVO_PLACEMENT layouts=97 refused=2",flush=True)
 
 
+def engine_mask(mask,layout,shared,lanes):
+    # Give the emulator event loop and its helpers one inherited home.
+    # The separately launched observer never leaves the service core.
+    need(len(mask)==4 and set(layout)==mask and len(lanes)==4 and len(shared)==2
+         and 0 in shared and len(set(layout.values()))==2,"engine topology")
+    desk,ctrl,model,vision=lanes
+    need(len(desk)==len(ctrl)==len(model)==1 and desk|model==shared and
+         not ctrl&shared and ctrl<=mask and vision==mask-shared-ctrl and
+         shared=={i for i in mask if layout[i]==layout[0]},"engine isolation")
+    io=mask-shared-ctrl
+    need(len(io)==1 and io==vision and not io&ctrl,"engine sibling")
+    return io
+
+
+def engine_controls():
+    import itertools
+    mask={0,1,2,3}
+    good=0
+    for a,b,c,d in itertools.permutations(mask):
+        if a!=0: continue
+        topology={i:(0,int(i in {c,d})) for i in mask}
+        for x,y in ((a,b),(b,a)):
+            plan=({x},{c},{y},{d})
+            assert engine_mask(mask,topology,{a,b},plan)=={d}
+            good+=1
+    base=({0},{2},{1},{3})
+    layout={i:(0,i//2) for i in mask}
+    bad=[(mask-{3},layout,{0,1},base),(mask,layout,{0,3},base),
+         (mask,layout,{0,1},base[:3]),(mask,dict(layout,extra=(0,0)),{0,1},base),
+         (mask,{n:(0,0) for n in mask},{0,1},base)]
+    for i,v in [(0,{1}),(1,{1}),(1,{2,3}),(2,{3}),(3,mask),(3,{0,1})]:
+        bad.append((mask,layout,{0,1},base[:i]+(v,)+base[i+1:]))
+    for i,v in [(3,{2}),(3,mask-{2}),(1,{3})]:
+        bad.append((mask,layout,{0,1},base[:i]+(v,)+base[i+1:]))
+    for case in bad:
+        try:
+            engine_mask(*case)
+        except RuntimeError:
+            continue
+        raise AssertionError("accepted unsafe engine mask")
+    assert (good,len(bad))==(12,14)
+    print("ENGINE_LAYOUTS valid=12 refused=14",flush=True)
+
+
+def restore_observer(shared):
+    os.sched_setaffinity(0,shared)
+    need(os.sched_getaffinity(0)==shared,"observer not restored")
+
+
 @contextlib.contextmanager
 def workers():
     before = os.sched_getaffinity(0)
@@ -648,6 +697,7 @@ def workers():
     dispatch_controls()
     reserved_controls()
     distinct_controls()
+    engine_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
     time.sleep(12)
@@ -672,7 +722,7 @@ def workers():
     try:
         os.sched_setaffinity(0, shared)
         need(os.sched_getaffinity(0)==shared, "harness placement")
-        yield shared, lanes
+        yield shared, lanes, engine_mask(before,layout,shared,lanes)
     finally:
         os.sched_setaffinity(0, before)
         need(os.sched_getaffinity(0)==before, "harness placement restore")
@@ -716,7 +766,7 @@ def slice_controls():
 class Placement:
     def __init__(self, child, masks):
         self.child = child
-        self.shared, self.lanes = masks
+        self.shared, self.lanes, self.io = masks
         self.tasks = {}
         self.base = Path("/proc",str(child.pid),"task")
 
@@ -754,7 +804,7 @@ class Placement:
              struct.calcsize("P")==8 and ct.sizeof(ct.c_long)==8, "scheduler ABI")
         if leader:
             tid = self.child.pid
-            anchor, mask = self.leader_key, self.shared
+            anchor, mask = self.leader_key, self.io
             prefix = "IO_"
         else:
             [tid] = [key for key,(n,_) in self.tasks.items() if n==lane]
@@ -791,7 +841,7 @@ class Placement:
         for n in range(4):
             tid = ids[n]
             key = self.owned(tid)
-            need(os.sched_getaffinity(tid)==self.shared, "inherited worker mask")
+            need(os.sched_getaffinity(tid)==self.io, "inherited worker mask")
             self.tasks[tid] = n,key
         for tid, (n,key) in self.tasks.items():
             need(os.path.samestat(key,self.owned(tid)), "changed vCPU")
@@ -810,6 +860,7 @@ class Placement:
         need(self.child.poll() is None and os.sched_getaffinity(0)==self.shared,
              "private processors")
         stats = {}
+        helpers = 0
         for name in os.listdir(self.base):
             tid = int(name)
             try:
@@ -818,13 +869,14 @@ class Placement:
                 need(tid not in self.tasks,"lost worker")
                 continue
             if tid not in self.tasks:
-                if not actual or not actual <= self.shared:
+                if actual != self.io:
                     # The task path comes only from the owned live child's task list.
                     # Preserve the original refusal. No helper is moved or signalled.
                     print("AUX_MASK_FAILURE", "member", (self.base/name).is_dir(),
                           "main", tid == self.child.pid, "seen", sorted(actual),
-                          "allowed", sorted(self.shared), flush=True)
-                need(actual and actual <= self.shared, "unexpected QEMU placement")
+                          "allowed", sorted(self.io), flush=True)
+                need(actual == self.io, "unexpected QEMU placement")
+                helpers += 1
                 continue
             n,key = self.tasks[tid]
             need(os.path.samestat(key, self.owned(tid)) and actual==self.lanes[n],
@@ -832,7 +884,10 @@ class Placement:
             info = (self.base/name/"schedstat").read_text()
             stats[n] = list(map(int, info.split()))
             need(len(stats[n])==3, "worker run counters")
-        need(sorted(stats)==[0,1,2,3], "worker census")
+        need(sorted(stats)==[0,1,2,3] and helpers>=1, "worker census")
+        need(os.path.samestat(self.leader_key,self.owned_leader()) and
+             os.sched_getaffinity(self.child.pid)==self.io,"changed leader")
+        print("ENGINE_CENSUS",next(iter(self.io)),helpers,flush=True)
         return stats
 
     def track_control(self, samples):
@@ -1234,15 +1289,27 @@ def operate(run, media, verify, masks):
         need(min(inherited)>2 and len(inherited)==len(set(inherited)), "monitor descriptor")
         launch = options(media, control.fileno())
         core.put(run / "started", b"one\n")
-        child = sp.Popen(launch, cwd=run, env=env, pass_fds=inherited,
-                         close_fds=True, start_new_session=True, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=err,
-                         bufsize=0)
+        shared, _, io = masks
+        need(os.sched_getaffinity(0)==shared,"launch service core")
+        # Linux applies the affinity to the calling thread. No preexec
+        # callback, privilege, command wrapper or other process is needed.
+        try:
+            os.sched_setaffinity(0,io)
+            need(os.sched_getaffinity(0)==io,"emulator placement")
+            child = sp.Popen(launch, cwd=run, env=env, pass_fds=inherited,
+                             close_fds=True, start_new_session=True, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=err,
+                             bufsize=0)
+        except BaseException:
+            restore_observer(shared)
+            raise
         vm = Monitor(child, channel)
         quit_ack = False
         handle = None
         try:
             handle = os.pidfd_open(child.pid)
             stack.callback(os.close, handle)
+            restore_observer(shared)
+            print("ENGINE_START",next(iter(io)),"observer",sorted(shared),flush=True)
             need(os.path.samefile("/proc/%d/exe" % child.pid, core.EMULATOR), "owned process")
             control.close()
             vm.cpu_policy = Placement(child, masks)
