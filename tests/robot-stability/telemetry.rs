@@ -12,6 +12,60 @@ use slide_page::MS;
 include!(env!("AFFINITY_SOURCE"));
 
 #[test]
+fn preannouncing_the_actual_arm_is_idempotent_and_never_rebinds_a_run() {
+    let mut checks=0;
+    for start in [0,1,200_000_000,u64::MAX] {
+        for second in [0,1,200_000_000,u64::MAX] {
+            let mut key=0;
+            assert_eq!(first_arm(&mut key,start),start!=0);
+            assert_eq!(key,start);
+            assert_eq!(first_arm(&mut key,second),start==0 && second!=0);
+            assert_eq!(key,if start==0 {second} else {start});
+            assert!(!first_arm(&mut key,second));
+            checks+=1;
+        }
+    }
+    println!("CAMERA_ARM sequences={checks}");
+}
+
+#[test]
+fn retained_timer_intervals_match_independent_stable_sort_after_retirement() {
+    let mut cases=0;
+    for seed in 0..7u64 {
+        let trace=TimerBank::<2048>::new();
+        let mut prev=100;
+        trace.note(1_000_000,prev,prev,prev,true);
+        let mut costs=Vec::new();
+        for j in 0..2200u64 {
+            let span=500+match seed {
+                0=>0, 1=>j, 2=>2200-j, 3=>if j==2047 { 1_000_000 } else { 0 },
+                _=>(j*239+seed*13+j*j*33)%(seed*4),
+            };
+            let end=prev+span;
+            trace.note(1_000_000,prev+4,prev+5,end,true);
+            if j<2048 { costs.push((j as usize,span)); }
+            prev=end;
+            if [0,1,31,62,63,64,68,122,1023,2046,2047,2048,2199].contains(&j) {
+                let mut sorted=costs.clone();
+                sorted.sort_by_key(|&(_,cost)|std::cmp::Reverse(cost));
+                let mut wanted:Vec<_>=sorted.iter().take(64).map(|v|v.0).collect();
+                wanted.sort();
+                let (ids,n)=trace.longest(j+1);
+                assert_eq!(&ids[..n],wanted.as_slice());
+                assert_eq!(n,64.min(costs.len()));
+                assert_eq!(trace.longest(0).1,0);
+                cases+=1;
+            }
+        }
+        assert!(trace.row(2048).is_none());
+        assert_eq!(trace.slow.load(Relaxed),2200);
+        assert_eq!(trace.invalid.load(Relaxed),0);
+    }
+    assert_eq!(cases,91);
+    println!("IRQ_RETAIN cases={cases} capacity=2048 report=64");
+}
+
+#[test]
 fn released_camera_has_one_real_closing_interval() {
     use slide_page::SERVO_NS;
     let arm=4_000_000_000;

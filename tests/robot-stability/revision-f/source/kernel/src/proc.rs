@@ -4345,25 +4345,27 @@ fn lab_irq_refresh(sg:&mut SchedGuard, tid:u16) {
     }
 }
 
-// In the 10 s audit, CPU 1 is the only writer. Append the first 64
+// In the 10 s audit, CPU 1 is the only writer. Append the first 2048
 // long intervals. An acquire snapshot never reads an uncommitted row.
 // No shared locks, allocation, output or scheduler policy in this probe.
 const TIMER_LIMIT: usize = 64;
-struct TimerTrace {
+#[cfg(test)]
+type TimerTrace = TimerBank<TIMER_LIMIT>;
+struct TimerBank<const CAP:usize> {
     last: LabWord,
     count: LabWord,
     slow: LabWord,
     invalid: LabWord,
-    rows: [[LabWord; 6]; TIMER_LIMIT],
+    rows: [[LabWord; 6]; CAP],
 }
-impl TimerTrace {
+impl<const CAP:usize> TimerBank<CAP> {
     const fn new() -> Self {
         Self {
             last: LabWord::new(0),
             count: LabWord::new(0),
             slow: LabWord::new(0),
             invalid: LabWord::new(0),
-            rows: [const { [const { LabWord::new(0) }; 6] }; TIMER_LIMIT],
+            rows: [const { [const { LabWord::new(0) }; 6] }; CAP],
         }
     }
     // Local APIC timer gates keep IF cleared through EOI. No nesting.
@@ -4379,7 +4381,7 @@ impl TimerTrace {
         let before=if last==0 {enter} else {last};
         if done-before<hz.div_ceil(2000) { return; }
         let index=self.slow.load(Ordering::Relaxed);
-        if index<TIMER_LIMIT as u64 {
+        if index<CAP as u64 {
             for (out,v) in self.rows[index as usize].iter().zip([n,before,enter,eoi,done,u64::from(user)]) {
                 out.store(v,Ordering::Relaxed);
             }
@@ -4391,8 +4393,31 @@ impl TimerTrace {
         let row=self.rows.get(index)?;
         Some(core::array::from_fn(|j| row[j].load(Ordering::Relaxed)))
     }
+    // Select only after retirement. Longest durations win, earlier rows
+    // break ties. Return source positions in acquisition order.
+    fn longest(&self, observed:u64) -> ([usize;TIMER_LIMIT],usize) {
+        let mut ids=[0usize;TIMER_LIMIT];
+        let mut costs=[0u64;TIMER_LIMIT];
+        let mut n=0;
+        for i in 0..observed.min(CAP as u64) as usize {
+            let Some(row)=self.row(i) else { break };
+            let span=row[4]-row[1];
+            let mut j=n;
+            while j>0 && span>costs[j-1] {
+                if j<TIMER_LIMIT { costs[j]=costs[j-1]; ids[j]=ids[j-1]; }
+                j-=1;
+            }
+            if j<TIMER_LIMIT {
+                costs[j]=span;
+                ids[j]=i;
+                n=(n+1).min(TIMER_LIMIT);
+            }
+        }
+        ids[..n].sort_unstable();
+        (ids,n)
+    }
 }
-static TIMER_TRACE: TimerTrace = TimerTrace::new();
+static TIMER_TRACE: TimerBank<2048> = TimerBank::new();
 
 #[inline]
 pub(crate) fn servo_irq_probe() -> bool {
@@ -4411,8 +4436,10 @@ pub(crate) fn servo_irq_report() {
     crate::kprintln!("[TIMER] count={} slow={} invalid={} off={}",
         TIMER_TRACE.count.load(Ordering::Acquire),slow,TIMER_TRACE.invalid.load(Ordering::Acquire),
         LAB_IRQ_OWNER.load(Ordering::Acquire)==u32::MAX && WAIT_ACTIVE.load(Ordering::Acquire)==0);
-    for i in 0..slow.min(TIMER_LIMIT as u64) as usize {
-        if let Some(x)=TIMER_TRACE.row(i) {
+    let (ids,n)=TIMER_TRACE.longest(slow);
+    crate::kprintln!("[TIMER_BANK] observed={} stored={} selected={}",slow,slow.min(2048),n);
+    for (i,&j) in ids[..n].iter().enumerate() {
+        if let Some(x)=TIMER_TRACE.row(j) {
             crate::kprintln!("[TIMER] {} {} {} {} {} {} {}",i,x[0],x[1],x[2],x[3],x[4],x[5]);
         }
     }

@@ -91,6 +91,12 @@ fn emit_trace(bytes:&[u8]) {
     }
 }
 
+fn first_arm(announced:&mut u64, arm:u64) -> bool {
+    if *announced!=0 || arm==0 { return false; }
+    *announced=arm;
+    true
+}
+
 pub struct Display<'a> {
     pub reading: Reading,
     pub cap: u64,
@@ -144,6 +150,14 @@ impl Feed {
     pub fn for_servo() -> Result<Self, &'static str> {
         let mut feed=Self::new()?;
         feed.backlog=Some(TraceBatch::reserve()?);
+        // Touch the camera renderer in storage that has no published ID.
+        // This is prior to the grant and does not advance the sensor.
+        let scratch: &mut Rgb=(&mut feed.frames[..PIXELS]).try_into().map_err(|_|"camera geometry")?;
+        for seq in [1,19,37] {
+            scene::snapshot(scratch,seq,130_000,true);
+            let _=core::hint::black_box(&*scratch);
+        }
+        scratch.fill(0);
         Ok(feed)
     }
     fn record(&mut self,kind:u8,values:&[u64]) {
@@ -153,6 +167,14 @@ impl Feed {
             if let Some(marker)=batch.push(kind,values) { trace(b'L',&marker); }
         } else {
             trace(kind,values);
+        }
+    }
+    // In the servo profile, send the start marker in the existing
+    // lead time, after the lease is fixed. Exposing the first real image
+    // still requires the original clock, sequence and freshness checks.
+    pub(super) fn announce(&mut self, arm:u64, lab:bool) {
+        if first_arm(&mut self.armed_at,arm) {
+            trace(b'A', &[arm, PERIOD, TTL, W as u64, H as u64, lab as u64]);
         }
     }
     pub fn service(
@@ -167,12 +189,7 @@ impl Feed {
         if arm == 0 || now < arm {
             return;
         }
-        if self.armed_at == 0 {
-            // Receipts can be ready before the first joint publication.
-            // Start the trace independently of the first valid exposure.
-            self.armed_at = arm;
-            trace(b'A', &[arm, PERIOD, TTL, W as u64, H as u64, lab as u64]);
-        }
+        self.announce(arm,lab);
         if self.armed_at == arm {
             self.expose(cam, source, now, lab);
         }

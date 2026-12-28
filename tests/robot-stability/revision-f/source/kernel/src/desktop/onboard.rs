@@ -618,6 +618,11 @@ impl Pair {
             self.limits[0] = start + 20 * MS;
             self.limits[1] = end;
             self.publish_window();
+            if self.limits[2]!=0 && super::robot_port::servo() {
+                if let Some(v)=self.sight.as_mut() {
+                    v.feed.announce(self.limits[0],true);
+                }
+            }
             self.masks_seen = true;
             if let Some(v) = &self.sight {
                 crate::kprintln!("[VISION] ready mask={} image_pages={}", v.mask, FRAME_PAGES);

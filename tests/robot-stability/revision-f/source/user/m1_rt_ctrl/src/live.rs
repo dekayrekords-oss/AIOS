@@ -270,6 +270,10 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
         let before=clock_ns();
         if has_lead(lease.arm,before,12*MS) && lease.live(before) {
             preflight(v,&rx,Some(&lease))?;
+            let check=clock_ns();
+            if has_lead(lease.arm,check,8*MS) && lease.live(check) {
+                crate::slide_page::rehearse_timing().ok_or(65isize)?;
+            }
         }
         let mut due=lease.arm;
         let mut skipped=0;

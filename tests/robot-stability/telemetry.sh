@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "14a68ecefdae582589b973337a71ece55043062d342fdec209e15a4437f3f361  telemetry.rs" | sha256sum --check
+echo "8eeaaba3fa46f42118d3fbe24395d4ba8b3be366e487686fdec2e384f3c0995a  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -157,6 +157,21 @@ loop=ctrl[ctrl.index("'run: loop {"):]
 assert loop.index("let now = clock_ns();") < loop.index("if !lease.live(now)") < loop.index("if now < due") < loop.index("let cycles = poll_wait_cycles(") < loop.index("for _ in 0..16") < loop.index("break 'run;") < loop.index("!poll_again(") < loop.index("continue;") < loop.index("let sensed = input") < loop.index("if vision && !lease.live(now)") < loop.index("grid.release_after_sample")
 assert 'if vision && lease.lab {' in ctrl and 'poll_budget={:?}' in src
 feed=Path("revision-f/source/kernel/src/desktop/vision_feed.rs").read_text()
+ix=feed.index("fn first_arm(")
+code+=feed[ix:feed.index("\n}",ix)+2]+"\n"
+assert feed.count("trace(b'A',")==1
+decl=feed[feed.index("pub(super) fn announce("):feed.index("pub fn service(")]
+assert "first_arm(&mut self.armed_at,arm)" in decl and "trace(b'A'," in decl
+assert "self.expose(" not in decl and "publish(" not in decl
+service=feed[feed.index("pub fn service("):]
+assert service.index("now < arm")<service.index("self.announce(arm,lab)")<service.index("if self.armed_at == arm")<service.index("self.expose(")
+pref=feed[feed.index("pub fn for_servo()"):feed.index("fn record(")]
+assert "scene::snapshot(scratch" in pref and "scratch.fill(0)" in pref and not any(op in pref for op in ("publish(","trace(",".record(",".ids[",".slot"))
+armed=src[src.index("self.limits[0] = start + 20 * MS;"):]
+assert armed.index("self.publish_window();")<armed.index("super::robot_port::servo()")<armed.index("v.feed.announce(")<armed.index("self.masks_seen = true;")
+assert lab.index("preflight(v,&rx,Some(&lease))")<lab.index("has_lead(lease.arm,check,8*MS) && lease.live(check)")<lab.index("rehearse_timing()")<lab.index("let mut due=lease.arm;")
+assert "static TIMER_TRACE: TimerBank<2048>" in proc
+assert proc.count("TIMER_TRACE.longest(")==1 and proc.index("pub(crate) fn servo_irq_report(")<proc.index("TIMER_TRACE.longest(")
 assert "pub const WIDTH: usize = 23;" in wire
 assert "let sight = vision.then(|| Sight::new(fast)).transpose()?;" in src
 assert "feed: if servo { Feed::for_servo()? } else { Feed::new()? }" in src
@@ -178,6 +193,8 @@ grep -Fq 'READ_PEAK_REFUSALS rejected=9 sealed=1' "$out/wire.log"
 grep -Fq 'WIRE_BATCH rows=903 bytes=86688 marker=120' "$out/wire.log"
 grep -Fq 'WIRE_BATCH_REFUSAL shapes=6 short=192 full=1 oversized=1' "$out/wire.log"
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
+grep -Fq "CAMERA_ARM sequences=16" "$out/wire.log"
+grep -Fq "IRQ_RETAIN cases=91 capacity=2048 report=64" "$out/wire.log"
 grep -Fq "IRQ_PHASE rows=64 observed=129 rejected=5" "$out/wire.log"
 grep -Fq "AI_IDLE notifications=4097 revocations=8" "$out/wire.log"
 grep -Fq "REAL_CLOSE gates=1280 limits=3" "$out/wire.log"
