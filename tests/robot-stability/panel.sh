@@ -10,7 +10,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the reviewed and pinned preparation only. No old suites run.
 source <(sed -n '1,46p' tests/robot-stability/run.sh)
-echo "d34be76b7e2a3cf5770583bec80da408d2f7b09d59e31bd3ff77725eb665232b  panel.rs" | sha256sum --check
+echo "ae255190fa94a11892be3cb8bd59c9ddf418fbb257534bf56bad2acdc04b733a  panel.rs" | sha256sum --check
 echo "2e1f30b8d14557f2a8c6911ff9bc87a82982ef0afaccffec722b1745b31fdf26  revision-f/checks/check.rs" | sha256sum --check
 sha256sum panel.rs revision-f/source/kernel/src/desktop/{robot_paint,vision_feed,scanout}.rs
 train

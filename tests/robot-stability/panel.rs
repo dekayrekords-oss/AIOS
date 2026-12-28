@@ -259,3 +259,68 @@ mod end_to_end {
         println!("PANEL_VERIFIED");
     }
 }
+
+#[test]
+fn servo_capture_requires_exact_opt_in_and_preserves_default() {
+    use bootcfg::{FwCfgPort, FILE_DIR_SELECT};
+    struct Fake {
+        key: u16,
+        pos: usize,
+        dir: Vec<u8>,
+        body: Vec<u8>,
+    }
+    impl FwCfgPort for Fake {
+        fn select(&mut self, key: u16) {
+            self.key = key;
+            self.pos = 0
+        }
+        fn read_byte(&mut self) -> u8 {
+            let src: &[u8] = match self.key {
+                0 => b"QEMU",
+                FILE_DIR_SELECT => &self.dir,
+                0x30 => &self.body,
+                _ => &[],
+            };
+            self.pos += 1;
+            src.get(self.pos - 1).copied().unwrap_or(0)
+        }
+    }
+    for (body, ok) in [
+        (b"khz-v1".as_slice(), true),
+        (b"khz-v1\0", true),
+        (b"KHZ-v1", false),
+        (b"khz-v2", false),
+        (b"khz-v1X", false),
+        (b"khz-v1\0\0", false),
+        (b"", false),
+    ] {
+        for key in [
+            "opt/aios.vision",
+            "opt/aios.serv",
+            "opt/aios.servo",
+            "opt/aios.servo-x",
+            "opt/aios.onboard",
+        ] {
+            let mut dir = 1u32.to_be_bytes().to_vec();
+            dir.extend((body.len() as u32).to_be_bytes());
+            dir.extend([0, 48, 0, 0]);
+            dir.extend(key.as_bytes());
+            dir.resize(68, 0);
+            let mut f = Fake {
+                key: 0,
+                pos: 0,
+                dir,
+                body: body.to_vec(),
+            };
+            assert_eq!(
+                robot_port::wants_servo(&mut f),
+                key == "opt/aios.servo" && ok
+            );
+            assert!(!robot_port::wants_vision(&mut f));
+            assert!(!robot_port::requested(&mut f));
+            assert_eq!(robot_port::profile(&mut f), 0);
+        }
+    }
+    assert!(!robot_port::servo());
+    assert!(!robot_port::enabled() && !robot_port::vision() && robot_port::onboard() == 0);
+}
