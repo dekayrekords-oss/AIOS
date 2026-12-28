@@ -50,6 +50,86 @@ fn main() {
         }
     }
     assert!(matches > 100 && inventory_clean());
+    preflight();
     println!("NV_ROUTE provider={} preferred={} products={} gsp_rows={} registered=0 fallback={}",
              driver::ID,preferred_abi().unwrap(),nv_rs_core::hardware::PRODUCTS.len(),matches,driver::FALLBACK);
+}
+
+fn check_text(want: driver::State) {
+    assert_eq!(driver::state(), want);
+    assert!(inventory_clean());
+    for width in 0..=32 {
+        let label = driver::status_text(width);
+        if width < 3 {
+            assert_eq!(label, None);
+        } else {
+            let label = label.unwrap();
+            assert!(label.is_ascii() && label.len() <= width && label.ends_with("CPU"));
+        }
+    }
+}
+
+fn preflight() {
+    use driver::{BootScan, State::*, ga102::PciFacts};
+    check_text(Unscanned);
+    assert_eq!(BootScan::default().publish(), Missing);
+    check_text(Missing);
+    assert_eq!(driver::status_text(21), Some("NVDriver v0.4.0 | CPU"));
+    let good = PciFacts {
+        vendor: 0x10de, device: 0x2204, revision: 0xa1, class_base: 3, class_sub: 0,
+        bars: [0xc0000000, 128 << 30, 0, 160 << 30, 0, 0],
+        bar_sizes: [16 << 20, 32 << 30, 0, 32 << 20, 0, 0],
+        bar_is_io: [false;6],
+        bar_is_64: [false,true,false,true,false,false],
+        bar_prefetch: [false,true,false,true,false,false],
+    };
+    let mut rejected = 0;
+    let mut scanner = BootScan::default();
+    assert_eq!(scanner.probe(&good,None).1,Unsupported);
+    assert_eq!(scanner.publish(),Unsupported);
+    check_text(Unsupported);
+    let mut single = BootScan::default();
+    assert_eq!(single.probe(&PciFacts {device:0x13bd, ..good},
+                            Some(0x1160_10de)).1, NeedsBackend);
+    assert_eq!(single.publish(), NeedsBackend);
+    check_text(NeedsBackend);
+
+    let mut mixed = BootScan::default();
+    assert_eq!(mixed.probe(&good,Some(0)).1, NeedsFirmware);
+    for i in [0,1,3] {
+        for mode in 0..7 {
+            let mut bad = good;
+            match mode {
+                0 => bad.bars[i] = 0,
+                1 => bad.bar_sizes[i] /= 2,
+                2 => bad.bar_is_io[i] = true,
+                3 => bad.bar_is_64[i] = !bad.bar_is_64[i],
+                4 => bad.bar_prefetch[i] = !bad.bar_prefetch[i],
+                5 => bad.bars[i] += 4096,
+                _ => bad.bars[i] = u64::MAX - (bad.bar_sizes[i] - 1),
+            }
+            let mut one = BootScan::default();
+            assert_eq!(one.probe(&bad, Some(0)).1, LayoutRefused);
+            assert_eq!(one.publish(), LayoutRefused);
+            assert_eq!(mixed.probe(&bad, Some(0)).1, LayoutRefused);
+            rejected += 1;
+        }
+    }
+    check_text(LayoutRefused);
+    for (idx,addr) in [(0, 1 << 32), (3,good.bars[1]), (3,good.bars[0])] {
+        let mut bad = good;
+        bad.bars[idx] = addr;
+        assert_eq!(mixed.probe(&bad, Some(0)).1, LayoutRefused);
+        rejected += 1;
+    }
+    assert_eq!(mixed.probe(&PciFacts {vendor:0x1234, ..good},Some(0)).1,Missing);
+    assert_eq!(mixed.probe(&PciFacts {device:0x25a2,class_sub:2,..good},
+                           Some(0x0b19_1028)).1,Unsupported);
+    assert_eq!(mixed.publish(), NeedsFirmware);
+    check_text(NeedsFirmware);
+    // A fresh empty walk must retire the last snapshot.
+    assert_eq!(BootScan::default().publish(), Missing);
+    check_text(Missing);
+    assert_eq!(rejected,24);
+    println!("NV_PREFLIGHT states=6 layout_refusals={} widths=33 inventory=empty maps=0",rejected);
 }

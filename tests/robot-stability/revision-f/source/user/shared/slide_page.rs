@@ -53,10 +53,13 @@ impl ServoLog {
         Some(unsafe { &*((base+4096) as *const Self) })
     }
 
-    pub fn put(&self, tick:u64, data:&[u64;15])->Option<()> {
-        let i=usize::try_from(tick.checked_sub(1)?).ok()?;
-        let row=self.0.get(i)?;
-        if data[0]!=tick || row.revision.load(Relaxed)!=0 { return None; }
+    #[cfg(not(target_os = "uefi"))]
+    pub fn output(&self, tick:u64)->Option<&Page<15>> {
+        self.0.get(usize::try_from(tick.checked_sub(1)?).ok()?)
+    }
+    #[cfg(not(target_os = "uefi"))]
+    pub fn put(row:&Page<15>,tick:u64,data:&[u64;15])->Option<()> {
+        if tick==0 || data[0]!=tick || row.revision.load(Relaxed)!=0 { return None; }
         row.publish(data);
         Some(())
     }

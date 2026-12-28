@@ -633,7 +633,7 @@ pub fn list_devices() -> alloc::vec::Vec<PciDevice> {
 pub fn enumerate() {
     // Reuse this one discovery pass. Never scan again to bind a driver.
     #[cfg(aios_nvdriver)]
-    let mut nv = aios_nvdriver::Discovery::default();
+    let mut nv = aios_nvdriver::BootScan::default();
     let mut count = 0usize;
     let mut visit = |d: &PciDevice| {
         count += 1;
@@ -659,8 +659,15 @@ pub fn enumerate() {
             let header = read_config_u32(d.bus, d.dev, d.func, 0x0c);
             let pair = ((header >> 16) & 0x7f == 0)
                 .then(|| read_config_u32(d.bus, d.dev, d.func, 0x2c));
-            let route = nv.offer(d.vendor, d.device, d.class_base, d.class_sub, pair);
-            let _ = write!(out, "    [NV] {:02X}:{:02X}.{} {:?}\r\n", d.bus, d.dev, d.func, route);
+            let facts = aios_nvdriver::ga102::PciFacts {
+                vendor: d.vendor, device: d.device, revision: d.revision,
+                class_base: d.class_base, class_sub: d.class_sub,
+                bars: d.bars, bar_sizes: d.bar_sizes, bar_is_io: d.bar_is_io,
+                bar_is_64: d.bar_is_64, bar_prefetch: d.bar_prefetch,
+            };
+            let (route, phase) = nv.probe(&facts, pair);
+            let _ = write!(out, "    [NV] {:02X}:{:02X}.{} {:?} {:?}\r\n",
+                           d.bus, d.dev, d.func, route, phase);
         }
         if let Some(bus) = d.secondary_bus {
             let _ = write!(out, "    -> bridge to bus {:02X}\r\n", bus);
@@ -672,8 +679,10 @@ pub fn enumerate() {
     {
         use aios_nvdriver::{inventory_clean, preferred_abi, COMMIT, FALLBACK, ID};
         info!("[NV] default={} commit={} preferred={} displays={} candidates={} inventory={} fallback={}",
-              ID, COMMIT, preferred_abi().unwrap_or("none"), nv.displays, nv.candidates,
+              ID, COMMIT, preferred_abi().unwrap_or("none"), nv.products.displays, nv.products.candidates,
               if inventory_clean() { "empty" } else { "unverified" }, FALLBACK);
+        let phase = nv.publish();
+        info!("[NV] state={:?} renderer=framebuffer compute=cpu", phase);
     }
 }
 

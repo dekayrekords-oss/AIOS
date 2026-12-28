@@ -53,6 +53,12 @@ impl Input<'_> {
     pub fn observation(&self) -> Option<[u64; 12]> {
         self.result.read()
     }
+    // A private empty gate and a private journal. The borrowed camera
+    // and result are read-only and the caller supplies a no-frame sample.
+    pub fn rehearsal<'a>(&'a self, journal: &'a Journal, t: u64) -> Input<'a> {
+        Input { camera: self.camera, result: self.result, journal,
+                gate: Gate::new(t), serial: 0 }
+    }
     pub fn servo_state(&self) -> (u64,u64,u64) {
         (self.gate.latest().id.seq,self.gate.cap,self.gate.reason)
     }

@@ -79,3 +79,112 @@ pub fn inventory_clean() -> bool {
     let mut card = [0xa5; 72];
     card_info(&mut card) == 0 && card == [0; 72] && profile::active().is_none()
 }
+
+// The existing AIOS GA102 rules are already pinned in the image catalog.
+// This path reads a copy of PCI facts. No BAR access, mapping or activation.
+#[path = "revision-f/source/kernel/src/gpu/nvidia/identify.rs"]
+pub mod ga102;
+use core::sync::atomic::{AtomicU8, Ordering};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum State {
+    Unscanned,
+    Missing,
+    Unsupported,
+    LayoutRefused,
+    NeedsBackend,
+    NeedsFirmware,
+}
+
+static BOOT: AtomicU8 = AtomicU8::new(State::Unscanned as u8);
+
+/// One enumeration can include several cards or functions. Retain the most
+/// advanced stage reached by any single card. No stage grants ownership.
+#[derive(Default)]
+pub struct BootScan {
+    pub products: Discovery,
+    refused_layout: bool,
+    vendor_backend: bool,
+    valid_layout: bool,
+}
+
+fn acceptable(b: ga102::BarLayout) -> bool {
+    let ranges = [(b.regs_phys, b.regs_bytes), (b.fb_phys, b.fb_bytes),
+                  (b.second_mmio_phys, b.second_mmio_bytes)];
+    for (i, &(start, bytes)) in ranges.iter().enumerate() {
+        let Some(end) = start.checked_add(bytes) else { return false; };
+        if !bytes.is_power_of_two() || start == 0 || start % bytes != 0
+            || (i == 0 && end > 1u64 << 32) {
+            return false;
+        }
+        // Earlier ranges have already passed checked_add.
+        for &(old, len) in &ranges[..i] {
+            if old < end && start < old + len { return false; }
+        }
+    }
+    ga102::fb_map_is_safe(b.regs_bytes) && !ga102::fb_map_is_safe(b.fb_bytes)
+}
+
+impl BootScan {
+    pub fn probe(&mut self, dev: &ga102::PciFacts, subsystem: Option<u32>) -> (Route, State) {
+        let route = self.products.offer(dev.vendor, dev.device, dev.class_base,
+                                        dev.class_sub, subsystem);
+        let state = match route {
+            Route::Other => State::Missing,
+            Route::Refused | Route::Unknown => State::Unsupported,
+            Route::NeedsVendorBackend(_) => {
+                self.vendor_backend = true;
+                State::NeedsBackend
+            }
+            Route::NeedsGsp(_) => {
+                if ga102::classify(dev.vendor, dev.device) != ga102::NvidiaKind::Ga102 {
+                    State::Unsupported
+                } else if ga102::identify(dev).is_ok_and(acceptable) {
+                    self.valid_layout = true;
+                    State::NeedsFirmware
+                } else {
+                    self.refused_layout = true;
+                    State::LayoutRefused
+                }
+            }
+        };
+        (route, state)
+    }
+
+    pub fn publish(self) -> State {
+        let state = if self.valid_layout { State::NeedsFirmware }
+            else if self.refused_layout { State::LayoutRefused }
+            else if self.vendor_backend { State::NeedsBackend }
+            else if self.products.displays != 0 { State::Unsupported }
+            else { State::Missing };
+        BOOT.store(state as u8, Ordering::Release);
+        state
+    }
+}
+
+/// A fixed-sized read, independent of the PCI controller and render thread.
+pub fn state() -> State {
+    match BOOT.load(Ordering::Acquire) {
+        1 => State::Missing,
+        2 => State::Unsupported,
+        3 => State::LayoutRefused,
+        4 => State::NeedsBackend,
+        5 => State::NeedsFirmware,
+        _ => State::Unscanned,
+    }
+}
+
+/// The last word always identifies the current compute path. A match in
+/// the upstream product list must never suggest acceleration to a user.
+pub fn status_text(columns: usize) -> Option<&'static str> {
+    let detailed = match state() {
+        State::Unscanned => "No PCI scan | CPU",
+        State::Missing => "NVDriver v0.4.0 | CPU",
+        State::Unsupported => "NV unsupported | CPU",
+        State::LayoutRefused => "NV BAR refused | CPU",
+        State::NeedsBackend => "NV needs vendor | CPU",
+        State::NeedsFirmware => "NV needs GSP | CPU",
+    };
+    [detailed, "NV v0.4.0 | CPU", "CPU"].into_iter().find(|s| s.len() <= columns)
+}

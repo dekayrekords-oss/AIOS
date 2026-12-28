@@ -40,6 +40,75 @@ fn controller_can_sleep(vision: bool, lab: bool, rate: u64, retry: bool, slack: 
     retry && slack && !(vision && lab && (100_000_000..=10_000_000_000).contains(&rate))
 }
 
+// Keep one machine-code path for startup verification and real releases.
+// The clock and the caller's destination pages remain distinct.
+#[inline(never)]
+fn publish_step(
+    v: &mut crate::vision::Input<'_>, rail: &mut Rail, tx: &mut aios_bus::LatestPublisher,
+    page: &Report, history: &History, row: &crate::slide_page::Page<15>,
+    sample: Option<[u64;12]>, wake: u64, now: u64, skipped: u64, polls: [u64;5], lost: u64,
+) -> Result<u64,isize> {
+    v.step(sample,rail,now,skipped,polls,Some(lost));
+    let wire=slide_cdr::encode(now,rail.um as u64,rail.speed).ok_or(39isize)?;
+    if tx.publish_polled(&wire,now,rail.tick)!=Ok(rail.tick) { return Err(40); }
+    let sent=clock_ns();
+    if sent<now { return Err(51); }
+    history.record(rail.tick,now,rail.um as u64,rail.speed,&wire);
+    for (slot,src) in rail.data[16..26].iter_mut().zip(wire.chunks_exact(8)) {
+        *slot=u64::from_le_bytes(core::array::from_fn(|i|src[i]));
+    }
+    rail.data[29]=rail.data[29].max(sent-now);
+    page.publish(&rail.data);
+    let end=clock_ns();
+    let (frame,cap,why)=v.servo_state();
+    let d=&rail.data;
+    crate::slide_page::ServoLog::put(row,rail.tick,&[rail.tick,wake,now,sent,end,d[2],d[3],d[5],d[6],d[7],d[8],d[9],
+                    frame,cap|(why<<16),crate::slide_page::cdr_check(&wire) as u64]).ok_or(52isize)?;
+    Ok(end)
+}
+
+// Boot-time loopback. It has its own channel, state, safety journal and
+// report. It cannot access the real transmitter or publish a live sample.
+#[inline(never)]
+fn preflight(input: &crate::vision::Input<'_>) -> Result<(),isize> {
+    use aios_bus::{Region,Config,LatestPublisher};
+    use crate::slide_page::{Page, SENSOR_TTL};
+    use crate::vision_wire::Journal;
+    #[repr(C,align(64))]
+    struct Scratch {
+        topic: [u8;8192],
+        report: [u8;4096],
+        receipts: [u8;4096],
+        row: [u8;128],
+    }
+    let mut local = Scratch {
+        topic:[0;8192], report:[0;4096], receipts:[0;4096], row:[0;128],
+    };
+    // All fields are exclusive, initialized and 64-byte aligned. History
+    // occupies the disjoint final 3072 bytes of the report, as in operation.
+    let region = unsafe { Region::init(local.topic.as_mut_ptr(),8192,
+        Config::latest(bus::CDR,1,128).with_max_age_ns(SENSOR_TTL)) }.map_err(|_|53isize)?;
+    let mut shadow=unsafe { LatestPublisher::new(region) }.map_err(|_|54isize)?;
+    let base=local.report.as_mut_ptr() as usize;
+    let page=unsafe { Report::mapped(base,4096) }.ok_or(55isize)?;
+    let hist=unsafe { History::mapped(base,4096) }.ok_or(56isize)?;
+    let journal=unsafe { Journal::mapped(local.receipts.as_mut_ptr() as usize,4096) }.ok_or(57isize)?;
+    let row=unsafe { Page::<15>::mapped(local.row.as_mut_ptr() as usize,128) }.ok_or(58isize)?;
+    let mut rail=Rail::new();
+    let mut raw=[0u64;12];
+    raw[11]=crate::vision_wire::READY;
+    let start=clock_ns();
+    let mut v=input.rehearsal(journal,start);
+    let stop=publish_step(&mut v,&mut rail,&mut shadow,page,hist,row,
+                           Some(raw),start,start,0,[0;5],0)?;
+    let r=row.read().ok_or(59isize)?;
+    let sealed=page.read().ok_or(60isize)?;
+    if start==0 || stop<start || r[..3]!=[1,start,start] || r[4]!=stop ||
+        r[6]!=0 || r[7]&1==0 || r[12]!=0 || sealed!=rail.data ||
+        sealed[0]!=1 || sealed[1]!=start || sealed[3]!=0 { return Err(61); }
+    Ok(())
+}
+
 pub(super) fn init(argc: isize, argv: *const *const u8) -> Result<(), isize> {
     let [observation, advice] = bus::args(argc, argv)?;
     bus::initialize(observation, bus::CDR)?;
@@ -65,6 +134,9 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
     // The history occupies only the disjoint tail of the report mapping.
     let history =
         unsafe { History::mapped(map.base() as usize, map.mapped_len()) }.ok_or(37isize)?;
+    if vision && map.mapped_len()==4096*crate::slide_page::SERVO_PAGES as usize {
+        preflight(input.as_ref().ok_or(62isize)?)?;
+    }
     let mut rail = Rail::new();
     rail.data[31] = READY;
     let lease = bus::Lease::open(window, || page.publish(&rail.data))?;
@@ -129,22 +201,9 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
                 if i.trace_id!=a.tick || i.stamp_ns!=a.sensed || i.seq!=a.seq { return Err(38); }
                 rail.accept_servo(a,now);
             }
-            v.step(sample,&mut rail,now,skipped,polls,Some(edge.skipped+u64::from(overrun)));
-            let wire=slide_cdr::encode(now,rail.um as u64,rail.speed).ok_or(39isize)?;
-            if tx.socket.publish_polled(&wire,now,rail.tick)!=Ok(rail.tick) { return Err(40); }
-            let sent=clock_ns();
-            if sent<now { return Err(51); }
-            history.record(rail.tick,now,rail.um as u64,rail.speed,&wire);
-            for (slot,src) in rail.data[16..26].iter_mut().zip(wire.chunks_exact(8)) {
-                *slot=u64::from_le_bytes(core::array::from_fn(|i|src[i]));
-            }
-            rail.data[29]=rail.data[29].max(sent-now);
-            page.publish(&rail.data);
-            let end=clock_ns();
-            let (frame,cap,why)=v.servo_state();
-            let d=&rail.data;
-            log.put(rail.tick,&[rail.tick,wake,now,sent,end,d[2],d[3],d[5],d[6],d[7],d[8],d[9],
-                            frame,cap|(why<<16),crate::slide_page::cdr_check(&wire) as u64]).ok_or(52isize)?;
+            let row=log.output(rail.tick+1).ok_or(52isize)?;
+            let end=publish_step(v,&mut rail,&mut tx.socket,page,history,row,
+                sample,wake,now,skipped,polls,edge.skipped+u64::from(overrun))?;
             overrun=end>=edge.next_ns;
             due=edge.next_ns;
         }

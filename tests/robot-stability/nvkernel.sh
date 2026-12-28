@@ -31,8 +31,8 @@ for target in x86_64-unknown-linux-gnu x86_64-unknown-uefi; do
 done
 
 work="$1"
-echo "dc53d9d401e5bf630d84a69349393ac05e4ab982e1461e801f2545958c42daaa  $work/nvdriver.rs" | sha256sum --check
-echo "c9768c8ba1799cd43bf42865486c7749351212c4de4609d609ba4cccfafe2ea1  $work/nvcheck.rs" | sha256sum --check
+echo "9992cffcdcb0378f0ba29a97fc70874227119ee96dcda8d917dbfb3ee4f6a2e4  $work/nvdriver.rs" | sha256sum --check
+echo "fad886696338cba8cbc86ac7a21f66e99cda61363a9ec28e9e779166e835a266  $work/nvcheck.rs" | sha256sum --check
 host="$out/x86_64-unknown-linux-gnu"
 uefi="$out/x86_64-unknown-uefi"
 rustc +1.100.0 --edition=2024 -Dwarnings -C panic=abort -O -L dependency="$host" \

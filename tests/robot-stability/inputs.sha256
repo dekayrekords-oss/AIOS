@@ -157,7 +157,7 @@ c65210bdc24b898334e6ae69dab76607f0ad3b4e869a1b41128e11a34d7a6a6a  revision-f/sou
 31aef252aac0229258e4bb6d81dbb75173dbcb8b4bdd2b06ad5369f3f762468e  revision-f/source/kernel/src/desktop/scanout.rs
 63ee85177d7b0ddee87f924e667b836b82e06b0773606aedeb2266b5813d70df  revision-f/source/kernel/src/desktop/scanout_device.rs
 05b2100c530959641eac9bd542e6fe7bbd2c82099a4bf368d6d2c6b767758e91  revision-f/source/kernel/src/desktop/session.rs
-a4fffc017882d129a428ff8ef7efb953b8da1f33b480b34e5ef4bf948438203d  revision-f/source/kernel/src/desktop/sysinfo.rs
+d8f949fade38f02d7f77b3871138feb45d14fa391eb77197b0733626c7c8365c  revision-f/source/kernel/src/desktop/sysinfo.rs
 488b544597df18ced7cf36c1f4f30647eba996f43b77db4c10a2059bf5398466  revision-f/source/kernel/src/desktop/terminal.rs
 d1a6be0a978a36ff033417641456bdfbfe9a8e78952f871ef77d5f7ef7d6dc36  revision-f/source/kernel/src/desktop/termwin.rs
 99e246098cb963c850d6407ff2a7c166a6c6362ca8ebe34f92937fa269ba83be  revision-f/source/kernel/src/desktop/topbar.rs
@@ -208,7 +208,7 @@ bd0d127d7d695493d549f8f484505c4d11ca28bc1404815eb592f993a9fa23c7  revision-f/sou
 74c07bf9db56c07595c131ff43a1a15a91e15cd79caf4951e3eacfdb23a14eb6  revision-f/source/kernel/src/graphics/surface.rs
 b713aeeac9fe15b9ea690d5399116c1a111b716966f9bfb370ab769f61f94182  revision-f/source/kernel/src/graphics/viewport.rs
 619f432c8a4aa7d844d5c692de6088a97ddbf73d283b5a54c9216de5de1ba896  revision-f/source/kernel/src/hardware/mod.rs
-e4ae062f9d870641695efc95027cbcc69f9c6a1cf611f558e2a2e82ea39e13ed  revision-f/source/kernel/src/hardware/pci.rs
+58e85c4bd417ab462f542b9a67875a79ae0c15675cc468a4529fbe0fe0ad6654  revision-f/source/kernel/src/hardware/pci.rs
 4d30010f8fe325592c58e5ffcf56a8b6e9b4a60d2c068db50d045a6192f4856d  revision-f/source/kernel/src/hardware/pci_config.rs
 8a6d6919ca677b424b6a2782dbf382fe910d592583b85979e4bcfe37675472c1  revision-f/source/kernel/src/hardware/pci_scan.rs
 dd3c327ec7591dadcf9e30083e51b38e9b469196e3f2f03bdc7080e7901f81a4  revision-f/source/kernel/src/input/aux_service.rs
@@ -698,11 +698,11 @@ c8950f8439c142fa7576e3d81a97fcde57477019d69b1c4e4cfdf666cf47f27e  revision-f/sou
 9aa3b246f693841f5ae35b4e1cbd5f4f3de7dc37c4a47f79ad63c50480f7a900  revision-f/source/user/m1_ai_worker/src/vision.rs
 4c2a6de56f794c0a730da7d6ed27c8fc3da4e6bcd546e891b36ad8c83aa3d12c  revision-f/source/user/m1_rt_ctrl/Cargo.toml
 22d2902cf360da6e9d879d5351b0a272fcf3b1d9ffb6ca3861612fb405a631f0  revision-f/source/user/m1_rt_ctrl/build.rs
-eb15e16f17378aa76425e986524ad1a82b5b21cabe7e6b29abb06017803c5da2  revision-f/source/user/m1_rt_ctrl/src/live.rs
+38b233c81451336ad6ac8073c8d348691a27fa13e1bf8d6672c20bd38ae2e178  revision-f/source/user/m1_rt_ctrl/src/live.rs
 e55b052d11ceb97213897ba8ddabfbc1dfd7e827a49e3a8b538fe0e6e54a31cb  revision-f/source/user/m1_rt_ctrl/src/main.rs
 3cfca89f765866e4f5db9f00adda5ea87037a91cb23e4ca0e391e1d43acd1af7  revision-f/source/user/m1_rt_ctrl/src/timing.rs
 41cb8afad789a39b5959fcaad750f1f615b6b444604fbfd4e92fd9730f870160  revision-f/source/user/m1_rt_ctrl/src/trace.rs
-d554573b260d59ff93f5290511f856c37983ed6a497511a7e6b00b7c2ac7c330  revision-f/source/user/m1_rt_ctrl/src/vision.rs
+541946499b916dfebdb939dc23f1d83ae8b91a6c6b048ebeba6025c0c496fef8  revision-f/source/user/m1_rt_ctrl/src/vision.rs
 2a7b5516b76c7d6dbd8ad5d5b8b8abf1882e59de06441c0c9a3a813ee051bb4f  revision-f/source/user/m2_llm_worker/Cargo.toml
 22d2902cf360da6e9d879d5351b0a272fcf3b1d9ffb6ca3861612fb405a631f0  revision-f/source/user/m2_llm_worker/build.rs
 ef004c1fc1179b8a83f72f3377cb0906070d2dd8aa5e812f691a96f40897fa59  revision-f/source/user/m2_llm_worker/src/main.rs
@@ -725,7 +725,7 @@ da437f0d6de41c54875caa0628eae554c9bda42986afa0f885dfe8c87a66866b  revision-f/sou
 be47ad99e765a5456239eb0a8f0e8bfb235fd32bbb3b5aa042d49c194ca8324c  revision-f/source/user/shared/slide_bus.rs
 1df0d6ec4c98e703113dafd404c0216482fcbd4b273341147db23fec6640a6c0  revision-f/source/user/shared/slide_cdr.rs
 f1a3f934d0aca318c246bbfc5af2d9ff09502d678d30003e38834cde6a2e9fd0  revision-f/source/user/shared/slide_control.rs
-9982a324bef2c30da3ff3d79a8deaf8ae9b1be3517cb74bce3122ded8c30a284  revision-f/source/user/shared/slide_page.rs
+3ce28918cfcf7ae6972ec649e8cc6046f06a3f9e33d63ffe1bb0ce29477b3ed4  revision-f/source/user/shared/slide_page.rs
 91bc968889d1a7e178ba3118acef130c9fff3b89cdfb710f1a6c2d705999e6a9  revision-f/source/user/shared/user.ld
 a2222b60cb48acc22ad91e2cfc6feb479715965f017b7cd7bf87f278fd1ef24d  revision-f/source/user/shared/vision_pixels.rs
 df81b64837530a24e97e5f0b91e2f6fc2fbab6fc17aa0e1e18a78adf9ceb90ee  revision-f/source/user/shared/vision_policy.rs

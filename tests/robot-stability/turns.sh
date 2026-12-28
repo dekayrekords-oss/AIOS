@@ -43,7 +43,7 @@ if [[ "$1" == "kernel" ]]; then
                 cmp "$binary" "kernel/embedded/$name"
             done
             summary "33 programs rebuilt. The public baseline supplies the separate SSE2 fixture."
-            echo "8c07bb52b290fba60b681e41b31c7853c5c950b1aefe209ae6d4cc4404a7d6e4  nvkernel.sh" | (cd "$work" && sha256sum --check); bash "$work/nvkernel.sh" "$work" 2>&1 | tee "$out/kernel.log"
+            echo "6f8b3575d34564c9217a195318564b30c9385da8d182363d75be06f98848c195  nvkernel.sh" | (cd "$work" && sha256sum --check); bash "$work/nvkernel.sh" "$work" 2>&1 | tee "$out/kernel.log"
             image="$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/aios-kernel.efi"
             test -s "$image"
             "${r[@]}" --test .github/host/embedded_inventory.rs -o "$out/inventory_tests"
