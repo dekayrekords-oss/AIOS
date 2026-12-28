@@ -31,9 +31,9 @@ PINS = {
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
     "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
-    "aios-kernel.efi": "2299939c84865a26a69b74a489b315ceaa1b50544fffc063301a6936580d5fef",
-    "from-fat.efi": "2299939c84865a26a69b74a489b315ceaa1b50544fffc063301a6936580d5fef",
-    "base.img": "e27d869835d6c12a702edcbd77b1a3174ada292ff7281586753eeee7669ddfe1"
+    "aios-kernel.efi": "87ca263d339af7f6fe9b4ab6df3bd4f83be5ed7f3b063df9deb0dc9b6a04b771",
+    "from-fat.efi": "87ca263d339af7f6fe9b4ab6df3bd4f83be5ed7f3b063df9deb0dc9b6a04b771",
+    "base.img": "7d62fef70f9743f1ef625916980b40662a1ebeac5476071807470cfd38e69198"
 }
 SOURCE = {
     "nv_capture.py": "83de731cc4d78a52b6f8aa1a24e5ec30f8accb12bbc98073d7e46c9c1f4752c2",
@@ -797,6 +797,10 @@ def retired(run):
          "unobserved timer path or failed restoration")
     need(int(solo[0]) > 1000, "expected sustained isolated timer activity")
     print("SERVO_IRQ bypassed", int(solo[0]), "locked", samples, "disabled", True)
+    reads=re.findall(rb"\[ONBOARD\] bsp_reads=([1-9]\d*) disabled=true",raw)
+    need(len(reads)==raw.count(b"[ONBOARD] bsp_reads=")==1 and int(reads[0])>=1000,
+         "expected bounded supervisor activity and restoration")
+    print("BSP_READ_WAITS",int(reads[0]),"disabled=true",flush=True)
     startup = re.findall(rb"\[ONBOARD\] startup resumed2=([1-9]\d*) resumed3=([1-9]\d*)", raw)
     loaded = re.findall(rb"\[ONBOARD\] loaded_ms=\[Some\((\d+)\), Some\((\d+)\), Some\((\d+)\)\]", raw)
     need(len(startup) == raw.count(b"[ONBOARD] startup ") == 1 and
