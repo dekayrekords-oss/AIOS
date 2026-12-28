@@ -35,7 +35,7 @@ PINS = {
     "base.img": "38238a72c96c264f6821080a58c599b709ba87016ca0648d46241925d49a6101"
 }
 SOURCE = {
-    "nv_capture.py": "49ead5468035386a6a9be3e9bb7879374f6d492a60bab9be07342c8dfe1c9b6c",
+    "nv_capture.py": "14e3e9cb9cb63ed86ad5eafd248c42902ca5ac9baca99ec03d691e1c9c8cb903",
     "display.py": "3bf7801e9b418b20b2217ce4e01b426dbf77b2691eb9305697b127a60d73d12e",
     "probe.py": "03bad089f00240fcd13c6fda6afe2c000899ac487159a648ee50734efd8b4a4e",
     "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
@@ -979,7 +979,8 @@ def audit_controls():
 def check_servo(run, log):
     source = run / "vision.bin"
     need(0 < source.stat().st_size <= 3*1024*1024, "bounded trace")
-    r = unpack(source.read_bytes())
+    events = source.read_bytes()
+    r = unpack(events)
     print("GUEST_BATCH records=%d bytes=%d rejected=%d marker=%d sum=%016x" % r["D"][0])
     arm, end, period, count = r["B"][0]
     need(arm > 0 and (end-arm, period, count) == (10**10, 1_000_000, 10_000), "contract")
@@ -1054,6 +1055,12 @@ def check_servo(run, log):
           "limited",capped,"confirmed_frames",len(confirmed),"moving_frames",overlap,"ros_verified",len(ctrl))
     need(len(confirmed) >= 100 and overlap >= 25 and moves >= 1000 and len(active) >= 500 and
          capped > 0 and stopped > 0 and len(r["P"]) > 0, "no meaningful overlap")
+    # The guest has been reaped. Only the parsed, typed synthetic lab channel
+    # is retained. Never include host state, serial logs, RAM or user input.
+    frozen = base64.b64encode(zlib.compress(events, 8)).decode("ascii")
+    print("EYE_RECEIPT",len(events),hashlib.sha256(events).hexdigest(),len(frozen))
+    for off in range(0,len(frozen),3000):
+        print("EYE_CHUNK",off,frozen[off:off+3000])
     return not missed and not late
 
 

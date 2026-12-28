@@ -90,6 +90,10 @@ class Feed:
     def __init__(self, channel):
         self.channel = channel
         self.started = threading.Event()
+        self.wanted = threading.Event()
+        self.stopping = threading.Event()
+        self.detached = threading.Event()
+        self.received = False
         self.pending = queue.Queue(4)
         self.completed = queue.SimpleQueue()
         self.thread = None
@@ -110,6 +114,14 @@ class Feed:
         self.check()
         print("SCANOUT_PEER local=1 gl=off input=none", flush=True)
 
+    def request(self, key):
+        self.check()
+        core.need(self.started.is_set() and self.thread.is_alive() and
+                  not self.wanted.is_set() and not self.stopping.is_set() and
+                  self.full == self.damage == self.captured == 0, "display request state")
+        self.pending.put_nowait(key)
+        self.wanted.set()
+
     def receive(self):
         self.context.push_thread_default()
         try:
@@ -118,6 +130,14 @@ class Feed:
                 stack.callback(console.close_sync, None)
                 core.need(console.get_capabilities() & Gio.DBusCapabilityFlags.UNIX_FD_PASSING,
                           "display descriptor passing")
+                # Keep the private transport authenticated, but do not stream
+                # the whole desktop during boot or the first four seconds.
+                # Only the guest exposure marker authorizes our one listener.
+                self.started.set()
+                core.need(self.wanted.wait(212), "display request deadline")
+                if self.stopping.is_set():
+                    return
+                core.need(self.pending.qsize() == 1, "expected one pending frame")
                 first, second = socket.socketpair(socket.AF_UNIX)
                 with first, second:
                     fds = Gio.UnixFDList.new()
@@ -136,13 +156,16 @@ class Feed:
                 core.need(key > 0, "register software screen")
                 stack.callback(listener.unregister_object, key)
                 listener.start_message_processing()
-                self.started.set()
-                self.loop.run()
+                if not self.stopping.is_set():
+                    self.loop.run()
+                if self.received:
+                    listener.flush_sync(None)
         except BaseException as exc:
             self.failure = exc
         finally:
             self.started.set()
             self.context.pop_thread_default()
+            self.detached.set()
 
     def handle(self, conn, sender, path, iface, method, args, request):
         try:
@@ -160,6 +183,8 @@ class Feed:
                     core.need(len(raw) == WIDTH*HEIGHT*4, "short color buffer")
                     end = time.monotonic_ns()
                     core.need(0 < end-key[3] < 400_000_000, "scanout deadline")
+                    core.need(not self.received and self.full == 1, "extra full frame")
+                    self.received = True
                     self.completed.put((key, end, raw))
             elif method == "Update":
                 # A patch never substitutes for a requested complete image.
@@ -169,6 +194,8 @@ class Feed:
             else:
                 core.need(method in ("MouseSet", "CursorDefine"), "unknown display method")
             request.return_value(GLib.Variant("()", ()))
+            if self.received:
+                self.loop.quit()
         except BaseException as exc:
             self.failure = exc
             request.return_dbus_error(NAME+"Invalid", "invalid screen")
@@ -176,6 +203,12 @@ class Feed:
 
     def close(self):
         if self.thread:
+            self.stopping.set()
+            self.wanted.set()
+            # Also wake a loop still crossing its entry check on abort.
+            source = GLib.idle_source_new()
+            source.set_callback(lambda *_: (self.loop.quit(), False)[1])
+            source.attach(self.context)
             self.loop.quit()
             self.thread.join(3)
             core.need(not self.thread.is_alive(), "scanout reader did not stop")
@@ -183,7 +216,9 @@ class Feed:
 
     def finish(self):
         self.check()
-        core.need(len(self.frames) == self.captured == 1 and self.full >= 1
+        core.need(self.detached.is_set() and self.received and self.wanted.is_set(),
+                  "display listener still attached")
+        core.need(len(self.frames) == self.captured == self.full == 1
                   and self.pending.empty() and self.completed.empty(), "scanout count")
         core.need(all(t <= s for t, s, _, _ in self.frames) and
                   all(a[1] < b[0] and a[3] < b[3] for a, b in zip(self.frames, self.frames[1:])),
@@ -242,13 +277,15 @@ def serve(peer, link, writer):
                 core.need(24 <= target <= seq < 2118 and last < 1 and
                           0 <= time.monotonic_ns()-ask < 400_000_000, "late display request")
                 path = base / ("sim%04d.ppm" % target)
-                feed.pending.put_nowait((target, seq, path, ask))
+                feed.request((target, seq, path, ask))
                 last += 1
             while True:
                 try:
                     (t, s, path, begin), end, raw = feed.completed.get_nowait()
                 except queue.Empty:
                     break
+                core.need(feed.detached.wait(.3), "display disconnect deadline")
+                feed.check()
                 image = ppm(raw, WIDTH, HEIGHT)
                 core.need(identity == core.ident(base, 0o700, True), "capture owner")
                 core.need(len(image) == FRAME and feed.captured < 1 and
