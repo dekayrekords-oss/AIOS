@@ -46,3 +46,87 @@ fn first_dispatch_is_charged_to_its_own_worker() {
     assert!(avoided > 0);
     println!("WIRE_AFFINITY checks=6048 early_revocations_prevented={avoided}");
 }
+
+#[path = "revision-f/source/user/shared/vision_policy.rs"]
+pub mod vision_policy;
+#[path = "revision-f/source/user/shared/vision_wire.rs"]
+pub mod vision_wire;
+
+use std::sync::atomic::{fence, AtomicU64, Ordering::{Relaxed, Release}};
+use vision_policy::{Gate, INVALID, OPEN};
+use vision_wire::{Camera, Prediction, Reading, ResultPage, PERIOD, PIXELS};
+
+const ARM: u64 = 1_000_000_000;
+
+#[repr(C, align(4096))]
+struct Ram([AtomicU64; 2048]);
+
+impl Ram {
+    fn zeroed() -> Self {
+        Self(core::array::from_fn(|_| AtomicU64::new(0)))
+    }
+
+    fn camera(&self) -> &Camera {
+        // Aligned atomic RAM, initialized to zero with one camera writer.
+        unsafe { Camera::mapped(self.0.as_ptr() as usize, core::mem::size_of::<Self>()).unwrap() }
+    }
+
+    fn result(&self) -> &ResultPage {
+        // The camera and result are always in separate allocations.
+        unsafe { ResultPage::mapped(self.0.as_ptr() as usize, 4096).unwrap() }
+    }
+}
+
+fn expose(camera: &Camera, seq: u64) -> [u64; 12] {
+    let ns = ARM + PERIOD * seq;
+    let reading = Reading {
+        id: camera.publish(seq, ns, &[0; PIXELS]).unwrap(),
+        start: ns + 1,
+        end: ns + 2,
+        pred: Prediction { score: 100, ..Prediction::default() },
+    };
+    let mut words = [0; 12];
+    words[..8].copy_from_slice(&reading.words());
+    words[8] = seq;
+    words
+}
+
+#[test]
+fn interrupted_single_slot_is_rejected_without_moving() {
+    // Force a reader between the writer's odd stamp and its commit at
+    // every word boundary. This is the old Page<12> layout, including
+    // the exact reader, vision policy and journal reason.
+    let mut holds = 0;
+    for cut in 0..=12 {
+        let image = Ram::zeroed();
+        let memory = Ram::zeroed();
+        let camera = image.camera();
+        let page: &slide_page::Page<12> = memory.result();
+        let mut gate = Gate::new(ARM);
+        for seq in 1..=3 {
+            let words = expose(camera, seq);
+            page.publish(&words);
+            assert!(gate.check(page.read(), camera, words[4]));
+        }
+        assert_eq!(gate.cap, OPEN);
+        let next = expose(camera, 4);
+        assert_eq!(memory.0[0].load(Relaxed), 6);
+        memory.0[0].store(7, Relaxed);
+        fence(Release);
+        for i in 0..cut {
+            memory.0[i+1].store(next[i], Relaxed);
+        }
+        let during = page.read();
+        assert!(during.is_none());
+        assert!(gate.check(during, camera, next[4]+1));
+        assert_eq!((gate.cap, gate.reason, gate.frames), (0, INVALID, 3));
+        holds += 1;
+        for i in cut..12 {
+            memory.0[i+1].store(next[i], Relaxed);
+        }
+        memory.0[0].store(8, Release);
+        assert_eq!(page.read(), Some(next));
+    }
+    assert_eq!(holds, 13);
+    println!("WIRE_LEGACY interrupted={holds} invalid={holds} unsafe_releases=0");
+}

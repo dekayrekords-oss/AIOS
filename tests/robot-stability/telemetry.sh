@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "7dbe5ba167c91a0e825e5b4247a27100a18b1ed4223878f854e9904c5574b500  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "a0dd8c931a9bde8e9a6e3733b406f55365e29d618a1f05ef5e6d4bc195999b81  telemetry.rs" | sha256sum --check
+echo "9d7aa0a5c4805d8cc756a4cd7243313889e7cbf08b85242268028f08df08a1f6  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -43,5 +43,6 @@ grep -Eq 'test result: ok. [1-9][0-9]+ passed; 0 failed; 0 ignored; 0 measured; 
 grep -Fq 'split_telemetry_orders_marks_at_packet_edges_with_four_fifos_only ... ok' "$out/wire.log"
 grep -Fq 'WIRE_TURN combinations=5460' "$out/wire.log"
 grep -Fq 'WIRE_COST modeled_before_ms=125 modeled_after_ms=100' "$out/wire.log"
+grep -Fq 'WIRE_LEGACY interrupted=13 invalid=13 unsafe_releases=0' "$out/wire.log"
 check_inputs
 echo "752 inputs verified after $1"
