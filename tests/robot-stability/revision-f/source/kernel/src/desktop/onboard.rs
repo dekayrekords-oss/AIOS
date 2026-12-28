@@ -758,11 +758,12 @@ impl Lab {
                     self.refreshed = now;
                 }
             }
+        }
+        let mut offer = protocol::fifo_turn(|bytes| port.chunk(bytes));
+        if self.uart {
             if self
                 .marks
-                .flush(now, &self.tx[..self.tx_len], &mut self.sent, |b| {
-                    port.chunk(b)
-                })
+                .flush(now, &self.tx[..self.tx_len], &mut self.sent, &mut offer)
             {
                 self.delivered += 1;
             }
@@ -896,6 +897,16 @@ impl Lab {
                     self.tx = b.data;
                     self.tx_len = b.len;
                     self.sent = 0;
+                    // Use only the unused part of this pass. Otherwise a
+                    // fresh reply waits behind another full desktop turn.
+                    if self.marks.flush(
+                        now,
+                        &self.tx[..self.tx_len],
+                        &mut self.sent,
+                        &mut offer,
+                    ) {
+                        self.delivered += 1;
+                    }
                 }
             }
         }

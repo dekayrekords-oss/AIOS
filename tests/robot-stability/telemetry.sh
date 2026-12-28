@@ -21,6 +21,14 @@ assert src.count("fn affinity_fault(")==1
 assert src.count("if affinity_fault(t.cpu_mask, 2 << i, self.masks_seen, id.captured, now)")==1
 assert "if now >= self.limits[1]" in src and "start < self.limits[1]" in src
 assert "clock().checked_add(3000 * MS)" in src
+body=src[src.index("pub fn service(&mut self, lab: bool)"):]
+assert body.count("protocol::fifo_turn(")==1 and body.count("&mut offer")==2
+first=body.index("&mut offer")
+packed=body.index("self.tx = b.data;")
+second=body.rindex("&mut offer")
+assert first < packed < second < body.index("if paint && s[0] > self.last")
+assert body.count("port.chunk(")==2  # retired tail and one shared live sink
+assert body.count("self.delivered += 1;")==2
 a=src.index("fn affinity_fault(")
 b=src.index("\n}",a)+2
 code=src[a:b]
@@ -33,5 +41,7 @@ rustc --edition=2021 --test -Dwarnings "${flags[@]}" telemetry.rs -o "$out/wire"
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
 grep -Eq 'test result: ok. [1-9][0-9]+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$out/wire.log"
 grep -Fq 'split_telemetry_orders_marks_at_packet_edges_with_four_fifos_only ... ok' "$out/wire.log"
+grep -Fq 'WIRE_TURN combinations=5460' "$out/wire.log"
+grep -Fq 'WIRE_COST modeled_before_ms=125 modeled_after_ms=100' "$out/wire.log"
 check_inputs
 echo "752 inputs verified after $1"

@@ -217,6 +217,26 @@ impl<const N: usize> FinalPacket<N> {
     }
 }
 
+const SERVICE_FIFOS: usize = 4;
+
+/// Share the UART write allowance between old bytes and a newly packed
+/// reply in one desktop pass. A busy FIFO ends this turn even if the
+/// other producer would also like to send. Never poll for availability.
+pub(super) fn fifo_turn(mut write: impl FnMut(&[u8]) -> bool) -> impl FnMut(&[u8]) -> bool {
+    let mut left = SERVICE_FIFOS;
+    move |bytes| {
+        if left == 0 {
+            return false;
+        }
+        if !write(bytes) {
+            left = 0;
+            return false;
+        }
+        left -= 1;
+        true
+    }
+}
+
 // A single optional readback slot on the existing observation link.
 // A P19! record is exactly one 16-byte FIFO. It reports a *completed*
 // compositor transfer, not scanout, model completion or a motion command.
@@ -277,9 +297,9 @@ impl PresentFeed {
         self.pending = Some(record);
     }
 
-    // Never split an A18 packet or increase the four-FIFO service budget.
+    // A mark may precede or follow a telemetry packet, never split it.
     // Stop on the first refusal. A later frame replaces any pending mark.
-    // The boolean counts only completed A18 packets, once each.
+    // The boolean counts only completed A18/A24 packets, once each.
     pub fn flush(
         &mut self,
         now: u64,
@@ -294,7 +314,7 @@ impl PresentFeed {
             return false;
         }
         let start = *offset;
-        for _ in 0..4 {
+        for _ in 0..SERVICE_FIFOS {
             if *offset == 0 || *offset == data.len() {
                 if let Some(record) = self.pending.as_ref() {
                     if !write(record) {
@@ -909,6 +929,113 @@ mod tests {
             true
         }));
         assert_eq!(f.counts(), [1, 8, 0]);
+    }
+
+    #[test]
+    fn one_uart_allowance_covers_old_bytes_marks_and_the_new_reply() {
+        let old: [u8; MAX_FRAME] = core::array::from_fn(|i| i as u8);
+        let new: [u8; MAX_FRAME] = core::array::from_fn(|i| !(i as u8));
+        let mut cases = 0;
+        for size in core::iter::once(0).chain((112..=MAX_FRAME).step_by(16)) {
+            for split in (0..=size).step_by(16) {
+                for next in (112..=MAX_FRAME).step_by(16) {
+                    for mark in [false, true] {
+                        for ready in 0..=4 {
+                            let mut feed = PresentFeed::new();
+                            feed.activate(true, 1);
+                            if mark {
+                                feed.presented(10, 1, 11, 3);
+                            }
+                            let mut out = old[..split].to_vec();
+                            let mut pos = split;
+                            let mut second = false;
+                            let mut completed = 0;
+                            let extent = size + next + usize::from(mark) * 16;
+                            for pass in 0..10 {
+                                let left = (extent - out.len()) / 16;
+                                let permitted = if pass == 0 { ready } else { 4 };
+                                let mut calls = 0;
+                                let mut offer = fifo_turn(|part| {
+                                    calls += 1;
+                                    assert_eq!(part.len(), 16);
+                                    if calls > permitted {
+                                        return false;
+                                    }
+                                    out.extend_from_slice(part);
+                                    true
+                                });
+                                let data = if second { &new[..next] } else { &old[..size] };
+                                completed += usize::from(feed.flush(11 + pass, data, &mut pos, &mut offer));
+                                if !second && pos == size {
+                                    second = true;
+                                    pos = 0;
+                                    completed += usize::from(feed.flush(
+                                        11 + pass,
+                                        &new[..next],
+                                        &mut pos,
+                                        &mut offer,
+                                    ));
+                                }
+                                drop(offer);
+                                // The first busy result ends the entire pass.
+                                // An idle turn never calls the device.
+                                assert_eq!(calls, left.min(4).min(permitted + 1));
+                                assert_eq!(extent - out.len(), left.saturating_sub(permitted) * 16);
+                            }
+                            assert!(second);
+                            assert_eq!(pos, next);
+                            assert_eq!(completed, 1 + usize::from(split < size));
+                            assert_eq!(feed.counts(), [u32::from(mark), 0, 0]);
+                            if mark {
+                                let at = if split == 0 { 0 } else { size };
+                                let m = &out[at..at + 16];
+                                assert_eq!(&m[..14], b"P19!\x03\0\0\x0b\0\0\x09\0\0\0");
+                                assert_eq!(&m[14..], &wire::crc(&m[..14]).to_le_bytes());
+                                out.drain(at..at + 16);
+                            }
+                            assert_eq!(&out[..size], &old[..size]);
+                            assert_eq!(&out[size..], &new[..next]);
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 5_460);
+        println!("WIRE_TURN combinations={cases}");
+    }
+
+    #[test]
+    fn first_bytes_do_not_wait_for_the_next_desktop_cycle() {
+        // A credit arrives just after a poll. A deliberately slow 25 ms
+        // desktop can still finish the 13 FIFOs and a mark in four passes.
+        fn elapsed(start_now: bool) -> u64 {
+            let mut feed = PresentFeed::new();
+            feed.activate(true, 1);
+            feed.presented(10, 1, 11, 3);
+            let mut offset = 0;
+            let data = [0x55; MAX_FRAME];
+            for pass in 1..=6 {
+                let now = pass * 25 * MS;
+                let mut offer = fifo_turn(|_| true);
+                if pass == 1 {
+                    assert!(!feed.flush(now, &[], &mut offset, &mut offer));
+                    if !start_now {
+                        continue;
+                    }
+                }
+                if feed.flush(now, &data, &mut offset, &mut offer) {
+                    assert_eq!(offset, MAX_FRAME);
+                    return now;
+                }
+            }
+            panic!("transmission did not finish");
+        }
+        let old = elapsed(false);
+        let new = elapsed(true);
+        assert_eq!((old, new), (125 * MS, 100 * MS));
+        assert!(old >= 120 * MS && new < 120 * MS);
+        println!("WIRE_COST modeled_before_ms=125 modeled_after_ms=100");
     }
 
     #[test]
