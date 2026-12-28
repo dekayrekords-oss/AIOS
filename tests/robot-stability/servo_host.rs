@@ -54,6 +54,67 @@ fn pin(cpu:usize) {
     assert_eq!(unsafe{sched_setaffinity(0,std::mem::size_of_val(&mask),mask.as_ptr())},0);
     assert_eq!(unsafe{sched_getcpu()},cpu as i32);
 }
+// Linux x86-64, hosted simulation only. Keep the spare thread on
+// the same physical core. No priority or scheduler class changes.
+#[repr(C)]
+struct Stamp { sec:i64, nsec:i64 }
+unsafe extern "C" {
+    fn sched_getaffinity(pid:i32,size:usize,mask:*mut u64)->i32;
+    fn clock_gettime(id:i32, out:*mut Stamp)->i32;
+}
+fn bind_pair(a:usize,b:usize) {
+    let mut target=[0u64;16];
+    assert!(a!=b && a<1024 && b<1024);
+    for cpu in [a,b] { target[cpu/64]|=1<<(cpu%64); }
+    let n=std::mem::size_of_val(&target);
+    let mut seen=[0u64;16];
+    // SAFETY: both arrays span the declared length, PID 0 is the caller.
+    assert_eq!(unsafe{sched_setaffinity(0,n,target.as_ptr())},0);
+    assert_eq!(unsafe{sched_getaffinity(0,n,seen.as_mut_ptr())},0);
+    assert_eq!(seen,target);
+}
+
+fn probe_cpu(clock:&Clock)->[u64;4] {
+    let first=clock.now();
+    let mut stamp=Stamp{sec:0,nsec:0};
+    // SAFETY: Linux CLOCK_THREAD_CPUTIME_ID and an initialized timespec.
+    assert_eq!(unsafe{clock_gettime(3,&mut stamp)},0);
+    let last=clock.now();
+    // SAFETY: sched_getcpu has no arguments and reads the current CPU.
+    let cpu=unsafe{sched_getcpu()};
+    assert!(first<=last && stamp.sec>=0 && (0..1_000_000_000).contains(&stamp.nsec) && cpu>=0);
+    [first,last,stamp.sec as u64*1_000_000_000+stamp.nsec as u64,cpu as u64]
+}
+
+fn summarize_cpu(rows:&[[u64;4]],trace:&[[u64;19]],a:usize,b:usize) {
+    assert_eq!(rows.len(),trace.len());
+    assert!(!rows.is_empty());
+    let (mut homes,mut changes,mut total_gaps)=(0,0,0);
+    let mut worst=0;
+    for (i,(&[lo,hi,cpu,logical],row)) in rows.iter().zip(trace).enumerate() {
+        assert!(row[1]<=lo && lo<=hi && hi<=row[2]);
+        assert!(logical==a as u64 || logical==b as u64);
+        homes+=usize::from(logical==a as u64);
+        worst=worst.max(hi-lo);
+        if i!=0 {
+            let [previous,limit,spent,on]=rows[i-1];
+            assert!(limit<=lo && cpu>=spent);
+            changes+=usize::from(logical!=on);
+            if row[4]>0 || hi-previous>=1_250_000 || trace[i-1][3]>=row[0] {
+                if total_gaps<64 {
+                    println!("THREAD_GAP {} {} {} {} {} {} {} {}",i,row[4],lo-limit,hi-previous,
+                             cpu-spent,on,logical,lo-trace[i-1][3]);
+                }
+                total_gaps+=1;
+            }
+        }
+    }
+    let [first,_,spent,_]=rows[0];
+    let [_,last,time,_]=*rows.last().unwrap();
+    println!("THREAD_CLOCK samples={} primary={} sibling={} changes={} wide={} max_probe_ns={} elapsed_ns={} consumed_ns={}",
+             rows.len(),homes,rows.len()-homes,changes,total_gaps,worst,last-first,time-spent);
+}
+
 struct Clock {
     t:Instant, ready:Barrier, epoch:AtomicU64,
 }
@@ -334,11 +395,14 @@ fn main() {
     }
     boundary_checks();
     let lanes: Vec<_>=std::env::args().skip(1).map(|s|s.parse::<usize>().unwrap()).collect();
-    assert!(lanes.len()==3 && lanes[0]!=lanes[1] && lanes[1]!=lanes[2] && lanes[0]!=lanes[2]);
+    assert!(lanes.len()==3 || lanes.len()==4);
+    for (i,&v) in lanes.iter().enumerate() { assert!(v<1024 && !lanes[..i].contains(&v)); }
+    let pair=lanes.get(3).copied();
     let clock = &Clock{t:Instant::now(),ready:Barrier::new(3),epoch:AtomicU64::new(0)};
     let (mut a,mut b,mut c,mut d)=(Ram::new(),Ram::new(),Ram::new(),Ram::new());
     let (camera,topic,reply,view)=(a.camera(),b.page(),c.page(),d.page());
     let mut trace = ready_rows::<19>(WINDOWS);
+    let mut timing=pair.map(|_|ready_rows::<4>(WINDOWS));
     #[cfg(servo_complete)]
     let mut reports = ready_rows::<7>(WINDOWS);
     let (start,inference,objects) = thread::scope(|scope| {
@@ -349,6 +413,10 @@ fn main() {
         let model=scope.spawn(||brain(clock,lanes[1],topic,reply));
         let vision=scope.spawn(||eyes(clock,lanes[2],topic,camera,view));
         pin(lanes[0]);
+        if let Some(other)=pair {
+            bind_pair(lanes[0],other);
+            std::hint::black_box(probe_cpu(clock));
+        }
         let mut warm=slide_control::Rail::new();
         for i in 1..=500 {
             warm.step_servo(i*PERIOD_NS,0,0);
@@ -364,6 +432,7 @@ fn main() {
         while due<end {
             let wake=clock.wait(due);
             if wake>=end { break; }
+            if let Some(log)=&mut timing { log[n]=probe_cpu(clock); }
             let edge=Release::at(due,wake).unwrap();
             let sample=view.read();
             let proposal=reply.read();
@@ -388,6 +457,9 @@ fn main() {
         trace.truncate(n);
         (arm,model.join().unwrap(),vision.join().unwrap())
     });
+    if let (Some(other),Some(log))=(pair,timing) {
+        summarize_cpu(&log[..trace.len()],&trace,lanes[0],other);
+    }
     save("servo-window.bin",&[[start,PERIOD_NS,WINDOWS as u64]]);
     save("servo-control.bin",&trace);
     #[cfg(servo_complete)]

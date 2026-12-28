@@ -70,12 +70,52 @@ def lane_survey(allowed):
 
 
 
+def paired(layout, scores):
+    all_cpus=set(layout)
+    need(all_cpus==set(range(4)) and all_cpus==set(scores) and
+         len(set(layout.values()))==2, "need two SMT pairs")
+    services={n for n in all_cpus if layout[n]==layout[0]}
+    control=all_cpus-services
+    need(len(services)==len(control)==2,"asymmetric topology")
+    home,idle=sorted(control,key=lambda n:(scores[n],-n))
+    model,=services-{0}
+    return home,model,0,idle
+
+def paired_controls():
+    from itertools import permutations
+    good=bad=0
+    for shape in ((0,1,0,1),(0,0,1,1),(0,1,1,0)):
+        for order in permutations(range(4)):
+            rates={n:(index,9,0) for index,n in enumerate(order)}
+            a,m,v,b=paired(dict(enumerate(shape)),rates)
+            assert sorted([a,m,v,b])==[0,1,2,3] and v==0
+            assert shape[m]==shape[v]!=shape[a]==shape[b] and order.index(a)<order.index(b)
+            good+=1
+    for shape in ((0,0,1),(0,0,1,1,2),(0,0,0,1),(0,1,1,1),(0,0,0,0),(0,1,2,3)):
+        layout=dict(enumerate(shape))
+        try:
+            paired(layout,{k:(1,2,3) for k in layout})
+        except ValueError:
+            bad+=1
+        else:
+            raise AssertionError("accepted invalid service pair")
+    need((good,bad)==(72,6),"layout controls")
+    print("HOST_PAIR tested=72 refused=6",flush=True)
+
+
 def main():
-    need(len(sys.argv)==2 or (len(sys.argv)==3 and sys.argv[2] in ("minute","complete","soak")), "profile")
+    need(len(sys.argv)==2 or (len(sys.argv)==3 and sys.argv[2] in ("minute","complete","soak","pair")), "profile")
     allowed = os.sched_getaffinity(0)
     need(len(allowed)>=3 and max(allowed)<1024, "three permitted vCPUs required")
     layout = core_layout(allowed)
     scores = lane_survey(allowed)
+    if sys.argv[2:]==["pair"]:
+        paired_controls()
+        home,model,vision,reserve=paired(layout,scores)
+        print("SERVO_AFFINITY",home,model,vision,flush=True)
+        print("SERVO_PAIR",home,reserve,"model",model,"camera",vision,flush=True)
+        subprocess.run([sys.argv[1],str(home),str(model),str(vision),str(reserve)],check=True,timeout=85)
+        return
     ctrl = min(allowed,key=lambda n:(scores[n],n==0,-n))
     brain = min(allowed-{ctrl},key=lambda n:(layout[n]==layout[ctrl],scores[n],n))
     eyes = min(allowed-{ctrl,brain},key=lambda n:(layout[n]==layout[ctrl],layout[n]==layout[brain],scores[n],n))
