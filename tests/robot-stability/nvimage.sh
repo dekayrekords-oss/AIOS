@@ -11,4 +11,4 @@ test "${#directories[@]}" = 1
 cd "${directories[0]}"
 echo "e66b20194df9b06def9f0adf1f89011a50d72d58f4e19079eb315f9cc72fd05a  base.img" | sha256sum --check
 echo "1238d51ca3bc56d2c1397f4ddbc431876258e184279bda46340a55e247c72ac5  from-fat.efi" | sha256sum --check
-echo "1238d51ca3bc56d2c1397f4ddbc431876258e184279bda46340a55e247c72ac5  aios-kernel.efi" | sha256sum --check
+echo "1238d51ca3bc56d2c1397f4ddbc431876258e184279bda46340a55e247c72ac5  cargo/x86_64-unknown-uefi/release/aios-kernel.efi" | sha256sum --check
