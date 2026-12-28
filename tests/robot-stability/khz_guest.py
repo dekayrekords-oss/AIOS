@@ -1,0 +1,850 @@
+"""Run the public AIOS lab image under unprivileged TCG, with no network."""
+import base64
+import binascii
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import stat
+import struct
+import subprocess as sp
+import sys
+import time
+import zlib
+
+if not (__debug__ and sys.flags.isolated and sys.dont_write_bytecode):
+    raise RuntimeError("isolated run required")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import runner as core
+
+need = core.need
+PINS = {
+    "qemu-system-x86_64": "774bfda7b6e41beece5b3abff3568b08b268e0df126eb3b301c1d533a25f2510",
+    "OVMF_CODE_4M.fd": "ad23261d43116abc3747d59a7837fbf578c9586a8993f4eeba064cd07eccb083",
+    "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
+    "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
+    "vision_views.bin": "36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159",
+    "aios-kernel.efi": "7e6936f7b15cbc7fff0b78ef8da08113b78c85b03342cef69940fe825541929a",
+    "from-fat.efi": "7e6936f7b15cbc7fff0b78ef8da08113b78c85b03342cef69940fe825541929a",
+    "base.img": "2cd156e6de3f9cb263f37e774607d51bb129a9815ca52c75eab86038ecb3d37e"
+}
+SOURCE = {
+    "display.py": "3bf7801e9b418b20b2217ce4e01b426dbf77b2691eb9305697b127a60d73d12e",
+    "probe.py": "03bad089f00240fcd13c6fda6afe2c000899ac487159a648ee50734efd8b4a4e",
+    "attention.rs": "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9",
+    "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
+    "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
+    "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
+    "runner.py": "f71f8a3c69e0dfc439d938ae61a60ea40328aa925890e6818ad1c42099e684b4",
+    "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
+    "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
+}
+FAILED = (b"[ONBOARD] refused:", b"[ONBOARD] abort:", b"[ONBOARD] closed clean=false",
+          b"[ONBOARD] spawn failed:", b"[ONBOARD] initializer ", b"[PANIC]", b"[FATAL]",
+          b"[BOOT] ERROR", b"kernel panic", b"[TEST:FAIL]", b"sched: refused to queue",
+          b"paging: failed to map framebuffer", b"[DESKTOP] first frame was not presented",
+          b"[DESKTOP] no desktop session this boot", b"elf: map_user error", b"elf: stack map error",
+          b"elf: address space error", b"[SCANOUT] transfer refused", b"[SCANOUT] refused",
+          b"W^X ambiguous")
+CLOSED = b"[ONBOARD] closed clean=true released=true restored=true"
+EVIDENCE = []
+
+
+def bind(work):
+    source = work / "revision-f/source"
+    out = work / "output"
+    files = (core.EMULATOR, *(core.FIRMWARE / x for x in ["OVMF_CODE_4M.fd", "OVMF_VARS_4M.fd"]),
+             out / "base.img", out / "from-fat.efi",
+             out / "cargo/x86_64-unknown-uefi/release/aios-kernel.efi",
+             source / "user/shared/vision_model.bin", source / "kernel/src/desktop/vision_views.bin")
+    need(len(files) == len(PINS), "media inventory")
+    for path in files:
+        need(core.sha(path) == PINS[path.name], "changed " + path.name)
+    for name, digest in SOURCE.items():
+        need(core.sha(core.TEST / name) == core.sha(work / name) == digest, "test input changed")
+    core.verify_tree(work)
+
+
+def options(media, monitor):
+    return [str(core.EMULATOR), "-no-user-config", "-machine", "pc", "-accel", "tcg,thread=multi",
+            "-S", "-m", "1024", "-smp", "4", "-display", "none", "-vga", "std",
+            "-monitor", "none",
+            "-chardev", f"socket,id=control,fd={monitor},server=off",
+            "-mon", "chardev=control,mode=control", "-serial", "file:serial.log",
+            "-rtc", "base=utc,clock=host", "-no-reboot", "-no-shutdown", "-nic", "none",
+            "-fw_cfg", "name=opt/aios.boot,string=desktop",
+            "-fw_cfg", "name=opt/aios.servo,string=khz-v1",
+            "-chardev", "pipe,id=chatpeer,path=chat", "-serial", "chardev:chatpeer",
+            "-fw_cfg", "name=opt/aios.motion,string=sim-v1",
+            "-fw_cfg", "name=opt/aios.onboard,string=lab-v1",
+            "-chardev", "pipe,id=motionsim,path=stop", "-serial", "chardev:motionsim",
+            "-fw_cfg", "name=opt/aios.vision,string=rgb-v1",
+            "-fw_cfg", "name=opt/aios.scanout,string=page-v1",
+            "-chardev", "file,id=vision,path=vision.bin", "-device", "isa-debugcon,iobase=0xe9,chardev=vision",
+            "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
+            *media.options,
+            "-drive", "if=pflash,format=raw,readonly=on,file=/dev/fdset/1",
+            "-drive", "if=pflash,format=raw,file=/dev/fdset/2",
+            "-drive", "file=/dev/fdset/3,format=raw,if=ide",
+            "-device", "virtio-blk-pci,drive=blk0",
+            "-drive", "if=none,id=blk0,file=/dev/fdset/4,format=raw",
+            "-device", "virtio-blk-pci,drive=blkro",
+            "-drive", "if=none,id=blkro,file=/dev/fdset/5,format=raw,readonly=on"]
+
+
+def core_layout(allowed):
+    cores = {}
+    for n in sorted(allowed):
+        p = Path("/sys/devices/system/cpu/cpu%d/topology" % n)
+        pkg = int((p/"physical_package_id").read_text())
+        cid = int((p/"core_id").read_text())
+        peers = (p/"thread_siblings_list").read_text().strip()
+        need(pkg >= 0 and cid >= 0 and re.fullmatch(r"[0-9,-]{1,192}",peers), "processor topology")
+        cores[n] = (pkg,cid)
+        print("CPU_CORE logical", n, "package",pkg, "core",cid, "peers",peers,flush=True)
+    return cores
+
+
+def job_pressure():
+    path=Path("/sys/fs/cgroup/cpu.stat")
+    if not path.is_file():
+        return None
+    stat = dict(row.split() for row in path.read_text().splitlines())
+    return tuple(int(stat[k]) for k in ("nr_periods","nr_throttled","throttled_usec")) if "nr_throttled" in stat else None
+
+
+def host_counts(mask, raw):
+    rows = raw.splitlines()
+    need(rows and rows[0] in ("version 15", "version 16", "version 17"), "unknown scheduler format")
+    result = {}
+    for line in rows[1:]:
+        fields = line.split()
+        if not fields or not re.fullmatch(r"cpu[0-9]+", fields[0]):
+            continue
+        cpu = int(fields[0][3:])
+        if cpu not in mask:
+            continue
+        need(cpu not in result and len(fields) == 10 and all(x.isdecimal() for x in fields[1:]),
+             "invalid scheduler counters")
+        result[cpu] = tuple(map(int, fields[7:10]))
+    need(set(result) == mask, "scheduler membership")
+    return result
+
+
+def lane_cost(samples):
+    score = [0, 0, 0]
+    for left, right in zip(samples, samples[1:]):
+        run, waiting, slices = (b-a for a, b in zip(left, right))
+        need(min(run, waiting, slices) >= 0, "scheduler counters went backwards")
+        score[0] = max(score[0], run + waiting)
+        score[1] += run + waiting
+        score[2] += slices
+    return tuple(score)
+
+
+def lane_survey(allowed):
+    # Read aggregate counters for the job's allowed processors once. The
+    # mission uses the chosen masks throughout, even if the host gets busier.
+    history = {cpu: [] for cpu in allowed}
+    t = time.monotonic_ns()
+    for index in range(13):
+        if index:
+            time.sleep(0.100)
+        counts = host_counts(allowed, Path("/proc/schedstat").read_text())
+        for cpu, record in counts.items():
+            history[cpu].append(record)
+    print("SURVEY_TIME", time.monotonic_ns()-t, flush=True)
+    scores = {}
+    for cpu in sorted(allowed):
+        rows = history[cpu]
+        scores[cpu] = lane_cost(rows)
+        deltas = [[b-a for a,b in zip(previous,current)] for previous,current in zip(rows,rows[1:])]
+        print("SURVEY_CPU", cpu, *scores[cpu], json.dumps(deltas, separators=(",",":")), flush=True)
+    return scores
+
+
+def survey_controls():
+    row = "cpu4 0 0 0 0 0 0 12 13 14"
+    for v in (15,16,17):
+        assert host_counts({4}, "version %d\n%s\n" % (v,row)) == {4:(12,13,14)}
+    for bad in ("version 88\n"+row, "version 16", "version 17\n"+row+"\n"+row,
+                "version 17\n"+row[:-3], "version 17\n"+row+" 1",
+                "version 16\n"+row.replace("13", "-1")):
+        try:
+            host_counts({4}, bad)
+        except RuntimeError:
+            continue
+        raise AssertionError("invalid CPU record accepted")
+    for col in range(3):
+        smaller = [7,7,7]
+        smaller[col] -= 1
+        try:
+            lane_cost([(7,7,7),smaller])
+        except RuntimeError:
+            continue
+        raise AssertionError("decreasing CPU counter")
+    assert lane_cost([(0,1,2),(1,4,6),(9,11,17)]) == (15,19,15)
+    import itertools
+    cpus = {0,1,2,3}
+    n = 0
+    for ids in ((0,1,0,1), (0,0,1,1), (2,3,3,2), (0,1,2,3)):
+        for order in itertools.permutations(sorted(cpus)):
+            rank = {cpu:(a,10,2) for a,cpu in enumerate(order)}
+            shared, lanes = placement(cpus, {cpu:(0,ids[cpu]) for cpu in cpus}, rank)
+            c = order[0]
+            d = next(cpu for cpu in order if ids[cpu] != ids[c])
+            assert lanes[1]=={c} and lanes[0]=={d}
+            assert set.union(*lanes)==cpus and shared==cpus-{c,d}
+            assert all(len(lane)==1 for lane in lanes)
+            shared, lanes = placement(cpus, {cpu:(0,ids[cpu]) for cpu in cpus}, rank, True)
+            c = next(cpu for cpu in order if cpu != 0)
+            d = next(cpu for cpu in order if ids[cpu] != ids[c])
+            assert lanes[1]=={c} and lanes[0]=={d}
+            assert set.union(*lanes)==cpus and shared==cpus-{c,d}
+            assert all(len(lane)==1 for lane in lanes)
+            n += 1
+    assert n == 96
+    print("SURVEY_CONTROLS layouts=96 malformed=6 reversed=3", flush=True)
+
+
+def placement(allowed, layout=None, scores=None, reserve_boot=False):
+    mask = set(allowed)
+    need(len(mask) >= 4 and all(type(v) is int and v >= 0 for v in mask),
+         "four permitted logical CPUs required")
+    # Four independent TCG workers. Do not place our TCG I/O, display
+    # listener or protocol peers on either the controller or desktop CPU.
+    allowed = sorted(mask)
+    if layout is None:
+        layout = {n:(0,n) for n in allowed}
+    need(set(layout)==mask, "incomplete core list")
+    if scores is None:
+        scores = {cpu:(0,0,0) for cpu in mask}
+    need(set(scores)==mask, "incomplete CPU survey")
+    cost = lambda cpu: (scores[cpu], -cpu)
+    # A short quiet preflight does not exclude later housekeeping on
+    # Linux's boot CPU. Keep that CPU eligible for the other three lanes.
+    eligible = (mask-{0}) if reserve_boot else mask
+    ctrl = min(eligible,key=cost)
+    # Separate the two busy loops. If there are just two SMT cores, put
+    # the sensor that sleeps between exposures beside the controller.
+    desktop = min(mask-{ctrl},key=lambda cpu:(layout[cpu]==layout[ctrl],cost(cpu)))
+    services = mask - {desktop, ctrl}
+    busy = {layout[desktop],layout[ctrl]}
+    model = max(services,key=lambda v:(layout[v] not in busy,layout[v]!=layout[ctrl],-v))
+    vision = max(services-{model},key=lambda v:(layout[v] not in busy|{layout[model]},
+                                              layout[v]!=layout[model],layout[v]==layout[ctrl],v))
+    return services, ({desktop}, {ctrl}, {model}, {vision})
+
+
+def placement_controls():
+    for mask in ({0,1,2,3}, {2,6,8,10}, {0,1,3,5,7,9,11,13}):
+        shared, lanes = placement(mask)
+        assert all(len(v)==1 for v in lanes) and len(set.union(*lanes))==4
+        assert not shared & (lanes[0]|lanes[1]) and lanes[2]|lanes[3] <= shared
+        assert shared | set.union(*lanes) == mask and lanes[1]=={max(mask)}
+    for mask in ([],[2],[0,1,2],[0,1,1,2],[0,1,2,-1],[0,1,2,None]):
+        try:
+            placement(mask)
+        except RuntimeError:
+            continue
+        raise AssertionError("invalid CPU selection accepted")
+    for ids in ((0,1,0,1), (0,0,1,1), (2,3,3,2), (0,1,2,3), (0,1,2,3,0,1,2,3)):
+        mask = set(range(len(ids)))
+        shared, lanes = placement(mask, {n:(0,v) for n,v in enumerate(ids)})
+        assert len(set.union(*lanes))==4 and shared.isdisjoint(lanes[0]|lanes[1])
+        a,b,c,d=[ids[next(iter(lane))] for lane in lanes]
+        assert a!=b and c!=d
+        if len(set(ids))==2:
+            assert b==d and a==c
+        else:
+            assert len({a,b,c,d})==4
+    try:
+        placement({0,1,2,3},{0:(0,1)})
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("incomplete topology")
+    print("LAYOUT_CONTROLS passed=5 refused=1", flush=True)
+    print("ISOLATION_CONTROLS verified=3 refused=6", flush=True)
+
+
+@contextlib.contextmanager
+def workers():
+    before = os.sched_getaffinity(0)
+    layout = core_layout(before)
+    shared, lanes = placement(before, layout, lane_survey(before), True)
+    need(0 not in lanes[1], "boot CPU isolation")
+    print("CONTROL_AFFINITY avoid_cpu0=true checked_layouts=96", flush=True)
+    pressure = job_pressure()
+    try:
+        os.sched_setaffinity(0, shared)
+        need(os.sched_getaffinity(0)==shared, "harness placement")
+        yield shared, lanes
+    finally:
+        os.sched_setaffinity(0, before)
+        need(os.sched_getaffinity(0)==before, "harness placement restore")
+        print("ISOLATION_RESTORED",sorted(before),flush=True)
+        after = job_pressure()
+        if pressure is not None and after is not None:
+            print("JOB_PRESSURE periods_throttled_usec", [b-a for a,b in zip(pressure,after)],flush=True)
+
+
+def shorter_slice(attr):
+    size, policy, flags, nice, priority, runtime, deadline, period, umin, umax = attr
+    need(size == 56 and policy == os.SCHED_OTHER and flags == 0 and priority == 0
+         and -20 <= nice <= 19 and not deadline and not period and 0 <= umin <= umax <= 1024,
+         "normal unchanged scheduling attributes required")
+    need(runtime > 0, "runner does not expose a fair scheduling slice")
+    return (*attr[:5], min(runtime, 250_000), *attr[6:])
+
+
+def slice_controls():
+    good = (56, os.SCHED_OTHER, 0, 0, 0, 2800000, 0, 0, 0, 1024)
+    cases = 0
+    for duration in (100000,250000,700000,2800000):
+        for nice in (-20,0,10,19):
+            test = (*good[:3],nice,0,duration,*good[6:])
+            want = shorter_slice(test)
+            assert want[5] == min(250000,duration)
+            assert test[:5]+test[6:] == want[:5]+want[6:]
+            cases += 1
+    for i, value in enumerate((48,1,1,20,1,0,100,100,1025,1025)):
+        bad = list(good)
+        bad[i] = value
+        try:
+            shorter_slice(tuple(bad))
+        except RuntimeError:
+            continue
+        raise AssertionError("invalid scheduling input")
+    assert cases == 16
+    print("SLICE_CONTROLS verified=16 refused=10", flush=True)
+
+
+class Placement:
+    def __init__(self, child, masks):
+        self.child = child
+        self.shared, self.lanes = masks
+        self.tasks = {}
+        self.base = Path("/proc",str(child.pid),"task")
+
+    def owned(self, tid):
+        p = self.base / str(tid)
+        need(self.child.poll() is None and type(tid) is int and tid>0
+             and tid != self.child.pid and os.getuid()!=0, "vCPU task")
+        key = p.stat()
+        values = dict(s.split(":",1) for s in (p/"status").read_text().splitlines()
+                      if s.startswith(("Tgid:", "Pid:", "Uid:")))
+        need(int(values["Tgid"])==self.child.pid and int(values["Pid"])==tid
+             and int(values["Uid"].split()[0])==os.getuid()
+             and self.child.poll() is None and os.path.samestat(key,p.stat()), "task owner")
+        return key
+
+    def owned_leader(self):
+        tid = self.child.pid
+        need(self.child.poll() is None and tid > 0 and tid not in self.tasks
+             and os.getuid()!=0, "live emulator leader")
+        p = self.base / str(tid)
+        key = p.stat()
+        values = dict(s.split(":",1) for s in (p/"status").read_text().splitlines()
+                      if s.startswith(("Tgid:", "Pid:", "Uid:")))
+        need(int(values["Tgid"])==tid==int(values["Pid"])
+             and list(map(int,values["Uid"].split())) == [os.getuid()]*4
+             and os.path.samestat(key,p.stat()) and self.child.poll() is None,
+             "emulator leader identity")
+        return key
+
+    def fair(self, start, leader=False):
+        # Linux x86-64 native ABI. Never change the policy, weight, clamps
+        # or priority. A failed call terminates this run with no retry.
+        import ctypes as ct
+        need(sys.platform=="linux" and os.uname().machine=="x86_64" and
+             struct.calcsize("P")==8 and ct.sizeof(ct.c_long)==8, "scheduler ABI")
+        if leader:
+            tid = self.child.pid
+            anchor, mask = self.leader_key, self.shared
+            prefix = "IO_"
+        else:
+            [tid] = [key for key,(n,_) in self.tasks.items() if n==1]
+            anchor, mask = self.tasks[tid][1], self.lanes[1]
+            prefix = ""
+        def identity():
+            key = self.owned_leader() if leader else self.owned(tid)
+            need(os.path.samestat(anchor,key) and os.sched_getaffinity(tid)==mask,
+                 "owned scheduler subject")
+        native = ct.CDLL(None, use_errno=True).syscall
+        native.restype = ct.c_long
+        record = struct.Struct("=IIQiIQQQII")
+        def get():
+            identity()
+            raw = ct.create_string_buffer(record.size)
+            need(native(315, tid, ct.byref(raw), record.size, 0)==0, "sched_getattr")
+            identity()
+            return record.unpack(raw.raw)
+        if start:
+            current = get()
+            print(prefix+"SLICE_OBSERVED", os.uname().release.split("-")[0], *current, flush=True)
+            self.scheduling[tid] = shorter_slice(current)
+            if current != self.scheduling[tid]:
+                raw = ct.create_string_buffer(record.pack(*self.scheduling[tid]), record.size)
+                identity()
+                need(native(314, tid, ct.byref(raw), 0)==0, "normal scheduling slice refused")
+        actual = get()
+        need(actual == self.scheduling[tid], "changed scheduling attributes")
+        print(prefix+"SLICE_CHECK", "begin" if start else "end", *actual, flush=True)
+
+    def set(self, cpus):
+        ids = {v["cpu-index"]:v["thread-id"] for v in cpus}
+        need(sorted(ids)==[0,1,2,3] and len(set(ids.values()))==4, "worker identity")
+        for n in range(4):
+            tid = ids[n]
+            key = self.owned(tid)
+            need(os.sched_getaffinity(tid)==self.shared, "inherited worker mask")
+            self.tasks[tid] = n,key
+        for tid, (n,key) in self.tasks.items():
+            need(os.path.samestat(key,self.owned(tid)), "changed vCPU")
+            os.sched_setaffinity(tid,self.lanes[n])
+            need(os.path.samestat(key,self.owned(tid)), "vCPU disappeared")
+        self.leader_key = self.owned_leader()
+        self.scheduling = {}
+        self.fair(True)
+        self.fair(True, leader=True)
+        self.before = self.snapshot()
+        print("CPU_MAP guest", [sorted(x) for x in self.lanes],
+              "shared",sorted(self.shared),flush=True)
+
+    def snapshot(self):
+        need(self.child.poll() is None and os.sched_getaffinity(0)==self.shared,
+             "private processors")
+        stats = {}
+        for name in os.listdir(self.base):
+            tid = int(name)
+            try:
+                actual = os.sched_getaffinity(tid)
+            except ProcessLookupError:
+                need(tid not in self.tasks,"lost worker")
+                continue
+            if tid not in self.tasks:
+                if not actual or not actual <= self.shared:
+                    # The task path comes only from the owned live child's task list.
+                    # Preserve the original refusal. No helper is moved or signalled.
+                    print("AUX_MASK_FAILURE", "member", (self.base/name).is_dir(),
+                          "main", tid == self.child.pid, "seen", sorted(actual),
+                          "allowed", sorted(self.shared), flush=True)
+                need(actual and actual <= self.shared, "unexpected QEMU placement")
+                continue
+            n,key = self.tasks[tid]
+            need(os.path.samestat(key, self.owned(tid)) and actual==self.lanes[n],
+                 "worker placement changed")
+            info = (self.base/name/"schedstat").read_text()
+            stats[n] = list(map(int, info.split()))
+            need(len(stats[n])==3, "worker run counters")
+        need(sorted(stats)==[0,1,2,3], "worker census")
+        return stats
+
+    def report(self):
+        after = self.snapshot()
+        self.fair(False)
+        self.fair(False, leader=True)
+        for n in range(4):
+            delta = [b-a for a,b in zip(self.before[n], after[n])]
+            need(delta[0]>0 and min(delta)>=0, "per-worker clock")
+            print("CPU_STATS vcpu",n,"run_ns",delta[0],"ready_ns",delta[1],
+                  "turns",delta[2],flush=True)
+
+
+class Monitor:
+    def __init__(self, proc, channel):
+        self.channel = channel
+        self.proc = proc
+        self.pending = b""
+        self.seq = 0
+        self.started = time.monotonic()
+        self.until = self.started + 200
+
+    def read(self, limit):
+        while b"\n" not in self.pending:
+            wait = limit - time.monotonic()
+            need(wait > 0 and select.select([self.channel], [], [], wait)[0], "QMP timeout")
+            data = self.channel.recv(32768)
+            need(data and len(self.pending) < 1 << 19, "QMP ended")
+            self.pending += data
+        row, self.pending = self.pending.split(b"\n", 1)
+        return json.loads(row)
+
+    def command(self, name, *, screen=None, **params):
+        self.seq += 1
+        req = dict(execute=name, id=self.seq)
+        if params:
+            req["arguments"] = params
+        payload = json.dumps(req).encode() + b"\n"
+        if screen is None:
+            self.channel.sendall(payload)
+        else:
+            need(name == "getfd" and params == {"fdname": "screen"}
+                 and screen.family == socket.AF_UNIX and screen.getpeername() == "",
+                 "only an anonymous scanout peer may be passed")
+            control = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i",screen.fileno()))]
+            need(self.channel.sendmsg([payload],control)==len(payload), "display peer transfer")
+        limit = min(self.until, time.monotonic() + 6)
+        while True:
+            rec = self.read(limit)
+            if "event" in rec:
+                need(rec["event"] not in {"GUEST_PANICKED", "BLOCK_IO_ERROR", "WATCHDOG"}, "bad event")
+                continue
+            if "error" in rec:
+                print("MONITOR_ERROR", name, re.sub("[^a-zA-Z0-9 _./-]", " ", str(rec["error"])[:160]), flush=True)
+            need(rec.get("id") == self.seq and "return" in rec, "QMP command " + name)
+            return rec["return"]
+
+    def start(self):
+        greeting = self.read(time.monotonic() + 8)
+        need("QMP" in greeting, "QMP greeting")
+        self.command("qmp_capabilities")
+        need(not self.command("query-kvm")["enabled"], "TCG required")
+        need(self.command("query-status")["status"] == "prelaunch", "prelaunch")
+        cpus = self.command("query-cpus-fast")
+        need(sorted(c["cpu-index"] for c in cpus) == list(range(4)), "cpu topology")
+        need(len({c["thread-id"] for c in cpus}) == 4, "MTTCG workers")
+        print("TCG virtual_cpus=4 threads=4 network=none vision=onboard M1=onboard", flush=True)
+        self.cpu_policy.set(cpus)
+        self.command("cont")
+        need(self.command("query-status")["running"], "resume state")
+
+
+def faults(raw):
+    base = raw.lower()
+    for msg in FAILED:
+        need(msg.lower() not in base, "guest failure " + msg.decode())
+
+
+def retired(run):
+    raw = (run / "serial.log").read_bytes()
+    faults(raw)
+    expected = (b"[NV] default=NVDriver v0.4.0 commit=84225abe7d4097cf51fb43c7fbe33441f9d38603 "
+                b"preferred=621.73.03 displays=0 candidates=0 inventory=empty fallback=framebuffer+cpu")
+    need(raw.count(expected) == 1, "NVDriver software boot identity")
+    print("NV_BOOT", expected.decode())
+    cpus = re.findall(rb"\[SMP\]\s+cpu(\d+): apic_id=(\d+) state=(?:online|parked) init_count=1 ", raw)
+    need(sorted(cpus) == [(b"0", b"0"), (b"1", b"1"), (b"2", b"2"), (b"3", b"3")], "smp inventory")
+    for phrase in (b"[TEST:PASS] smp cpus=4 verdict=1", b"[VISION] ready mask=8 image_pages=4",
+                   b"[VISION] rgb-v1 selected", b"[ONBOARD] running screen=0 ctrl_mask=2 model_mask=4 reserved=2",
+                   b"[SCANOUT] page-v1 attached 1280x800x32 hidden=3", b"[SCANOUT] flip=1 page=1",
+                   b"[DESKTOP] boot screen=1280x800", b"[ONBOARD] invalid=0 double=0 concurrent=0 ",
+                   *[b"[CPU] CPU%d scheduling (Gate 5A)" % n for n in (1, 2, 3)], CLOSED):
+        need(phrase in raw, "guest marker " + phrase.decode())
+    resumed = re.findall(rb"\[ONBOARD\] idle resumed2=([1-9]\d*) resumed3=([1-9]\d*) restored=true ipi2=true ipi3=true", raw)
+    need(len(resumed) == 1 and raw.count(b"[ONBOARD] idle ") == 1 and
+         b"[ONBOARD] worker " not in raw, "worker resumes and AP wake")
+    print("WORKER_IDLE model", int(resumed[0][0]), "vision", int(resumed[0][1]), "restored", 1)
+    counts = re.findall(rb"\[ONBOARD\] sched hz=(\d+) samples=(\d+) slow=(\d+)", raw)
+    events = re.findall(rb"\[ONBOARD\] wait start=(\d+) span=(\d+) owner=(\d+)", raw)
+    need(len(counts) == raw.count(b"[ONBOARD] sched ") == 1, "scheduler counters")
+    hz, samples, slow = map(int, counts[0])
+    need(hz >= 1000 and samples > 0 and slow <= samples and
+         len(events) == raw.count(b"[ONBOARD] wait ") == min(16, slow) and
+         all(int(start) > 0 and int(span) >= hz // 1000 and int(owner) in (0, 1, 2, 3, 65535)
+             for start, span, owner in events), "scheduler accounting")
+    print("SCHED_SAMPLE", hz, samples, slow, len(events))
+    startup = re.findall(rb"\[ONBOARD\] startup resumed2=([1-9]\d*) resumed3=([1-9]\d*)", raw)
+    loaded = re.findall(rb"\[ONBOARD\] loaded_ms=\[Some\((\d+)\), Some\((\d+)\), Some\((\d+)\)\]", raw)
+    need(len(startup) == raw.count(b"[ONBOARD] startup ") == 1 and
+         len(loaded) == raw.count(b"[ONBOARD] loaded_ms=") == 1, "startup missing")
+    ctrl, model, vision = map(int, loaded[0])
+    need(0 <= ctrl <= model <= vision < 3000 and b"[ONBOARD] readiness timeout" not in raw,
+         "startup deadline")
+    print("STARTUP_IDLE", int(startup[0][0]), int(startup[0][1]), ctrl, model, vision)
+    need(raw.count(b"[SERVO] khz-v1 duration_ms=10000 simulated_only=true") == 1, "profile")
+    return raw
+
+
+def exercise(run, vm, verify):
+    vm.start()
+    while time.monotonic() + 7 < vm.until:
+        need(vm.proc.poll() is None, "virtual CPU stopped")
+        path = run / "serial.log"
+        need(path.stat().st_size < 2**20, "bounded serial")
+        raw = path.read_bytes()
+        faults(raw)
+        if CLOSED in raw and b"[ONBOARD] idle " in raw:
+            verify()
+            return
+        time.sleep(.045)
+    raise RuntimeError("no retirement before deadline")
+
+
+def operate(run, media, verify, masks):
+    flags = os.O_NONBLOCK | os.O_RDWR | os.O_NOFOLLOW
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(run), "TMPDIR": str(run), "LC_ALL": "C", "TZ": "UTC"}
+    with contextlib.ExitStack() as stack:
+        pipes = []
+        for part in ("stop.in", "stop.out", "chat.in", "chat.out"):
+            p = run / part
+            os.mkfifo(p, 0o600)
+            fd = os.open(p, flags)
+            stack.callback(os.close, fd)
+            st = os.fstat(fd)
+            need(stat.S_ISFIFO(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600 and
+                 os.path.samestat(st, p.lstat()) and st.st_uid == os.getuid(), "fifo identity")
+            pipes.append(fd)
+        records = {}
+        for name in ("serial.log", "vision.bin"):
+            p = run / name
+            core.put(p, b"")
+            records[p] = core.ident(p)
+        err = stack.enter_context((run / "qemu.stderr").open("xb", buffering=0))
+        records[run / "qemu.stderr"] = core.ident(run / "qemu.stderr")
+        media.check(False)
+        verify()
+        core.census("screen-worker", run, 3072)
+        verify()
+        channel, control = socket.socketpair(socket.AF_UNIX)
+        stack.enter_context(channel)
+        stack.enter_context(control)
+        channel.settimeout(6)
+        core.census("launch", run, 3072)
+        verify()
+        inherited = tuple(f for f, _, _ in media.fds) + (control.fileno(),)
+        need(min(inherited)>2 and len(inherited)==len(set(inherited)), "monitor descriptor")
+        launch = options(media, control.fileno())
+        core.put(run / "started", b"one\n")
+        child = sp.Popen(launch, cwd=run, env=env, pass_fds=inherited,
+                         close_fds=True, start_new_session=True, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=err,
+                         bufsize=0)
+        vm = Monitor(child, channel)
+        quit_ack = False
+        handle = None
+        try:
+            handle = os.pidfd_open(child.pid)
+            stack.callback(os.close, handle)
+            need(os.path.samefile("/proc/%d/exe" % child.pid, core.EMULATOR), "owned process")
+            control.close()
+            vm.cpu_policy = Placement(child, masks)
+            try:
+                exercise(run, vm, verify)
+            finally:
+                if hasattr(vm.cpu_policy, "before") and child.poll() is None:
+                    vm.cpu_policy.report()
+        finally:
+            if child.poll() is None:
+                try:
+                    vm.until = time.monotonic() + 4
+                    vm.command("quit")
+                    quit_ack = True
+                except (OSError, RuntimeError, ValueError):
+                    print("QMP quit failed", flush=True)
+            try:
+                rc = child.wait(timeout=6)
+            except sp.TimeoutExpired:
+                # Only the child created above, using the retained process descriptor.
+                need(handle is not None, "missing child handle")
+                signal.pidfd_send_signal(handle, signal.SIGKILL)
+                rc = child.wait(timeout=5)
+            channel.close()
+            print("REAP status", rc, "qmp_quit", quit_ack,
+                  "wall", round(time.monotonic()-vm.started, 3), flush=True)
+            need(not Path("/proc", str(child.pid)).exists(), "process still present")
+            verify()
+            for p, key in records.items():
+                need(core.ident(p) == key, "private output identity")
+                print("OUTPUT", p.name, p.stat().st_size, core.sha(p))
+            media.check(True)
+            bind(Path((run.parent / "location").read_text().strip()))
+            txt = (run / "qemu.stderr").read_bytes()
+            if txt:
+                print("QEMU diagnostics", re.sub(rb"[^a-zA-Z0-9 ,_.:=/-]", b" ", txt[:500]).decode())
+            log = (run / "serial.log").read_bytes()
+            for row in log.splitlines():
+                if row.startswith((b"[DESKTOP] boot screen=", b"[SERVO]", b"[ONBOARD]", b"[VISION]", b"[PANIC]",
+                                   b"[FATAL]", b"[SCANOUT]", b"[TEST:FAIL]", b"[BOOT] ERROR")):
+                    print("SERIAL", re.sub(rb"[^a-zA-Z0-9 ,_:.=/%()\[\]-]", b" ", row[:230]).decode())
+        need(rc == 0 and quit_ack and not txt, "clean QMP retirement")
+        log = retired(run)
+        return check_servo(run, log)
+
+
+def wire_crc(ns, um, speed):
+    # Independent CDR1 reconstruction, binary64 values rounded by Python.
+    w = bytearray(80)
+    w[1] = 1
+    struct.pack_into("<II", w, 4, *divmod(ns, 10**9))
+    w[12], w[28], w[32], w[44], w[60] = 10, 1, 6, 1, 1
+    w[16:26] = b"base_link\0"
+    w[36:42] = b"slide\0"
+    struct.pack_into("<d", w, 52, um / 1_000_000)
+    struct.pack_into("<d", w, 68, speed / 1000)
+    return binascii.crc_hqx(w, 65535)
+
+
+def unpack(buf):
+    kinds = dict(A=6, C=5, R=23, P=5, Z=8, B=4, N=16, K=15, X=1)
+    rows = {k: [] for k in kinds}
+    pos = 0
+    order = []
+    while pos < len(buf):
+        need(pos+8 <= len(buf) and buf[pos:pos+4] == b"EYE1", "trace tag " + str(pos))
+        k, count = chr(buf[pos+4]), buf[pos+5]
+        size = 8 * (count + 1)
+        need(k in kinds and count == kinds[k] and pos+size <= len(buf), "trace size")
+        row = buf[pos:pos+size]
+        need(binascii.crc_hqx(row[:-2], 65535) == int.from_bytes(row[-2:], "little"), "trace CRC")
+        order.append(k)
+        rows[k].append(struct.unpack("<" + count*"Q", row[6:-2]))
+        pos += size
+    need(all(len(rows[k]) == 1 for k in "AZBNX"), "trace singleton counts "+str({k:len(v) for k,v in rows.items()}))
+    need(order[0] == "A" and "".join(order[order.index("B"):]) == "BN" + "K"*len(rows["K"]) + "X",
+         "incomplete control drain")
+    return rows
+
+
+def signed(x):
+    return x - 2**64 if x >= 2**63 else x
+
+
+def verdict(epoch, rows):
+    windows = []
+    slow = []
+    report = bytearray()
+    peak = []
+    last = epoch
+    for i, (tick, wake, now, sent, end, *_) in enumerate(rows, 1):
+        need(i == tick and last <= wake <= now <= sent <= end and now < epoch + 10**10, "release order "+str(i))
+        idx = (now - epoch) // 1_000_000
+        need(not windows or idx > windows[-1], "duplicate or catch-up release")
+        windows.append(idx)
+        due = epoch + idx*1_000_000
+        if end >= due + 1_000_000:
+            slow.append(idx)
+        wait = wake - last
+        if now - last > 1_250_000 or end >= due + 1_000_000 or now - due > 250_000:
+            peak.append((max(wait, now-wake, sent-now, end-sent), idx, wait, now-wake, sent-now, end-sent))
+        report.extend(struct.pack("<QII", now-epoch, sent-now, end-sent))
+        last = end
+    return windows, sorted(set(range(10_000))-set(windows)), slow, report, sorted(peak, reverse=True)
+
+
+def audit_controls():
+    def row(i, ns, end):
+        return (i, ns, ns, ns+1, end)
+    base = [row(i+1, 10+i*1_000_000, 99+i*1_000_000) for i in range(10000)]
+    need(verdict(10, base)[1:3] == ([], []), "good grid")
+    need(verdict(10, base[:-1])[1] == [9999], "tail loss")
+    shifted = [(i-1, *rest) for i, *rest in base[1:]]
+    need(verdict(10, shifted)[1] == [0], "head loss")
+    need(verdict(10, [row(1, 10, 1_000_010)]+base[1:])[2] == [0], "exact edge")
+    for bad in ([base[0], row(2, 100, 200)], [row(1, 5, 20)], [base[0], base[2]], [row(1, 10, 9)]):
+        try:
+            verdict(10, bad)
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError("accepted bad timeline")
+    print("GUEST_GRID_CONTROLS pass=8")
+
+
+def check_servo(run, log):
+    source = run / "vision.bin"
+    need(0 < source.stat().st_size <= 3*1024*1024, "bounded trace")
+    r = unpack(source.read_bytes())
+    arm, end, period, count = r["B"][0]
+    need(arm > 0 and (end-arm, period, count) == (10**10, 1_000_000, 10_000), "contract")
+    need(r["A"] == [(arm, 33_333_333, 90_000_000, 96, 64, 1)], "sensor contract")
+    need(re.findall(rb"\[ONBOARD\] armed=(\d+) ", log) == [str(arm).encode()], "arm identity")
+    ctrl = r["K"]
+    need(ctrl and r["X"] == [(len(ctrl),)] and
+         log.count(b"[SERVO] drained=%d after_reap=true" % len(ctrl)) == 1, "reaped report")
+    windows, missed, late, report, peak = verdict(arm, ctrl)
+    buf = base64.b64encode(zlib.compress(report,9)).decode("ascii")
+    print("SERVO_GRID epoch_ns",arm,"period_ns",period,"windows",count,
+          "issued",len(ctrl),"missed",len(missed),"late",len(late),
+          "first_holes",missed[:16],"first_late",late[:16])
+    print("SERVO_CLOCK",len(ctrl),hashlib.sha256(report).hexdigest(),len(buf))
+    for n in range(0,len(buf),3000):
+        print("SERVO_CHUNK",n,buf[n:n+3000])
+    print("GUEST_DELAYS max_phase_ns slot since_last_end_ns acquire_ns ros_ns report_ns")
+    for row in peak[:12]:
+        print("GUEST_DELAY",*row)
+    m = r["N"][0]
+    print("GUEST_NETWORK complete",m[0],"max_ns",m[1],"within_2ms",m[13],"per_second",*m[2:12],
+          "digest",m[12],"last_tick",m[14],"last_when",m[15])
+    print("GUEST_CAMERA",len(r["C"]),len(r["R"]),len(r["P"]),"retired",*r["Z"][0])
+    need(sum(m[2:12]) == m[0] and m[0] >= 100 and min(m[2:12]) > 0 and
+         m[1] > 0 and 0 < m[14] <= len(ctrl) and ctrl[m[14]-1][2] <= m[15] < end,
+         "inference throughout")
+    shots = {}
+    overlap = 0
+    for seq, ns, digest, tick, um in r["C"]:
+        need(seq > 0 and seq not in shots and 0 < tick <= len(ctrl) and ctrl[tick-1][2] <= ns and
+             ctrl[tick-1][5] == um, "camera motion input")
+        overlap += int(ctrl[tick-1][6] != 0)
+        shots[seq] = (ns, digest)
+    confirmed = set()
+    for i, row in enumerate(r["R"],1):
+        serial, seq, ns, digest, start, finish, label, box, score, limit, why, tick, now, um = row[:14]
+        need(serial == i and 0 < tick <= len(ctrl), "vision ordering")
+        a = ctrl[tick-1]
+        need((now, um, row[16], row[17], seq, limit | (why << 16)) ==
+             (a[2],a[5],a[6],a[7],a[12],a[13]), "vision/use identity")
+        if seq:
+            need(shots.get(seq) == (ns,digest) and arm <= ns <= start <= finish <= now and label <= 14,
+                 "vision result binding")
+            confirmed.add(seq)
+    moves = 0
+    active = set()
+    stopped = 0
+    capped = 0
+    for j, a in enumerate(ctrl):
+        tick, wake, now, sent, done, um, v, flags, adv, sensed, finished, seq, frame, packed, crc = a
+        speed = signed(v)
+        limit, why = packed & 65535, packed >> 16
+        need(20_000 <= um <= 480_000 and limit in (0,48,160) and abs(speed) <= limit and why <= 8,
+             "motion bounds")
+        need(wire_crc(now, um, speed) == crc, "ROS JointState mismatch "+str(tick))
+        if flags & 1:
+            stopped += 1
+            need(not speed, "moving on hold")
+        elif speed:
+            moves += 1
+            capped += int(limit == 48)
+            active.add(seq)
+            need(0 < adv < tick <= adv+2 and ctrl[adv-1][2] == sensed and
+                 sensed <= finished <= now <= sensed+2*period and seq > 0, "stale decision")
+            need(frame in confirmed and shots[frame][0] <= now < shots[frame][0]+90_000_000,
+                 "unconfirmed frame")
+        if (j == 0 and windows[j] != 0) or (j > 0 and (windows[j] != windows[j-1]+1 or
+                ctrl[j-1][4] >= arm + (windows[j-1]+1)*period)):
+            need(speed == 0, "lost deadline must hold")
+    print("GUEST_MOTION moves",moves,"holds",stopped,"unique_advice",len(active),
+          "limited",capped,"confirmed_frames",len(confirmed),"moving_frames",overlap,"ros_verified",len(ctrl))
+    need(len(confirmed) >= 100 and overlap >= 25 and moves >= 1000 and len(active) >= 500 and
+         capped > 0 and stopped > 0 and len(r["P"]) > 0, "no meaningful overlap")
+    return not missed and not late
+
+
+def simulate(mode, run, media, verify):
+    need(mode == "simulation" and not EVIDENCE, "simulation only")
+    work = Path((run.parent / "location").read_text().strip())
+    need(work.parent == run.parent, "shared work parent")
+    bind(work)
+    verify()
+    placement_controls()
+    survey_controls()
+    slice_controls()
+    audit_controls()
+    with workers() as masks:
+        EVIDENCE.append(operate(run, media, verify, masks))
+    verify()
+    bind(work)
+
+
+if __name__ == "__main__":
+    try:
+        core.main(simulate)
+    finally:
+        print("LOCK_ABSENT", not os.path.lexists(core.LOCK), flush=True)
+    need(EVIDENCE == [True] and not os.path.lexists(core.LOCK), "guest absolute 1 ms windows missed or late")
+    print("GUEST_SERVO_PASS windows=10000 period_ns=1000000 missed=0 late=0 synthetic_only=true")
