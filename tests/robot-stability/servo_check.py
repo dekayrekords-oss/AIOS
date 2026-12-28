@@ -1,0 +1,140 @@
+"""Independent audit of all releases and the physical-time overlap on the host."""
+from pathlib import Path
+from struct import iter_unpack, pack
+from collections import Counter
+import base64, hashlib, math, zlib
+
+PERIOD=1_000_000
+WINDOWS=10000
+
+def need(valid, message):
+    if not valid: raise ValueError(message)
+
+def read(name,width):
+    data=Path("servo-"+name+".bin").read_bytes()
+    print("RAW_SHA256",name,hashlib.sha256(data).hexdigest(),len(data))
+    return list(iter_unpack("<"+"Q"*width,data))
+
+def signed(x):
+    return x if x<1<<63 else x-(1<<64)
+
+def timing(rows,start,period,count):
+    expected=start
+    late=[]
+    arrivals=[]
+    completions=[]
+    skips=[]
+    prev=start-1
+    for due,wake,decide,finish,skip,*_ in rows:
+        need(due==expected and prev<wake and due<=wake<=decide<=finish, "release discontinuity")
+        slot=(wake-start)//period
+        need(0<=slot<count and slot==(due-start)//period+skip, "incorrect release slot")
+        if skip: skips.append(((due-start)//period,skip))
+        expected=start+(slot+1)*period
+        if finish>=expected: late.append((slot,finish-expected))
+        prev=finish
+        arrivals.append(wake)
+        completions.append(finish)
+    empty=count-len(rows)
+    if expected<start+period*count:
+        skips.append(((expected-start)//period,(start+period*count-expected)//period))
+    need(sum(k for _,k in skips)==empty,"missing count")
+    return skips,late,arrivals,completions
+
+def cases():
+    for dropped in [0,1,7,9]:
+        a=1000
+        rows=[]
+        for i in range(10):
+            if i==dropped: continue
+            t=a+10*i
+            rows.append((t-10*(i==dropped+1),t,t+2,t+3,int(i==dropped+1)))
+        checks=timing(rows,a,10,10)
+        need(checks[0]==[(dropped,1)] and not checks[1],"omission detector")
+    need(timing([(1,2,3,11,0)],1,10,1)[1]==[(0,0)],"boundary completion")
+    bad=[[(1,2,3,4,0),(11,2,3,4,0)],[(1,2,3,4,0),(12,12,13,14,0)],[(1,11,12,13,0)]]
+    for example in bad:
+        try: timing(example,1,10,2)
+        except ValueError: continue
+        raise ValueError("failed negative control")
+    print("SERVO_AUDIT_CONTROLS pass=8")
+
+def percentile(v,p):
+    return sorted(v)[math.ceil(len(v)*p)-1]
+
+def analyze():
+    [(start,period,count)]=read("window",3)
+    need((period,count)==(PERIOD,WINDOWS) and start>0,"predeclared test")
+    ctrl=read("control",19)
+    net=read("brain",10)
+    eyes=read("eyes",12)
+    missing,late,incoming,outgoing=timing(ctrl,start,period,count)
+    for label,t in (("release",incoming),("publish",outgoing)):
+        jitter=[abs(b-a-period) for a,b in zip(t,t[1:])]
+        print("SPACING_NS",label,"median",percentile(jitter,.5),"p99",percentile(jitter,.99),
+              "max",max(jitter),"over_200us",sum(v>200_000 for v in jitter),
+              "over_500us",sum(v>500_000 for v in jitter))
+    print("SERVO_GRID epoch_ns",start,"period_ns",period,"windows",count,
+          "issues",len(ctrl),"missed",count-len(ctrl),"late",len(late),
+          "holes",missing[:15],"overruns",late[:15],flush=True)
+    report=b"".join(pack("<QII",t-start,d-t,f-d) for _,t,d,f,*_ in ctrl)
+    buf=base64.b64encode(zlib.compress(report,9)).decode("ascii")
+    print("SERVO_CLOCK",len(ctrl),hashlib.sha256(report).hexdigest(),len(buf))
+    for n in range(0,len(buf),3000):
+        print("SERVO_CHUNK",n,buf[n:n+3000])
+    # Bind every output to its actual source sample, model and image.
+    end=start+period*count
+    def second(t): return (t-start)//1_000_000_000
+    neural=Counter()
+    frames=Counter()
+    moving=Counter()
+    sources=Counter()
+    last=0
+    for i,(seq,k,sensed,begun,done,off,*scores) in enumerate(net,1):
+        need(seq==i and last<k<=len(ctrl) and sensed==ctrl[k-1][2] and
+             start<=sensed<=begun<=done and abs(signed(off))<=10,"neural history")
+        side=250_000-ctrl[k-1][6]
+        need(side*signed(off)>=0, "outward offset")
+        if done<end: neural[second(done)]+=1
+        last=k
+    for i,(seq,stamp,check,begun,done,label,box,score,k,um,speed,due) in enumerate(eyes,1):
+        need(seq==i and start<=due<=stamp<=begun<=done and label<=14,"exposure order")
+        if k:
+            need(0<k<=len(ctrl) and ctrl[k-1][2]<=stamp and (um,speed)==ctrl[k-1][6:8],
+                 "camera position")
+        if done<end:
+            frames[second(done)]+=1
+            if speed: moving[second(done)]+=1
+    ages=[]
+    for index,row in enumerate(ctrl,1):
+        due,wake,now,finish,skip,tick,um,v,flags,k,sensed,done,seq,frame,seen,label,cap,reason,goal=row
+        speed=signed(v)
+        need(tick==index and 20_000<=um<=480_000 and cap in (0,48,160)
+             and abs(speed)<=cap and not (speed and (skip or flags&1)), "unsafe envelope")
+        if seq:
+            need(seq<=len(net) and (k,sensed,done)==(net[seq-1][1],net[seq-1][2],net[seq-1][4])
+                 and done<=now,"model linkage")
+        if frame:
+            need(frame<=len(eyes) and eyes[frame-1][1]==seen and eyes[frame-1][5]==label
+                 and eyes[frame-1][4]<=now,"vision linkage")
+        if speed:
+            need(frame and seq and 0<tick-k<=2 and now-sensed<=2*period and
+                 0<=now-seen<90_000_000 and reason in (1,2,8),"stale motion")
+            ages.append(now-sensed)
+            sources[seq]+=1
+    print("SERVO_OVERLAP neural_per_sec",*[neural[k] for k in range(10)],
+          "vision_per_sec",*[frames[k] for k in range(10)],
+          "camera_while_moving",sum(moving.values()))
+    print("SERVO_POLICY moving",len(ages),"accepted_moving",len(sources),
+          "max_advice_age_ns",max(ages,default=0),"positions",len(set(x[6] for x in ctrl)),
+          "reasons",sorted(Counter(x[17] for x in ctrl).items()),"max_pub_work_ns",max(r[3]-r[1] for r in ctrl))
+    need(all(neural[k]>100 and frames[k]>=15 for k in range(10)),"overlap per second")
+    need(len(set(s[6:] for s in net))>500 and len(set(r[2] for r in eyes))>20, "changing inference and pixels")
+    need(len(ages)>1500 and len(sources)>750 and sum(moving.values())>30 and
+         any(r[17]==3 and not r[7] for r in ctrl),"movement and obstacle controls")
+    need(not missing and not late and len(ctrl)==count,"1 ms grid did not close")
+    print("SERVO_PASS 1000Hz windows=10000 missed=0 late=0 simulated_plant=true")
+
+if __name__=="__main__":
+    cases()
+    analyze()

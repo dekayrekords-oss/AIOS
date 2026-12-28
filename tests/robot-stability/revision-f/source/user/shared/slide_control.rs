@@ -393,6 +393,20 @@ impl Rail {
     /// Final restrictive-only magnitude clamp for the virtual slide.
     /// Returns the unmodified same-step supervisor output for the audit.
     pub fn step_with_limit(&mut self, now: u64, missed: u64, ceiling: i64) -> i64 {
+        self.step_bounded(now, missed, ceiling, crate::slide_page::DECISION_NS)
+    }
+
+    /// Faster mode keeps both the observation count and its absolute
+    /// lifetime bounded. A lost release never extends a decision's life.
+    pub fn accept_servo(&mut self, a: Advice, now: u64) -> bool {
+        fresh(a.sensed, now, 2 * MS) && self.accept(a, now)
+    }
+
+    pub fn step_servo(&mut self, now: u64, missed: u64, ceiling: i64) -> i64 {
+        self.step_bounded(now, missed, if missed == 0 { ceiling } else { 0 }, 2 * MS)
+    }
+
+    fn step_bounded(&mut self, now: u64, missed: u64, ceiling: i64, lifetime: u64) -> i64 {
         let limit = match ceiling {
             0 | 48 | SPEED => ceiling,
             _ => 0,
@@ -423,6 +437,7 @@ impl Rail {
         // observations, even after a clock anomaly or a short pause.
         if self.advice.tick < self.resume_from
             || !usable_at(self.advice.tick, self.advice.sensed, self.tick, now)
+            || !fresh(self.advice.sensed, now, lifetime)
             || self.advice.finished > now
             || dt == 0
             || dt > 20 * MS
