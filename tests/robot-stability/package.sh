@@ -5,7 +5,7 @@ test "$#" = 1
 test "$1" = "package" -o "$1" = "simulation"
 test "$PWD" = "$GITHUB_WORKSPACE"
 src=tests/robot-stability
-echo "5c146194156427b6205335d381eafacdb587cdcdeaf8f399ff5529f598fe2d3e  $src/turns.sh" | sha256sum --check
+echo "6b1f237fcc7424a3fb9c09b54966a823b670f2ff7d050420e1c9adb891989582  $src/turns.sh" | sha256sum --check
 echo "65e7123187e6165209b392ec1cad1e791f71a81a9c94289ac771dcd854d9c07a  $src/inputs.sha256" | sha256sum --check
 # Use exactly the verified compiler and program inventory steps from the
 # prior branch. Stop before the other matrix arms and keep their workdir.
@@ -27,9 +27,9 @@ if not worker.startswith(b'\x7fELF') or worker.count(weights) != 1:
 if inventory.splitlines().count(f'EMBED_PRESENT m1_ai_worker {len(worker)}'.encode()) != 1:
     raise SystemExit('M1 worker and embedded inventory disagree')
 growth = len(worker) - 362384
-tables = 188416
+tables = 28792
 budget_used = len(weights) + max(growth, tables)
-if growth <= 0 or budget_used > 512 * 1024:
+if not (0 < growth < 188416) or budget_used > 512 * 1024:
     raise SystemExit(f'M1 budget mismatch growth={growth} budget_used={budget_used}')
 print(f'MODEL_FOOTPRINT worker={len(worker)} copies=1 model={len(weights)} tables={tables} budget_used={budget_used}')
 PY

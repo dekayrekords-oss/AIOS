@@ -11,7 +11,7 @@ echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/ro
 # Reuse the reviewed and pinned preparation only. No old suites run.
 source <(sed -n '1,46p' tests/robot-stability/run.sh)
 echo "26be6edfb4698ce247b3f2becbfe1ac6cbac5ba2e27fbc5338a57ade524fd6c9  panel.rs" | sha256sum --check
-echo "3513d76e06742824566c7e3f1cca03bba945f5f3c85f5d0426cd5679dd391ba2  servo_infer.rs" | sha256sum --check
+echo "47049337f141b882f75b5813f6bce95f7d5e3c4ad60787f7964ae50cb5d10a44  servo_infer.rs" | sha256sum --check
 echo "98fd0c3348b84151601e04b9302858ded74301ee9ff3b76a359c8d7333bd6041  $source_dir/sdk/m1_infer/weights.bin" | sha256sum --check
 echo "2e1f30b8d14557f2a8c6911ff9bc87a82982ef0afaccffec722b1745b31fdf26  revision-f/checks/check.rs" | sha256sum --check
 sha256sum panel.rs revision-f/source/kernel/src/desktop/{robot_paint,vision_feed,scanout}.rs
@@ -56,6 +56,12 @@ if [[ "$1" == servo-profile ]]; then
     grep -Fq 'MODEL_VECTORS cases=771 hidden=1024 outputs=4' "$out/$variant-model.log"
     grep -Fq 'MODEL_PROPOSALS cases=256' "$out/$variant-model.log"
     echo "MODEL_MATCH $variant triples=86016 vectors=771 proposals=256"
+    timeout 50 "$out/$variant" --test-threads=1 --nocapture servo_infer::row_delta:: | tee "$out/$variant-row.log"
+    grep -Fq 'test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured;' "$out/$variant-row.log"
+    grep -Fq 'ROW_RECONSTRUCT bytes=266240 entries=4064 table=28792' "$out/$variant-row.log"
+    grep -Fq 'ROW_EQUAL cases=1027 signed=1024 hidden=1024 outputs=4' "$out/$variant-row.log"
+    grep -Eq 'ROW_BENCH rounds=8 count=128 old_ns=[0-9]+ new_ns=[0-9]+ check=[0-9]+' "$out/$variant-row.log"
+    echo "MODEL_ROW $variant entries=4064 table=28792 cases=1027"
   done
   check_inputs
   echo "752 inputs verified after $1"

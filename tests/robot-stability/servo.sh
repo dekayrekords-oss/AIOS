@@ -29,7 +29,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
 echo "54c327d0630ca7aed0836d059025b8373659ffad114e4b747d44bc09d5254b50  servo.rs" | sha256sum --check
-echo "3513d76e06742824566c7e3f1cca03bba945f5f3c85f5d0426cd5679dd391ba2  servo_infer.rs" | sha256sum --check
+echo "47049337f141b882f75b5813f6bce95f7d5e3c4ad60787f7964ae50cb5d10a44  servo_infer.rs" | sha256sum --check
 echo "4e70a97a2b15a0a56f6a14ddfae936cb65a685854b903b66b74625eeec0929b8  servo_host.rs" | sha256sum --check
 echo "19f385f8e68a4c324e27d8c1a48e617a319b71060de8e83e8395a4c73668e2d0  servo_check.py" | sha256sum --check
 echo "c087a3bf5c47a139ed7f0fa8232459368a39de72854f71d87171b5166aa5eac1  servo_lanes.py" | sha256sum --check

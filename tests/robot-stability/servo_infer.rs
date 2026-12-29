@@ -30,9 +30,10 @@ impl Inference {
 #[cfg(not(any(test, target_os = "none")))]
 use m1_infer::forward;
 #[cfg(any(test, target_os = "none"))]
-use dense::forward;
+use row_delta::forward;
 
-#[cfg(any(test, target_os = "none"))]
+// Preserve the earlier packed implementation as an independent comparison.
+#[cfg(test)]
 mod dense {
     use m1_infer::{HIDDEN, IN_DIM, OUT_DIM, W1_LEN, WEIGHT_BYTES};
 
@@ -272,5 +273,265 @@ mod dense {
                 (seq,tick,sensed,0,offset));
         }
         println!("MODEL_PROPOSALS cases=256");
+    }
+}
+
+// An exact row-difference encoding for this pinned int8 model only.
+// Every call consumes all 256 live features. No activations or decisions
+// survive across calls. Other weight banks must use a separately validated
+// encoding or the SDK implementation.
+#[cfg(any(test, target_os = "none"))]
+mod row_delta {
+    use m1_infer::{HIDDEN, IN_DIM, OUT_DIM, W1_LEN, WEIGHT_BYTES};
+
+    const W: &[u8; WEIGHT_BYTES] = include_bytes!("revision-f/source/sdk/m1_infer/weights.bin");
+    const PREFIX: usize = 761;
+    const STRIDE: usize = 355;
+    const CHANGES: usize = 4064;
+    pub(super) const TABLE_BYTES: usize = 28_792;
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct Correction {
+        column: u16,
+        delta: i16,
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct Step {
+        row: u16,
+        parent: u16,
+        gain: i16,
+        end: u16,
+    }
+
+    #[repr(C)]
+    struct Plan {
+        first: [i8; IN_DIM],
+        steps: [Step; HIDDEN - 1],
+        corrections: [Correction; CHANGES],
+        output: [[i8; HIDDEN]; OUT_DIM],
+    }
+
+    const _: () = assert!(IN_DIM == 256 && HIDDEN == 1024 && OUT_DIM == 4);
+    const _: () = assert!(core::mem::size_of::<Plan>() == TABLE_BYTES);
+    const _: () = assert!(WEIGHT_BYTES + TABLE_BYTES <= 512 * 1024);
+    const _: () = assert!(CHANGES <= u16::MAX as usize);
+
+    // The first 761 rows form one cycle under +355 mod 761. Start
+    // with row zero, then append the remaining rows in index order.
+    // The common difference is only a compression hint. Encode every
+    // exception from the real bytes, including signed wrap boundaries.
+    const fn build() -> Plan {
+        let mut plan = Plan {
+            first: [0; IN_DIM],
+            steps: [Step { row: 0, parent: 0, gain: 0, end: 0 }; HIDDEN - 1],
+            corrections: [Correction { column: 0, delta: 0 }; CHANGES],
+            output: [[0; HIDDEN]; OUT_DIM],
+        };
+        let mut col = 0;
+        while col < IN_DIM {
+            plan.first[col] = W[col] as i8;
+            col += 1;
+        }
+        let mut seen = [false; HIDDEN];
+        seen[0] = true;
+        let mut used = 0;
+        let mut i = 1;
+        while i < HIDDEN {
+            let row = if i < PREFIX { (i * STRIDE) % PREFIX } else { i };
+            let (parent, gain) = if row >= STRIDE {
+                (row - STRIDE, 1i16)
+            } else {
+                (row + (PREFIX - STRIDE), 4i16)
+            };
+            assert!(seen[parent] && !seen[row]);
+            seen[row] = true;
+            col = 0;
+            while col < IN_DIM {
+                let value = W[row * IN_DIM + col] as i8 as i16;
+                let prior = W[parent * IN_DIM + col] as i8 as i16;
+                let delta = value - prior - gain;
+                if delta != 0 {
+                    assert!(used < CHANGES);
+                    plan.corrections[used] = Correction { column: col as u16, delta };
+                    used += 1;
+                }
+                col += 1;
+            }
+            plan.steps[i - 1] = Step {
+                row: row as u16,
+                parent: parent as u16,
+                gain,
+                end: used as u16,
+            };
+            i += 1;
+        }
+        assert!(used == CHANGES);
+        let mut o = 0;
+        while o < OUT_DIM {
+            let mut h = 0;
+            while h < HIDDEN {
+                plan.output[o][h] = W[W1_LEN + o * HIDDEN + h] as i8;
+                h += 1;
+            }
+            o += 1;
+        }
+        plan
+    }
+    static PLAN: Plan = build();
+
+    // If W[r] = W[p] + gain * ones + changes, linearity applies
+    // before ReLU only. A parent dot is at most 256*128*128 in
+    // magnitude. Even allowing 256 corrections at 259*128 each
+    // plus the gain term keeps all intermediates strictly inside i32.
+    fn project(x: &[i8; IN_DIM], sums: &mut [i32; HIDDEN]) {
+        let mut total = 0;
+        let mut seed = 0;
+        for (&a, &b) in x.iter().zip(&PLAN.first) {
+            total += a as i32;
+            seed += a as i32 * b as i32;
+        }
+        sums[0] = seed;
+        let mut start = 0;
+        for step in &PLAN.steps {
+            let mut dot = sums[step.parent as usize] + total * step.gain as i32;
+            let end = step.end as usize;
+            for change in &PLAN.corrections[start..end] {
+                dot += x[change.column as usize] as i32 * change.delta as i32;
+            }
+            sums[step.row as usize] = dot;
+            start = end;
+        }
+    }
+
+    pub(super) fn forward(x: &[i8; IN_DIM], hidden: &mut [i32; HIDDEN], y: &mut [i32; OUT_DIM]) {
+        project(x, hidden);
+        for v in hidden.iter_mut() {
+            *v = (*v).max(0);
+        }
+        for (weights, dst) in PLAN.output.iter().zip(y.iter_mut()) {
+            let mut acc = 0i32;
+            for (&v, &w) in hidden.iter().zip(weights) {
+                acc = acc.wrapping_add(v.wrapping_mul(w as i32));
+            }
+            *dst = acc;
+        }
+    }
+
+    #[test]
+    fn recover_every_weight_from_the_plan() {
+        let mut recovered = vec![[0i16; IN_DIM]; HIDDEN];
+        let mut seen = [false; HIDDEN];
+        seen[0] = true;
+        recovered[0] = PLAN.first.map(i16::from);
+        let mut start = 0;
+        for step in &PLAN.steps {
+            let (row, parent) = (step.row as usize, step.parent as usize);
+            assert!(seen[parent] && !seen[row]);
+            let mut values = recovered[parent].map(|w| w + step.gain);
+            let mut next = 0;
+            for change in &PLAN.corrections[start..step.end as usize] {
+                let col = change.column as usize;
+                assert!(col >= next && change.delta != 0);
+                values[col] += change.delta;
+                next = col + 1;
+            }
+            recovered[row] = values;
+            start = step.end as usize;
+            seen[row] = true;
+        }
+        assert!(seen.into_iter().all(|s| s));
+        assert_eq!(start, CHANGES);
+        for (i, &w) in recovered.iter().flatten().enumerate() {
+            assert_eq!(w, W[i] as i8 as i16);
+        }
+        for (i, &w) in PLAN.output.iter().flatten().enumerate() {
+            assert_eq!(w, W[W1_LEN + i] as i8);
+        }
+        assert_eq!(core::mem::size_of_val(&PLAN), TABLE_BYTES);
+        println!("ROW_RECONSTRUCT bytes={WEIGHT_BYTES} entries={CHANGES} table={TABLE_BYTES}");
+    }
+
+    #[test]
+    fn signed_sums_relu_and_votes_agree() {
+        let mut seed = 0xa71b_c423_66c0_2f15u64;
+        for index in 0..1027 {
+            let x = core::array::from_fn(|i| match index {
+                0 => -128,
+                1 => 0,
+                2 => 127,
+                3..=514 => if i != (index - 3) / 2 { 0 } else if index % 2 == 0 { -128 } else { 127 },
+                _ => {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (seed >> 48) as i8
+                }
+            });
+            let (mut h, mut dense, mut sdk) = ([i32::MAX; HIDDEN], [0; HIDDEN], [i32::MIN; HIDDEN]);
+            project(&x, &mut h);
+            for (&sum, weights) in h.iter().zip(W[..W1_LEN].chunks_exact(IN_DIM)) {
+                let reference: i64 = weights.iter().zip(&x)
+                    .map(|(&w,&v)| w as i8 as i64 * v as i64).sum();
+                assert_eq!(sum as i64, reference);
+            }
+            let (mut a, mut b, mut c) = ([0; OUT_DIM], [1; OUT_DIM], [-1; OUT_DIM]);
+            forward(&x, &mut h, &mut a);
+            super::dense::forward(&x, &mut dense, &mut b);
+            m1_infer::forward(&x, &mut sdk, &mut c);
+            assert!(h == sdk && h == dense, "hidden at {index}");
+            assert_eq!((a, b), (c, c), "output at {index}");
+        }
+        println!("ROW_EQUAL cases=1027 signed=1024 hidden=1024 outputs=4");
+    }
+
+    #[test]
+    fn compare_both_paths_on_the_same_generated_features() {
+        use std::{hint::black_box, time::Instant};
+        const BATCH: usize = 128;
+        type Kernel = fn(&[i8; IN_DIM], &mut [i32; HIDDEN], &mut [i32; OUT_DIM]);
+        fn timed(run: Kernel, inputs: &[[i8; IN_DIM]; BATCH]) -> (u128, u64) {
+            let mut h = [0; HIDDEN];
+            let mut y = [0; OUT_DIM];
+            let mut sum = 0u64;
+            let start = Instant::now();
+            for x in inputs {
+                run(black_box(x), &mut h, &mut y);
+                black_box(&h);
+                for v in y { sum = sum.rotate_left(5) ^ v as u64; }
+            }
+            (start.elapsed().as_nanos(), sum)
+        }
+        let inputs = core::array::from_fn(|i| {
+            let mut x = [0; IN_DIM];
+            let pos_mm = 25 + (i % 91) as i64 * 5;
+            m1_infer::features(m1_infer::PlantView {
+                tick: (i * 40 + 1) as u64, pos_mm,
+                vel_mm_s: i as i64 - 64, obs_dist_mm: 500 - pos_mm,
+            }, &mut x);
+            x
+        });
+        let old: Kernel = super::dense::forward;
+        let new: Kernel = forward;
+        let mut prior = [0u128; 8];
+        let mut current = prior;
+        let expected = timed(old, &inputs).1;
+        assert_eq!(timed(new, &inputs).1, expected);
+        for round in 0..8 {
+            let (a,b) = if round % 2 == 0 { (old,new) } else { (new,old) };
+            let first = timed(a, &inputs);
+            let second = timed(b, &inputs);
+            assert_eq!((first.1,second.1), (expected,expected));
+            (prior[round],current[round]) = if round % 2 == 0 {
+                (first.0,second.0)
+            } else {
+                (second.0,first.0)
+            };
+        }
+        prior.sort_unstable();
+        current.sort_unstable();
+        let median = |t: [u128; 8]| (t[3]+t[4]) / (2*BATCH as u128);
+        // Wall time is diagnostic only. No machine-specific speed threshold.
+        println!("ROW_BENCH rounds=8 count={BATCH} old_ns={} new_ns={} check={expected}", median(prior),median(current));
     }
 }
