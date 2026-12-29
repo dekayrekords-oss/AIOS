@@ -1049,8 +1049,40 @@ def controller_core_tests():
     print("CORE_CONTROLS valid=72 refused=288 stat=2 denied=8",flush=True)
 
 
+def inference_plan(launch,observer,io,primary):
+    need(launch==({0},{2,3},{1},{3}) and observer=={0,1}
+         and io=={1} and primary==2, "bad inference start")
+    steady=(launch[0],launch[1],launch[0],launch[3])
+    need(steady[1]-steady[3]=={primary} and steady[2].isdisjoint(io) and
+         steady[1].isdisjoint(observer) and steady[0]|io==observer,
+         "inference overlap")
+    return steady
+
+
+def inference_controls():
+    launch=({0},{2,3},{1},{3})
+    target=({0},{2,3},{0},{3})
+    need(inference_plan(launch,{0,1},{1},2)==target,"inference case")
+    rejected=0
+    bad=[(target,{0,1},{1},2),(launch,{0,2},{1},2),
+         (launch,{0,1},{3},2),(launch,{0,1},{1},3)]
+    for i in range(4):
+        for mask in range(16):
+            cpus={c for c in range(4) if mask & (1<<c)}
+            trial=tuple(cpus if k==i else a for k,a in enumerate(launch))
+            if trial!=launch:
+                bad.append((trial,{0,1},{1},2))
+    for arg in bad:
+        try: inference_plan(*arg)
+        except RuntimeError: rejected+=1
+        else: raise AssertionError("accepted invalid CPU map")
+    need(rejected==64,"inference refusals")
+    print("INFERENCE_CONTROLS valid=1 rejected=64",flush=True)
+
+
 @contextlib.contextmanager
 def workers():
+    inference_controls()
     before = os.sched_getaffinity(0)
     layout = core_layout(before)
     servo_placement_controls()
@@ -1495,8 +1527,8 @@ class Placement:
               "shared",sorted(self.shared),flush=True)
 
     def confirm_camera(self, feed, loaded):
-        # Camera stays on core 3. The main loop and observer continue
-        # to use service cores only. This is still a pre-arm barrier.
+        # Keep event handling separate from both workers. Relocate inference
+        # after the complete model and stream have reached the barrier.
         def pending():
             need(self.child.poll() is None and not self.released and
                  os.fstat(feed.fileno()).st_size==0,"missed pre-arm boundary")
@@ -1510,8 +1542,20 @@ class Placement:
         need(set(masks)==set(range(4)),"worker count at arm")
         plan=paired_plan(self.lanes,self.shared,self.io,tuple(masks[i] for i in range(4)),self.primary)
         need(plan[1]=={2,3} and plan[1]-plan[3]=={self.primary}=={2}, "surveyed home at arm")
+        plan=inference_plan(plan,self.shared,self.io,self.primary)
+        k=2
+        [(tid,key)]=[(t,a) for t,(lane,a) in self.tasks.items() if lane==k]
+        pending()
+        need(os.path.samestat(key,self.owned(tid)) and
+             os.sched_getaffinity(tid)==masks[k]==self.lanes[k],"pre-arm identity")
+        os.sched_setaffinity(tid,plan[k])
+        need(os.path.samestat(key,self.owned(tid)) and
+             os.sched_getaffinity(tid)==plan[k],"pre-arm handoff")
+        self.lanes=plan
+        self.snapshot()
         pending()
         self.released=True
+        print("INFERENCE_HANDOFF desktop=0 event=1 control=2,3 model=0 camera=3",flush=True)
         print("CAMERA_CONFIRMED",loaded,"prearm_bytes",0,
               "steady",[sorted(x) for x in plan],flush=True)
 
@@ -1587,17 +1631,19 @@ class Placement:
         return len(stable)-len(self.tasks),gone
 
     def event_sample(self,idx,origin):
-        # Only two already identified, owned subjects. Both have the
-        # same singleton affinity. No command line or identity is emitted.
+        # Two identified, owned subjects with distinct singleton masks.
+        # Do not emit command lines or identities.
         pid=self.child.pid
         [model]=[tid for tid,(lane,_) in self.tasks.items() if lane==2]
         need(self.child.poll() is None and pid not in self.tasks and
-             self.lanes[2]==self.io and len(self.io)==1,"event pairing")
+             self.io=={1} and self.lanes==({0},{2,3},{0},{3})
+             and self.shared=={0,1} and self.released,"event pairing")
         def one(tid,key):
             p=self.base/str(tid)
             def same():
-                need(os.path.samestat(key,p.stat()) and os.sched_getaffinity(tid)==self.io,
-                     "event identity")
+                expected=self.io if tid==pid else self.lanes[2]
+                need(tid in (pid,model) and os.path.samestat(key,p.stat())
+                     and os.sched_getaffinity(tid)==expected, "event identity")
             same()
             state=tuple(int(x) for x in self.files.get(tid,"schedstat").split())
             [invol]=[int(x.split(":",1)[1]) for x in self.files.get(tid,"status").splitlines()
@@ -1730,7 +1776,8 @@ class Placement:
         if self.released:
             print("STEADY_MAP",[sorted(x) for x in self.lanes],flush=True)
         need(self.residence and set(self.residence)<={2,3} and self.primary==2 and
-             self.lanes[1]=={2,3} and self.lanes[3]=={3},"controller residence")
+             self.lanes==(({0},{2,3},{0},{3}) if self.released else
+                          ({0},{2,3},{1},{3})),"controller residence")
         print("CONTROL_RESIDENCE",len(self.residence),"".join(map(str,self.residence)),flush=True)
         for lane in (1,0,2,3):
             self.fair(False, lane=lane)
