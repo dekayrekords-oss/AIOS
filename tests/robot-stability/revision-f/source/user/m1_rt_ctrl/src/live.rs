@@ -82,6 +82,39 @@ fn next_hint_group(far: bool, groups: u64, left: u64, hz: u64) -> u64 {
     groups.saturating_add(stride).min(128)
 }
 
+// Number of estimated cycles until release. Truncate long distances to
+// two hint windows. The window itself still ends at its original budget.
+#[inline(always)]
+fn hint_runway(hz: u64, ns: u64) -> u64 {
+    if !(100_000_000..=10_000_000_000).contains(&hz) { return 0; }
+    hz * ns.min(256_000) / 1_000_000_000
+}
+
+// Highest rounded-up interval average in this segment. This is a pacing
+// estimate only. It cannot bound a host stall or time any single group.
+// A counter anomaly disables wider spacing for the rest of this hint.
+#[inline(always)]
+fn hint_group_cost(peak: u64, before: u64, after: u64, width: u64) -> u64 {
+    if after <= before || !(1..=16).contains(&width) { return u64::MAX; }
+    peak.max((after-before).div_ceil(width))
+}
+
+// Keep the near-release tail at one group. Otherwise require more than
+// twice the measured cost of a whole stride. If the widest stride does
+// not fit, use the original shorter one only if it also has clearance.
+#[inline(always)]
+fn paced_probe(far: bool, groups: u64, base: u64, left: u64, peak: u64, hz: u64) -> u64 {
+    let single=groups.saturating_add(1).min(128);
+    if groups>=128 || peak==0 || !(100_000_000..=10_000_000_000).contains(&hz)
+        || left <= (hz*16).div_ceil(1_000_000) { return single; }
+    let wide=if far { 16u64 } else { 4u64 };
+    if base<=groups || base-groups>wide || base>128 { return single; }
+    let cost=peak.saturating_mul(2);
+    if left>cost.saturating_mul(wide) { (groups+wide).min(128) }
+    else if left>cost.saturating_mul(base-groups) { base }
+    else { single }
+}
+
 fn poll_again(start: u64, counter: u64, cycles: u64, groups: u64) -> bool {
     groups < 128 && counter >= start && counter - start < cycles
 }
@@ -371,6 +404,10 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
                 let mut groups=0;
                 let far=distant_hint(due-t,polls[0]);
                 let mut reads=0;
+                let runway=hint_runway(polls[0],due-t);
+                let mut peak_cost=0;
+                let mut last_read=start;
+                let mut at_group=0;
                 let mut probe=next_hint_group(far,0,cycles,polls[0]);
                 loop {
                     for _ in 0..16 {
@@ -382,7 +419,12 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
                     reads+=1;
                     if !poll_again(start,counter,cycles,groups) { break; }
                     // poll_again proves a forward, strictly in-budget sample.
+                    peak_cost=hint_group_cost(peak_cost,last_read,counter,groups-at_group);
+                    at_group=groups;
+                    last_read=counter;
                     probe=next_hint_group(far,groups,cycles-(counter-start),polls[0]);
+                    let left=runway.saturating_sub(counter-start);
+                    probe=paced_probe(far,groups,probe,left,peak_cost,polls[0]);
                 }
                 peaks.note_wait(far,groups,reads);
                 polls[2]=polls[2].saturating_add(u64::from(cycles!=0));

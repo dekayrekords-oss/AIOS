@@ -4595,6 +4595,114 @@ fn lab_renewable(tid:u16,cpu:usize,isolated:u32,solo:bool,start:u64,now:u64,
         active==1 && workers==LAB_WORKERS && now>=start &&
         sched_model::slice_expired(start,now) && !sched_model::switch_worthwhile(!solo,pending)
 }
+// A read-only signal for comparing the desktop CPU with the independent
+// controller. Two observations per millisecond can be represented. A clear
+// bit means no idle sample, which can also happen during normal work.
+static BSP_GRID: LabWord = LabWord::new(0);
+static BSP_PROBES: [LabWord;313] = [const { LabWord::new(0) };313];
+
+// Use the same integer raw-TSC conversion as clock_ns_now without touching
+// CLOCK_NS_FLOOR. Neither this value nor this bitmap gates a command.
+fn lab_bsp_bin(stamp:u64, hz:u64, arm:u64) -> Option<(usize,u64)> {
+    if arm==0 || !(100_000_000..=10_000_000_000).contains(&hz) { return None; }
+    let raw=(stamp as u128 * 1_000_000_000u128) / hz as u128;
+    let elapsed=u64::try_from(raw).ok()?.checked_sub(arm)?;
+    if elapsed>=10_000_000_000 { return None; }
+    let bin=(elapsed/500_000) as usize;
+    Some((bin/64,1u64<<(bin%64)))
+}
+
+// Borrow only the first timestamp already read by the existing hint.
+// A disabled hint still reads neither the timer tick nor the counter.
+fn lab_bsp_sample(budget:u64,tick:u64,read:impl FnMut()->u64,mut clock:impl FnMut()->u64,
+                  counts:&mut [u64;3],stops:&mut [u64;4]) -> (bool,Option<u64>) {
+    let mut first=None;
+    let quiet=lab_bsp_coast(budget,tick,read,||{
+        let t=clock();
+        first.get_or_insert(t);
+        t
+    },counts,stops);
+    (quiet,first)
+}
+
+fn lab_bsp_note(stamp:u64) {
+    let arm=BSP_GRID.load(Ordering::Relaxed);
+    if let Some((word,bit))=lab_bsp_bin(stamp,WAIT_HZ.load(Ordering::Relaxed),arm) {
+        let cell=&BSP_PROBES[word];
+        if cell.load(Ordering::Relaxed)&bit==0 {
+            cell.fetch_or(bit,Ordering::Relaxed);
+        }
+    }
+}
+
+// Called after the lease is retired. This work and its serial output are
+// both excluded from the timed interval. Print four words per line.
+fn lab_bsp_dump() {
+    let mut hits=0u32;
+    for (row,words) in BSP_PROBES.chunks(4).enumerate() {
+        let mut bins=[0u64;4];
+        for (out,cell) in bins.iter_mut().zip(words) {
+            *out=cell.load(Ordering::Relaxed);
+            hits+=out.count_ones();
+        }
+        crate::kprintln!("[ONBOARD] idle_bits {} {:016x}{:016x}{:016x}{:016x}",
+                         row,bins[0],bins[1],bins[2],bins[3]);
+    }
+    crate::kprintln!("[ONBOARD] idle_span {} {} {}",
+        BSP_GRID.load(Ordering::Relaxed),WAIT_HZ.load(Ordering::Relaxed),hits);
+}
+
+// Under software isolation CPU 0 is a watchdog. It must stay awake.
+// Reuse the original timestamp, without restarting the time allowance.
+// Each block has at most 2,048 tick reads. Stop on a change, and look
+// for pending work at least once every 32 reads. No flag is consumed.
+// Counts: clocks, blocks, tick reads, checks, then the four exits
+// (clock, scope or pending work, tick change, block limit).
+#[inline(always)]
+fn lab_queue_probe(tick:u64, start:u64, budget:u64, mut ticks:impl FnMut()->u64,
+                   mut clock:impl FnMut()->u64, mut clear:impl FnMut()->bool) -> [u64;8] {
+    let mut row=[0u64;8];
+    for _ in 0..7 {
+        row[0]+=1;
+        if !matches!(clock().checked_sub(start),Some(t) if t<budget) {
+            row[4]=1;
+            return row;
+        }
+        row[1]+=1;
+        for _ in 0..64 {
+            row[3]+=1;
+            if !clear() {
+                row[5]=1;
+                return row;
+            }
+            for _ in 0..32 {
+                row[2]+=1;
+                if ticks()!=tick {
+                    row[6]=1;
+                    return row;
+                }
+            }
+        }
+    }
+    row[7]=1;
+    row
+}
+
+#[inline(always)]
+fn lab_queue_clear(active:u32, workers:u32, isolated:u32, owner:u32, timer:bool, pending:bool)->bool {
+    active==1 && workers==LAB_WORKERS && isolated==2 && owner>0 &&
+        owner<u32::from(u16::MAX) && timer && !pending
+}
+
+static BSP_QUEUE: [LabWord;8] = [const { LabWord::new(0) };8];
+
+fn lab_queue_report() {
+    let [samples,blocks,reads,checks,elapsed,guard,changed,limited]=
+        core::array::from_fn(|i| BSP_QUEUE[i].load(Ordering::Relaxed));
+    crate::kprintln!("[ONBOARD] idle_queue {} {} {} {} {} {} {} {}",
+        samples,blocks,reads,checks,elapsed,guard,changed,limited);
+}
+
 static BSP_READ_WAITS: LabWord = LabWord::new(0);
 static BSP_TICK: [LabWord;3] = [const { LabWord::new(0) };3];
 static BSP_STOPS: [LabWord;4] = [const { LabWord::new(0) };4];
@@ -4623,6 +4731,9 @@ fn lab_keep_running(cpu: usize, isolation: u32, affinity: u32, assigned: u16, ow
 }
 
 fn lab_begin_waits() {
+    for cell in &BSP_QUEUE { cell.store(0,Ordering::Relaxed); }
+    for cell in &BSP_PROBES { cell.store(0,Ordering::Relaxed); }
+    BSP_GRID.store(0,Ordering::Relaxed);
     LAB_RETURNS.store(0, Ordering::Relaxed);
     LAB_SWITCHES.store(0, Ordering::Relaxed);
     LAB_IN_PLACE.store(0, Ordering::Relaxed);
@@ -4723,14 +4834,30 @@ fn lab_bsp_poll(budget:u64, tick:u64, limit:u64, mut ticks:impl FnMut()->u64,
 // changed tick exits immediately without sampling another timestamp.
 // Stops contain expiry, group limit, long expiry and maximum observed
 // elapsed cycles. The last value excludes any unsampled final group.
-#[inline(always)]
+#[cfg(test)]
 fn lab_bsp_window(budget:u64, tick:u64, read:impl FnMut()->u64,
-                  mut clock:impl FnMut()->u64, counts:&mut [u64;3], stops:&mut [u64;4]) -> bool {
+                  clock:impl FnMut()->u64, counts:&mut [u64;3], stops:&mut [u64;4]) -> bool {
+    lab_bsp_measure(budget,tick,32,64,read,clock,counts,stops)
+}
+
+// The idle supervisor still checks the timer tick on each local read.
+// Only check the optional elapsed-time budget every 256 unchanged reads.
+// A group can run past the hint. It cannot authorize a release or a wait
+// beyond 2048 reads. The caller still checks the real timer and run queue.
+#[inline(always)]
+fn lab_bsp_coast(budget:u64, tick:u64, read:impl FnMut()->u64,
+                 clock:impl FnMut()->u64, counts:&mut [u64;3], stops:&mut [u64;4]) -> bool {
+    lab_bsp_measure(budget,tick,256,8,read,clock,counts,stops)
+}
+
+#[inline(always)]
+fn lab_bsp_measure(budget:u64, tick:u64, width:u64, limit:u64, read:impl FnMut()->u64,
+                   mut clock:impl FnMut()->u64, counts:&mut [u64;3], stops:&mut [u64;4]) -> bool {
     let mut base=None;
     let mut elapsed=0u64;
     let mut read=read;
-    let quiet=lab_bsp_poll(budget,tick,64,
-        ||lab_bsp_tick(tick,32,&mut read,counts),
+    let quiet=lab_bsp_poll(budget,tick,limit,
+        ||lab_bsp_tick(tick,width,&mut read,counts),
         ||{
             let stamp=clock();
             elapsed=stamp.wrapping_sub(*base.get_or_insert(stamp));
@@ -4807,6 +4934,8 @@ impl LabIdle {
         self.warmup = Some(resumed);
         self.initial = current;
         lab_begin_waits();
+        // Same origin as the onboard lease. The monitor verifies it.
+        BSP_GRID.store(now.checked_add(20_000_000).unwrap_or(0),Ordering::Relaxed);
         WAIT_ACTIVE.store(1, Ordering::Release);
         true
     }
@@ -4867,6 +4996,8 @@ impl LabIdle {
                 crate::kprintln!("[ONBOARD] bsp_stop expired={} capped={} long={} peak={}",
                     BSP_STOPS[0].load(Ordering::Relaxed), BSP_STOPS[1].load(Ordering::Relaxed),
                     BSP_STOPS[2].load(Ordering::Relaxed), BSP_STOPS[3].load(Ordering::Relaxed));
+                lab_bsp_dump();
+                lab_queue_report();
                 crate::kprintln!("[ONBOARD] solo_irq saved={} disabled={}",
                     LAB_IRQ_SAVED.load(Ordering::Relaxed),
                     LAB_IRQ_OWNER.load(Ordering::SeqCst)==u32::MAX);
@@ -4978,15 +5109,33 @@ fn idle_spin() {
         // Nothing consumes a reschedule request outside the queue check.
         let mut observed = [0u64;3];
         let mut stops = [0u64;4];
-        let quiet = if cpu==0 && mask==LAB_WORKERS {
+        let (quiet,observed_at) = if cpu==0 && mask==LAB_WORKERS {
             let budget = lab_bsp_budget(cpu,mask,rt_isolated_cpus(),
                 WAIT_ACTIVE.load(Ordering::Acquire),LAB_IRQ_OWNER.load(Ordering::SeqCst),
                 WAIT_HZ.load(Ordering::Relaxed));
             let slot=percpu::cpu_slot(cpu);
-            lab_bsp_window(budget,before,||slot.ticks(),crate::arch::x86_64::apic::rdtsc,
+            lab_bsp_sample(budget,before,||slot.ticks(),crate::arch::x86_64::apic::rdtsc,
                            &mut observed,&mut stops)
-        } else { false };
+        } else { (false,None) };
         if quiet {
+            if let Some(stamp)=observed_at {
+                lab_bsp_note(stamp);
+                if stops[1]==1 {
+                    // The old probe finished its last group before its
+                    // time hint. Never hold the run queue or wait for an IPI.
+                    let slot=percpu::cpu_slot(cpu);
+                    let budget=WAIT_HZ.load(Ordering::Relaxed)/50_000;
+                    let counts=lab_queue_probe(before,stamp,budget,||slot.ticks(),
+                        crate::arch::x86_64::apic::rdtsc,||lab_queue_clear(
+                            WAIT_ACTIVE.load(Ordering::Acquire),LAB_IDLE.load(Ordering::Acquire),
+                            rt_isolated_cpus(),LAB_IRQ_OWNER.load(Ordering::SeqCst),
+                            slot.timer_running(),slot.reschedule_pending()));
+                    for (counter,increment) in BSP_QUEUE.iter().zip(counts) {
+                        counter.store(counter.load(Ordering::Relaxed).saturating_add(increment),
+                                      Ordering::Relaxed);
+                    }
+                }
+            }
             // The supervisor alone writes the count during this session.
             for (counter,increment) in BSP_TICK.iter().zip(observed) {
                 counter.store(counter.load(Ordering::Relaxed).saturating_add(increment), Ordering::Relaxed);
