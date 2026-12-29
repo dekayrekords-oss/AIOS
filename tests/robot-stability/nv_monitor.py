@@ -1697,6 +1697,61 @@ def faults(raw):
         need(msg.lower() not in base, "guest failure " + msg.decode())
 
 
+class SerialWatch:
+    # Compare immutable bytes on every read. A failed scan can never
+    # replace the last valid snapshot, even if a caller catches the error.
+    def __init__(self):
+        self.last = None
+        self.hits = self.scans = self.reused = self.cpu_ns = 0
+
+    def check(self, raw):
+        need(type(raw) is bytes and len(raw) < 2**20, "serial snapshot")
+        start = time.thread_time_ns()
+        if raw == self.last:
+            self.hits += 1
+            self.reused += len(raw)
+        else:
+            faults(raw)
+            self.last = raw
+            self.scans += 1
+        self.cpu_ns += time.thread_time_ns() - start
+
+
+def serial_controls():
+    w = SerialWatch()
+    for data in (b"", b"", b"abc", b"abd", b"a", b"", b""):
+        w.check(data)
+    need((w.scans, w.hits, w.reused) == (5, 2, 0), "first/change/shrink")
+    refused = 0
+    for msg in FAILED:
+        # Starts clean, then faults via same-size rewrite, truncation
+        # or completing a marker split across two consecutive reads.
+        bad = msg.swapcase()
+        for good in (b"." * len(bad), b"." * (len(bad)+1), bad[:-1]):
+            w = SerialWatch()
+            w.check(good)
+            w.check(bytes(bytearray(good)))
+            for _ in range(2):
+                try:
+                    w.check(bad)
+                except RuntimeError as err:
+                    need(str(err) == "guest failure " + msg.decode(), "wrong serial refusal")
+                    refused += 1
+                else:
+                    raise AssertionError("missed serial failure")
+            need(w.last == good and (w.scans, w.hits, w.reused) == (1, 1, len(good)),
+                 "invalid cached bytes")
+    for data in (b"x" * (2**20), bytearray(b"x"), None):
+        try:
+            w.check(data)
+        except RuntimeError as err:
+            need(str(err) == "serial snapshot", "wrong snapshot refusal")
+        else:
+            raise AssertionError("unsafe serial buffer")
+    need(refused == len(FAILED) * 6 == 120, "serial markers")
+    print("SERIAL_CONTROLS markers=20 refused=120 invalid=3", flush=True)
+
+
 def timer_samples(raw,hz):
     totals=re.findall(rb"\[TIMER\] count=(\d+) slow=(\d+) invalid=0 off=true\r?\n",raw)
     entries=re.findall(rb"\[TIMER\] (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) ([01])\r?\n",raw)
@@ -2394,6 +2449,8 @@ class Capture:
 
 
 def exercise(run, vm, verify):
+    serial = SerialWatch()
+    serial_reads = 0
     samples = []
     capture_mark = None
     dense_until = None
@@ -2416,7 +2473,8 @@ def exercise(run, vm, verify):
             port = run / "serial.log"
             need(port.stat().st_size < 2**20, "serial bounds")
             log = port.read_bytes()
-            faults(log)
+            serial_reads += 1
+            serial.check(log)
             if not vm.cpu_policy.released:
                 loaded=camera_loaded(log)
                 if loaded is not None:
@@ -2481,6 +2539,10 @@ def exercise(run, vm, verify):
                     print("HOST_EDGE", *row, flush=True)
                 print("EDGE_SAMPLES", edges.count, flush=True)
                 print("EDGE_CADENCE after_first=outer_poll", flush=True)
+                need(serial.scans > 0 and serial.scans + serial.hits == serial_reads >= len(samples),
+                     "serial coverage")
+                print("SERIAL_OBSERVER reads", serial_reads, "scans", serial.scans, "equal", serial.hits,
+                      "bytes_reused", serial.reused, "check_cpu_ns", serial.cpu_ns, flush=True)
                 vm.observations = (capture_mark,samples)
                 verify()
                 return
@@ -3397,6 +3459,7 @@ def simulate(mode, run, media, verify):
     ack_controls()
     continuation_controls()
     edge_controls()
+    serial_controls()
     timer_controls()
     exit_controls()
     hint_controls()
