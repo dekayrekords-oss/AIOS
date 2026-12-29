@@ -7,7 +7,10 @@ case "${1-}" in
 esac
 profile=()
 mode=()
-if [[ "$#" == 2 && "$1" == servo && "$2" == watch ]]; then
+if [[ "$#" == 2 && "$1" == servo && "$2" == tenwatch ]]; then
+    profile=(--cfg servo_ten --cfg servo_complete --cfg servo_watch)
+    mode=(tenwatch)
+elif [[ "$#" == 2 && "$1" == servo && "$2" == watch ]]; then
     profile=(--cfg servo_minute --cfg servo_complete --cfg servo_watch)
     mode=(complete)
 elif [[ "$#" == 2 && "$1" == servo && "$2" == longwatch ]]; then
@@ -28,11 +31,11 @@ fi
 cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "54c327d0630ca7aed0836d059025b8373659ffad114e4b747d44bc09d5254b50  servo.rs" | sha256sum --check
+echo "74a1cde79730723f3a44b6e71097e8f06cf6ebe230592b7d36bd0a77a3ad1a0d  servo.rs" | sha256sum --check
 echo "47049337f141b882f75b5813f6bce95f7d5e3c4ad60787f7964ae50cb5d10a44  servo_infer.rs" | sha256sum --check
 echo "4e70a97a2b15a0a56f6a14ddfae936cb65a685854b903b66b74625eeec0929b8  servo_host.rs" | sha256sum --check
-echo "19f385f8e68a4c324e27d8c1a48e617a319b71060de8e83e8395a4c73668e2d0  servo_check.py" | sha256sum --check
-echo "c087a3bf5c47a139ed7f0fa8232459368a39de72854f71d87171b5166aa5eac1  servo_lanes.py" | sha256sum --check
+echo "725e1b8d18afb067ac6ea37991562988bb2945d5680d6205ede89cd7e1762275  servo_check.py" | sha256sum --check
+echo "d753819d9becec1a6d06877eb22dd92ce2e26ff2aad786b83b5bdccbae95816b  servo_lanes.py" | sha256sum --check
 echo "bfc8aea0fefbb5ad606176168686aacea173a619c48d6bc77fa7ea431a64ca4c  fixtures.py" | sha256sum --check
 echo "2e1f30b8d14557f2a8c6911ff9bc87a82982ef0afaccffec722b1745b31fdf26  revision-f/checks/check.rs" | sha256sum --check
 echo "98fd0c3348b84151601e04b9302858ded74301ee9ff3b76a359c8d7333bd6041  $source_dir/sdk/m1_infer/weights.bin" | sha256sum --check
@@ -49,19 +52,19 @@ check_inputs
     cd "$out"
     lanes=("${mode[@]}")
     if [[ "${2-}" == pair ]]; then lanes=(pair); fi
-    if [[ "${2-}" == watch || "${2-}" == longwatch ]]; then
+    if [[ "${2-}" == watch || "${2-}" == longwatch || "${2-}" == tenwatch ]]; then
         lanes=("$2")
         echo "WATCH_SETTLE seconds=36 before_survey=true"
         sleep 36
     fi
     python3 -I -B "$work/servo_lanes.py" "$out/servo" "${lanes[@]}"
     protected=(servo-{control,window,eyes,brain}.bin)
-    if [[ "${mode[0]-}" == complete || "${mode[0]-}" == soak ]]; then
+    if [[ "${mode[0]-}" == complete || "${mode[0]-}" == soak || "${mode[0]-}" == tenwatch ]]; then
         protected+=(servo-report.bin)
     fi
     (set -C; sha256sum "${protected[@]}" > servo-retired.sha256)
     python3 -I -B "$work/servo_check.py" "${mode[@]}" | tee "$out/servo.log"
-    if [[ "${mode[0]-}" == complete || "${mode[0]-}" == soak ]]; then
+    if [[ "${mode[0]-}" == complete || "${mode[0]-}" == soak || "${mode[0]-}" == tenwatch ]]; then
         sha256sum --check --quiet servo-retired.sha256
         timeout 180 "$out/servo" --verify-retired | tee -a "$out/servo.log"
         grep -Eq '^M1_REPLAY .* refused=16 retired=true$' "$out/servo.log"

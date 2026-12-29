@@ -7,7 +7,7 @@ use crate::{
 };
 // Extra sustained public host profile. Keep the original 10s contract
 // for every ordinary run, using the same release and motion logic.
-pub const WINDOWS: usize = if cfg!(servo_soak) { 300_000 } else if cfg!(servo_minute) { 60_000 } else { 10_000 };
+pub const WINDOWS: usize = if cfg!(servo_ten) { 600_000 } else if cfg!(servo_soak) { 300_000 } else if cfg!(servo_minute) { 60_000 } else { 10_000 };
 pub const DURATION: u64 = PERIOD_NS * WINDOWS as u64;
 const _: () = assert!(PERIOD_NS == MS);
 pub type Words = [u64; 12];
