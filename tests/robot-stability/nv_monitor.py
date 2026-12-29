@@ -399,6 +399,77 @@ def long_survey(mask, layout, scores, windows, *, sample_ns=12_000_000_000):
     return order,(a,b,busy[a],busy[b],elapsed,original,winner,int(override))
 
 
+def wait_survey(mask, layout, scores, windows):
+    # Compare only the two CPUs already approved by the fixed survey.
+    # Aggregate runnable delay describes the host, never the servo itself.
+    order, info = long_survey(mask, layout, scores, windows, sample_ns=2_000_000_000)
+    a, b, busy_a, busy_b, _, _, home, _ = info
+    waiting = {a: [], b: []}
+    for _, rows in windows:
+        for cpu, _, delay, _ in rows:
+            if cpu in waiting:
+                waiting[cpu].append(delay)
+    other = b if home == a else a
+    busy = {a: busy_a, b: busy_b}
+    peak = {n: max(v) for n, v in waiting.items()}
+    total = {n: sum(v) for n, v in waiting.items()}
+    switch = (max(scores[a][0], scores[b][0]) < 250_000
+              and busy[other] <= busy[home]
+              and peak[home] - peak[other] >= 1_000_000
+              and total[home] - total[other] >= 1_000_000)
+    if switch:
+        order[home] = (1, scores[home])
+        order[other] = (0, scores[other])
+    picked = other if switch else home
+    return order, info, (a, b, peak[a], peak[b], total[a], total[b], home, picked, int(switch))
+
+
+def wait_controls():
+    # Exercise all sibling layouts and both initial choices. The first
+    # two samples can set peak and total independently.
+    mask = set(range(4))
+    period = 2_000_000_000
+    valid = denied = 0
+    for peer in (1, 2, 3):
+        layout = {n: int(n not in (0, peer)) for n in mask}
+        for home in sorted(mask - {0, peer}):
+            other, = mask - {0, peer, home}
+            for first, second, away, extra_run, probe, expect in (
+                (1_000_000, 0, 0, 0, 249_999, True),
+                (999_999, 1, 0, 0, 200_000, False),
+                (2_000_000, 0, 1_000_000, 0, 200_000, False),
+                (2_000_000, 1_000_000, 1_000_000, 0, 200_000, True),
+                (1_000_001, 0, 0, 1, 200_000, False),
+                (1_000_001, 0, 0, 0, 250_000, False),
+                (0, 0, 0, 0, 20, False),
+            ):
+                scores = {n: (10 if n == home else probe, 0, 0, 0) for n in mask}
+                cases = [(period, [[n, 0, 0, 0] for n in sorted(mask)]) for _ in range(6)]
+                cases[0][1][home][2] = first
+                cases[1][1][home][2] = second
+                for j in (0, 1):
+                    cases[j][1][other][2] = away
+                cases[0][1][other][1] = extra_run
+                old, ref = long_survey(mask, layout, scores, cases, sample_ns=period)
+                picked, info, detail = wait_survey(mask, layout, scores, cases)
+                want = other if expect else home
+                need(info == ref and detail[-3:] == (home, want, int(expect))
+                     and min((home, other), key=picked.get) == want
+                     and all(picked[n] == old[n] for n in (0, peer))
+                     and (expect or picked == old), "prelaunch choice")
+                valid += 1
+            cases[0][1][home][2] = -1
+            for bad in (cases, cases[1:5]):
+                try:
+                    wait_survey(mask, layout, scores, bad)
+                except RuntimeError:
+                    denied += 1
+                else:
+                    raise AssertionError("malformed wait survey")
+    need((valid, denied) == (42, 12), "prelaunch controls")
+    print("WAIT_CONTROLS valid=42 refused=12", flush=True)
+
+
 def long_controls():
     valid=denied=0
     mask=set(range(4))
@@ -1109,6 +1180,7 @@ def workers():
         return host_counts(before,Path("/proc/schedstat").read_text())
     long_controls()
     quick_controls()
+    wait_controls()
     sample_ns=2_000_000_000
     print("FIXED_PROFILE samples=6 period_ns=2000000000 pad_ns=2000000000 entry_ns=4000000000",flush=True)
     background=[]
@@ -1133,10 +1205,11 @@ def workers():
     need(len(free)==1 and int(free[0]) >= 3*1024*1024, "insufficient software runner memory")
     prior = lane_survey(before)
     active = service_probe(before,layout,prior)
-    service,choice=long_survey(before,layout,active,background,sample_ns=sample_ns)
+    service,choice,detail=wait_survey(before,layout,active,background)
     print("LOAD_CHOICE",*choice,flush=True)
+    print("WAIT_CHOICE",*detail,flush=True)
     shared, lanes = balanced_services(before, layout, service)
-    need(lanes[1]=={min((n for n in before if n not in shared),key=lambda n:(service[n],-n))},
+    need(lanes[1]=={detail[-2]}=={min((n for n in before if n not in shared),key=lambda n:(service[n],-n))},
          "live probe selection")
     print("SERVICE_CPU",sorted(shared),"prealloc_mib",1024,"available_kib",free[0],flush=True)
     need(0 not in lanes[1], "boot CPU isolation")
