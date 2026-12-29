@@ -879,7 +879,7 @@ def keep_camera(lanes,services,engine,current):
 
 def desktop_observer(lanes, services, engine, current):
     # This test changes only the calling observer after loading. Keep
-    # the original four vCPUs on their verified singleton masks.
+    # the original singleton masks as the pre-transition requirement.
     desk, ctrl, model, camera = keep_camera(lanes, services, engine, lanes)
     need(current == services == (desk | engine) and model == engine and
          len(desk) == 1 and desk.isdisjoint(engine | ctrl | camera),
@@ -958,6 +958,39 @@ def core_totals(mask,primary,files):
     need(len(readings)==2, "two logical CPUs")
     need(primary in readings, "controller survey")
     return tuple(map(sum,zip(*readings.values()))),tuple(readings[primary])
+
+
+def arm_pair(plan,services,engine,primary,allowed,count,origin):
+    # A change is admissible only before wake sampling, from the same
+    # original singleton that the surveyed controller actually occupied.
+    desk,home,model,cam=keep_camera(plan,services,engine,plan)
+    need(type(primary) is int and home=={primary}==allowed and
+         type(count) is int and count==0 and origin is None,"arm pair state")
+    target=(desk,home|cam,model,cam)
+    return paired_plan(target,services,engine,target,primary)
+
+
+def arm_pair_controls():
+    import itertools
+    ok=bad=0
+    for a,b,c,d in itertools.permutations(range(4)):
+        if 0 not in (a,b):
+            continue
+        plan=({a},{c},{b},{d})
+        def arm(primary,allowed,count,origin):
+            return arm_pair(plan,{a,b},{b},primary,allowed,count,origin)
+        need(arm(c,{c},0,None)==({a},{c,d},{b},{d}) and plan[1]=={c},"pair transition")
+        ok+=1
+        for args in ((d,{c},0,None),(c,{d},0,None),(c,{c,d},0,None),
+                     (c,{c},1,None),(c,{c},0,0),(c,{c},False,None)):
+            try:
+                arm(*args)
+            except RuntimeError:
+                bad+=1
+            else:
+                raise AssertionError("invalid transition admitted")
+    need((ok,bad)==(12,72),"arm pair coverage")
+    print("ARM_PAIR_CONTROLS valid=12 refused=72",flush=True)
 
 
 def paired_controls():
@@ -1100,6 +1133,7 @@ def workers():
     observer_controls()
     cohort_controls()
     paired_controls()
+    arm_pair_controls()
     counter_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
@@ -1543,7 +1577,24 @@ class Placement:
         plan=keep_camera(self.lanes,self.shared,self.io,tuple(masks[i] for i in range(4)))
         need(plan[1]=={self.primary}, "surveyed home at arm")
         observer=desktop_observer(plan,self.shared,self.io,os.sched_getaffinity(0))
+        target=arm_pair(plan,self.shared,self.io,self.primary,self.wake.allowed,
+                        self.wake.n,self.wake.origin)
+        ctl=self.control_tid
+        lane,anchor=self.tasks[ctl]
         pending()
+        need(lane==1 and self.wake.tid==ctl and os.sched_getaffinity(ctl)==plan[1]
+             and os.path.samestat(anchor,self.owned(ctl)),"pair owner")
+        os.sched_setaffinity(ctl,target[1])
+        need(os.path.samestat(anchor,self.owned(ctl)) and
+             os.sched_getaffinity(ctl)==target[1],"pair change failed")
+        after={lane:os.sched_getaffinity(tid) for tid,(lane,_) in self.tasks.items()}
+        plan=paired_plan(target,self.shared,self.io,tuple(after[i] for i in range(4)),
+                         self.primary)
+        self.lanes=plan
+        self.wake.allowed=set(plan[1])
+        self.snapshot()
+        pending()
+        print("ARM_PAIR",self.primary,sorted(plan[1]),flush=True)
         os.sched_setaffinity(0,observer)
         need(os.sched_getaffinity(0)==observer==self.lanes[0],
              "observer placement at arm")
