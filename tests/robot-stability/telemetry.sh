@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "cc064c2033b14a5c05f1c8ac10682e14ce07fc9f80440fcb3ac40f35030361b9  telemetry.rs" | sha256sum --check
+echo "4c6ee72f1fa3bd60914d1b91034c9344e546b307d785f9283d0335a311634a42  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -189,6 +189,39 @@ assert ctrl.index("v.step(sample,rail,now,skipped,polls,Some(inhibit))") < ctrl.
 assert "now,sent,end,d[2],d[3],flags,d[6]" in ctrl and "let reserve=index%2==1;" in ctrl
 assert src.index("pair.live.iter().all(Option::is_none)") < src.index("trace(b'X',") < src.index("log.reads()") < src.index("log.peak(i)") < src.index("[ACQUIRE]")
 assert "seen.is_some()" in ctrl and "let mut shadow=" in ctrl and "r[6]!=0" in ctrl
+inputs=Path("revision-f/source/user/m1_rt_ctrl/src/vision.rs").read_text()
+bus_src=Path("revision-f/source/user/shared/slide_bus.rs").read_text()
+topic=next(s for s in bus_src.splitlines() if s.startswith("pub const CDR:"))
+assert ctrl.count("frame_preflight(")==2 and ctrl.count("frame_preflight()?;")==1
+assert ctrl.index("preflight(input.as_ref()") < ctrl.index("frame_preflight()?;") < ctrl.index("rehearse_timing()") < ctrl.index("rail.data[31] = READY;") < ctrl.index("bus::Lease::open(")
+assert "frame_preflight" not in ctrl[ctrl.index("bus::Lease::open("):]
+code+="pub mod vision {\n"+inputs[inputs.index("use crate::{"):inputs.index("use aios_bus::sys::Mapping;")]+inputs[inputs.index("pub struct Input<'a> {"):]+"\n}\n"
+code+="pub mod frame_harness {\nuse super::{diagnostic_flags, slide_cdr, slide_control::Rail, slide_page::{History, Report}};\n"
+code+="mod bus { "+topic+" }\n"
+for signature in ("fn publish_step(", "fn frame_preflight("):
+    i=ctrl.index(signature)
+    fn=ctrl[i:ctrl.index("\n}",i)+2]
+    assert not any(x in fn for x in ("Mapping::", "Lease::", "sys::", "userlib::", "static mut", "sleep_ticks"))
+    code+=("pub(super) " if "frame_preflight" in signature else "")+fn+"\n"
+code+="""
+    use std::cell::Cell;
+    thread_local! {
+        static INDEX: Cell<usize> = const { Cell::new(0) };
+        static TIMES: Cell<[u64;20]> = const { Cell::new([0;20]) };
+    }
+    fn read_stamp() -> u64 { 0 }
+    fn clock_ns() -> u64 {
+        let i = INDEX.get();
+        INDEX.set(i+1);
+        TIMES.get()[i]
+    }
+    pub fn run(times: [u64;20]) -> (Result<(),isize>, usize) {
+        TIMES.set(times);
+        INDEX.set(0);
+        (frame_preflight(), INDEX.get())
+    }
+}
+"""
 model=Path("revision-f/source/user/m1_ai_worker/src/live.rs").read_text()
 assert model.count("fn model_wait_ticks(")==1
 assert ctrl.index("if !book.virgin(polls)")<ctrl.index("preflight(input.as_ref()")<ctrl.index("bus::Lease::open(")
@@ -323,9 +356,12 @@ with Path(os.environ["AFFINITY_SOURCE"]).open("x") as f:
     f.write(code)
 print("WIRE_SOURCE",hashlib.sha256(code.encode()).hexdigest())
 PY
-rustc --edition=2021 --test -Dwarnings "${flags[@]}" telemetry.rs -o "$out/wire"
+rustc --edition=2021 --crate-type rlib --crate-name aios_bus "${flags[@]}" "$source_dir/sdk/bus/src/lib.rs" -o "$out/libaios_bus.rlib"
+rustc --edition=2021 --crate-type rlib --crate-name m1_infer "${flags[@]}" "$source_dir/sdk/m1_infer/src/lib.rs" -o "$out/libm1_infer.rlib"
+rustc --edition=2021 --test -Dwarnings "${flags[@]}" --extern "aios_bus=$out/libaios_bus.rlib" --extern "m1_infer=$out/libm1_infer.rlib" telemetry.rs -o "$out/wire"
 "$out/wire" --nocapture --test-threads=1 | tee "$out/wire.log"
 grep -Fq 'ADVICE_RESERVE wakes=1000001 ordinary=750000 flags=160 extremes=6' "$out/wire.log"
+grep -Fq 'FIRST_FRAME rehearsal=5 rejected=30 live_grants=0 real_sdk=true' "$out/wire.log"
 grep -Fq 'REHEARSAL banks=16 lead_cases=18 live_writes=0' "$out/wire.log"
 grep -Fq 'POLL_TRACE windows=10000 retained=7 suffix_bytes=960 guards=4' "$out/wire.log"
 grep -Fq 'POLL_REFUSALS invalid=19 duplicate=1 sealed=1' "$out/wire.log"

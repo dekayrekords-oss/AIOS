@@ -44,6 +44,12 @@ pub struct Input<'a> {
     serial: u64,
 }
 impl Input<'_> {
+    // Only the pre-lease self-test uses a private camera and result.
+    pub(super) fn loopback<'a>(
+        camera: &'a Camera, result: &'a ResultPage, journal: &'a Journal, arm: u64,
+    ) -> Input<'a> {
+        Input { camera, result, journal, gate: Gate::new(arm), serial: 0 }
+    }
     pub fn arm(&mut self, arm: u64) {
         self.gate = Gate::new(arm)
     }

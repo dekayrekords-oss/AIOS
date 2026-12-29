@@ -218,6 +218,98 @@ fn has_lead(arm: u64, now: u64, margin: u64) -> bool {
     now != 0 && arm.checked_sub(now).is_some_and(|left| left >= margin && left != 0)
 }
 
+// The ordinary no-frame preflight never confirms camera provenance.
+// Exercise the first image and duplicate paths before READY. No lease,
+// live grant, subscriber, report or counter is passed to this routine.
+#[inline(never)]
+fn frame_preflight() -> Result<(), isize> {
+    use crate::slide_page::{Page, SENSOR_TTL};
+    use crate::vision_policy::{ARMING, BLOCKED, INVALID};
+    use crate::vision_wire::{Box2, Camera, Journal, Prediction, Reading, ResultPage, PIXELS};
+    use aios_bus::{Config, LatestPublisher, Region};
+
+    #[repr(C, align(64))]
+    struct Rig {
+        topic: [u8; 8192],
+        image: [u8; 16384],
+        decision: [u8; 4096],
+        journal: [u8; 4096],
+        report: [u8; 4096],
+        rows: [[u8; 128]; 4],
+    }
+    const _: () = assert!(core::mem::size_of::<Rig>() <= 40960);
+    let mut rig = Rig {
+        topic: [0; 8192], image: [0; 16384], decision: [0; 4096],
+        journal: [0; 4096], report: [0; 4096], rows: [[0; 128]; 4],
+    };
+    // SAFETY: All views use disjoint, zeroed, 64-byte aligned memory
+    // owned by this stack frame. History uses the separate report tail.
+    // No concurrent reader or second writer exists. Nothing escapes.
+    let (camera, result, journal, page, history, mut tx) = unsafe {
+        let p = rig.report.as_mut_ptr() as usize;
+        let cfg = Config::latest(bus::CDR, 1, 128).with_max_age_ns(SENSOR_TTL);
+        let bank = Region::init(rig.topic.as_mut_ptr(), 8192, cfg).map_err(|_| 67isize)?;
+        (
+            Camera::mapped(rig.image.as_mut_ptr() as usize, 16384).ok_or(67isize)?,
+            ResultPage::mapped(rig.decision.as_mut_ptr() as usize, 4096).ok_or(67isize)?,
+            Journal::mapped(rig.journal.as_mut_ptr() as usize, 4096).ok_or(67isize)?,
+            Report::mapped(p, 4096).ok_or(67isize)?,
+            History::mapped(p, 4096).ok_or(67isize)?,
+            LatestPublisher::new(bank).map_err(|_| 67isize)?,
+        )
+    };
+    let arm = clock_ns();
+    if arm == 0 || camera.sequence() != 0 || result.read().is_some() || journal.total() != 0 {
+        return Err(68);
+    }
+    let mut v = crate::vision::Input::loopback(camera, result, journal, arm);
+    let mut rail = Rail::new();
+    let mut last = arm;
+    let mut raw = [0; 12];
+    for (i, bytes) in rig.rows.iter_mut().enumerate() {
+        // Clear once, repeat it, tighten to a central obstacle, then
+        // submit a well-formed reading without matching camera provenance.
+        let (seq, why, count) = [(1, ARMING, 1), (1, ARMING, 1),
+                                 (2, BLOCKED, 2), (2, INVALID, 3)][i];
+        if i != 1 {
+            let ns = clock_ns();
+            if ns < last { return Err(68); }
+            let mut id = camera.publish((i as u64).max(1), ns, &[0; PIXELS]).ok_or(69isize)?;
+            if i == 3 { id.check ^= 1; }
+            let pred = if i == 0 {
+                Prediction { score: 100, ..Prediction::default() }
+            } else {
+                Prediction { label: 1, rect: Box2 { x: 40, y: 8, w: 16, h: 16 }, score: 87 }
+            };
+            raw[..8].copy_from_slice(&Reading { id, start: ns, end: ns, pred }.words());
+            raw[8] = id.seq;
+            result.publish(&raw);
+        }
+        let wake = clock_ns();
+        let sample = v.observation();
+        let now = clock_ns();
+        if wake < last || now < wake || sample != Some(raw) { return Err(70); }
+        // SAFETY: Each row gets its own initialized, aligned 128 bytes.
+        let row = unsafe { Page::<15>::mapped(bytes.as_mut_ptr() as usize, 128) }
+            .ok_or(67isize)?;
+        let (stop, sent, _) = publish_step(&mut v, &mut rail, &mut tx, page, history, row,
+            sample, wake, now, 0, [0; 5], 0, false)?;
+        let tick = i as u64 + 1;
+        let record = row.read().ok_or(71isize)?;
+        let receipt = journal.get(count).ok_or(71isize)?;
+        if sent < now || stop < sent || record[..5] != [tick, wake, now, sent, stop]
+            || record[6] != 0 || record[7] & 1 == 0 || record[12] != seq || record[13] != why << 16
+            || journal.total() != count || receipt[1] != seq || receipt[9] != 0 || receipt[10] != why
+            || receipt[21] != seq || rail.speed != 0 || rail.um != 130_000
+            || page.read() != Some(rail.data)
+        {
+            return Err(72);
+        }
+        last = stop;
+    }
+    Ok(())
+}
+
 // Boot-time loopback. It has its own channel, state, safety journal and
 // report. It cannot access the real transmitter or publish a live sample.
 #[inline(never)]
@@ -318,6 +410,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
         let polls=unsafe {crate::slide_page::PollLog::mapped(base,len)}.ok_or(47isize)?;
         if !book.virgin(polls) { return Err(66); }
         preflight(input.as_ref().ok_or(62isize)?, &rx,None)?;
+        frame_preflight()?;
         crate::slide_page::rehearse_timing().ok_or(65isize)?;
     }
     let mut rail = Rail::new();

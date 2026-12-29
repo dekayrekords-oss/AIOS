@@ -2248,6 +2248,41 @@ fn reserve_checks_every_delayed_wake_and_preserves_ordinary_advice_errors() {
     println!("ADVICE_RESERVE wakes=1000001 ordinary={} flags={} extremes=6",calls,flags_cases);
 }
 
+#[path = "revision-f/source/user/shared/slide_control.rs"]
+pub mod slide_control;
+
+#[test]
+fn isolated_camera_checks_confirmation_duplicate_tighten_bad_provenance() {
+    // Include the exact guest self-test, publisher, camera, policy, Rail,
+    // CDR and receipt code. Only clock reads are supplied by this fixture.
+    for stride in [1, 7, 5000, 99_987, 1_000_000] {
+        let normal = core::array::from_fn(|i| ARM + i as u64 * stride);
+        assert_eq!(frame_harness::run(normal), (Ok(()), 20));
+        let mut stalled = normal;
+        stalled[0] = 0;
+        assert_eq!(frame_harness::run(stalled), (Err(68), 1));
+        stalled = normal;
+        stalled[3] = normal[2] - 1;
+        assert_eq!(frame_harness::run(stalled), (Err(70), 4));
+        stalled = normal;
+        stalled[4] = normal[3] - 1;
+        assert_eq!(frame_harness::run(stalled), (Err(51), 5));
+        stalled = normal;
+        stalled[5] = normal[4] - 1;
+        assert_eq!(frame_harness::run(stalled), (Err(72), 6));
+        // At exact expiry the duplicate may not keep the original alive.
+        stalled = normal;
+        for i in 7..20 {
+            stalled[i] = normal[1] + vision_wire::TTL + (i - 7) as u64;
+        }
+        assert_eq!(frame_harness::run(stalled), (Err(72), 10));
+        stalled = normal;
+        stalled[10] = normal[9] - 1;
+        assert_eq!(frame_harness::run(stalled), (Err(68), 11));
+    }
+    println!("FIRST_FRAME rehearsal=5 rejected=30 live_grants=0 real_sdk=true");
+}
+
 #[test]
 fn readback_rehearsal_requires_no_grants_and_never_borrows_mission_time() {
     for _ in 0..16 { assert_eq!(slide_page::rehearse_timing(),Some(())); }
