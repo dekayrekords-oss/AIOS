@@ -218,6 +218,52 @@ fn has_lead(arm: u64, now: u64, margin: u64) -> bool {
     now != 0 && arm.checked_sub(now).is_some_and(|left| left >= margin && left != 0)
 }
 
+// The live reader sees an empty bus until the first model response.
+// Exercise the SDK's nonempty copy plus fresh and stale advice paths on
+// private storage only. No handle, clock, command or counter can escape.
+#[inline(never)]
+fn prime_advice(topic: &mut [u8; 8192]) -> Result<(), isize> {
+    use crate::slide_page::MODEL_TTL;
+    use aios_bus::{Config, LatestPublisher, LatestSample, LatestSubscriber, Region};
+
+    if !(topic.as_ptr() as usize).is_multiple_of(8) {
+        return Err(67);
+    }
+    {
+        // SAFETY: exclusive aligned scratch outlives every view. No shared
+        // mapping, competing writer or waiter exists for this local topic.
+        let layout = Config::latest(bus::ADVICE, 1, 128).with_max_age_ns(MODEL_TTL);
+        let region = unsafe { Region::init(topic.as_mut_ptr(), 8192, layout) }
+            .map_err(|_| 67isize)?;
+        let mut tx = unsafe { LatestPublisher::new(region) }.map_err(|_| 67isize)?;
+        let rx = unsafe { LatestSubscriber::new(region) }.map_err(|_| 67isize)?;
+        let mut copied = [0u8; 40];
+        let stamp = 17;
+        let cue = Advice { seq: 1, tick: 3, sensed: stamp, finished: stamp + 1, offset: -2 };
+        let bytes = cue.bytes();
+        if rx.latest(stamp, &mut copied) != Ok(LatestSample::None)
+            || tx.publish_polled(&bytes, stamp, cue.tick) != Ok(cue.seq)
+        {
+            return Err(68);
+        }
+        let Ok(LatestSample::Fresh(info)) = rx.latest(stamp + 1, &mut copied) else {
+            return Err(69);
+        };
+        if info.seq != cue.seq || info.trace_id != cue.tick || info.len != bytes.len()
+            || info.stamp_ns != stamp || copied != bytes || Advice::parse(&copied).bytes() != bytes
+        {
+            return Err(70);
+        }
+        let age_ns = MODEL_TTL + 1;
+        if rx.latest(stamp + age_ns, &mut copied) != Ok(LatestSample::Stale { info, age_ns }) {
+            return Err(71);
+        }
+    }
+    // The existing private CDR loopback must start from a virgin buffer.
+    topic.fill(0);
+    Ok(())
+}
+
 // Boot-time loopback. It has its own channel, state, safety journal and
 // report. It cannot access the real transmitter or publish a live sample.
 #[inline(never)]
@@ -236,6 +282,7 @@ fn preflight(input: &crate::vision::Input<'_>, rx:&aios_bus::sys::LatestSubscrib
     let mut local = Scratch {
         topic:[0;8192], report:[0;4096], receipts:[0;4096], rows:[[0;128];16],
     };
+    prime_advice(&mut local.topic)?;
     // All fields are exclusive, initialized and 64-byte aligned. History
     // occupies the disjoint final 3072 bytes of the report, as in operation.
     let region = unsafe { Region::init(local.topic.as_mut_ptr(),8192,

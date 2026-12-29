@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "cc064c2033b14a5c05f1c8ac10682e14ce07fc9f80440fcb3ac40f35030361b9  telemetry.rs" | sha256sum --check
+echo "b56796dbb0d758f8f845bf28e7d6b14c977f8ec850f0a069d79480124fa31f2e  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -189,6 +189,19 @@ assert ctrl.index("v.step(sample,rail,now,skipped,polls,Some(inhibit))") < ctrl.
 assert "now,sent,end,d[2],d[3],flags,d[6]" in ctrl and "let reserve=index%2==1;" in ctrl
 assert src.index("pair.live.iter().all(Option::is_none)") < src.index("trace(b'X',") < src.index("log.reads()") < src.index("log.peak(i)") < src.index("[ACQUIRE]")
 assert "seen.is_some()" in ctrl and "let mut shadow=" in ctrl and "r[6]!=0" in ctrl
+advice_def=Path("revision-f/source/user/shared/slide_control.rs").read_text()
+bus_src=Path("revision-f/source/user/shared/slide_bus.rs").read_text()
+advice_topic=next(s for s in bus_src.splitlines() if s.startswith("pub const ADVICE:"))
+code+="pub mod bus { "+advice_topic+" }\n"
+start=advice_def.index("pub struct Advice {")
+code+=advice_def[start:advice_def.index("\n}",advice_def.index("impl Advice {",start))+2]+"\n"
+i=ctrl.index("fn prime_advice(")
+code+=ctrl[i:ctrl.index("\n}",i)+2]+"\n"
+setup=ctrl[ctrl.index("fn preflight("):ctrl.index("pub(super) fn init(")]
+assert setup.count("prime_advice(&mut local.topic)?;")==1 and ctrl.count("prime_advice(")==2
+assert setup.index("prime_advice(&mut local.topic)?;") < setup.index("let region = unsafe { Region::init(local.topic.as_mut_ptr(),8192,") < setup.index("let mut shadow=")
+assert "self.core.latest(now_ns, out)" in Path("revision-f/source/sdk/bus/src/sys.rs").read_text()
+assert "prime_advice" not in lab
 model=Path("revision-f/source/user/m1_ai_worker/src/live.rs").read_text()
 assert model.count("fn model_wait_ticks(")==1
 assert ctrl.index("if !book.virgin(polls)")<ctrl.index("preflight(input.as_ref()")<ctrl.index("bus::Lease::open(")
@@ -323,9 +336,11 @@ with Path(os.environ["AFFINITY_SOURCE"]).open("x") as f:
     f.write(code)
 print("WIRE_SOURCE",hashlib.sha256(code.encode()).hexdigest())
 PY
-rustc --edition=2021 --test -Dwarnings "${flags[@]}" telemetry.rs -o "$out/wire"
+rustc --edition=2021 --crate-type rlib --crate-name aios_bus "${flags[@]}" "$source_dir/sdk/bus/src/lib.rs" -o "$out/libaios_bus.rlib"
+rustc --edition=2021 --test -Dwarnings "${flags[@]}" --extern "aios_bus=$out/libaios_bus.rlib" telemetry.rs -o "$out/wire"
 "$out/wire" --nocapture --test-threads=1 | tee "$out/wire.log"
 grep -Fq 'ADVICE_RESERVE wakes=1000001 ordinary=750000 flags=160 extremes=6' "$out/wire.log"
+grep -Fq 'ADVICE_REHEARSAL real_sdk=32 unaligned=7 adjacent=2 live_grants=0' "$out/wire.log"
 grep -Fq 'REHEARSAL banks=16 lead_cases=18 live_writes=0' "$out/wire.log"
 grep -Fq 'POLL_TRACE windows=10000 retained=7 suffix_bytes=960 guards=4' "$out/wire.log"
 grep -Fq 'POLL_REFUSALS invalid=19 duplicate=1 sealed=1' "$out/wire.log"

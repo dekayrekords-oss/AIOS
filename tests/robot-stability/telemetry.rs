@@ -2249,6 +2249,31 @@ fn reserve_checks_every_delayed_wake_and_preserves_ordinary_advice_errors() {
 }
 
 #[test]
+fn polled_advice_uses_and_clears_only_the_private_bank() {
+    #[repr(align(64))]
+    struct Enclosed([u8; 8192 + 128]);
+    let mut bank = Enclosed([0xa5; 8192 + 128]);
+    let mut passes = 0;
+    for _ in 0..32 {
+        let region: &mut [u8;8192] = (&mut bank.0[64..8256]).try_into().unwrap();
+        // The actual caller supplies a newly zeroed private bank.
+        region.fill(0);
+        assert_eq!(prime_advice(region), Ok(()));
+        assert!(region.iter().all(|b| *b==0));
+        assert_eq!(bank.0[..64],[0xa5;64]);
+        assert_eq!(bank.0[8256..],[0xa5;64]);
+        passes+=1;
+    }
+    let before = bank.0;
+    for n in 1..8 {
+        let p: &mut [u8;8192] = (&mut bank.0[64+n..8256+n]).try_into().unwrap();
+        assert_eq!(prime_advice(p), Err(67));
+        assert_eq!(bank.0,before);
+    }
+    println!("ADVICE_REHEARSAL real_sdk={passes} unaligned=7 adjacent=2 live_grants=0");
+}
+
+#[test]
 fn readback_rehearsal_requires_no_grants_and_never_borrows_mission_time() {
     for _ in 0..16 { assert_eq!(slide_page::rehearse_timing(),Some(())); }
     let mut cases=0;
