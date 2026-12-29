@@ -4723,14 +4723,30 @@ fn lab_bsp_poll(budget:u64, tick:u64, limit:u64, mut ticks:impl FnMut()->u64,
 // changed tick exits immediately without sampling another timestamp.
 // Stops contain expiry, group limit, long expiry and maximum observed
 // elapsed cycles. The last value excludes any unsampled final group.
-#[inline(always)]
+#[cfg(test)]
 fn lab_bsp_window(budget:u64, tick:u64, read:impl FnMut()->u64,
-                  mut clock:impl FnMut()->u64, counts:&mut [u64;3], stops:&mut [u64;4]) -> bool {
+                  clock:impl FnMut()->u64, counts:&mut [u64;3], stops:&mut [u64;4]) -> bool {
+    lab_bsp_measure(budget,tick,32,64,read,clock,counts,stops)
+}
+
+// The idle supervisor still checks the timer tick on each local read.
+// Only check the optional elapsed-time budget every 256 unchanged reads.
+// A group can run past the hint. It cannot authorize a release or a wait
+// beyond 2048 reads. The caller still checks the real timer and run queue.
+#[inline(always)]
+fn lab_bsp_coast(budget:u64, tick:u64, read:impl FnMut()->u64,
+                 clock:impl FnMut()->u64, counts:&mut [u64;3], stops:&mut [u64;4]) -> bool {
+    lab_bsp_measure(budget,tick,256,8,read,clock,counts,stops)
+}
+
+#[inline(always)]
+fn lab_bsp_measure(budget:u64, tick:u64, width:u64, limit:u64, read:impl FnMut()->u64,
+                   mut clock:impl FnMut()->u64, counts:&mut [u64;3], stops:&mut [u64;4]) -> bool {
     let mut base=None;
     let mut elapsed=0u64;
     let mut read=read;
-    let quiet=lab_bsp_poll(budget,tick,64,
-        ||lab_bsp_tick(tick,32,&mut read,counts),
+    let quiet=lab_bsp_poll(budget,tick,limit,
+        ||lab_bsp_tick(tick,width,&mut read,counts),
         ||{
             let stamp=clock();
             elapsed=stamp.wrapping_sub(*base.get_or_insert(stamp));
@@ -4983,7 +4999,7 @@ fn idle_spin() {
                 WAIT_ACTIVE.load(Ordering::Acquire),LAB_IRQ_OWNER.load(Ordering::SeqCst),
                 WAIT_HZ.load(Ordering::Relaxed));
             let slot=percpu::cpu_slot(cpu);
-            lab_bsp_window(budget,before,||slot.ticks(),crate::arch::x86_64::apic::rdtsc,
+            lab_bsp_coast(budget,before,||slot.ticks(),crate::arch::x86_64::apic::rdtsc,
                            &mut observed,&mut stops)
         } else { false };
         if quiet {
