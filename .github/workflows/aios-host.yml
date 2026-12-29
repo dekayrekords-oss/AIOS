@@ -1,76 +1,67 @@
 name: AIOS public host checks
-run-name: B141G · Recheck the camera age fix and cross build the controller
+run-name: B147 - Check the original desktop on separate ARM host cores
 'on':
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: aios-desktop-boot
   cancel-in-progress: false
-
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/robot-b141g-clock-20261227'
-    name: B141G host / ${{ matrix.check }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/servo-147-armcompare'
+    name: B147 host / ${{ matrix.check }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 1
       matrix:
-        check: [host-tests, bridge-worker-kernel, physical-ranges, reservations]
+        check: [nvdisplay]
     env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '3'
-      CARGO_TERM_COLOR: never
-      SOURCE_SHA: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
-      REVISION: desktop-boot
+      SOURCE_SHA: '0e84b460fa945bb3447af5596d8f45198b85c398'
     steps:
-      - name: Fetch the selected public source revision
+      - name: Check the CPU runner and the signed distribution emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS" = Linux && test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = aarch64 && test "$(id -u)" != 0
+          grep -Eq '^#define __NR_sched_getattr[[:space:]]+275$' /usr/include/asm-generic/unistd.h
+          grep -Eq '^#define __NR_sched_setattr[[:space:]]+274$' /usr/include/asm-generic/unistd.h
+          sudo -n apt-get -q update
+          sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -qy --no-install-recommends install qemu-system-x86 ovmf mtools python3-gi qemu-system-modules-opengl
+          dpkg-query -W qemu-system-x86 ovmf mtools python3-gi qemu-system-modules-opengl
+          echo "5d6866b6c969f591a67349bbf88fd4940810bdf2e83ee2c2d6081cbc835912a9  /usr/bin/qemu-system-x86_64" | sha256sum --check
+          echo "dd308035a81c653760e52f9b203224610142b289dc8171c786fb74f2b8716a47  /usr/lib/aarch64-linux-gnu/qemu/ui-dbus.so" | sha256sum --check
+          echo "ad23261d43116abc3747d59a7837fbf578c9586a8993f4eeba064cd07eccb083  /usr/share/OVMF/OVMF_CODE_4M.fd" | sha256sum --check
+          echo "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e  /usr/share/OVMF/OVMF_VARS_4M.fd" | sha256sum --check
+      - name: Fetch the immutable simulation source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
+          ref: '0e84b460fa945bb3447af5596d8f45198b85c398'
           persist-credentials: false
           fetch-depth: 1
-      - name: Verify the source and compiler
+      - name: Verify the source and import mode
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          test "$(uname -m)" = x86_64
-          rustup show active-toolchain
-          rustc -Vv
-          test "$(rustc -V | cut -d' ' -f2)" = 1.98.0
-          echo "B141G portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Exercise 3024 timing traces and all 97 controller, vision and desktop tests
-        if: matrix.check == 'host-tests'
+          echo "B147 prebuilt x86 input on ARM64"
+          echo "B147 portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Fetch only the original pre-boot public files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: '52578662995'
+          artifact-ids: '18169777301'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/verified-media
+      - name: Verify and run the selected isolated check
         shell: bash
         run: |
           set -euo pipefail
-          for part in receipt-age host-tests; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Compile 33 programs, link UEFI and verify all 34 embeddings
-        if: matrix.check == 'bridge-worker-kernel'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in bridge-worker-kernel; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Train on procedural images and test 3480 obstruction sequences
-        if: matrix.check == 'physical-ranges'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in physical-ranges; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Exercise concurrent inference and ROS plus two simulated hours
-        if: matrix.check == 'reservations'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in concurrent endurance; do
-            bash tests/robot-stability/run.sh "$part"
-          done
+          echo "c365d6b2d7ea625719024910a577b39f5fc4ca97e24786d584622da398dc1f62  tests/robot-stability/nvdisplay.sh" | sha256sum --check
+          bash tests/robot-stability/nvdisplay.sh nvdisplay
