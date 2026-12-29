@@ -2405,6 +2405,36 @@ def edge_rest(ready, seen, accepted, remaining):
     return (2 if seen else 1), min(remaining,110_000)
 
 
+def outer_pause_ns(loading,capturing,now,until):
+    # Use the phase after the stream read. In particular a completed
+    # header can change the next interval in this very iteration.
+    need(type(loading) is bool and type(capturing) is bool and
+         type(now) is int and now>=0 and
+         (until is None or (type(until) is int and until>0)),"observer phase")
+    if loading or capturing:
+        return 3_000_000
+    if until is not None and now<until:
+        return 5_000_000
+    return 40_000_000
+
+
+def outer_pause_controls():
+    valid=denied=0
+    for load in (False,True):
+        for photo in (False,True):
+            for now,until,normal in ((0,None,40),(0,11,5),(10,11,5),(11,11,40),(12,11,40)):
+                want=3 if load or photo else normal
+                need(outer_pause_ns(load,photo,now,until)==want*1_000_000,"observer cadence")
+                valid+=1
+    for bad in ((0,False,1,2),(False,1,1,2),(False,False,True,2),
+                (False,False,-1,2),(False,False,1,True),(False,False,1,0)):
+        try: outer_pause_ns(*bad)
+        except RuntimeError: denied+=1
+        else: raise AssertionError("bad observer cadence accepted")
+    need((valid,denied)==(20,6),"cadence coverage")
+    print("OUTER_CONTROLS valid=20 denied=6",flush=True)
+
+
 def edge_rest_controls():
     valid=denied=0
     for limit in (1,109_999,110_000,110_001,3_000_000,40_000_000):
@@ -2477,6 +2507,7 @@ class ClockEdges:
         return [(o,a-mark,b-mark,n,m) for o,a,b,n,m in self.events]
 
 def edge_controls():
+    outer_pause_controls()
     edge_rest_controls()
     def make(nums):
         return b"[SYNC_MARKS] " + b" ".join(str(n).encode() for n in nums) + b"\r\n"
@@ -2654,6 +2685,7 @@ def exercise(run, vm, verify):
     capture_mark = None
     dense_until = None
     parsed_at = None
+    activation_wait = None
     last_short = None
     request_time = submit_time = observed_time = None
     capture = Capture()
@@ -2741,6 +2773,9 @@ def exercise(run, vm, verify):
                 for row in edges.records(capture_mark):
                     print("HOST_EDGE", *row, flush=True)
                 print("EDGE_SAMPLES", edges.count, flush=True)
+                need(activation_wait is not None and activation_wait[1]==5_000_000 and
+                     parsed_at<=activation_wait[0],"first observer wait")
+                print("OUTER_ACTIVATION",activation_wait[0]-capture_mark,activation_wait[1],flush=True)
                 first_dense=next(s[0] for s in samples if s[7])
                 opened=edges.events[0][2]
                 need(opened<=parsed_at<=first_dense<=capture_mark,"observed stream order")
@@ -2756,8 +2791,11 @@ def exercise(run, vm, verify):
                 verify()
                 return
             loading=not vm.cpu_policy.released and b"[ONBOARD] init=" in log
-            seconds=.003 if loading or (requested and capture.result is None) else .005 if dense else .04
-            edges.delay(fd,seconds,vm.cpu_policy.released,parsed_at is not None)
+            after_read=time.monotonic_ns()
+            pause_ns=outer_pause_ns(loading,requested and capture.result is None,after_read,dense_until)
+            if parsed_at is not None and activation_wait is None:
+                activation_wait=(after_read,pause_ns)
+            edges.delay(fd,pause_ns/1e9,vm.cpu_policy.released,parsed_at is not None)
     raise RuntimeError("no retirement before deadline")
 
 
