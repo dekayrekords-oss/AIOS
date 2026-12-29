@@ -26,7 +26,7 @@ import nv_capture as display
 
 need = core.need
 PINS = {
-    "qemu-system-x86_64": "774bfda7b6e41beece5b3abff3568b08b268e0df126eb3b301c1d533a25f2510",
+    "qemu-system-x86_64": "5d6866b6c969f591a67349bbf88fd4940810bdf2e83ee2c2d6081cbc835912a9",
     "OVMF_CODE_4M.fd": "ad23261d43116abc3747d59a7837fbf578c9586a8993f4eeba064cd07eccb083",
     "OVMF_VARS_4M.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
     "vision_model.bin": "bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a",
@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "884ea7966811f989865995e6ab0cee09b1c442c7950892bba86ee035bfc64649",
+    "runner.py": "a8889eae3bd71afd00cfb280810e00f1903b28b58bb6e98f63601d640fb7576d",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -1098,29 +1098,27 @@ def workers():
     print("FIXED_PAD",pad_ns,flush=True)
     free = re.findall(r"^MemAvailable: +([0-9]+) kB$", Path("/proc/meminfo").read_text(), re.M)
     need(len(free)==1 and int(free[0]) >= 3*1024*1024, "insufficient software runner memory")
-    prior = lane_survey(before)
-    active = service_probe(before,layout,prior)
-    service,choice=long_survey(before,layout,active,background,sample_ns=sample_ns)
-    print("LOAD_CHOICE",*choice,flush=True)
-    shared, lanes = balanced_services(before, layout, service)
-    need(lanes[1]=={min((n for n in before if n not in shared),key=lambda n:(service[n],-n))},
-         "live probe selection")
+    need(before==set(range(4)) and set(layout)==before and len(set(layout.values()))==4,
+         "this profile requires four separate physical cores")
+    for n in before:
+        sib=Path("/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list"%n)
+        need(sib.read_text().strip()==str(n), "shared host CPU")
+    # Explicit, single assignment before firmware. Never select on test outcome.
+    shared={0,1}
+    lanes=({0},{2},{1},{3})
+    io={1}
+    ctrl=2
+    need(keep_camera(lanes,shared,io,lanes)==lanes and
+         all(len(z)==1 for z in lanes) and set.union(*lanes)==before and
+         len({layout[next(iter(z))]for z in lanes})==4 and
+         all(layout[c]!=layout[ctrl] for c in before-{ctrl}),"distinct physical cores")
+    print("ARM_HOST separate_physical=4 service=0,1 control=2 camera=3",flush=True)
     print("SERVICE_CPU",sorted(shared),"prealloc_mib",1024,"available_kib",free[0],flush=True)
-    need(0 not in lanes[1], "boot CPU isolation")
-    ctrl, = lanes[1]
-    need(shared and all(layout[c] != layout[ctrl] for c in shared),
-         "auxiliary work on controller core")
-    lanes,io=controller_core(before,layout,shared,lanes)
-    paired_plan(lanes,shared,io,lanes,ctrl)
-    lanes=sole_start(lanes,shared,io)
-    need(lanes[1]=={ctrl},"surveyed home")
-    need(io==lanes[2] and io.isdisjoint(lanes[0]|lanes[1]) and
-         io|lanes[0]==shared, "unexpected service pairing")
     print("SERVICE_PAIR desktop",next(iter(lanes[0])),"model_io",next(iter(io)),flush=True)
     print("CAM_LANES",ctrl,"control",sorted(lanes[1]),"services",sorted(shared),flush=True)
     print("OBSERVER_MASK physical_core_excluded=true ram_prefaulted=true planned",
           sorted(shared), "servo",sorted(lanes[1]), "camera",sorted(lanes[3]), flush=True)
-    print("CONTROL_AFFINITY avoid_cpu0=true checked_layouts=96", flush=True)
+    print("CONTROL_AFFINITY avoid_cpu0=true separate_physical_checked=4", flush=True)
     pressure = job_pressure()
     try:
         os.sched_setaffinity(0, shared)
@@ -1412,10 +1410,10 @@ class Placement:
         return key
 
     def fair(self, start, leader=False, lane=1):
-        # Linux x86-64 native ABI. Never change the policy, weight, clamps
+        # Linux AArch64 native ABI. Never change the policy, weight, clamps
         # or priority. A failed call terminates this run with no retry.
         import ctypes as ct
-        need(sys.platform=="linux" and os.uname().machine=="x86_64" and
+        need(sys.platform=="linux" and os.uname().machine=="aarch64" and sys.byteorder=="little" and
              struct.calcsize("P")==8 and ct.sizeof(ct.c_long)==8, "scheduler ABI")
         if leader:
             tid = self.child.pid
@@ -1435,7 +1433,7 @@ class Placement:
         def get():
             identity()
             raw = ct.create_string_buffer(record.size)
-            need(native(315, tid, ct.byref(raw), record.size, 0)==0, "sched_getattr")
+            need(native(275, tid, ct.byref(raw), record.size, 0)==0, "sched_getattr")
             identity()
             return record.unpack(raw.raw)
         if start:
@@ -1453,7 +1451,7 @@ class Placement:
             if current != self.scheduling[tid]:
                 raw = ct.create_string_buffer(record.pack(*self.scheduling[tid]), record.size)
                 identity()
-                need(native(314, tid, ct.byref(raw), 0)==0, "normal scheduling slice refused")
+                need(native(274, tid, ct.byref(raw), 0)==0, "normal scheduling slice refused")
         actual = get()
         need(actual == self.scheduling[tid], "changed scheduling attributes")
         print(prefix+"SLICE_CHECK", "begin" if start else "end", *actual, flush=True)
