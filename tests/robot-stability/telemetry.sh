@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "1c590caa2ea450f765b41adbbb9ccc136bee5dff55088f590bf202e3fde2b468  telemetry.rs" | sha256sum --check
+echo "71a1fe311e40459bd97ae28663a26a07d7a7c301c4ed63c1f809fd3cf8a7e029  telemetry.rs" | sha256sum --check
 export LAB_COUNT_CAPTURE="$out/count_latch.rs"
 export LAB_EDGE_WAIT="$out/edge_wait.rs"
 export LAB_FREQ_POLICY="$out/frequency_policy.rs"
@@ -310,7 +310,7 @@ assert text.count("with_cpu_report(run_guest, report_cpu)")==1
 exec(compile(failure_probe,"failure_reporting","exec"),ns)
 ns["check_cpu_report"]()
 seconds=text[text.index('def unpack_seconds('):text.index('def audit_controls():')]
-assert hashlib.sha256(seconds.encode()).hexdigest()=="1e776b8572c0b4d313ab066a58f7fbb5349394c611c566dbb1f2fbb1c1a7eb33"
+assert hashlib.sha256(seconds.encode()).hexdigest()=="98221362e5bf782dc0f49dfe0819546b444f21c155ea55f24724eb34c5a9ea1a"
 exec(compile(seconds,"neural_seconds","exec"),ns)
 ns["check_seconds"]()
 assert text.count('print("PIT_BOUNDS",*pit_bounds(raw,True),flush=True)')==1
@@ -430,17 +430,19 @@ grep -Fq 'ARM_LEASE cap=20000 timeout_ms=4000 legacy_ticks=3 invalid=5' "$out/wi
 grep -Fq 'ARM_TAIL offset=4032 span=64 original=3200 peers=4096' "$out/wire.log"
 grep -Fq 'FIRST_FRAME rehearsal=5 rejected=30 live_grants=0 real_sdk=true' "$out/wire.log"
 grep -Fq 'REHEARSAL banks=16 lead_cases=18 live_writes=0' "$out/wire.log"
-grep -Fq 'POLL_TRACE windows=30000 retained=7 suffix_bytes=960 guards=4' "$out/wire.log"
+grep -Fq 'POLL_TRACE windows=60000 retained=7 suffix_bytes=960 guards=4' "$out/wire.log"
 grep -Fq 'POLL_REFUSALS invalid=19 duplicate=1 sealed=1' "$out/wire.log"
-grep -Fq 'SEND_AUDIT attempts=30000 invalid=7 first_tie=9' "$out/wire.log"
+grep -Fq 'SEND_AUDIT attempts=60000 invalid=7 first_tie=9' "$out/wire.log"
 grep -Fq 'FLIP_SLOTS indices=32 small=65536' "$out/wire.log"
 grep -Fq 'CAMERA_EDGE changing=2048 revoked=8 guards=7 cap=2048' "$out/wire.log"
 grep -Fq 'CAMERA_REST cases=119196 eligible=1204 revoked=1204 changed=2408 endpoints=6' "$out/wire.log"
 grep -Fq 'WIRE_REUSE words=65536 histories=10000' "$out/wire.log"
-grep -Fq 'READ_PEAKS windows=30000 kept=16 pages=939 mapping_rejections=5' "$out/wire.log"
+grep -Fq 'READ_PEAKS windows=60000 kept=16 pages=939 mapping_rejections=5' "$out/wire.log"
 grep -Fq 'READ_PEAK_REFUSALS rejected=9 sealed=1' "$out/wire.log"
-grep -Fq 'VISION_SPLIT frames=901 pauses=13 continuous=0 boundaries=10' "$out/wire.log"
-grep -Fq 'CONTINUOUS_DESK slots=30000 frames=900 buckets=30 inferences=739 overflow=30' "$out/wire.log"
+grep -Fq 'VISION_SPLIT frames=1801 pauses=13 continuous=0 boundaries=10' "$out/wire.log"
+grep -Fq 'MINUTE_ROUNDTRIP rows=60000 bytes=64 fields=15' "$out/wire.log"
+grep -Fq 'MINUTE_REFUSALS empty_then_published=true invalid=19' "$out/wire.log"
+grep -Fq 'CONTINUOUS_DESK slots=60000 frames=1800 buckets=60 inferences=1489 overflow=60' "$out/wire.log"
 grep -Fq 'WIRE_BATCH rows=2703 bytes=259488 marker=120' "$out/wire.log"
 grep -Fq 'WIRE_BATCH_REFUSAL shapes=6 short=192 full=1 oversized=1' "$out/wire.log"
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
@@ -449,7 +451,7 @@ grep -Fq "FAST_PREFLIGHT probes=15000001 old_stop_ms=800 arm_ms=2000 turns=1000"
 grep -Fq "PREFLIGHT_STALL frozen=1 slow=1 backward=1 invalid=2 overflow=1 no_catchup=1" "$out/wire.log"
 grep -Fq "STAGE_CLOCK cases=96" "$out/wire.log"
 grep -Fq "DESK_TURNS modes=11 sequences=3 rejected=17" "$out/wire.log"
-grep -Fq "VIRGIN_BANK pages=938 rows=30000 branches=7" "$out/wire.log"
+grep -Fq "VIRGIN_BANK pages=938 rows=60000 branches=7" "$out/wire.log"
 grep -Fq "ARM_REPORT modes=32 deferred=1" "$out/wire.log"
 grep -Fq "RESELECT states=262144 eligible=1 boundaries=11" "$out/wire.log"
 grep -Fq "MID_SLICE states=262144 eligible=1 ages=52 extremes=7" "$out/wire.log"
@@ -461,8 +463,8 @@ grep -Fq "SEED comparison=192 short=3 foreign=6 modes=2" "$out/wire.log"
 grep -Fq "IRQ_RETAIN cases=91 capacity=2048 report=64" "$out/wire.log"
 grep -Fq "IRQ_PHASE rows=64 observed=129 rejected=5" "$out/wire.log"
 grep -Fq "AI_IDLE notifications=4097 revocations=8" "$out/wire.log"
-grep -Fq "REAL_CLOSE gates=1536 limits=3" "$out/wire.log"
-grep -Fq "READ_EXACT samples=30000 prefix=46 tie=3,13" "$out/wire.log"
+grep -Fq "REAL_CLOSE gates=1920 limits=3" "$out/wire.log"
+grep -Fq "READ_EXACT samples=60000 prefix=46 tie=3,13" "$out/wire.log"
 grep -Fq "SERVO_HINT limits=1400028 cap_ns=128000" "$out/wire.log"
 grep -Fq "COUNTER_BUDGET boundaries=32508 revocations=2049 max_groups=128" "$out/wire.log"
 grep -Fq "BSP_WINDOW cases=36882 max_groups=64 max_reads=2048 probes=65" "$out/wire.log"

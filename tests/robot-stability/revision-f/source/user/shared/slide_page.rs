@@ -30,17 +30,20 @@ pub const READY: u64 = 0x5245_4144_5931;
 pub const REPORT_WORDS: usize = 127;
 
 // Separate bounded QEMU experiment. A 1 ms slot at every point in
-// [arm,arm+10s), counted even if the process did not get CPU time.
-pub const SERVO_COUNT: usize = 30_000;
+// [arm,arm+60s), counted even if the process did not get CPU time.
+pub const SERVO_COUNT: usize = 60_000;
 pub const SERVO_NS: u64 = SERVO_COUNT as u64 * MS;
+const _: () = assert!(SERVO_COUNT <= u16::MAX as usize && SERVO_COUNT % 1000 == 0
+    && SERVO_COUNT / 1000 <= 60);
 pub type NetworkCounts = Page<16>;
 
 // One byte per second in each of the ten existing words. Seconds
-// 0, 10 and 20 occupy the three low bytes of word 2, for example.
+// 0, 10 and 20 occupy the three low bytes of word 2. The next three bytes hold
+// seconds 30, 40 and 50. The top two bytes stay zero.
 // Keep full-width totals and tail metadata in their original words.
 #[cfg(not(target_os = "uefi"))]
 pub fn record_second(counts: &mut [u64;16], second: u64) -> Option<()> {
-    if second >= 30 { return None; }
+    if second >= SERVO_NS / (1000 * MS) { return None; }
     let entry = &mut counts[2 + (second % 10) as usize];
     let shift = (second / 10) * 8;
     if (*entry >> shift) & 255 == 255 { return None; }
@@ -56,13 +59,13 @@ pub fn stimulus(seq: u64, servo: bool) -> u64 {
 const _: () = assert!(core::mem::size_of::<ModelStats>() <= 512
     && 512 + core::mem::size_of::<NetworkCounts>() <= 4096);
 
-// The long-run lab uses 30,000 rows in 937.5 pages. Record the slow reads
+// The long-run lab uses 60,000 rows in 937.5 pages. Record the slow reads
 // in the otherwise unused final 2048 bytes, at the same base and
 // inside this bounded grant. Only this simulated profile maps ServoLog.
 pub const READ_PEAKS: usize = 16;
 #[repr(C)]
 // Keep the original count at word zero and use the six spare seal words.
-pub struct ServoLog([Page<15>; SERVO_COUNT], [Page<7>; READ_PEAKS], Page<7>);
+pub struct ServoLog([Page<7>; SERVO_COUNT], [Page<7>; READ_PEAKS], Page<7>);
 const _: () = assert!(core::mem::size_of::<Page<15>>() == 128
     && core::mem::size_of::<Page<7>>() == 64
     && core::mem::offset_of!(ServoLog, 1) == 3_840_000
@@ -324,16 +327,57 @@ impl ServoLog {
     }
 
     #[cfg(not(target_os = "uefi"))]
-    pub fn output(&self, tick:u64)->Option<&Page<15>> {
+    pub fn output(&self, tick:u64)->Option<&Page<7>> {
         self.0.get(usize::try_from(tick.checked_sub(1)?).ok()?)
     }
     #[cfg(not(target_os = "uefi"))]
-    pub fn put(row:&Page<15>,tick:u64,data:&[u64;15])->Option<()> {
-        if tick==0 || data[0]!=tick || row.revision.load(Relaxed)!=0 { return None; }
-        row.publish(data);
+    pub fn put(row: &Page<7>, tick: u64, data: &[u64; 15]) -> Option<()> {
+        if tick == 0 || tick > SERVO_COUNT as u64 || data[0] != tick
+            || row.revision.load(Relaxed) != 0 {
+            return None;
+        }
+        let packed = Self::encode(data)?;
+        row.publish(&packed);
         Some(())
     }
-    pub fn row(&self,i:usize)->Option<[u64;15]> { self.0.get(i)?.read() }
+
+    // Only for this bounded simulated run. Keep the timestamps absolute
+    // and exact in nanoseconds. The first six words pair a 48-bit clock
+    // with a 16-bit value. Reject any value that would lose even one bit.
+    // A clock that cannot fit (e.g. uptime beyond 78 hours) fails closed.
+    #[cfg(not(target_os = "uefi"))]
+    fn encode(data: &[u64; 15]) -> Option<[u64; 7]> {
+        let [tick, wake, now, sent, end, pos, speed, flags, src, sensed, finished,
+             advice, frame, policy, crc] = *data;
+        let signed = i16::try_from(speed as i64).ok()?;
+        if (wake | now | sent | end | sensed | finished) >> 48 != 0
+            || (tick | src | advice | frame | crc) >> 16 != 0
+            || pos >> 32 != 0 || flags >> 8 != 0 || policy >> 24 != 0 {
+            return None;
+        }
+        Some([
+            wake | (tick << 48), now | (src << 48), sent | (advice << 48),
+            end | (frame << 48), sensed | (u64::from(signed as u16) << 48),
+            finished | (crc << 48), pos | (flags << 32) | (policy << 40),
+        ])
+    }
+
+    // A seqlock read must finish before any field is decoded. The port
+    // still emits all fifteen original words in their original order.
+    pub fn decode(row: &Page<7>) -> Option<[u64; 15]> {
+        let [a, b, c, d, e, f, g] = row.read()?;
+        let mask = (1u64 << 48) - 1;
+        let velocity = (e >> 48) as i16;
+        Some([
+            a >> 48, a & mask, b & mask, c & mask, d & mask, g & 0xffff_ffff,
+            i64::from(velocity) as u64, (g >> 32) & 0xff, b >> 48, e & mask, f & mask,
+            c >> 48, d >> 48, g >> 40, f >> 48,
+        ])
+    }
+
+    pub fn row(&self, i: usize) -> Option<[u64; 15]> {
+        Self::decode(self.0.get(i)?)
+    }
 }
 // The first 24 counters keep their layout. The trailing four occupy
 // existing cache-line padding and describe model empty-queue waits.

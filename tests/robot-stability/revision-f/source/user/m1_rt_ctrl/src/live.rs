@@ -183,7 +183,7 @@ fn receive_step(v: &crate::vision::Input<'_>, rx: &aios_bus::sys::LatestSubscrib
 #[inline(never)]
 fn publish_step(
     v: &mut crate::vision::Input<'_>, rail: &mut Rail, tx: &mut aios_bus::LatestPublisher,
-    page: &Report, history: &History, row: &crate::slide_page::Page<15>,
+    page: &Report, history: &History, row: &crate::slide_page::Page<7>,
     sample: Option<[u64;12]>, wake: u64, now: u64, skipped: u64, polls: [u64;5], lost: u64, reserve: bool,
 ) -> Result<(u64,u64,[u64;3]),isize> {
     // Nonzero inhibits motion through the same safety gate. The real
@@ -313,13 +313,13 @@ fn frame_preflight() -> Result<(), isize> {
         let sample = v.observation();
         let now = clock_ns();
         if wake < last || now < wake || sample != Some(raw) { return Err(70); }
-        // SAFETY: Each row gets its own initialized, aligned 128 bytes.
-        let row = unsafe { Page::<15>::mapped(bytes.as_mut_ptr() as usize, 128) }
+        // SAFETY: Use the first cache line of each separate 128-byte scratch row.
+        let row = unsafe { Page::<7>::mapped(bytes.as_mut_ptr() as usize, 64) }
             .ok_or(67isize)?;
         let (stop, sent, _) = publish_step(&mut v, &mut rail, &mut tx, page, history, row,
             sample, wake, now, 0, [0; 5], 0, false)?;
         let tick = i as u64 + 1;
-        let record = row.read().ok_or(71isize)?;
+        let record = crate::slide_page::ServoLog::decode(row).ok_or(71isize)?;
         let receipt = journal.get(count).ok_or(71isize)?;
         if sent < now || stop < sent || record[..5] != [tick, wake, now, sent, stop]
             || record[6] != 0 || record[7] & 1 == 0 || record[12] != seq || record[13] != why << 16
@@ -370,7 +370,7 @@ fn preflight(input: &crate::vision::Input<'_>, rx:&aios_bus::sys::LatestSubscrib
     let mut previous=start;
     for (index, emit) in local.rows.iter_mut().enumerate() {
         // Distinct, previously zeroed, 64-byte aligned storage per write.
-        let row=unsafe { Page::<15>::mapped(emit.as_mut_ptr() as usize,128) }.ok_or(58isize)?;
+        let row=unsafe { Page::<7>::mapped(emit.as_mut_ptr() as usize,64) }.ok_or(58isize)?;
         let wake=clock_ns();
         if let Some(lease)=refresh {
             if !lease.live(wake) || !has_lead(lease.arm,wake,4*crate::slide_page::MS) {
@@ -390,7 +390,7 @@ fn preflight(input: &crate::vision::Input<'_>, rx:&aios_bus::sys::LatestSubscrib
         }
         let (stop,_,_)=publish_step(&mut v,&mut rail,&mut shadow,page,hist,row,
                                Some(raw),wake,now,0,[0;5],0,reserve)?;
-        let r=row.read().ok_or(59isize)?;
+        let r=crate::slide_page::ServoLog::decode(row).ok_or(59isize)?;
         let sealed=page.read().ok_or(60isize)?;
         if stop<now || r[..3]!=[tick,wake,now] || r[4]!=stop ||
             r[6]!=0 || (r[7]&4!=0)!=reserve || (tick==1 && r[7]&1==0) || r[12]!=0 || sealed!=rail.data ||

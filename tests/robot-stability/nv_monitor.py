@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "036faee1a8953aaabcecf28f4c0a00b63b12c2fd11d2b6af6dd17dc91bfb7be8",
+    "runner.py": "a61ff11265fc0ab41a84be6b5730fa1a667fb29338d6d87e87bb59c3e1fde26a",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -1672,7 +1672,7 @@ class Placement:
 
     def export_cohort(self):
         rows=self.cohort
-        need(2<=len(rows)<=8192 and len(rows)==self.dense_count, "cohort count")
+        need(2<=len(rows)<=16384 and len(rows)==self.dense_count, "cohort count")
         # Emit deltas from a common first observation, never task IDs,
         # absolute clocks, CPU totals, names or any raw process records.
         epoch=rows[0][5:8]
@@ -1717,7 +1717,7 @@ class Placement:
         now = time.monotonic_ns()
         if samples and now-samples[-1][0] < (5_000_000 if dense else 35_000_000):
             return
-        need(len(samples) < 8192 and self.child.poll() is None, "observer bounds")
+        need(len(samples) < 16384 and self.child.poll() is None, "observer bounds")
         tid,key = next((t,k) for t,(n,k) in self.tasks.items() if n == 1)
         base = self.base/str(tid)
         need(os.path.samestat(key,base.stat()) and os.sched_getaffinity(tid)==self.lanes[1],
@@ -2827,8 +2827,8 @@ class WaitChannel:
                  and not os.get_inheritable(self.fd),"changed wait descriptor")
 
     def observe(self,index,hi):
-        need(0<index<160000 and (not self.rows or self.rows[-1][0]<index)
-             and len(self.rows)<4096,"wait sample limit")
+        need(0<index<320000 and (not self.rows or self.rows[-1][0]<index)
+             and len(self.rows)<8192,"wait sample limit")
         self.check()
         start=time.monotonic_ns()
         try:
@@ -2862,7 +2862,7 @@ def wait_channel_controls():
         probe=WaitChannel(stack,task,task.stat())
         probe.observe(1,time.monotonic_ns())
         need(len(probe.rows)==1 and probe.rows[0][3] in range(6),"reader trial")
-        for i,stamp in ((0,1),(1,1),(160000,1),(2,2**64)):
+        for i,stamp in ((0,1),(1,1),(320000,1),(2,2**64)):
             try:
                 probe.observe(i,stamp)
             except RuntimeError:
@@ -2876,7 +2876,7 @@ def wait_channel_controls():
 
 class WakeTrace:
     fmt = struct.Struct("<QQQQQIB")
-    limit = 160000
+    limit = 320000
     period = 200_000
 
     def __init__(self,files,tid,allowed):
@@ -2893,7 +2893,7 @@ class WakeTrace:
     def append(self,lo,hi,counters,record,size):
         state = wake_state(record,self.prefix,self.allowed)
         need(len(counters)==3 and all(type(x) is int and 0<=x<2**64 for x in counters)
-             and 0<lo<=hi<2**64 and lo>=self.next and self.size<=size<2**22
+             and 0<lo<=hi<2**64 and lo>=self.next and self.size<=size<2**23
              and self.n<self.limit,"wake sample")
         self.fmt.pack_into(self.buf,self.n*self.fmt.size,lo,hi,*counters,size,ord(state))
         self.n+=1
@@ -2948,7 +2948,7 @@ def wake_controls():
     assert list(control.fmt.iter_unpack(control.buf[:control.fmt.size*2]))==[
         (1,2,1,0,2,56,82),(200002,200003,3,1,4,80,83)]
     invalid=[dict(lo=400002),dict(lo=900003),dict(hi=2**64),dict(run=(1,2)),
-             dict(run=(-1,2,3)),dict(run=(1,2,2**64)),dict(size=56),dict(size=2**22),
+             dict(run=(-1,2,3)),dict(run=(1,2,2**64)),dict(size=56),dict(size=2**23),
              dict(info=sample("3")),dict(info=sample(state="Z")),
              dict(info=sample().replace("7 (","71 ("))]
     for change in invalid:
@@ -2991,7 +2991,7 @@ class ClockEdges:
         self.previous = (lo,size,hi)
 
     def sample(self, fd):
-        # The retired stream reaches ~4.10 MB. Our sub-MiB observer only
+        # The retired stream reaches ~8.20 MB. Our sub-MiB observer only
         # needs to witness its first byte. Leave the full bounded archive
         # and all its later validation to check_servo().
         if len(self.events) == 3:
@@ -3098,7 +3098,7 @@ def retired(run):
          "virtual boot pages or retired receipt")
     arm,ctrl,model,until=map(int,armed[0])
     ready=int(note[0])
-    need(ctrl!=model and until-arm==30_000_000_000 and arm>20_000_000 and
+    need(ctrl!=model and until-arm==60_000_000_000 and arm>20_000_000 and
          arm-20_000_000<=ready<until and raw.count(b"[ONBOARD] reaped lane=")==3 and
          raw.index(b"[ONBOARD] idle ")<raw.rindex(b"[ONBOARD] reaped lane=")<
          raw.index(b"[ONBOARD] armed=")<raw.index(b"[ONBOARD] activation_done=")<
@@ -3168,7 +3168,7 @@ def retired(run):
     snapshots=re.findall(rb"\[ONBOARD\] poll_budget=\[(\d+), (\d+), (\d+), (\d+), (\d+), (\d+)\]",raw)
     need(len(snapshots)==raw.count(b"[ONBOARD] poll_budget=")==1,"missing controller snapshot")
     frame,rate,calls,hints,extra,caps=map(int,snapshots[0])
-    need(0<frame<=901 and 100_000_000<=rate<=10_000_000_000 and 0<hints<=calls
+    need(0<frame<=1801 and 100_000_000<=rate<=10_000_000_000 and 0<hints<=calls
          and 127*caps<=extra<=127*hints,"controller timing bounds")
     print("POLL_SNAPSHOT",frame,rate,calls,hints,extra,caps,flush=True)
     print("HINT_WORK",*work_counts(raw,(hints,extra)),flush=True)
@@ -3184,7 +3184,7 @@ def retired(run):
          "load evidence before controller retirement")
     durations = worker_costs(raw, (ctrl,model,vision))
     print("LOAD_COST_SUMS", *(sum(n) for n in durations),flush=True)
-    need(raw.count(b"[SERVO] khz-v1 duration_ms=30000 simulated_only=true") == 1, "profile")
+    need(raw.count(b"[SERVO] khz-v1 duration_ms=60000 simulated_only=true") == 1, "profile")
     return raw
 
 
@@ -3234,7 +3234,7 @@ def exercise(run, vm, verify):
                 if loaded is not None:
                     vm.cpu_policy.confirm_camera(stream,loaded)
             if b"[DESKTOP] boot screen=" in log:
-                need(b"[SERVO] khz-v1 duration_ms=30000 simulated_only=true" in log, "profile")
+                need(b"[SERVO] khz-v1 duration_ms=60000 simulated_only=true" in log, "profile")
             if capture.result is None:
                 reading = time.monotonic_ns()
                 buf += stream.read(65536)
@@ -3255,7 +3255,7 @@ def exercise(run, vm, verify):
                         need(chunk[4:5] == b"A" and chunk[5] == 6 and not seq, "late screen request")
                         need(dense_until is None and vm.cpu_policy.released, "arm order")
                         parsed_at=time.monotonic_ns()
-                        dense_until=parsed_at+31_000_000_000
+                        dense_until=parsed_at+61_000_000_000
                 if not seq and not buf:
                     last_short = reading
                 vm.display.drain(capture)
@@ -3598,7 +3598,7 @@ def verdict(epoch, rows):
     peak = []
     last = epoch
     for i, (tick, wake, now, sent, end, *_) in enumerate(rows, 1):
-        need(i == tick and last <= wake <= now <= sent <= end and now < epoch + 30_000_000_000, "release order "+str(i))
+        need(i == tick and last <= wake <= now <= sent <= end and now < epoch + 60_000_000_000, "release order "+str(i))
         idx = (now - epoch) // 1_000_000
         need(not windows or idx > windows[-1], "duplicate or catch-up release")
         windows.append(idx)
@@ -3610,7 +3610,7 @@ def verdict(epoch, rows):
             peak.append((max(wait, now-wake, sent-now, end-sent), idx, wait, now-wake, sent-now, end-sent))
         report.extend(struct.pack("<QII", now-epoch, sent-now, end-sent))
         last = end
-    return windows, sorted(set(range(30_000))-set(windows)), slow, report, sorted(peak, reverse=True)
+    return windows, sorted(set(range(60_000))-set(windows)), slow, report, sorted(peak, reverse=True)
 
 
 def camera_controls():
@@ -3659,30 +3659,30 @@ def camera_controls():
 
 
 def unpack_seconds(record):
-    need(len(record)==16 and all(type(v) is int and 0<=v<1<<24 for v in record[2:12]),
+    need(len(record)==16 and all(type(v) is int and 0<=v<1<<48 for v in record[2:12]),
          "bad packed seconds")
-    return tuple((record[2+s%10]>>(8*(s//10)))&255 for s in range(30))
+    return tuple((record[2+s%10]>>(8*(s//10)))&255 for s in range(60))
 
 
 def check_seconds():
-    stamp=[0,0]+[i+(10+i)*256+(20+i)*65536 for i in range(10)]+[0]*4
-    need(unpack_seconds(stamp)==tuple(range(30)), "neural bin order")
-    for bad in [stamp[:-1],stamp+[0]]+[stamp[:2]+[x]+stamp[3:] for x in (-1,1<<24,True,0.5)]:
+    stamp=[0,0]+[sum((i+10*k)<<(8*k) for k in range(6)) for i in range(10)]+[0]*4
+    need(unpack_seconds(stamp)==tuple(range(60)), "neural bin order")
+    for bad in [stamp[:-1],stamp+[0]]+[stamp[:2]+[x]+stamp[3:] for x in (-1,1<<48,True,0.5)]:
         try:
             unpack_seconds(bad)
         except RuntimeError:
             continue
         raise RuntimeError("bad cadence accepted")
-    print("NEURAL_HISTORY seconds=30 invalid=6")
+    print("NEURAL_HISTORY seconds=60 invalid=6")
 
 
 def audit_controls():
     check_seconds()
     def row(i, ns, end):
         return (i, ns, ns, ns+1, end)
-    base = [row(i+1, 10+i*1_000_000, 99+i*1_000_000) for i in range(30000)]
+    base = [row(i+1, 10+i*1_000_000, 99+i*1_000_000) for i in range(60000)]
     need(verdict(10, base)[1:3] == ([], []), "good grid")
-    need(verdict(10, base[:-1])[1] == [29999], "tail loss")
+    need(verdict(10, base[:-1])[1] == [59999], "tail loss")
     shifted = [(i-1, *rest) for i, *rest in base[1:]]
     need(verdict(10, shifted)[1] == [0], "head loss")
     need(verdict(10, [row(1, 10, 1_000_010)]+base[1:])[2] == [0], "exact edge")
@@ -3965,12 +3965,12 @@ def tail_controls():
 
 def check_servo(run, log):
     source = run / "vision.bin"
-    need(0 < source.stat().st_size <= 4*1024*1024, "bounded trace")
+    need(0 < source.stat().st_size <= 8*1024*1024, "bounded trace")
     events = source.read_bytes()
     r = unpack(events)
     print("GUEST_BATCH records=%d bytes=%d rejected=%d marker=%d sum=%016x" % r["D"][0])
     arm, end, period, count = r["B"][0]
-    need(arm > 0 and (end-arm, period, count) == (30_000_000_000, 1_000_000, 30_000), "contract")
+    need(arm > 0 and (end-arm, period, count) == (60_000_000_000, 1_000_000, 60_000), "contract")
     need(r["A"] == [(arm, 33_333_333, 90_000_000, 96, 64, 1)], "sensor contract")
     need(re.findall(rb"\[ONBOARD\] armed=(\d+) ", log) == [str(arm).encode()], "arm identity")
     ctrl = r["K"]
@@ -4059,11 +4059,11 @@ def check_servo(run, log):
     input_times(log,ctrl)
     poll_times(log,arm,ctrl)
     tail_evidence(log,ctrl)
-    # All 900 live intervals plus the real terminal exposure. An advisory
+    # All 1800 live intervals plus the real terminal exposure. An advisory
     # pause spans 450 ms in second seven. No gap or catch-up credit.
-    covered = (list(shots)==list(range(1,902)) and confirmed==set(range(1,901))
-               and len(r["R"])==901 and tuple(r["Z"][0])==(901,901,0,901,0,900,0,0))
-    neural = per_sec==(25,)*6+(14,)+(25,)*23 and m[0]==m[13]==739
+    covered = (list(shots)==list(range(1,1802)) and confirmed==set(range(1,1801))
+               and len(r["R"])==1801 and tuple(r["Z"][0])==(1801,1801,0,1801,0,1800,0,0))
+    neural = per_sec==(25,)*6+(14,)+(25,)*53 and m[0]==m[13]==1489
     print("FULL_WORKLOAD exposures_and_labels",covered,"neural_cadence",neural,flush=True)
     return not missed and not late and covered and neural
 
@@ -4122,7 +4122,7 @@ def confirm_view(run, observations):
 # No real camera or training material is needed for this replay.
 
 def synthetic_view(seq, micrometres):
-    need(1 <= seq <= 901 and 0 <= micrometres <= 500000, "exposure geometry")
+    need(1 <= seq <= 1801 and 0 <= micrometres <= 500000, "exposure geometry")
     # Repeat the stimulus alone, preserving chronological IDs on the wire.
     seq = (seq-1)%300+1
     millimetres = micrometres // 1000
@@ -4329,4 +4329,4 @@ if __name__ == "__main__":
         print("LOCK_ABSENT", not os.path.lexists(core.LOCK), flush=True)
     need(EVIDENCE == [True] and not os.path.lexists(core.LOCK), "guest deadline or full concurrent workload check failed")
     need(DISPLAY_EVIDENCE == [True], "missing or mismatched display proof")
-    print("GUEST_SERVO_PASS windows=30000 period_ns=1000000 missed=0 late=0 synthetic_only=true")
+    print("GUEST_SERVO_PASS windows=60000 period_ns=1000000 missed=0 late=0 synthetic_only=true")

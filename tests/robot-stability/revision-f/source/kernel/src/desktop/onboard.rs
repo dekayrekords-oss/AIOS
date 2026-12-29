@@ -518,7 +518,7 @@ impl Pair {
             self.limits[3] = 1;
             self.publish_window();
             // An ordinary service turn that notices expiry before calling
-            // vision would otherwise lose frame 901. No catch-up: the
+            // vision would otherwise lose the final exposure. No catch-up: the
             // existing Feed still checks slot, sequence and freshness.
             if natural && closing_capture(self.limits,self.revoke_at,super::robot_port::servo(),self.masks_seen,!self.bad) {
                 let state=self.stats();

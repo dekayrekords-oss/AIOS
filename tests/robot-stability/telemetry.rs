@@ -86,11 +86,11 @@ fn admission_does_not_seed_or_reuse_recorded_outputs() {
         first.virgin(tail)
     };
     assert!(check(&mut storage));
-    let reads=4096+SERVO_COUNT*128;
+    let reads=4096+SERVO_COUNT*64;
     let suffix=4096+core::mem::size_of::<ServoLog>();
     assert_eq!(suffix,reads+(READ_PEAKS+1)*64);
     assert_eq!(length,suffix+POLL_PEAKS*128+64);
-    for (i,off) in [4096,reads-128,reads,reads+READ_PEAKS*64,
+    for (i,off) in [4096,reads-64,reads,reads+READ_PEAKS*64,
                    suffix,suffix+(POLL_PEAKS-1)*128,suffix+POLL_PEAKS*128].into_iter().enumerate() {
         storage[off/4096].0[off%4096]=1+(i%2) as u8;
         assert!(!check(&mut storage));
@@ -99,7 +99,7 @@ fn admission_does_not_seed_or_reuse_recorded_outputs() {
     }
     assert!(storage[0].0.iter().all(|v| *v==0x53));
     assert!(storage[1..].iter().all(|s|s.0.iter().all(|v|*v==0)));
-    println!("VIRGIN_BANK pages=938 rows=30000 branches=7");
+    println!("VIRGIN_BANK pages=938 rows=60000 branches=7");
 }
 
 use slide_page::MS;
@@ -1016,21 +1016,21 @@ fn released_camera_has_one_real_closing_interval() {
     use slide_page::SERVO_NS;
     let arm=4_000_000_000;
     let end=arm+SERVO_NS;
-    let outside=arm+901*PERIOD;
-    assert_eq!(arm+900*PERIOD,end-300);
+    let outside=arm+1801*PERIOD;
+    assert_eq!(arm+1800*PERIOD,end-600);
     let mut cases=0;
     for mask in 0..64 {
         let b=|bit:u32|mask & (1i32<<bit)==0;
         let input=[if b(0) {arm} else {0}, if b(1) {end} else {end-1}, u64::from(b(2)),u64::from(b(3))];
         for good in [true,false] {
-            for stamp in [0,arm,end-301,end-300,end-101,end-100,end-1,end,end+1,outside-1,outside,u64::MAX] {
+            for stamp in [0,arm,end-601,end-600,end-599,end-301,end-300,end-101,end-100,end-1,end,end+1,outside-1,outside,u64::MAX] {
                 assert_eq!(closing_capture(input,stamp,b(4),b(5),good),
                     mask==0 && good && (end..outside).contains(&stamp));
                 cases+=1;
             }
         }
     }
-    assert_eq!(cases,1536);
+    assert_eq!(cases,1920);
     assert!(!closing_capture([1,0,1,1],1,true,true,true));
     assert!(!closing_capture([u64::MAX-10,u64::MAX,1,1],5,true,true,true));
     assert!(closing_capture([u64::MAX-SERVO_NS,u64::MAX,1,1],u64::MAX,true,true,true));
@@ -2043,9 +2043,9 @@ fn exact_read_indices_when_replacing_one_of_several_minima() {
     actual.note_wait(true,48,6);
     assert_eq!(log.hint_totals(),None);
     actual.seal(log);
-    assert_eq!(log.reads(),Some(30000));
+    assert_eq!(log.reads(),Some(60000));
     assert_eq!(log.hint_totals(),Some([2,176,26,1,32,18]));
-    println!("READ_EXACT samples=30000 prefix=46 tie=3,13");
+    println!("READ_EXACT samples=60000 prefix=46 tie=3,13");
 }
 
 #[test]
@@ -2136,7 +2136,7 @@ fn slow_reads_preserve_the_old_grant_and_each_release() {
         let log=unsafe {ServoLog::mapped(base,len)}.unwrap();
         assert_eq!(log.reads(),None);
         assert_eq!(log.peak(0),None);
-        assert!(log.output(0).is_none() && log.output(30_001).is_none());
+        assert!(log.output(0).is_none() && log.output(60_001).is_none());
         let mut top=ReadPeaks::default();
         let mut want=Vec::new();
         for tick in 1..=SERVO_COUNT as u64 {
@@ -2144,7 +2144,7 @@ fn slow_reads_preserve_the_old_grant_and_each_release() {
             let cost=match tick {
                 1..=32=>0,
                 1000..=1040=>900_000, // equal and a partially displaced tie
-                3072|4096|8192|10_000|30_000=>1_261_212,
+                3072|4096|8192|10_000|30_000|60_000=>1_261_212,
                 _=>(tick*7919)%890_003,
             };
             let now=wake+cost;
@@ -2158,7 +2158,7 @@ fn slow_reads_preserve_the_old_grant_and_each_release() {
             want.push(cost);
         }
         assert!(top.note(log,10_001,1,1,[1;4]).is_none());
-        assert!(top.note(log,30_001,1,1,[1;4]).is_none());
+        assert!(top.note(log,60_001,1,1,[1;4]).is_none());
         assert_eq!(log.reads(),None);
         top.seal(log);
         assert_eq!(log.reads(),Some(SERVO_COUNT as u64));
@@ -2175,12 +2175,12 @@ fn slow_reads_preserve_the_old_grant_and_each_release() {
         actual.sort_unstable();
         want.sort_unstable();
         assert_eq!(actual,&want[SERVO_COUNT-READ_PEAKS..]);
-        assert!(seq.contains(&10_000) && seq.contains(&30_000));
+        assert!(seq.contains(&10_000) && seq.contains(&30_000) && seq.contains(&60_000));
         assert!(log.row(SERVO_COUNT).is_none());
     }
     assert_eq!(storage[0].0,[0xab;4096]);
     assert!(storage.last().unwrap().0[end..].iter().all(|v|*v==0xcd));
-    println!("READ_PEAKS windows=30000 kept=16 pages=939 mapping_rejections=5");
+    println!("READ_PEAKS windows=60000 kept=16 pages=939 mapping_rejections=5");
 }
 
 #[test]
@@ -2336,7 +2336,7 @@ fn release_probes_are_disjoint_and_keep_exact_ties() {
             let late=match tick {
                 1..=14=>0,
                 2000..=2021=>880_000,
-                3001|5001|9999|10_000|30_000=>2_300_000,
+                3001|5001|9999|10_000|30_000|60_000=>2_300_000,
                 _=>tick*11113%800_000,
             };
             let start=tick*10_000_000;
@@ -2359,13 +2359,13 @@ fn release_probes_are_disjoint_and_keep_exact_ties() {
         }
         assert_eq!(log.count(),None);
         rank.seal(log);
-        assert_eq!(log.count(),Some(30_000));
+        assert_eq!(log.count(),Some(60_000));
     }
     assert_eq!(pages[0].0,[0x77;4096]);
     assert_eq!(pages.last().unwrap().0,[0xbb;4096]);
     assert_eq!(pages[1].0,[0x11;4096]);
     assert_eq!(pages[SERVO_PAGES as usize].0[..3136],[0x55;3136]);
-    println!("POLL_TRACE windows=30000 retained=7 suffix_bytes=960 guards=4");
+    println!("POLL_TRACE windows=60000 retained=7 suffix_bytes=960 guards=4");
 }
 
 #[test]
@@ -2432,7 +2432,7 @@ fn publication_receipt_keeps_first_longest_and_refuses_gaps() {
     let log=unsafe { PollLog::mapped(base,len) }.unwrap();
     let mut rank=PollRank::default();
     assert_eq!(log.delivery(),None);
-    for t in 1..=30_000u64 {
+    for t in 1..=60_000u64 {
         let a=t*1_000_000;
         let last=if t==1 {0} else {a-5};
         let stages=[a+2,a+4,a+4,a+6];
@@ -2443,7 +2443,7 @@ fn publication_receipt_keeps_first_longest_and_refuses_gaps() {
                 assert_eq!(rank.sent(tick,now,sent,v),None);
             }
         }
-        let span=if t==9 || t==10_000 || t==30_000 { 1_200_000 } else { t-1 };
+        let span=if t==9 || t==10_000 || t==30_000 || t==60_000 { 1_200_000 } else { t-1 };
         rank.sent(t,a,a+span,stages).unwrap();
         assert_eq!(rank.sent(t,a,a+span,stages),None);
         if t==1 {
@@ -2452,9 +2452,9 @@ fn publication_receipt_keeps_first_longest_and_refuses_gaps() {
         }
     }
     rank.seal(log);
-    assert_eq!(log.delivery(),Some([30_000,9,9_000_002,9_000_004,9_000_004,9_000_006]));
-    assert_eq!(log.count(),Some(30_000));
-    println!("SEND_AUDIT attempts=30000 invalid=7 first_tie=9");
+    assert_eq!(log.delivery(),Some([60_000,9,9_000_002,9_000_004,9_000_004,9_000_006]));
+    assert_eq!(log.count(),Some(60_000));
+    println!("SEND_AUDIT attempts=60000 invalid=7 first_tie=9");
 }
 
 #[test]
@@ -2996,38 +2996,39 @@ mod phase_latch_simulation {
 #[test]
 fn continuous_clock_and_neural_buckets() {
     use slide_page::{SERVO_NS, record_second, stimulus};
-    assert_eq!(SERVO_NS, 30_000_000_000);
+    assert_eq!(SERVO_NS, 60_000_000_000);
     let mut counts = [0u64; 16];
-    for i in 0..750u64 {
+    for i in 0..1500u64 {
         if (150..=160).contains(&i) { continue; }
         record_second(&mut counts, i / 25).unwrap();
     }
     for (word, &value) in counts.iter().enumerate() {
         let expected = match word {
-            8 => 0x19190e,
-            2..=11 => 0x191919,
+            8 => 0x19191919190e,
+            2..=11 => 0x191919191919,
             _ => 0,
         };
         assert_eq!(value, expected);
     }
     let old = counts;
-    for sec in [30,31,u64::MAX] {
+    for sec in [60,61,u64::MAX] {
         assert_eq!(record_second(&mut counts, sec), None);
         assert_eq!(counts, old);
     }
-    for sec in 0..30 {
+    for sec in 0..60 {
         let mut v=[0u64;16];
         for _ in 0..255 { record_second(&mut v, sec).unwrap(); }
         let full=v;
         assert_eq!(record_second(&mut v, sec), None);
         assert_eq!(v, full);
     }
-    for seq in 0..=901 {
+    for seq in 0..=1801 {
         assert_eq!(stimulus(seq,false),seq);
-        let expected=match seq { 0..=300=>seq,301..=600=>seq-300,601..=900=>seq-600,_=>1 };
+        let expected=match seq { 0..=300=>seq,301..=600=>seq-300,601..=900=>seq-600,
+            901..=1200=>seq-900,1201..=1500=>seq-1200,1501..=1800=>seq-1500,_=>1 };
         assert_eq!(stimulus(seq,true),expected);
     }
-    println!("CONTINUOUS_DESK slots=30000 frames=900 buckets=30 inferences=739 overflow=30");
+    println!("CONTINUOUS_DESK slots=60000 frames=1800 buckets=60 inferences=1489 overflow=60");
 }
 
 #[test]
@@ -3036,7 +3037,7 @@ fn continuous_vision_preserves_the_separate_stall_fixture() {
     let begin = arm + 500 * PERIOD;
     let end = arm + 513 * PERIOD;
     let mut stalled = 0;
-    for period in 0..=900 {
+    for period in 0..=1800 {
         let start = arm + period * PERIOD;
         for at in [start, start + PERIOD/2, start + PERIOD - 1] {
             let original = begin <= at && at < end;
@@ -3055,7 +3056,7 @@ fn continuous_vision_preserves_the_separate_stall_fixture() {
     }
     assert!(vision_fault_pause(false, true, u64::MAX - 500 * PERIOD, u64::MAX));
     assert!(!vision_fault_pause(true, true, u64::MAX - 500 * PERIOD, u64::MAX));
-    println!("VISION_SPLIT frames=901 pauses=13 continuous=0 boundaries=10");
+    println!("VISION_SPLIT frames=1801 pauses=13 continuous=0 boundaries=10");
 }
 
 // Exercise the extracted refusal and publication path. Only the simulated
@@ -3217,4 +3218,74 @@ mod calibration_stages {
         }
         println!("CALIBRATION_PATH cuts=15 ordinary=2 success=1 real_io=0");
     }
+}
+
+#[test]
+fn minute_rows_match_independent_little_endian_layout() {
+    use slide_page::{Page, ServoLog, SERVO_COUNT};
+    #[repr(C, align(64))]
+    struct Line([u8; 64]);
+    assert_eq!(core::mem::size_of::<Page<7>>(), 64);
+    assert_eq!(SERVO_COUNT, 60_000);
+    let mut seed = 0x19d6_3002_7a31_40abu64;
+    let top = (1u64 << 48) - 1;
+    for tick in 1..=60_000u64 {
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut r = [tick, next() & top, next() & top, next() & top, next() & top,
+                     next() & 0xffff_ffff, next() as i16 as i64 as u64, next() & 255,
+                     next() & 65535, next() & top, next() & top, next() & 65535,
+                     next() & 65535, next() & 0xff_ffff, next() & 65535];
+        if tick == 1 { r = [tick,0,0,0,0,0,0,0,0,0,0,0,0,0,0]; }
+        if tick == 2 { r[6] = i16::MAX as u64; }
+        if tick == 60_000 {
+            r = [tick,top,top,top,top,u32::MAX as u64,i16::MIN as i64 as u64,255,
+                 65535,top,top,65535,65535,0xff_ffff,65535];
+        }
+        let mut expected = Vec::new();
+        for (i,n) in [(1,6),(0,2),(2,6),(8,2),(3,6),(11,2),(4,6),(12,2),(9,6),
+                      (6,2),(10,6),(14,2),(5,4),(7,1),(13,3)] {
+            expected.extend_from_slice(&r[i].to_le_bytes()[..n]);
+        }
+        let mut mem = Line([0;64]);
+        // Zeroed, aligned and single-writer. Keep backing through the last read.
+        let slot = unsafe { Page::<7>::mapped(mem.0.as_mut_ptr() as usize,64) }.unwrap();
+        assert_eq!(ServoLog::decode(slot),None);
+        ServoLog::put(slot,tick,&r).unwrap();
+        let bytes: Vec<u8> = slot.read().unwrap().into_iter().flat_map(u64::to_le_bytes).collect();
+        assert_eq!(bytes, expected);
+        assert_eq!(ServoLog::decode(slot), Some(r));
+        assert!(ServoLog::put(slot,tick,&r).is_none());
+        assert_eq!(ServoLog::decode(slot), Some(r));
+    }
+    println!("MINUTE_ROUNDTRIP rows=60000 bytes=64 fields=15");
+}
+
+#[test]
+fn minute_rows_reject_before_publication() {
+    use slide_page::{Page, ServoLog};
+    #[repr(C, align(64))]
+    struct Line([u8; 64]);
+    let mut mem=Line([0;64]);
+    let slot=unsafe { Page::<7>::mapped(mem.0.as_mut_ptr() as usize,64) }.unwrap();
+    let mut row=[0u64;15];
+    row[0]=1;
+    for (i,bad) in [(0,0),(0,60_001),(0,65536),(1,1<<48),(2,1<<48),(3,1<<48),
+                    (4,1<<48),(5,1<<32),(6,32768),(6,(-32769i64) as u64),(7,256),
+                    (8,65536),(9,1<<48),(10,1<<48),(11,65536),(12,65536),
+                    (13,1<<24),(14,65536)] {
+        let mut broken = row;
+        broken[i] = bad;
+        assert!(ServoLog::put(slot,broken[0],&broken).is_none());
+        assert!(slot.read().is_none());
+    }
+    assert!(ServoLog::put(slot,2,&row).is_none());
+    assert!(slot.read().is_none());
+    ServoLog::put(slot,1,&row).unwrap();
+    assert_eq!(ServoLog::decode(slot), Some(row));
+    println!("MINUTE_REFUSALS empty_then_published=true invalid=19");
 }
