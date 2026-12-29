@@ -1047,6 +1047,42 @@ def fair_quantum(current, lane, leader):
     return current if not leader and lane == 1 else shared
 
 
+def request_quantum(current, lane, leader):
+    # Preserve the ordinary policy, priority, weight, clamps and all
+    # service-role decisions. A time slice is a request, not a deadline.
+    prior=fair_quantum(current,lane,leader)
+    if leader or lane!=1:
+        return prior
+    return (*prior[:5],min(prior[5],100_000),*prior[6:])
+
+
+def request_controls(good):
+    cases=refused=0
+    for value in (1,99_999,100_000,100_001,249_999,250_000,250_001,2_100_000):
+        for nice in (-20,0,1,19):
+            raw=(*good[:3],nice,0,value,*good[6:])
+            for lane in range(4):
+                for leader in (False,True):
+                    chosen=request_quantum(raw,lane,leader)
+                    cap=100000 if not leader and lane==1 else 250000
+                    need(chosen[:5]+chosen[6:]==raw[:5]+raw[6:] and
+                         chosen[5]==(value if value<=cap else cap),"slice field changed")
+                    cases+=1
+    bad=[]
+    for i,value in enumerate((48,1,1,20,1,0,1,1,1025,1025)):
+        current=list(good)
+        current[i]=value
+        bad.append((tuple(current),1,False))
+    for lane,leader in [(-1,False),(4,False),(True,False),(1,0)]:
+        bad.append((good,lane,leader))
+    for trial in bad:
+        try: request_quantum(*trial)
+        except RuntimeError:refused+=1
+        else:raise AssertionError("invalid normal slice request")
+    need((cases,refused)==(256,14),"slice control count")
+    print("REQUEST_CONTROLS checked=256 refused=14 cap_ns=100000",flush=True)
+
+
 def slice_controls():
     good = (56, os.SCHED_OTHER, 0, 0, 0, 2800000, 0, 0, 0, 1024)
     cases = 0
@@ -1077,6 +1113,7 @@ def slice_controls():
         raise AssertionError("bad scheduler subject")
     print("DEFAULT_CONTROLS verified=80 refused=14",flush=True)
     print("SLICE_CONTROLS verified=16 refused=10", flush=True)
+    request_controls(good)
 
 
 def cohort_member(status, pid, tid, cpu, uid):
@@ -1174,10 +1211,12 @@ class Placement:
         if start:
             current = get()
             print(prefix+"SLICE_OBSERVED", os.uname().release.split("-")[0], *current, flush=True)
-            self.scheduling[tid] = fair_quantum(current, lane, leader)
+            self.scheduling[tid] = request_quantum(current, lane, leader)
             if not leader and lane == 1:
-                need(current==self.scheduling[tid], "controller scheduling inherited")
-                print("CONTROL_INHERITED",current[5],"policy",current[1],flush=True)
+                target=self.scheduling[tid]
+                need(target[5]<=current[5] and target[:5]+target[6:]==current[:5]+current[6:],
+                     "controller fields")
+                print("CONTROL_REQUEST",current[5],"requested",target[5],"policy",current[1],flush=True)
             if current != self.scheduling[tid]:
                 raw = ct.create_string_buffer(record.pack(*self.scheduling[tid]), record.size)
                 identity()
