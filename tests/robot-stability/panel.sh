@@ -10,7 +10,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the reviewed and pinned preparation only. No old suites run.
 source <(sed -n '1,46p' tests/robot-stability/run.sh)
-echo "3a1b61fcd02d04132ed48da28fc3898a2bbd56f30cdf88693fbb23144bf24321  panel.rs" | sha256sum --check
+echo "f7f2666cb27a2a1062a7c82efab1e204d3ce42b49c019cc7544873fb9662909b  panel.rs" | sha256sum --check
 echo "2e1f30b8d14557f2a8c6911ff9bc87a82982ef0afaccffec722b1745b31fdf26  revision-f/checks/check.rs" | sha256sum --check
 sha256sum panel.rs revision-f/source/kernel/src/desktop/{robot_paint,vision_feed,scanout}.rs
 train
@@ -34,6 +34,9 @@ if [[ "$1" == servo-profile ]]; then
   grep -Fx 'test camera_boot::calibrated_startup_is_scratch_only ... ok' "$out/profile.log"
   grep -Fx 'test camera_boot::bad_calibration_and_false_clear_withhold_readiness ... ok' "$out/profile.log"
   grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured;' "$out/profile.log"
+  timeout 20 "$out/panel" --test-threads=1 --exact retained_header_matches_full_camera_and_retries | tee "$out/header.log"
+  grep -Fx 'test retained_header_matches_full_camera_and_retries ... ok' "$out/header.log"
+  grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;' "$out/header.log"
   check_inputs
   echo "752 inputs verified after $1"
   exit 0

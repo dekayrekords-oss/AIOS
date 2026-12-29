@@ -800,6 +800,7 @@ pub struct Lab {
     frame_pixels: u64,
     largest_frame: u64,
     small_frames: u32,
+    headers_staged: u32,
     selected: u32,
     same_slot: u32,
     under_ms: u32,
@@ -833,6 +834,7 @@ impl Lab {
             frame_pixels: 0,
             largest_frame: 0,
             small_frames: 0,
+            headers_staged: 0,
             selected: 0,
             same_slot: 0,
             under_ms: 0,
@@ -880,6 +882,22 @@ impl Lab {
             pair.revoke();
         }
         crate::kprintln!("[ONBOARD] preflight timeout");
+    }
+    pub(super) fn header_feed(&self) -> Option<(&Feed, u64)> {
+        if super::robot_port::onboard() != 1 || !super::robot_port::servo()
+            || !super::robot_port::vision()
+        {
+            return None;
+        }
+        let p = self.pair.as_ref()?;
+        let now = clock();
+        if !p.masks_seen || p.stopping || p.bad || now < p.limits[0] || now >= p.limits[1] {
+            return None;
+        }
+        Some((&p.sight.as_ref()?.feed, now))
+    }
+    pub(super) fn header_staged(&mut self) {
+        self.headers_staged = self.headers_staged.saturating_add(1);
     }
     pub(super) fn vision(&self) -> Option<&Feed> {
         self.pair.as_ref()?.sight.as_ref().map(|v| &v.feed)
@@ -978,6 +996,7 @@ impl Lab {
             if let Some(note)=pair.receipt.take() { note.print(true); }
             if pair.desktop_turns[0]!=0 {
                 crate::kprintln!("[ONBOARD] desk_turns={} {}",pair.desktop_turns[0],pair.desktop_turns[1]);
+                crate::kprintln!("[ONBOARD] header_staged={}", self.headers_staged);
             }
             pair.summarize(self.painted, self.delivered);
             crate::kprintln!("[ONBOARD] transfer={:?}", self.transfer);

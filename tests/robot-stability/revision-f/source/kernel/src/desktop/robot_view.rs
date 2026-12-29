@@ -222,6 +222,28 @@ impl Panel {
         }
     }
 
+    // None requests the usual full repaint. Some(false) keeps the header
+    // dirty for a retry, with no credit for an unpresented frame.
+    #[cfg(any(test, target_os = "uefi"))]
+    pub(super) fn stage_header(
+        &self,
+        client: super::wm::Rect,
+        live: Option<(&super::vision_feed::Feed, u64)>,
+        mark: impl FnOnce(super::wm::Rect) -> bool,
+        paint: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+        if client.w != WIDTH as u32 || client.h != HEIGHT as u32 || self.waiting_paint {
+            return None;
+        }
+        self.baseline()?;
+        let (feed, now) = live?;
+        if !feed.repeats_picture() || !feed.view()?.reading.id.unexpired(now) {
+            return None;
+        }
+        let band = super::wm::Rect::new(0, 0, WIDTH as u32, BASE as u32);
+        Some(mark(band) && paint())
+    }
+
     // Stage every region before touching the client. If any region is
     // refused, even a later compositor pass only sees the previous pixels.
     #[cfg(any(test, target_os = "uefi"))]
@@ -338,6 +360,8 @@ mod native_damage_tests {
         assert!(p.baseline().is_none());
         p.accept(sample(1));
         assert_eq!(plan(&p, None), [WHOLE]);
+        assert_eq!(p.stage_header(Rect::new(0, 0, 488, 524), None,
+            |_| panic!("unconfirmed header damage"), || panic!("unconfirmed paint")), None);
         p.presented(&mut Offline, true, 1, 0);
         let base = p.baseline().unwrap();
         p.accept(sample(2));

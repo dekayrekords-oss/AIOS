@@ -441,3 +441,128 @@ mod camera_boot {
         }
     }
 }
+
+#[path = "../source/kernel/src/desktop/topbar.rs"]
+pub mod topbar;
+#[path = "../source/kernel/src/desktop/sysinfo.rs"]
+pub mod sysinfo;
+
+#[test]
+fn retained_header_matches_full_camera_and_retries() {
+    use aios_text_render::{PixelFormat, Surface};
+    use robot_paint::{draw_for, Content};
+    use std::cell::RefCell;
+    use wm::{Compositor, Rect, ScreenInfo};
+    let pages = Pages::new();
+    let (cam, book) = (pages.camera(), pages.journal());
+    let mut f = vision_feed::Feed::new().unwrap();
+    let joint = parked_joint(8, ARM, 67911);
+    f.service(cam, book, ARM, false, ARM, Some(&joint));
+    let mut rgb = [0; PIXELS];
+    let id = cam.newer(0, &mut rgb).unwrap();
+    let pred = classify(&rgb, WEIGHTS);
+    let reading = Reading { id, start:ARM + 12000, end:ARM + 223000, pred };
+    let mut a = [0; vision_wire::WIDTH];
+    a[0] = book.total() + 1;
+    a[1..9].copy_from_slice(&reading.words());
+    (a[9], a[10]) = limit(pred);
+    a[11] = 9;
+    a[12] = ARM + MS;
+    book.push(&a);
+    f.drain(book);
+    f.select(book, 9, ARM + 2*MS);
+    assert_eq!(f.view().unwrap().reading, reading);
+
+    let mut p = robot_view::Panel::new();
+    p.mock_open();
+    p.native = true;
+    p.gap = false;
+    p.used = 1;
+    p.current = Some(robot_packet::Frame { tick:9, position:68, goal:211,
+        speed:20, age_ms:2, flags:0, net_age_ms:1 });
+    p.history[0] = 68;
+    let exact = Rect::new(14, 252, 488, 524);
+    let band = Rect::new(0, 0, 488, 128);
+    let now = ARM + 4*MS;
+    let denied = |panel: &robot_view::Panel, r: Rect, feed: Option<(&vision_feed::Feed, u64)>| {
+        assert_eq!(panel.stage_header(r, feed, |_| panic!("unexpected mark"),
+            || panic!("unexpected paint")), None);
+    };
+    denied(&p, exact, Some((&f, now))); // selected but not yet transferred
+    f.presented(9, ARM + 3*MS);
+    assert!(f.repeats_picture());
+    let live = Some((&f, now));
+    denied(&p, exact, None);
+    denied(&p, exact, Some((&f, id.ns - 1)));
+    denied(&p, exact, Some((&f, id.ns + vision_wire::TTL)));
+    for (w, h) in [(487,524),(489,524),(488,523),(488,525)] {
+        denied(&p, Rect::new(14, 252, w, h), live);
+    }
+    p.native = false;
+    denied(&p, exact, live);
+    p.native = true;
+    p.gap = true;
+    denied(&p, exact, live);
+    p.gap = false;
+    p.used = 0;
+    denied(&p, exact, live);
+    p.used = 1;
+    let frame = p.current.take();
+    denied(&p, exact, live);
+    p.current = frame;
+    assert_eq!(p.stage_header(exact, live, |r| { assert_eq!(r, band); false },
+        || panic!("damaged pixels without a mark")), Some(false));
+    assert_eq!(p.stage_header(exact, live, |r| r == band, || false), Some(false));
+    assert_eq!(p.stage_header(exact, Some((&f, id.ns + vision_wire::TTL - 1)),
+        |r| r == band, || true), Some(true));
+
+    let old = topbar::BarData::UNAVAILABLE;
+    let data = topbar::BarData { uptime_secs:43210, cpu_online:3, cpu_total:4,
+        mem_used_kb:345678, mem_total_kb:999999, clock:Some((12,0,10)) };
+    let look = look::Look::DEFAULT;
+    let full = |s: &mut Surface<'_>, b: &topbar::BarData| {
+        sysinfo::paint(s, b, &look);
+        assert!(draw_for(&p, s, Content::Camera(Some(&f))));
+    };
+    assert_eq!(sysinfo::WIDE_H, robot_view::BASE);
+    assert!(sysinfo::gauge_y(2) + sysinfo::GAUGE_H <= 128);
+    for fmt in [PixelFormat::GOP_BGR, PixelFormat::GOP_RGB, PixelFormat::Bgra8888] {
+        const STRIDE: usize = 495;
+        let mut img = vec![0x66228833; STRIDE*524 + 13];
+        let mut expected = img.clone();
+        for (w,h) in [(325,524),(488,127)] {
+            assert!(!sysinfo::paint_header(&mut Surface::new(&mut img,w,h,STRIDE,fmt).unwrap(), &data, &look));
+            assert!(img == expected);
+        }
+        full(&mut Surface::new(&mut img,488,524,STRIDE,fmt).unwrap(), &old);
+        let prior = img.clone();
+        full(&mut Surface::new(&mut expected,488,524,STRIDE,fmt).unwrap(), &data);
+        assert_eq!(p.stage_header(exact, live, |r| r == band, ||
+            sysinfo::paint_header(&mut Surface::new(&mut img,488,524,STRIDE,fmt).unwrap(),&data,&look)), Some(true));
+        assert!(img != prior && img == expected);
+        assert!(img[128*STRIDE..] == prior[128*STRIDE..]);
+        for y in 0..524 {
+            assert!(img[y*STRIDE+488..(y+1)*STRIDE].iter().all(|&v| v == 0x66228833));
+        }
+        let mut wm = Compositor::new(ScreenInfo::new(1280,800,fmt)).unwrap();
+        let win = wm.create_window("Info", Rect::new(13,231,490,546)).unwrap();
+        let client = wm.window_client_rect(win).unwrap();
+        assert_eq!((client.w,client.h),(488,524));
+        wm.with_window_surface(win, |s| full(s,&old)).unwrap();
+        wm.damage_all();
+        assert_eq!(wm.compose().pixels, 1280*800);
+        let cell = RefCell::new(wm);
+        assert_eq!(p.stage_header(client, live, |r| cell.borrow_mut().damage_window_rect(win,r),
+            || cell.borrow_mut().with_window_surface(win, |s| sysinfo::paint_header(s,&data,&look)) == Some(true)), Some(true));
+        let mut wm = cell.into_inner();
+        assert_eq!(wm.compose().pixels,488*128);
+        let retained = wm.back_buffer().to_vec();
+        wm.with_window_surface(win, |s| full(s,&data)).unwrap();
+        wm.damage_all();
+        assert_eq!(wm.compose().pixels, 1280*800);
+        assert!(retained == wm.back_buffer());
+        wm.dispose();
+    }
+    assert!(f.repeats_picture());
+    assert_eq!(f.view().unwrap().reading, reading);
+}

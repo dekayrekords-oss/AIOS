@@ -389,6 +389,30 @@ fn paint_info(s: &Session, data: &BarData) -> bool {
     painted
 }
 
+// Only the values above the retained camera have changed. A full repaint
+// remains mandatory for startup, theme changes and every uncertain baseline.
+#[cfg(target_os = "uefi")]
+fn refresh_retained_info(s: &mut Session) -> Option<bool> {
+    if super::robot_view::BASE != sysinfo::WIDE_H {
+        return None;
+    }
+    let live = s.robot.lab.header_feed()?;
+    let client = wm::window_client_rect(s.info)?;
+    let result = s.robot.stage_header(
+        client,
+        Some(live),
+        |rect| wm::damage_window_rect(s.info, rect),
+        || wm::with_window_surface(s.info, |surface| {
+            surface.width() == client.w as usize && surface.height() == client.h as usize
+                && sysinfo::paint_header(surface, &s.last_data, &s.look)
+        }) == Some(true),
+    );
+    if result == Some(true) {
+        s.robot.lab.header_staged();
+    }
+    result
+}
+
 fn repaint_refresh(s: &mut Session) {
     if s.bar_refresh_dirty && !s.bar_notice_dirty {
         if !s.bar.is_valid() {
@@ -401,6 +425,11 @@ fn repaint_refresh(s: &mut Session) {
         if !s.info.is_valid() {
             s.info_refresh_dirty = false;
         } else {
+            #[cfg(target_os = "uefi")]
+            if let Some(staged) = refresh_retained_info(s) {
+                s.info_refresh_dirty = !staged;
+                return;
+            }
             s.info_refresh_dirty = !(paint_info(s, &s.last_data) && wm::damage_window(s.info));
         }
     }

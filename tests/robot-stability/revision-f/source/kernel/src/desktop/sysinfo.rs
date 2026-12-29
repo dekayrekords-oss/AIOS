@@ -101,7 +101,22 @@ pub fn memory_text(data: &BarData) -> TextBuf<32> {
 /// Rows that would fall below the client area are not drawn; the gauge is
 /// drawn only when the memory total is known and there is room for it.
 pub fn paint(surface: &mut Surface<'_>, data: &BarData, look: &Look) {
-    let (w, h) = (surface.width(), surface.height());
+    let rows = surface.height();
+    paint_rows(surface, data, look, rows);
+}
+
+// For a wide, retained client the complete readout fits above the panel.
+// The height used for scale, clearing and bounds must remain identical.
+pub fn paint_header(surface: &mut Surface<'_>, data: &BarData, look: &Look) -> bool {
+    if surface.width() < WIDE_W || surface.height() < WIDE_H || gauge_y(2) + GAUGE_H > WIDE_H {
+        return false;
+    }
+    paint_rows(surface, data, look, WIDE_H);
+    true
+}
+
+fn paint_rows(surface: &mut Surface<'_>, data: &BarData, look: &Look, rows: usize) {
+    let (w, h) = (surface.width(), surface.height().min(rows));
     let format = surface.format();
     surface.fill_rect(0, 0, w, h, look.client_bg.to_pixel(format));
 
