@@ -895,8 +895,8 @@ def sibling_list(mask):
     return f"{a}-{b}" if b==a+1 else f"{a},{b}"
 
 
-def core_totals(mask,primary):
-    readings=host_counts(mask,Path("/proc/schedstat").read_text())
+def core_totals(mask,primary,files):
+    readings=host_counts(mask,files.get(0,"schedstat"))
     need(len(readings)==2, "two logical CPUs")
     need(primary in readings, "controller survey")
     return tuple(map(sum,zip(*readings.values()))),tuple(readings[primary])
@@ -1041,6 +1041,7 @@ def workers():
     retained_controls()
     cohort_controls()
     paired_controls()
+    counter_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
     # The duration is fixed before any observation. Neither the CPU
@@ -1250,8 +1251,97 @@ def cohort_controls():
     print("COHORT_CONTROLS accepted 1 rejected",len(bad),flush=True)
 
 
+def refreshed(fd, seek=os.lseek, chunk=os.read):
+    # Procfs sequential files must be rewound and read through EOF.
+    # A short read alone never establishes that the snapshot is complete.
+    need(seek(fd,0,os.SEEK_SET)==0, "counter rewind")
+    out=chunk(fd,8192)
+    need(out, "empty counter")
+    while True:
+        need(len(out)<=65536, "counter size")
+        rest=chunk(fd,min(8192,65537-len(out)))
+        if not rest:
+            break
+        out+=rest
+    need(out.endswith(b"\n") and b"\x00" not in out, "counter truncation")
+    return out.decode("utf-8")
+
+
+def counter_controls():
+    def sample(parts,offset=0):
+        calls=[]
+        it=iter(parts)
+        def rewind(fd,n,whence):
+            calls.append((fd,n,whence))
+            return offset
+        def take(fd,n):
+            assert calls==[(99,0,os.SEEK_SET)] and fd==99 and 1<=n<=8192
+            b=next(it)
+            assert len(b)<=n
+            return b
+        return refreshed(99,rewind,take)
+    assert sample([b"1 2 3\n",b"4",b"\n",b""])=="1 2 3\n4\n"
+    assert sample([b"9\n",b""])=="9\n"
+    assert len(sample([b"7"*8192]*7+[b"9"*8191+b"\n",b""]))==65536
+    bad=[([b"",b""],0),([b"1 2",b""],0),([b"a\0\n",b""],0),
+         ([b"8"*8192]*8+[b"\n"],0),([b"z\n",b""],1),([b"\xff\n",b""],0)]
+    for parts,offset in bad:
+        try:
+            sample(parts,offset)
+        except (RuntimeError,UnicodeDecodeError):
+            continue
+        raise RuntimeError("counter accepted malformed input")
+    print("READER_CONTROLS complete=3 rejected=6",flush=True)
+
+
+class CounterFiles:
+    # Never expose handles to the child. Retain the task identity and
+    # singleton affinity checks on both sides of all live observations.
+    def __init__(self, stack, base, ids, leader):
+        self.fds={}
+        self.reads={}
+        self.cpu=0
+        specs={1:("schedstat","status","stat"),2:("schedstat","status"),
+               3:("schedstat",),4:("schedstat","status")}
+        workers={**ids,4:leader}
+        for lane,names in specs.items():
+            for name in names:
+                self.bind(stack,(workers[lane],name),base/str(workers[lane])/name)
+        self.bind(stack,(0,"schedstat"),Path("/proc/schedstat"))
+        need(len(self.fds)==9,"counter set")
+
+    def bind(self,stack,key,path):
+        need(key not in self.fds,"duplicate counter")
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        stack.callback(os.close,fd)
+        md=os.fstat(fd)
+        need(stat.S_ISREG(md.st_mode) and os.path.samestat(md,path.lstat())
+             and not os.get_inheritable(fd),"counter identity")
+        self.fds[key]=(fd,path)
+        self.reads[key]=0
+
+    def get(self,tid,name):
+        key=(tid,name)
+        value=refreshed(self.fds[key][0])
+        self.reads[key]+=1
+        return value
+
+    def finish(self,control,total,dense):
+        need(total>=dense>1 and self.cpu>0,"counter sampling time")
+        for key,(fd,path) in self.fds.items():
+            tid,name=key
+            need(os.path.samestat(os.fstat(fd),path.lstat()),"counter changed")
+            count=total if tid==control else 2*dense if tid==0 else dense
+            need(self.reads[key]==count,"counter coverage")
+        n=sum(self.reads.values())
+        need(n==3*total+7*dense,"counter count")
+        print("READER_COST pinned",len(self.fds),"total",total,"dense",dense,
+              "refresh",n,"thread_ns",self.cpu,flush=True)
+
+
 class Placement:
-    def __init__(self, child, masks):
+    def __init__(self, child, masks, stack):
+        self.stack=stack
         self.child = child
         self.shared, self.lanes, self.io = masks
         self.tasks = {}
@@ -1361,6 +1451,8 @@ class Placement:
         for lane in (1,0,2,3):
             self.fair(True, lane=lane)
         self.fair(True, leader=True)
+        self.files=CounterFiles(self.stack,self.base,ids,self.child.pid)
+        self.control_tid=ids[1]
         self.before = self.snapshot()
         print("CPU_MAP guest", [sorted(x) for x in self.lanes],
               "shared",sorted(self.shared),flush=True)
@@ -1470,8 +1562,8 @@ class Placement:
                 need(os.path.samestat(key,p.stat()) and os.sched_getaffinity(tid)==self.io,
                      "event identity")
             same()
-            state=tuple(int(x) for x in (p/"schedstat").read_text().split())
-            [invol]=[int(x.split(":",1)[1]) for x in (p/"status").read_text().splitlines()
+            state=tuple(int(x) for x in self.files.get(tid,"schedstat").split())
+            [invol]=[int(x.split(":",1)[1]) for x in self.files.get(tid,"status").splitlines()
                      if x.startswith("nonvoluntary_ctxt_switches:")]
             same()
             need(len(state)==3 and min(*state,invol)>=0,"event counters")
@@ -1559,22 +1651,22 @@ class Placement:
             peer=self.base/str(cam)
             need(os.path.samestat(cam_key,peer.stat()),"camera scheduler identity")
             start=time.monotonic_ns()
-            left,cpu_left=core_totals(self.lanes[1]|self.lanes[3],self.primary)
+            left,cpu_left=core_totals(self.lanes[1]|self.lanes[3],self.primary,self.files)
             pre=time.monotonic_ns()
-        counters = tuple(int(x) for x in (base/"schedstat").read_text().split())
+        counters = tuple(int(x) for x in self.files.get(tid,"schedstat").split())
         if dense:
-            camera=tuple(int(x) for x in (peer/"schedstat").read_text().split())
+            camera=tuple(int(x) for x in self.files.get(cam,"schedstat").split())
             self.event_sample(len(samples),now)
             post=time.monotonic_ns()
-            right,cpu_right=core_totals(self.lanes[1]|self.lanes[3],self.primary)
+            right,cpu_right=core_totals(self.lanes[1]|self.lanes[3],self.primary,self.files)
             end=time.monotonic_ns()
             need(len(camera)==3 and min(camera)>=0 and os.path.samestat(cam_key,peer.stat())
                  and os.sched_getaffinity(cam)==self.lanes[3],"camera scheduler counters")
-        changes = dict(s.split(":",1) for s in (base/"status").read_text().splitlines()
+        changes = dict(s.split(":",1) for s in self.files.get(tid,"status").splitlines()
                        if s.startswith(("voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:")))
         voluntary = int(changes["voluntary_ctxt_switches"])
         involuntary = int(changes["nonvoluntary_ctxt_switches"])
-        cpu=last_cpu((base/"stat").read_text(),tid,self.lanes[1])
+        cpu=last_cpu(self.files.get(tid,"stat"),tid,self.lanes[1])
         need(min(voluntary,involuntary)>=0 and self.child.poll() is None, "switch counters")
         stamp = time.monotonic_ns()
         need(os.path.samestat(key,base.stat()) and len(counters)==3 and min(counters)>=0
@@ -1593,6 +1685,7 @@ class Placement:
 
     def report(self):
         after = self.snapshot()
+        self.files.finish(self.control_tid,len(self.residence),self.dense_count)
         self.export_cohort()
         self.export_events()
         if self.released:
@@ -2469,7 +2562,9 @@ def exercise(run, vm, verify):
         while time.monotonic() + 7 < vm.until:
             need(vm.proc.poll() is None, "unexpected exit")
             dense = dense_until is not None and time.monotonic_ns() < dense_until
+            cost_start=time.thread_time_ns()
             vm.cpu_policy.track_control(samples,dense)
+            vm.cpu_policy.files.cpu+=time.thread_time_ns()-cost_start
             port = run / "serial.log"
             need(port.stat().st_size < 2**20, "serial bounds")
             log = port.read_bytes()
@@ -2659,7 +2754,7 @@ def operate(run, media, verify, masks):
             print("ENGINE_START",next(iter(io)),"observer",sorted(shared),flush=True)
             need(os.path.samefile("/proc/%d/exe" % child.pid, core.EMULATOR), "owned process")
             control.close()
-            vm.cpu_policy = Placement(child, masks)
+            vm.cpu_policy = Placement(child, masks, stack)
             vm.display_peer = peer
             vm.display = reader
             try:
