@@ -1049,7 +1049,6 @@ def controller_core_tests():
     print("CORE_CONTROLS valid=72 refused=288 stat=2 denied=8",flush=True)
 
 
-@contextlib.contextmanager
 def inference_plan(launch,observer,io,primary):
     need(launch==({0},{2,3},{1},{3}) and observer=={0,1}
          and io=={1} and primary==2, "bad inference start")
@@ -1081,6 +1080,7 @@ def inference_controls():
     print("INFERENCE_CONTROLS valid=1 rejected=64",flush=True)
 
 
+@contextlib.contextmanager
 def workers():
     inference_controls()
     before = os.sched_getaffinity(0)
