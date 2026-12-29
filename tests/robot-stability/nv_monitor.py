@@ -369,7 +369,9 @@ def placement_controls():
     print("ISOLATION_CONTROLS verified=3 refused=6", flush=True)
 
 
-def long_survey(mask, layout, scores, windows):
+def long_survey(mask, layout, scores, windows, *, sample_ns=12_000_000_000):
+    need(type(sample_ns) is int and sample_ns in (12_000_000_000,2_000_000_000),
+         "survey profile")
     # Resolve close, sub-quarter-slot probes using the existing six
     # background samples. These observations cannot delay or veto a boot.
     need(len(mask)==4 and 0 in mask and mask==set(layout)==set(scores)
@@ -382,7 +384,7 @@ def long_survey(mask, layout, scores, windows):
     elapsed=0
     busy={a:0,b:0}
     for span,rows in windows:
-        need(type(span) is int and span>=12_000_000_000 and len(rows)==4 and
+        need(type(span) is int and span>=sample_ns and len(rows)==4 and
              all(len(row)==4 and all(type(x) is int and x>=0 for x in row)
                  for row in rows) and [row[0] for row in rows]==sorted(mask),
              "background sample")
@@ -434,6 +436,30 @@ def long_controls():
             else:raise AssertionError("invalid survey accepted")
     need((valid,denied)==(183,30),"survey control count")
     print("PREFLIGHT_CONTROLS valid=183 denied=30",flush=True)
+
+
+def quick_controls():
+    period=2_000_000_000
+    mask=set(range(4))
+    layout={0:0,1:0,2:1,3:1}
+    scores={n:(100+n,0,0,0) for n in mask}
+    valid=denied=0
+    for extra in (-1,0,1):
+        cases=[(period,[[n,0,0,0] for n in range(4)]) for _ in range(6)]
+        cases[-1][1][2][1]=12_000_000+extra
+        order,info=long_survey(mask,layout,scores,cases,sample_ns=period)
+        expected=3 if extra>0 else 2
+        need(info[4:]==(6*period,2,expected,int(extra>0)) and
+             balanced_services(mask,layout,order)[1][1]=={expected},"quick boundary")
+        valid+=1
+    short=cases[:-1]+[(period-1,cases[-1][1])]
+    for series,step in ((short,period),(cases[:-1],period),(cases,0),(cases,True),
+                        (cases,period-1),(cases,12_000_000_000)):
+        try: long_survey(mask,layout,scores,series,sample_ns=step)
+        except RuntimeError: denied+=1
+        else: raise AssertionError("invalid quick survey accepted")
+    need((valid,denied)==(3,6),"quick control count")
+    print("QUICK_CONTROLS valid=3 denied=6",flush=True)
 
 
 def servo_placement(allowed, layout, scores):
@@ -1049,25 +1075,32 @@ def workers():
     def total_by_cpu():
         return host_counts(before,Path("/proc/schedstat").read_text())
     long_controls()
+    quick_controls()
+    sample_ns=2_000_000_000
+    print("FIXED_PROFILE samples=6 period_ns=2000000000 pad_ns=2000000000 entry_ns=4000000000",flush=True)
     background=[]
     previous_cpu=total_by_cpu()
     for window in range(6):
         then_ns=time.monotonic_ns()
-        time.sleep(12)
+        time.sleep(sample_ns/1e9)
         span_ns=time.monotonic_ns()-then_ns
         next_cpu=total_by_cpu()
         differences=[[n,*(b-a for a,b in zip(previous_cpu[n],next_cpu[n]))] for n in sorted(before)]
-        need(len(differences)==4 and span_ns>=12_000_000_000 and
+        need(len(differences)==4 and span_ns>=sample_ns and
              all(len(vec)==4 and min(vec)>=0 for vec in differences),"prelaunch accounting")
         print("POST_BUILD",window,span_ns,json.dumps(differences,separators=(",",":")),flush=True)
         background.append((span_ns,differences))
         previous_cpu=next_cpu
-    time.sleep(12)
+    pad_start=time.monotonic_ns()
+    time.sleep(2)
+    pad_ns=time.monotonic_ns()-pad_start
+    need(pad_ns>=2_000_000_000,"prelaunch pad")
+    print("FIXED_PAD",pad_ns,flush=True)
     free = re.findall(r"^MemAvailable: +([0-9]+) kB$", Path("/proc/meminfo").read_text(), re.M)
     need(len(free)==1 and int(free[0]) >= 3*1024*1024, "insufficient software runner memory")
     prior = lane_survey(before)
     active = service_probe(before,layout,prior)
-    service,choice=long_survey(before,layout,active,background)
+    service,choice=long_survey(before,layout,active,background,sample_ns=sample_ns)
     print("LOAD_CHOICE",*choice,flush=True)
     shared, lanes = balanced_services(before, layout, service)
     need(lanes[1]=={min((n for n in before if n not in shared),key=lambda n:(service[n],-n))},
@@ -1772,12 +1805,12 @@ class Monitor:
             return host_counts(mask, Path("/proc/schedstat").read_text())
         previous = host_totals()
         then = time.monotonic_ns()
-        time.sleep(36)
+        time.sleep(4)
         elapsed = time.monotonic_ns()-then
         latest = host_totals()
         rows = [[n, *(a-b for a,b in zip(latest[n],previous[n]))] for n in sorted(mask)]
         need(len(rows)==4 and all(len(row)==4 and min(row)>=0 for row in rows)
-             and elapsed>=36_000_000_000 and self.command("query-status")["status"]=="prelaunch",
+             and elapsed>=4_000_000_000 and self.command("query-status")["status"]=="prelaunch",
              "fixed release interlock")
         print("FIXED_ENTRY",elapsed,json.dumps(rows,separators=(",",":")),flush=True)
         self.command("cont")
