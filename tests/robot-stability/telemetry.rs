@@ -3057,3 +3057,164 @@ fn continuous_vision_preserves_the_separate_stall_fixture() {
     assert!(!vision_fault_pause(true, true, u64::MAX - 500 * PERIOD, u64::MAX));
     println!("VISION_SPLIT frames=901 pauses=13 continuous=0 boundaries=10");
 }
+
+// Exercise the extracted refusal and publication path. Only the simulated
+// observations are injected, with no privileged register or port accesses.
+#[macro_export]
+macro_rules! kprintln {
+    ($($arg:tt)*) => { $crate::calibration_stages::record(format!($($arg)*)) };
+}
+
+mod calibration_stages {
+    use std::cell::{Cell, RefCell};
+    thread_local! {
+        static CUT: Cell<&'static str> = const { Cell::new("") };
+        static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    fn cut(s: &str) -> bool { CUT.with(|c| c.get() == s) }
+    pub(crate) fn record(line: String) {
+        if line.starts_with("[SERVO] calibration_failure ") {
+            LOG.with(|log| log.borrow_mut().push(line));
+        }
+    }
+    mod boot_policy {
+        #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+        pub enum Refusal { BadCalibration, PitTimeout }
+        include!(env!("LAB_FREQ_POLICY"));
+    }
+    mod register_model {
+        use super::{boot_policy::Refusal, cut};
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+        const PIT_HZ: u64 = 1_193_182;
+        const CAL_WINDOW_TICKS: u16 = 5_966;
+        const CAL_LAPIC_START: u32 = 0xFFFF_FF00;
+        const LAPIC_LVT_TIMER: u32 = 1;
+        const LAPIC_TIMER_DIV: u32 = 2;
+        const LAPIC_TIMER_INITCNT: u32 = 3;
+        const LAPIC_TIMER_CURCNT: u32 = 4;
+        const LVT_MASKED: u32 = 5;
+        const TIMER_DIV_BY_1: u32 = 6;
+        static BUS_HZ: AtomicU64 = AtomicU64::new(0);
+        static TSC_HZ: AtomicU64 = AtomicU64::new(0);
+        static CALIBRATED: AtomicBool = AtomicBool::new(false);
+        static PIT_POLLS: AtomicU32 = AtomicU32::new(0);
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        static TRIPLETS: AtomicUsize = AtomicUsize::new(0);
+
+        macro_rules! option_env {
+            ("AIOS_B146_SIM_PIT") => {{
+                if cut("ordinary") || cut("ordinary-bad") { None }
+                else if cut("profile") { Some("unexpected") }
+                else { Some("paced-40ms-v2") }
+            }};
+        }
+        fn is_initialized() -> bool { !cut("init") }
+        fn lapic_write(_: u32, _: u32) {}
+        fn lapic_read(reg: u32) -> u32 {
+            assert_eq!(reg, LAPIC_TIMER_CURCNT);
+            let index = READS.fetch_add(1, Ordering::SeqCst);
+            assert!(index < 4);
+            if (index == 0 && cut("reference-expired")) || (index == 2 && cut("window-expired")) {
+                0
+            } else if (index == 0 && (cut("reference-frequency") || cut("ordinary-bad")))
+                || (index == 2 && cut("window-frequency")) {
+                CAL_LAPIC_START
+            } else {
+                CAL_LAPIC_START - if index == 0 { 5_000_000 } else { 40_000_000 }
+            }
+        }
+        static CLOCK: AtomicU64 = AtomicU64::new(1);
+        fn rdtsc() -> u64 {
+            CLOCK.fetch_add(80_000_000, Ordering::SeqCst)
+        }
+        fn pit_wait(ticks: u16) -> Result<(), Refusal> {
+            assert_eq!(ticks, CAL_WINDOW_TICKS);
+            if cut("reference-io") { Err(Refusal::PitTimeout) } else { Ok(()) }
+        }
+        fn lab_count_latch() -> (u64, u64, u16) { panic!("unreachable port") }
+        #[derive(Default)]
+        struct LabPhase { n: usize }
+        impl LabPhase {
+            fn observe(&mut self, _: u64, _: u64, _: u64, _: impl FnOnce() -> (u64,u64,u16)) -> bool {
+                self.n += 1;
+                true
+            }
+            fn fit(&self, _: [u64;4]) -> Option<[u64;6]> {
+                if self.n != 128 { return None; }
+                let v = if cut("phase-rate") { u64::MAX } else { 80_000_000 };
+                Some([1, 2, 3, 4, 5, v])
+            }
+        }
+        fn lab_pit_wait(ticks: u16, hz: u64, mut observe: impl FnMut(u64,u64) -> bool)
+            -> Result<[u64;4], Refusal> {
+            assert!(ticks == 47_727 && hz > 0);
+            let i = READS.load(Ordering::SeqCst);
+            if cut("window-io") && i == 2 { return Err(Refusal::PitTimeout); }
+            let n = if cut("phase") && i == 2 { 127 } else { 128 };
+            for _ in 0..n { assert!(observe(1,2)); }
+            let x = 1 + (i as u64 * 2) * 80_000_000;
+            Ok([x+1,x+2,x+79_999_999,x+80_000_000])
+        }
+        fn lab_span(_: u64, _: u64, _: [u64;4]) -> Option<u64> {
+            if cut("span") { None }
+            else if cut("center-rate") { Some(u64::MAX) }
+            else { Some(80_000_000) }
+        }
+        fn lab_choose_clock(rows: [(u64,u64);3]) -> Option<usize> {
+            assert!(rows.iter().all(|&(bus,hz)| bus > 0 && hz > 0));
+            let stage = TRIPLETS.fetch_add(1, Ordering::SeqCst);
+            if cut(["raw-agreement","center-agreement","phase-agreement"][stage]) {
+                None
+            } else { Some(1) }
+        }
+        include!(env!("LAB_CALIBRATION_PATH"));
+
+        pub(super) fn verify(stage: &'static str, expected: Option<(usize,usize)>) {
+            use Ordering::SeqCst;
+            super::CUT.with(|s| s.set(stage));
+            super::LOG.with(|log| log.borrow_mut().clear());
+            BUS_HZ.store(1, SeqCst);
+            TSC_HZ.store(1, SeqCst);
+            CALIBRATED.store(true, SeqCst);
+            CLOCK.store(1, SeqCst);
+            READS.store(0, SeqCst);
+            TRIPLETS.store(0, SeqCst);
+            let outcome = timer_calibrate();
+            let published = (BUS_HZ.load(SeqCst), TSC_HZ.load(SeqCst));
+            let log = super::LOG.with(|log| log.borrow().clone());
+            if stage == "ok" || stage == "ordinary" {
+                assert_eq!(outcome, Ok(published));
+                assert!(published.0 > 0 && published.1 > 0 && CALIBRATED.load(SeqCst));
+                assert_eq!(TRIPLETS.load(SeqCst), if stage == "ordinary" { 0 } else { 3 });
+                assert_eq!(READS.load(SeqCst), if stage == "ordinary" { 1 } else { 4 });
+            } else {
+                let reason = if stage.ends_with("-io") { Refusal::PitTimeout } else { Refusal::BadCalibration };
+                assert_eq!(outcome, Err(reason), "{stage}");
+                assert_eq!(published, (0, 0));
+                assert!(!CALIBRATED.load(SeqCst));
+            }
+            if let Some((i, captured)) = expected {
+                assert_eq!(log, [format!("[SERVO] calibration_failure stage={stage} i={i} captured={captured}")]);
+            } else {
+                assert!(log.is_empty(), "{stage}");
+            }
+        }
+    }
+    #[test]
+    fn timer_failures_are_specific_and_never_publish_a_clock() {
+        use register_model::verify;
+        for stage in ["ordinary","ordinary-bad","ok"] { verify(stage, None); }
+        for stage in ["init","profile","reference-io","reference-frequency","reference-expired"] {
+            verify(stage, Some((0, 0)));
+        }
+        verify("window-io", Some((1,0)));
+        for stage in ["window-expired","window-frequency"] { verify(stage, Some((1,128))); }
+        for stage in ["span","center-rate","phase-rate"] { verify(stage, Some((0,128))); }
+        verify("phase", Some((1,127)));
+        for stage in ["raw-agreement","center-agreement","phase-agreement"] {
+            verify(stage, Some((3,384)));
+        }
+        println!("CALIBRATION_PATH cuts=15 ordinary=2 success=1 real_io=0");
+    }
+}

@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "b17550ff058e2596393fb544faac3638c3aaa3672573c81eb902a0d64b8da835",
+    "runner.py": "036faee1a8953aaabcecf28f4c0a00b63b12c2fd11d2b6af6dd17dc91bfb7be8",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -3367,6 +3367,57 @@ def export_screen(vm, run):
     verify_provider(raw,(work/"revision-f/source/desktop/text/src/font.rs").read_text())
 
 
+def with_cpu_report(work, report):
+    # A short boot may never enter the measured section. Attempt every
+    # scheduled report, without replacing the reason the guest stopped.
+    try:
+        work()
+    except BaseException as primary:
+        try:
+            report()
+        except BaseException as secondary:
+            if not hasattr(primary, "add_note"):
+                raise primary from secondary
+            primary.add_note("secondary CPU report failure: " + type(secondary).__name__)
+        raise
+    report()
+
+
+def check_cpu_report():
+    for stage in (None, "boot", "display", "interrupt"):
+        for reporting in (False, True):
+            events = []
+            original = KeyboardInterrupt() if stage == "interrupt" else RuntimeError("original")
+            extra = RuntimeError("report")
+            def work():
+                events.append("boot")
+                if stage == "boot":
+                    raise original
+                events.append("display")
+                if stage:
+                    raise original
+            def report():
+                events.append("report")
+                if reporting:
+                    raise extra
+            expected = original if stage else extra if reporting else None
+            try:
+                with_cpu_report(work, report)
+            except BaseException as actual:
+                need(actual is expected, "replaced primary exception")
+                if stage and reporting:
+                    if hasattr(actual, "add_note"):
+                        need(actual.__notes__ == ["secondary CPU report failure: RuntimeError"],
+                             "lost secondary report")
+                    else:
+                        need(actual.__cause__ is extra, "lost secondary cause")
+            else:
+                need(expected is None, "lost failure")
+            need(events == (["boot"] if stage == "boot" else ["boot","display"]) + ["report"],
+                 "report order")
+    print("CPU_REPORT primary=preserved combined=3 cases=8", flush=True)
+
+
 def operate(run, media, verify, masks):
     flags = os.O_NONBLOCK | os.O_RDWR | os.O_NOFOLLOW
     env = {"PATH": "/usr/bin:/bin", "HOME": str(run), "TMPDIR": str(run), "LC_ALL": "C", "TZ": "UTC"}
@@ -3432,12 +3483,13 @@ def operate(run, media, verify, masks):
             vm.cpu_policy = Placement(child, masks, stack)
             vm.display_peer = peer
             vm.display = reader
-            try:
+            def run_guest():
                 exercise(run, vm, verify)
                 vm.display.finish()
-            finally:
+            def report_cpu():
                 if hasattr(vm.cpu_policy, "before") and child.poll() is None:
                     vm.cpu_policy.report()
+            with_cpu_report(run_guest, report_cpu)
         finally:
             if child.poll() is None:
                 try:

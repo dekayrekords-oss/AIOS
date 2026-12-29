@@ -11,9 +11,11 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "f1f3193b4b23d0fa340fd7632dfc3f811bb7d1630b13214707020518a49357c5  telemetry.rs" | sha256sum --check
+echo "1c590caa2ea450f765b41adbbb9ccc136bee5dff55088f590bf202e3fde2b468  telemetry.rs" | sha256sum --check
 export LAB_COUNT_CAPTURE="$out/count_latch.rs"
 export LAB_EDGE_WAIT="$out/edge_wait.rs"
+export LAB_FREQ_POLICY="$out/frequency_policy.rs"
+export LAB_CALIBRATION_PATH="$out/calibration_path.rs"
 export ARM_LEASE_SOURCE="$out/arm_lease.rs"
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
@@ -278,9 +280,18 @@ code+=app[idx:app.index("\n}",idx)+2]+"\n"
 pit=app[app.index("fn lab_calibrate("):app.index("pub fn bus_hz()")]
 assert pit.count("super::boot_policy::calibration_frequencies(")==2
 assert gap.index("let status = in8(PIT_CHANNEL0)")<gap.index("0x30 => {")<gap.index("!observe(post, latched)")<gap.index("0xb0 => high")
-assert pit.index("phase.observe(prior.1, post, stamp, lab_count_latch)")<pit.index("lab_span(start, end, edges)")<pit.index("phase.fit(edges).ok_or(bad)?")<pit.index("lab_choose_clock(centers).ok_or(bad)?")
-assert pit.index("lab_choose_clock(centers).ok_or(bad)?")<pit.index("lab_choose_clock(samples).ok_or(bad)?")
-assert pit.index("outer[i] = super::boot_policy::calibration_frequencies(")<pit.index("lab_span(start, end, edges)")<pit.index("lab_choose_clock(outer).ok_or(bad)?")<pit.index("lab_choose_clock(samples).ok_or(bad)?")
+assert pit.index("phase.observe(prior.1, post, stamp, lab_count_latch)")<pit.index("lab_span(start, end, edges)")<pit.index('phase.fit(edges).ok_or_else(|| fail("phase"))?')<pit.index('lab_choose_clock(centers).ok_or_else(|| lab_reject("center-agreement", 3, 384, bad))?')
+assert pit.index('lab_choose_clock(centers).ok_or_else(|| lab_reject("center-agreement", 3, 384, bad))?')<pit.index('lab_choose_clock(samples).ok_or_else(|| lab_reject("phase-agreement", 3, 384, bad))?')
+assert pit.index("outer[i] = super::boot_policy::calibration_frequencies(")<pit.index("lab_span(start, end, edges)")<pit.index('lab_choose_clock(outer).ok_or_else(|| lab_reject("raw-agreement", 3, 384, bad))?')<pit.index('lab_choose_clock(samples).ok_or_else(|| lab_reject("phase-agreement", 3, 384, bad))?')
+# Keep the calibration, publication and refusal branches byte for byte.
+stage=app[app.index("fn lab_calibrate("):app.index("/// The measured APIC bus frequency")]
+assert stage.count('option_env!("AIOS_B146_SIM_PIT")')==3
+assert stage.count("lab_reject(")==10 and stage.count("CALIBRATED.store(true")==1
+with Path(os.environ["LAB_CALIBRATION_PATH"]).open("x") as f:
+    f.write(stage)
+freq=policy.index("pub fn calibration_frequencies(")
+with Path(os.environ["LAB_FREQ_POLICY"]).open("x") as f:
+    f.write(policy[freq:policy.index("\n}",freq)+2]+"\n")
 # Validate the exact public log decoder before any guest runs.
 import re
 text=Path("nv_monitor.py").read_text()
@@ -293,13 +304,18 @@ def check_edge(valid,reason):
 ns={"need":check_edge,"re":re}
 exec(compile(section,"checked_clock_receipts","exec"),ns)
 ns["pit_controls"]()
+failure_probe=text[text.index("def with_cpu_report("):text.index("def operate(")]
+assert hashlib.sha256(failure_probe.encode()).hexdigest()=="89bce37fd934bb28e57e783cc3d8bdd670b9ed9170d4437b4115b5c0d6f0be5d"
+assert text.count("with_cpu_report(run_guest, report_cpu)")==1
+exec(compile(failure_probe,"failure_reporting","exec"),ns)
+ns["check_cpu_report"]()
 seconds=text[text.index('def unpack_seconds('):text.index('def audit_controls():')]
 assert hashlib.sha256(seconds.encode()).hexdigest()=="1e776b8572c0b4d313ab066a58f7fbb5349394c611c566dbb1f2fbb1c1a7eb33"
 exec(compile(seconds,"neural_seconds","exec"),ns)
 ns["check_seconds"]()
 assert text.count('print("PIT_BOUNDS",*pit_bounds(raw,True),flush=True)')==1
 assert "const WINDOW: u16 = 47_727;" in pit and "for (i, pair) in samples.iter_mut().enumerate()" in pit
-assert pit.index("lab_pit_wait(WINDOW, prior.1,")<pit.index("if remaining == 0")<pit.index("lab_choose_clock(samples).ok_or(bad)?")<pit.index("pit_wait(CAL_WINDOW_TICKS)")<pit.index('option_env!("AIOS_B146_SIM_PIT")')<pit.index('Some("paced-40ms-v2") if remaining != 0')<pit.index("BUS_HZ.store(bus_hz,")
+assert pit.index("lab_pit_wait(WINDOW, prior.1,")<pit.index("if remaining == 0")<pit.index('lab_choose_clock(samples).ok_or_else(|| lab_reject("phase-agreement", 3, 384, bad))?')<pit.index("pit_wait(CAL_WINDOW_TICKS)")<pit.index('option_env!("AIOS_B146_SIM_PIT")')<pit.index('Some("paced-40ms-v2") if remaining != 0')<pit.index("BUS_HZ.store(bus_hz,")
 assert "None => (bus_hz, tsc_hz)," in pit and "}, 200_000);" in app
 package=Path("package.sh").read_text()
 assert package.index('test -z "${AIOS_B146_SIM_PIT+x}"')<package.index("export AIOS_B146_SIM_PIT=paced-40ms-v2")<package.index("source <(sed")<package.index("unset AIOS_B146_SIM_PIT")
@@ -406,6 +422,7 @@ grep -Fq 'ADVICE_RESERVE wakes=1000001 ordinary=750000 flags=160 extremes=6' "$o
 grep -Fq 'CLOCK_PORT cap=200000 valid=1 rejected=5 real_io=0' "$out/wire.log"
 grep -Fq 'PHASE_ORACLE ratios=3744 observations=479232 flags=bounded' "$out/wire.log"
 grep -Fq 'PHASE_REFUSAL early=true overflow=true reversal=true incomplete=true' "$out/wire.log"
+grep -Fq 'CALIBRATION_PATH cuts=15 ordinary=2 success=1 real_io=0' "$out/wire.log"
 grep -Fq 'PHASE_IO exact=5 real_io=0' "$out/wire.log"
 grep -Fq 'CLOCK_SPAN bounds=30720 order=21 overflow=2 guards=2' "$out/wire.log"
 grep -Fq 'ARM_GAP groups=1536 reads=2048 retired=true' "$out/wire.log"

@@ -525,23 +525,26 @@ fn lab_calibrate(prior: (u64, u64)) -> Result<(u64, u64), super::boot_policy::Re
         }
         outer[i] = super::boot_policy::calibration_frequencies(
             ok.map(|_| ()), CAL_LAPIC_START, remaining, start, end, PIT_HZ, WINDOW,
-        )?;
+        ).map_err(|err| lab_reject(
+            if ok.is_err() { "window-io" } else { "window-frequency" }, i, phase.n, err,
+        ))?;
+        let fail = |stage| lab_reject(stage, i, phase.n, bad);
         if remaining == 0 {
-            return Err(bad);
+            return Err(fail("window-expired"));
         }
         let edges = ok?;
-        let mid = lab_span(start, end, edges).ok_or(bad)?;
-        centers[i] = (outer[i].0, mid.checked_mul(PIT_HZ).ok_or(bad)? / u64::from(WINDOW));
-        fitted[i] = phase.fit(edges).ok_or(bad)?;
+        let mid = lab_span(start, end, edges).ok_or_else(|| fail("span"))?;
+        centers[i] = (outer[i].0, mid.checked_mul(PIT_HZ).ok_or_else(|| fail("center-rate"))? / u64::from(WINDOW));
+        fitted[i] = phase.fit(edges).ok_or_else(|| fail("phase"))?;
         let cycles = fitted[i][5];
-        *pair = (outer[i].0, cycles.checked_mul(PIT_HZ).ok_or(bad)? / u64::from(WINDOW));
+        *pair = (outer[i].0, cycles.checked_mul(PIT_HZ).ok_or_else(|| fail("phase-rate"))? / u64::from(WINDOW));
         let [pre, post, low, high] = edges.map(|x| x - start);
         bounds[i] = [end - start, pre, post, low, high];
         counts[i] = (CAL_LAPIC_START - remaining, cycles, PIT_POLLS.load(Ordering::Relaxed));
     }
     // All three triplets are mandatory. Never discard a sample as an outlier.
-    let raw_index = lab_choose_clock(outer).ok_or(bad)?;
-    let mid_index = lab_choose_clock(centers).ok_or(bad)?;
+    let raw_index = lab_choose_clock(outer).ok_or_else(|| lab_reject("raw-agreement", 3, 384, bad))?;
+    let mid_index = lab_choose_clock(centers).ok_or_else(|| lab_reject("center-agreement", 3, 384, bad))?;
     for (i, &[a, b, delta, lo, hi, clocks]) in fitted.iter().enumerate() {
         crate::kprintln!("[SERVO] phase i={} n=64 short={} long={} ticks={} lo={} hi={} cycles={}",
             i, a, b, delta, lo, hi, clocks);
@@ -558,7 +561,7 @@ fn lab_calibrate(prior: (u64, u64)) -> Result<(u64, u64), super::boot_policy::Re
         crate::kprintln!("[SERVO] ref i={} ticks={} elapsed={} cycles={} bus={} tsc={} polls={}",
             i, WINDOW, elapsed, cycles, bus, tsc, polls);
     }
-    let index = lab_choose_clock(samples).ok_or(bad)?;
+    let index = lab_choose_clock(samples).ok_or_else(|| lab_reject("phase-agreement", 3, 384, bad))?;
     let (bus, tsc) = samples[index];
     crate::kprintln!("[SERVO] median i={} bus={} tsc={} prior_bus={} prior_tsc={}",
         index, bus, tsc, prior.0, prior.1);
@@ -578,7 +581,7 @@ pub fn timer_calibrate() -> Result<(u64, u64), super::boot_policy::Refusal> {
     TSC_HZ.store(0, Ordering::SeqCst);
     CALIBRATED.store(false, Ordering::SeqCst);
     if !is_initialized() {
-        return Err(super::boot_policy::Refusal::BadCalibration);
+        return Err(lab_reject("init", 0, 0, super::boot_policy::Refusal::BadCalibration));
     }
     // Mask the LVT: the counter still runs, but nothing is delivered.
     lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
@@ -599,18 +602,34 @@ pub fn timer_calibrate() -> Result<(u64, u64), super::boot_policy::Refusal> {
     }
     let (bus_hz, tsc_hz) = super::boot_policy::calibration_frequencies(
         ok, CAL_LAPIC_START, remaining, tsc0, tsc1, PIT_HZ, CAL_WINDOW_TICKS,
-    )?;
+    ).map_err(|err| lab_reject(
+        if ok.is_err() { "reference-io" } else { "reference-frequency" }, 0, 0, err,
+    ))?;
 
     // Keep the original validated reference as the sole ordinary boot path.
     let (bus_hz, tsc_hz) = match option_env!("AIOS_B146_SIM_PIT") {
         None => (bus_hz, tsc_hz),
         Some("paced-40ms-v2") if remaining != 0 => lab_calibrate((bus_hz, tsc_hz))?,
-        _ => return Err(super::boot_policy::Refusal::BadCalibration),
+        Some("paced-40ms-v2") => return Err(lab_reject(
+            "reference-expired", 0, 0, super::boot_policy::Refusal::BadCalibration,
+        )),
+        _ => return Err(lab_reject("profile", 0, 0, super::boot_policy::Refusal::BadCalibration)),
     };
     BUS_HZ.store(bus_hz, Ordering::SeqCst);
     TSC_HZ.store(tsc_hz, Ordering::SeqCst);
     CALIBRATED.store(true, Ordering::SeqCst);
     Ok((bus_hz, tsc_hz))
+}
+
+// Only emit on refusal in the explicitly instrumented simulator. For the
+// agreement checks i=3 denotes the whole triplet. Never alter the reason.
+fn lab_reject(
+    stage: &'static str, i: usize, captured: usize, reason: super::boot_policy::Refusal,
+) -> super::boot_policy::Refusal {
+    if option_env!("AIOS_B146_SIM_PIT").is_some() {
+        crate::kprintln!("[SERVO] calibration_failure stage={} i={} captured={}", stage, i, captured);
+    }
+    reason
 }
 
 /// The measured APIC bus frequency (0 before [`timer_calibrate`]).
