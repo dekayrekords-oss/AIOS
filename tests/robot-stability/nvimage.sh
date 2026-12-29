@@ -13,13 +13,13 @@ cd "${directories[0]}"
 test -f base.img && test ! -L base.img && test "$(stat -c %s base.img)" = 50331648
 test -f from-fat.efi && test ! -L from-fat.efi
 cmp from-fat.efi cargo/x86_64-unknown-uefi/release/aios-kernel.efi
-echo "87654f7023de632991626f1cbd5c2cd884f2ffe42970605b5b0d723ce8406c53  base.img" | sha256sum --check
-echo "6d65220534abaace62913f6ec7891e609bd3b0a1a0de68234c3e2000609229f7  from-fat.efi" | sha256sum --check
-echo "6d65220534abaace62913f6ec7891e609bd3b0a1a0de68234c3e2000609229f7  cargo/x86_64-unknown-uefi/release/aios-kernel.efi" | sha256sum --check
+echo "bc5915e27f9eddfb8f8e6bc23ea5f30d4fe47ea6df88c44a3f1bd73b6f14529b  base.img" | sha256sum --check
+echo "16ea0075869d733fbd7cd562b0106d5693e690e87bf15b77d939724dc36984b6  from-fat.efi" | sha256sum --check
+echo "16ea0075869d733fbd7cd562b0106d5693e690e87bf15b77d939724dc36984b6  cargo/x86_64-unknown-uefi/release/aios-kernel.efi" | sha256sum --check
 # Only these two exact pristine public build outputs may leave the builder.
 dest="$RUNNER_TEMP/aios-verified-media"
 mkdir -m 700 -- "$dest"
 install -m 600 -- base.img from-fat.efi "$dest/"
 cd "$dest"
-echo "87654f7023de632991626f1cbd5c2cd884f2ffe42970605b5b0d723ce8406c53  base.img" | sha256sum --check
-echo "6d65220534abaace62913f6ec7891e609bd3b0a1a0de68234c3e2000609229f7  from-fat.efi" | sha256sum --check
+echo "bc5915e27f9eddfb8f8e6bc23ea5f30d4fe47ea6df88c44a3f1bd73b6f14529b  base.img" | sha256sum --check
+echo "16ea0075869d733fbd7cd562b0106d5693e690e87bf15b77d939724dc36984b6  from-fat.efi" | sha256sum --check
