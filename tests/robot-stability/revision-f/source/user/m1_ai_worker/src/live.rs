@@ -30,6 +30,43 @@ fn model_wait_ticks(lab: bool, arm: u64, seen: u64, now: u64) -> u64 {
     (remaining.saturating_sub(2_000_000) / 200_000).clamp(1, 6)
 }
 
+// The virtual 1 kHz sender emits at most once per absolute slot.
+// This hint is available only after publishing advice for that slot.
+// Leave at least 400 us beyond two nominal 200 us ticks. The scheduler
+// may wake late. Neither the park nor its target grants work or credit.
+fn servo_rest_target(
+    arm: u64, end: u64, sensed: u64, published: u64, now: u64, seen: u64, head: u64,
+) -> Option<u64> {
+    if arm == 0 || end.checked_sub(arm) != Some(crate::slide_page::SERVO_NS)
+        || seen == 0 || head != seen || sensed < arm || published < sensed
+        || now < published || now >= end
+    {
+        return None;
+    }
+    let remaining = MS - (sensed - arm) % MS;
+    let next = sensed.checked_add(remaining)?;
+    if next >= end || next.checked_sub(now)? < 800_000 {
+        return None;
+    }
+    Some(next)
+}
+
+// Counters are updated by the sole writer and published using the
+// existing progress page. Slot 26 counts resumes at or past the next
+// release. Counters never affect scheduling, eligibility or freshness.
+fn record_servo_rest(stats: &mut [u64; 28], start: u64, end: u64, next: u64) -> bool {
+    if start == 0 || end < start || start >= next {
+        return false;
+    }
+    stats[2] += 1;
+    stats[4] += u64::from(end >= next);
+    stats[24] += 1;
+    stats[25] += 2;
+    stats[26] += u64::from(end >= next);
+    stats[27] = stats[27].max(end - start);
+    true
+}
+
 // Notifications only shorten an idle scan. Stay out of the scheduler
 // while there is no new CDR data. The caller rechecks clock, lease and
 // the injection window before reading any message, including on change.
@@ -223,6 +260,26 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
         progress[7] = seen;
         progress[8 + bin(finished - sensed)] += 1;
         page.publish(&progress);
+        if fast {
+            // Recheck independent stop and pause fences and the latest
+            // sequence after publishing. Never block the producer on us.
+            let check = clock_ns();
+            if !lease.live(check) {
+                break;
+            }
+            if let Some(next) = servo_rest_target(
+                lease.arm, lease.end, sensed, finished, check, seen, rx.latest_seq(),
+            ) {
+                if window.permits(sensed, next) {
+                    sleep_ticks(2);
+                    let resumed = clock_ns();
+                    if !record_servo_rest(&mut progress, check, resumed, next) {
+                        return Err(49);
+                    }
+                }
+            }
+        }
+        // The next iteration always re-reads time, lease, outage and CDR.
     }
     page.publish(&progress);
     tx.socket.close();

@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "efa464597cb014f0d73f1b7fd230368867e62b8219d68df4a1634240607f2d78",
+    "runner.py": "fbf69a5e3aa8e23a96f25490f5737f71f79d1f419b7e5fc51791132b4bdd602d",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -3543,6 +3543,48 @@ def tail_controls():
     print("RETIRE_CONTROLS good=1 refused=%d"%len(bad),flush=True)
 
 
+def model_rest(raw, bound):
+    # Only post-retirement summaries. No snapshots or I/O in the timed path.
+    head=b"[ONBOARD] published="
+    tail=b"[ONBOARD] model_wait "
+    a=re.findall(rb"(?m)^\[ONBOARD\] published=(\d+) poll_parks=(\d+) poll_groups=(\d+) poll_late=(\d+) errors=(\d+) slowest=(\d+) source=(\d+)\r?$",raw)
+    b=re.findall(rb"(?m)^\[ONBOARD\] model_wait combined=(\d+) ticks=(\d+) late=(\d+) max_ns=(\d+)\r?$",raw)
+    need(len(a)==len(b)==raw.count(head)==raw.count(tail)==1 and
+         raw.index(head)<raw.index(tail) and all(len(v)<=20 for v in a[0]+b[0]),
+         "model rest records")
+    published,parks,groups,late,errors,slowest,source=map(int,a[0])
+    combined,ticks,over,peak=map(int,b[0])
+    need(0<parks==combined<=published<=source<=bound<=10_000 and ticks==2*parks
+         and 0<=late==over<=parks and errors==0 and groups<2**64
+         and 0<peak<2**64 and 0<=slowest<=2_000_000
+         and (not late or peak>=800_000),"model rest counts")
+    return published,source,parks,ticks,late,peak,slowest,groups
+
+
+def rest_controls():
+    a=b"[ONBOARD] published=80 poll_parks=60 poll_groups=901 poll_late=4 errors=0 slowest=123 source=99\r\n"
+    b=b"[ONBOARD] model_wait combined=60 ticks=120 late=4 max_ns=800000\n"
+    good=a+b
+    expected=(80,99,60,120,4,800000,123,901)
+    need(model_rest(good,99)==expected,"valid model rest")
+    need(model_rest(good.replace(b"late=4",b"late=0").replace(b"800000",b"10"),99)[4:6]==(0,10),
+         "ordinary model rest")
+    bad=[a,b,b+a,good+a,good+b,good+b"[ONBOARD] model_wait x",good.replace(b"late=4",b"late=61")]
+    for old,new in [(b"parks=60",b"parks=59"),(b"published=80",b"published=59"),
+                    (b"combined=60",b"combined=0"),(b"source=99",b"source=100"),
+                    (b"source=99",b"source=79"),(b"ticks=120",b"ticks=119"),
+                    (b"poll_late=4",b"poll_late=3"),(b"errors=0",b"errors=1"),
+                    (b"slowest=123",b"slowest=2000001"),(b"800000",b"799999"),
+                    (b"800000",b"18446744073709551616"),(b"901",b"1"*21)]:
+        bad.append(good.replace(old,new))
+    for raw in bad:
+        try: model_rest(raw,99)
+        except RuntimeError: continue
+        raise AssertionError("bad rest summary accepted")
+    need(len(bad)==19,"model rest controls")
+    print("REST_CONTROLS good=2 refused=19",flush=True)
+
+
 def check_servo(run, log):
     source = run / "vision.bin"
     need(0 < source.stat().st_size <= 3*1024*1024, "bounded trace")
@@ -3577,6 +3619,8 @@ def check_servo(run, log):
     m = r["N"][0]
     print("GUEST_NETWORK complete",m[0],"max_ns",m[1],"within_2ms",m[13],"per_second",*m[2:12],
           "digest",m[12],"last_tick",m[14],"last_when",m[15])
+    rest=model_rest(log,len(ctrl))
+    print("MODEL_REST publications source parks ticks overslept max_ns response_ns groups",*rest,flush=True)
     print("GUEST_CAMERA",len(r["C"]),len(r["R"]),len(r["P"]),"retired",*r["Z"][0])
     need(sum(m[2:12]) == m[0] and m[0] >= 100 and min(m[2:12]) > 0 and
          m[1] > 0 and 0 < m[14] <= len(ctrl) and ctrl[m[14]-1][2] <= m[15] < end,
@@ -3876,6 +3920,7 @@ def simulate(mode, run, media, verify):
     input_controls()
     poll_controls()
     tail_controls()
+    rest_controls()
     pit_controls()
     ack_controls()
     continuation_controls()

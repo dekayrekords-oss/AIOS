@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "fad91e241c33bb4b9bcfd95aeb82a97d365ae7e7cc14955f941d9dd79de7576b  telemetry.rs" | sha256sum --check
+echo "2ca51e3727171fa0af538adde5d867792d2d0291200d90b11295e30ee6f9d2ee  telemetry.rs" | sha256sum --check
 export LAB_EDGE_WAIT="$out/edge_wait.rs"
 export ARM_LEASE_SOURCE="$out/arm_lease.rs"
 export AFFINITY_SOURCE="$out/affinity.rs"
@@ -235,6 +235,30 @@ assert ctrl.index("if !book.virgin(polls)")<ctrl.index("preflight(input.as_ref()
 warm=model[model.index("let fast=lease.servo();"):model.index("let mut inference=")]
 assert warm.index("if fast {")<warm.index("before>=lease.arm")<warm.index("scratch.propose(")<warm.index("after>=lease.arm")
 assert "!lease.live(after)" in warm and "publish" not in warm and "counts[" not in warm
+for fn in ["fn servo_rest_target(","fn record_servo_rest("]:
+    assert model.count(fn)==1
+    j=model.index(fn)
+    code+=model[j:model.index("\n}",j)+2]+"\n"
+out=model[model.index("if tx.socket.publish_polled("):]
+assert out.count("sleep_ticks(")==out.count("servo_rest_target(")==out.count("record_servo_rest(")==1
+ordered=["if tx.socket.publish_polled(", "page.publish(&progress);", "if fast {",
+         "let check = clock_ns();", "if !lease.live(check)", "servo_rest_target(",
+         "lease.arm, lease.end, sensed, finished, check, seen, rx.latest_seq()",
+         "if window.permits(sensed, next)", "sleep_ticks(2)", "let resumed = clock_ns();",
+         "record_servo_rest(&mut progress, check, resumed, next)"]
+assert [out.index(x)for x in ordered]==sorted(out.index(x)for x in ordered)
+assert out.rindex("page.publish(&progress);")>out.index("record_servo_rest(")
+assert "model_wait combined={} ticks={} late={} max_ns={}" in src
+assert "m[24], m[25], m[26], m[27]" in src
+import re
+rest=Path("nv_monitor.py").read_text()
+sec=rest[rest.index("def model_rest(raw, bound):"):rest.index("def check_servo(run, log):")]
+assert hashlib.sha256(sec.encode()).hexdigest()=="491eb7883b61fa66afb7e50ca29d66ab309091c7e376d0be4d790952a3427e14"
+def check_rest(valid,msg):
+    if not valid:raise RuntimeError(msg)
+decoder={"need":check_rest,"re":re}
+exec(compile(sec,"bounded_rest_summary","exec"),decoder)
+decoder["rest_controls"]()
 begin=model.index("fn wait_notification(")
 code+=model[begin:model.index("\n}",begin)+2]+"\n"
 idle=model[model.index("if fast {",model.index("if rx.latest_seq() <= seen")):model.index("if schedule.park(now)")]
@@ -389,6 +413,9 @@ rustc --edition=2021 --test -Dwarnings "${flags[@]}" --extern "aios_bus=$out/lib
 grep -Fq 'ADVICE_RESERVE wakes=1000001 ordinary=750000 flags=160 extremes=6' "$out/wire.log"
 grep -Fq 'CLOCK_PORT cap=200000 valid=1 rejected=5 real_io=0' "$out/wire.log"
 grep -Fq 'CLOCK_SPAN bounds=30720 order=21 overflow=2 guards=2' "$out/wire.log"
+grep -Fq 'MODEL_REST slots=1260000 eligible=299970' "$out/wire.log"
+grep -Fq 'MODEL_REST invalid=21 head_checked=true' "$out/wire.log"
+grep -Fq 'MODEL_WAKE counted=6 late=3 invalid=4 state=isolated' "$out/wire.log"
 grep -Fq 'ARM_GAP groups=1536 reads=2048 retired=true' "$out/wire.log"
 grep -Fq 'ARM_LEASE cap=20000 timeout_ms=4000 legacy_ticks=3 invalid=5' "$out/wire.log"
 grep -Fq 'ARM_TAIL offset=4032 span=64 original=3200 peers=4096' "$out/wire.log"

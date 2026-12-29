@@ -2884,3 +2884,86 @@ mod timer_span_trials {
         }
     }
 }
+
+#[test]
+fn model_cannot_park_across_a_release_or_from_an_old_sequence() {
+    // Independent oracle constructs slot starts before forming samples,
+    // including unaligned epochs and the last representable lease.
+    let mut cases = 0;
+    let mut eligible = 0;
+    for arm in [1, 9_876_543_219, u64::MAX - slide_page::SERVO_NS] {
+        let end = arm + slide_page::SERVO_NS;
+        for slot in 0..10_000 {
+            let due = arm + slot * MS;
+            let next = due + MS;
+            for phase in [0, 1, 199_999, 200_000, 200_001, 740_000, 999_999] {
+                let sensed = due + phase;
+                for delay in [0, 1, 50_000, 200_000, MS, 2*MS] {
+                    let now = sensed.saturating_add(delay);
+                    let ready = sensed.saturating_add(delay/2);
+                    let expected = (slot < 9_999 && phase + delay <= 200_000).then_some(next);
+                    let observed = servo_rest_target(arm, end, sensed, ready, now, 11, 11);
+                    assert_eq!(observed, expected);
+                    if let Some(t) = observed {
+                        eligible += 1;
+                        assert!(t - now >= 800_000 && t < end);
+                    }
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 1_260_000);
+    assert_eq!(eligible, 10 * 9_999 * 3);
+    println!("MODEL_REST slots={cases} eligible={eligible}");
+}
+
+#[test]
+fn parked_model_requires_current_publication_and_a_bounded_clock() {
+    let arm = 51;
+    let end = arm + slide_page::SERVO_NS;
+    let valid = [arm, end, arm, arm+1, arm+2, 2, 2];
+    let mut count = 0;
+    for (index, value) in [
+        (0, 0), (0, u64::MAX), (1, 1), (1, end-1), (1, end+1),
+        (2, arm-1), (2, arm+2), (3, arm-1), (3, arm+3), (4, arm),
+        (4, end), (4, end+1), (4, arm+MS), (4, u64::MAX),
+        (5, 0), (5, 1), (6, 1), (6, 3), (6, 0),
+    ] {
+        let mut changed = valid;
+        changed[index] = value;
+        let [a,b,c,d,e,f,g] = changed;
+        assert_eq!(servo_rest_target(a,b,c,d,e,f,g), None);
+        count += 1;
+    }
+    assert_eq!(servo_rest_target(arm,end,arm,arm,arm,0,0),None);
+    assert_eq!(servo_rest_target(0,slide_page::SERVO_NS,1,1,1,1,1),None);
+    assert_eq!(servo_rest_target(1,1+slide_page::SERVO_NS,1,1,1,u64::MAX,u64::MAX),Some(1+MS));
+    println!("MODEL_REST invalid={} head_checked=true", count+2);
+}
+
+#[test]
+fn model_wake_diagnostics_distinguish_late_and_invalid_reads() {
+    let mut data = [0u64; 28];
+    for (i, value) in data.iter_mut().enumerate() {
+        *value = (1 + i) as u64;
+    }
+    let mut expected = data;
+    for (start, end, next) in [(0,1,2), (1,0,2), (2,2,2), (5,6,4)] {
+        assert!(!record_servo_rest(&mut data,start,end,next));
+        assert_eq!(data, expected);
+    }
+    for end in [20,21,499,500,601,999] {
+        assert!(record_servo_rest(&mut data,20,end,500));
+        expected[2] += 1;
+        expected[24] += 1;
+        expected[25] += 2;
+        if end >= 500 {
+            expected[4] += 1;
+            expected[26] += 1;
+        }
+        expected[27] = expected[27].max(end-20);
+        assert_eq!(data, expected);
+    }
+    println!("MODEL_WAKE counted=6 late=3 invalid=4 state=isolated");
+}
