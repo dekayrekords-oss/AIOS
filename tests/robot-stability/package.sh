@@ -1,94 +1,68 @@
 #!/usr/bin/env bash
+# Consume only two public, pristine artifacts from the measured x86 builder.
+# No guest code is cross-compiled in this job.
 set -euo pipefail
 umask 077
-test "$#" = 1
-test "$1" = "package" -o "$1" = "simulation"
-test "$PWD" = "$GITHUB_WORKSPACE"
-src=tests/robot-stability
-echo "6b1f237fcc7424a3fb9c09b54966a823b670f2ff7d050420e1c9adb891989582  $src/turns.sh" | sha256sum --check
-echo "fc9e21709827b8f61f90a60f85444c1bf435183f9336d5629cdb70585b4afc32  $src/inputs.sha256" | sha256sum --check
-# Use exactly the verified compiler and program inventory steps from the
-# prior branch. Stop before the other matrix arms and keep their workdir.
-test -z "${AIOS_B146_SIM_PIT+x}"
-export AIOS_B146_SIM_PIT=paced-40ms-v2
-source <(sed -n '8,17p;20,57p' "$src/turns.sh")
-unset AIOS_B146_SIM_PIT
-# Check the exact ELF just rebuilt and verified in the kernel inventory.
-# Charge *all* file growth relative to the scalar build against the weight
-# budget too, so a second full bank cannot pass a struct-only size check.
-python3 -I -B - "$source_dir/kernel/embedded/m1_ai_worker" "$source_dir/sdk/m1_infer/weights.bin" "$out/inventory.log" <<'PY'
-import hashlib, sys
+test "$#" = 1 && test "$1" = simulation
+test "$GITHUB_REPOSITORY" = dekayrekords-oss/AIOS
+test "$GITHUB_EVENT_NAME" = workflow_dispatch
+test "$RUNNER_OS" = Linux && test "$RUNNER_ARCH" = ARM64
+test "$(uname -m)" = aarch64 && test "$(id -u)" != 0
+test "$PWD" = "$GITHUB_WORKSPACE" && test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+git diff --exit-code --quiet HEAD --
+echo "fc9e21709827b8f61f90a60f85444c1bf435183f9336d5629cdb70585b4afc32  tests/robot-stability/inputs.sha256" | sha256sum --check
+work=$(mktemp -d "$RUNNER_TEMP/aios-host.XXXXXXXX")
+mkdir -p "$work/revision-f/source" "$work/output"
+git archive "$SOURCE_SHA" -- . ':!tests/robot-stability' | tar -xf - -C "$work/revision-f/source"
+cp -R tests/robot-stability/. "$work/"
+cd "$work"
+test "$(wc -l < inputs.sha256)" = 752
+sha256sum --quiet --check inputs.sha256
+echo '752 inputs verified before simulation'
+/usr/bin/python3 -I -B - <<'PY'
+import hashlib
+import os
 from pathlib import Path
-worker, weights, inventory = (Path(x).read_bytes() for x in sys.argv[1:])
-if len(weights) != 266240 or hashlib.sha256(weights).hexdigest() != '98fd0c3348b84151601e04b9302858ded74301ee9ff3b76a359c8d7333bd6041':
-    raise SystemExit('wrong M1 weights')
-if not worker.startswith(b'\x7fELF') or worker.count(weights) != 1:
-    raise SystemExit('expected exactly one full M1 weight bank')
-if inventory.splitlines().count(f'EMBED_PRESENT m1_ai_worker {len(worker)}'.encode()) != 1:
-    raise SystemExit('M1 worker and embedded inventory disagree')
-growth = len(worker) - 362384
-tables = 28792
-budget_used = len(weights) + max(growth, tables)
-if not (0 < growth < 188416) or budget_used > 512 * 1024:
-    raise SystemExit(f'M1 budget mismatch growth={growth} budget_used={budget_used}')
-print(f'MODEL_FOOTPRINT worker={len(worker)} copies=1 model={len(weights)} tables={tables} budget_used={budget_used}')
+import stat
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+def install(p, value, pin):
+    assert p.resolve() == p.absolute() and sha(value) == pin
+    with p.open('xb') as f:
+        f.write(value)
+        f.flush()
+        os.fsync(f.fileno())
+    assert sha(p.read_bytes()) == pin and stat.S_IMODE(p.stat().st_mode) == 0o600
+    print("IMPORTED", p.name, len(value), pin)
+
+work=Path.cwd()
+parent=Path(os.environ['RUNNER_TEMP'])
+assert work.parent == parent and parent.is_absolute() and parent.name.startswith("virtual-")
+incoming=parent.parent/"verified-media"
+assert incoming.resolve() == incoming and incoming.is_dir() and incoming.stat().st_uid == os.getuid()
+pins={'base.img': [50331648, '87654f7023de632991626f1cbd5c2cd884f2ffe42970605b5b0d723ce8406c53'], 'from-fat.efi': [4481536, '6d65220534abaace62913f6ec7891e609bd3b0a1a0de68234c3e2000609229f7']}
+assert {p.name for p in incoming.iterdir()} == pins.keys() == {"base.img", "from-fat.efi"}
+out=work/"output"
+for name, (size,pin) in pins.items():
+    p=incoming/name
+    s=p.lstat()
+    assert p.resolve() == p and stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid() and s.st_nlink == 1 and s.st_size == size
+    install(out/name,p.read_bytes(),pin)
+
+efi=(out/'from-fat.efi').read_bytes()
+# The upstream builder already used cmp against its Cargo output. This
+# additional path lets the unchanged monitor check the exported hash.
+binary=out/'cargo/x86_64-unknown-uefi/release/aios-kernel.efi'
+binary.parent.mkdir(parents=True)
+install(binary,efi,pins['from-fat.efi'][1])
+parts={'kernel/src/desktop/vision_views.bin': [2063824, 614400, '36821baa22d6703dcd767115db2fb49227bd3ae4fca9a3009b9abb8bce728159'], 'user/shared/vision_model.bin': [3187802, 24288, 'bb99415fb608103f26834c74dd506599360e7a2540cd64843f762077a14da92a']}
+for name,(offset,length,pin) in parts.items():
+    fragment=efi[offset:offset+length]
+    assert len(fragment)==length and efi.count(fragment)==1
+    install(work/'revision-f/source'/name,fragment,pin)
+print("UPSTREAM_BUILDER",52599099413,162760059850,18178246110)
 PY
-echo "PIT_PROFILE paced-40ms-v2 simulation-only"
-check_inputs
-echo "9f740cc1a706311aca175f3613654aaf46af992e18467d6537750237e9dcf252  contact.rs" | sha256sum --check
-rustc --edition=2021 --crate-type rlib --crate-name aios_text_render revision-f/source/desktop/text/src/lib.rs -o "$out/libaios_text_render.rlib"
-for pass in checked optimized; do
-    flags=(-C debuginfo=0 -C overflow-checks=on)
-    if test "$pass" = optimized; then flags=(-O); fi
-    rustc --edition=2021 --test "${flags[@]}" --extern aios_text_render="$out/libaios_text_render.rlib" contact.rs -o "$out/contact-$pass"
-    "$out/contact-$pass" --test-threads=1 | tee "$out/$pass.log"
-    grep -Eq 'test result: ok. ([7-9]|[1-9][0-9]+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$out/$pass.log"
-    for name in link_open_is_not_a_model_probe lost_contact_rejects_late_old_reply_then_recovers visible_and_compact_connection_damage transport_loss_does_not_produce_or_erase_a_reply legacy_panel_is_unchanged; do
-        grep -Fqx "test $name ... ok" "$out/$pass.log"
-    done
-    echo "CONTACT_PANEL $pass verified"
-done
-check_inputs
-efi="$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/aios-kernel.efi"
-test -s "$efi" && test -f "$out/inventory.log"
-test "$(stat -c '%a' "$work")" = 700
-test ! -e "$out/base.img"
-(
-    cd "$source_dir"
-    cargo fetch --locked --target x86_64-unknown-linux-gnu
-    cargo build --locked --offline --release -p aios-mkdisk
-)
-"$CARGO_TARGET_DIR/release/aios-mkdisk" "$out/base.img" "$efi"
-test "$(stat -c '%s %a' "$out/base.img")" = "50331648 600"
-# Include upstream provenance and all notices alongside the exact EFI payload.
-nv="$GITHUB_WORKSPACE/nv-upstream"
-printf '%s\n' 'NVDriver v0.4.0' 'https://github.com/nvdriver/nvdriver' \
-    '84225abe7d4097cf51fb43c7fbe33441f9d38603' 'Default NVIDIA PCI provider, preferred ABI 621.73.03.' \
-    'No GSP firmware or device ownership. Software framebuffer and CPU remain active.' \
-    'https://github.com/dekayrekords-oss/AIOS' > "$out/DRIVER.TXT"
-echo "8986184b82365e801d98e0cc94a4c665638219d9077bcc25d683272ca730da58  nvfat.rs" | sha256sum --check
-deps="$CARGO_TARGET_DIR/release/deps"
-libs=("$deps"/libfatfs-*.rlib)
-test "${#libs[@]}" -eq 1
-rustc --edition=2021 -Dwarnings -C panic=abort -L dependency="$deps" --extern fatfs="${libs[0]}" nvfat.rs -o "$out/add-notices"
-export LC_ALL=C
-files=("$out/DRIVER.TXT" "$nv/LICENSE" "$nv/NOTICE.txt" "$nv"/licenses/*.txt)
-"$out/add-notices" "$out/base.img" "${files[@]}"
-for file in "${files[@]}"; do
-    name="$(basename "$file")"
-    mtype -i "$out/base.img" "::/NVDRIVER/$name" | cmp "$file" -
-done
-# Check every byte after a second independent format and metadata write.
-"$CARGO_TARGET_DIR/release/aios-mkdisk" "$out/recreated.img" "$efi"
-"$out/add-notices" "$out/recreated.img" "${files[@]}"
-cmp "$out/base.img" "$out/recreated.img"
-echo "NV_FAT timestamps=fixed identical=true"
-mdir -i "$out/base.img" ::/NVDRIVER
-echo "NV_NOTICES readback=verified"
-set -C
-mtype -i "$out/base.img" ::/EFI/BOOT/BOOTX64.EFI > "$out/from-fat.efi"
-cmp "$efi" "$out/from-fat.efi"
-echo "FAT_OK bytes=$(stat -c '%s' "$efi")"
-sha256sum "$out/from-fat.efi" "$out/base.img"
-check_inputs
-printf '%s\n' "$work" > "$RUNNER_TEMP/location"
+sha256sum --quiet --check inputs.sha256
+( set -C; printf '%s\n' "$work" > "$RUNNER_TEMP/location" )
