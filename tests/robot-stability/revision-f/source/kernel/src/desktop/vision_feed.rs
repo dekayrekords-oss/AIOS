@@ -7,10 +7,11 @@ use alloc::vec::Vec;
 
 // One-way telemetry in the explicit QEMU profile. No receiver, instruction,
 // host-buffer mapping or physical device. Never used by an AP or IRQ.
-// The servo lab has exactly ten seconds and normally records about
-// 87 KiB of C/R/P packets. Allocate and touch a fixed backlog before
+// The continuous lab records 901 sets of C/R/P packets at most
+// for a full successful run (259,488 bytes). Allocate and touch a fixed backlog before
 // launch. Never wait on the display or a consumer to make space.
 const TRACE_CAP: usize = 256 * 1024;
+const _: () = assert!(901 * (2 * 48 + 8 * (1 + WIDTH)) <= TRACE_CAP);
 
 fn encode_trace(kind: u8, values: &[u64], dst: &mut [u8]) -> Option<usize> {
     if values.len() > WIDTH { return None; }
@@ -252,12 +253,13 @@ impl Feed {
         let [tick, um] = [s[0], s[2]];
         self.missed += seq - self.slot - 1;
         self.slot = seq;
-        if !scene::silent(seq, lab) {
+        let visual = super::slide_page::stimulus(seq, lab && self.backlog.is_some());
+        if !scene::silent(visual, lab) {
             let idx = seq as usize % FRAME_SLOTS;
             let buffer = &mut self.frames[idx * PIXELS..(idx + 1) * PIXELS];
             if let Ok(out) = <&mut Rgb>::try_from(buffer) {
                 self.ids[idx] = Id::default();
-                scene::snapshot(out, seq, um, lab);
+                scene::snapshot(out, visual, um, lab);
                 if let Some(id) = cam.publish(seq, now, out) {
                     self.last_source = [tick, s[1]];
                     self.captured += 1;

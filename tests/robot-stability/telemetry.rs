@@ -99,7 +99,7 @@ fn admission_does_not_seed_or_reuse_recorded_outputs() {
     }
     assert!(storage[0].0.iter().all(|v| *v==0x53));
     assert!(storage[1..].iter().all(|s|s.0.iter().all(|v|*v==0)));
-    println!("VIRGIN_BANK pages=313 rows=10000 branches=7");
+    println!("VIRGIN_BANK pages=938 rows=30000 branches=7");
 }
 
 use slide_page::MS;
@@ -1016,21 +1016,21 @@ fn released_camera_has_one_real_closing_interval() {
     use slide_page::SERVO_NS;
     let arm=4_000_000_000;
     let end=arm+SERVO_NS;
-    let outside=arm+301*PERIOD;
-    assert_eq!(arm+300*PERIOD,end-100);
+    let outside=arm+901*PERIOD;
+    assert_eq!(arm+900*PERIOD,end-300);
     let mut cases=0;
     for mask in 0..64 {
         let b=|bit:u32|mask & (1i32<<bit)==0;
         let input=[if b(0) {arm} else {0}, if b(1) {end} else {end-1}, u64::from(b(2)),u64::from(b(3))];
         for good in [true,false] {
-            for stamp in [0,arm,end-101,end-100,end-1,end,end+1,outside-1,outside,u64::MAX] {
+            for stamp in [0,arm,end-301,end-300,end-101,end-100,end-1,end,end+1,outside-1,outside,u64::MAX] {
                 assert_eq!(closing_capture(input,stamp,b(4),b(5),good),
                     mask==0 && good && (end..outside).contains(&stamp));
                 cases+=1;
             }
         }
     }
-    assert_eq!(cases,1280);
+    assert_eq!(cases,1536);
     assert!(!closing_capture([1,0,1,1],1,true,true,true));
     assert!(!closing_capture([u64::MAX-10,u64::MAX,1,1],5,true,true,true));
     assert!(closing_capture([u64::MAX-SERVO_NS,u64::MAX,1,1],u64::MAX,true,true,true));
@@ -1847,7 +1847,7 @@ fn trace_batch_is_lossless_and_never_grows() {
     let capacity=b.storage.capacity();
     let mut oracle=Vec::new();
     let mut signal=Vec::new();
-    for seq in 1..=301u64 {
+    for seq in 1..=901u64 {
         for (kind,len) in [(b'C',5usize),(b'R',23),(b'P',5)] {
             let mut row:Vec<u64>=(0..len).map(|i|seq.wrapping_mul(!0u64).rotate_left(i as u32)).collect();
             row[0]=seq;
@@ -1858,6 +1858,9 @@ fn trace_batch_is_lossless_and_never_grows() {
             for item in row { one.extend(item.to_le_bytes()); }
             one.extend(robot_packet::crc(&one).to_le_bytes());
             oracle.extend(one);
+            if seq == 301 && kind == b'P' {
+                assert_eq!(&b.summary()[..4], &[903,86688,0,120]);
+            }
         }
     }
     assert_eq!(signal,vec![(b'C',[120,120*33_333_333])]);
@@ -1869,8 +1872,8 @@ fn trace_batch_is_lossless_and_never_grows() {
         let rotated=(sum<<7)|(sum>>57);
         sum=((rotated as u128)*257+u128::from(*octet)) as u64;
     }
-    assert_eq!(b.summary(),[903,86688,0,120,sum]);
-    println!("WIRE_BATCH rows=903 bytes=86688 marker=120");
+    assert_eq!(b.summary(),[2703,259488,0,120,sum]);
+    println!("WIRE_BATCH rows=2703 bytes=259488 marker=120");
 }
 
 #[test]
@@ -2040,9 +2043,9 @@ fn exact_read_indices_when_replacing_one_of_several_minima() {
     actual.note_wait(true,48,6);
     assert_eq!(log.hint_totals(),None);
     actual.seal(log);
-    assert_eq!(log.reads(),Some(10000));
+    assert_eq!(log.reads(),Some(30000));
     assert_eq!(log.hint_totals(),Some([2,176,26,1,32,18]));
-    println!("READ_EXACT samples=10000 prefix=46 tie=3,13");
+    println!("READ_EXACT samples=30000 prefix=46 tie=3,13");
 }
 
 #[test]
@@ -2112,7 +2115,7 @@ fn slow_reads_preserve_the_old_grant_and_each_release() {
     #[derive(Clone)]
     #[repr(C,align(4096))]
     struct Aligned([u8;4096]);
-    assert_eq!(SERVO_PAGES,314);
+    assert_eq!(SERVO_PAGES,939);
     let mut storage=vec![Aligned([0;4096]);SERVO_PAGES as usize];
     let len=storage.len()*4096;
     let base=storage.as_mut_ptr() as usize;
@@ -2133,7 +2136,7 @@ fn slow_reads_preserve_the_old_grant_and_each_release() {
         let log=unsafe {ServoLog::mapped(base,len)}.unwrap();
         assert_eq!(log.reads(),None);
         assert_eq!(log.peak(0),None);
-        assert!(log.output(0).is_none() && log.output(10_001).is_none());
+        assert!(log.output(0).is_none() && log.output(30_001).is_none());
         let mut top=ReadPeaks::default();
         let mut want=Vec::new();
         for tick in 1..=SERVO_COUNT as u64 {
@@ -2141,7 +2144,7 @@ fn slow_reads_preserve_the_old_grant_and_each_release() {
             let cost=match tick {
                 1..=32=>0,
                 1000..=1040=>900_000, // equal and a partially displaced tie
-                3072|4096|8192|10_000=>1_261_212,
+                3072|4096|8192|10_000|30_000=>1_261_212,
                 _=>(tick*7919)%890_003,
             };
             let now=wake+cost;
@@ -2155,6 +2158,7 @@ fn slow_reads_preserve_the_old_grant_and_each_release() {
             want.push(cost);
         }
         assert!(top.note(log,10_001,1,1,[1;4]).is_none());
+        assert!(top.note(log,30_001,1,1,[1;4]).is_none());
         assert_eq!(log.reads(),None);
         top.seal(log);
         assert_eq!(log.reads(),Some(SERVO_COUNT as u64));
@@ -2171,12 +2175,12 @@ fn slow_reads_preserve_the_old_grant_and_each_release() {
         actual.sort_unstable();
         want.sort_unstable();
         assert_eq!(actual,&want[SERVO_COUNT-READ_PEAKS..]);
-        assert!(seq.contains(&10_000));
+        assert!(seq.contains(&10_000) && seq.contains(&30_000));
         assert!(log.row(SERVO_COUNT).is_none());
     }
     assert_eq!(storage[0].0,[0xab;4096]);
     assert!(storage.last().unwrap().0[end..].iter().all(|v|*v==0xcd));
-    println!("READ_PEAKS windows=10000 kept=16 pages=314 mapping_rejections=5");
+    println!("READ_PEAKS windows=30000 kept=16 pages=939 mapping_rejections=5");
 }
 
 #[test]
@@ -2310,7 +2314,7 @@ fn release_probes_are_disjoint_and_keep_exact_ties() {
     let base=pages.as_mut_ptr() as usize+4096;
     let len=SERVO_PAGES as usize*4096;
     let split=4096+size_of::<ServoLog>();
-    assert_eq!((split,len-split,size_of::<PollLog>(),POLL_PEAKS),(1285184,960,960,7));
+    assert_eq!((split,len-split,size_of::<PollLog>(),POLL_PEAKS),(3845184,960,960,7));
     pages[0].0.fill(0x77);
     pages.last_mut().unwrap().0.fill(0xbb);
     pages[1].0.fill(0x11);
@@ -2332,7 +2336,7 @@ fn release_probes_are_disjoint_and_keep_exact_ties() {
             let late=match tick {
                 1..=14=>0,
                 2000..=2021=>880_000,
-                3001|5001|9999|10_000=>2_300_000,
+                3001|5001|9999|10_000|30_000=>2_300_000,
                 _=>tick*11113%800_000,
             };
             let start=tick*10_000_000;
@@ -2355,13 +2359,13 @@ fn release_probes_are_disjoint_and_keep_exact_ties() {
         }
         assert_eq!(log.count(),None);
         rank.seal(log);
-        assert_eq!(log.count(),Some(10_000));
+        assert_eq!(log.count(),Some(30_000));
     }
     assert_eq!(pages[0].0,[0x77;4096]);
     assert_eq!(pages.last().unwrap().0,[0xbb;4096]);
     assert_eq!(pages[1].0,[0x11;4096]);
     assert_eq!(pages[SERVO_PAGES as usize].0[..3136],[0x55;3136]);
-    println!("POLL_TRACE windows=10000 retained=7 suffix_bytes=960 guards=4");
+    println!("POLL_TRACE windows=30000 retained=7 suffix_bytes=960 guards=4");
 }
 
 #[test]
@@ -2428,7 +2432,7 @@ fn publication_receipt_keeps_first_longest_and_refuses_gaps() {
     let log=unsafe { PollLog::mapped(base,len) }.unwrap();
     let mut rank=PollRank::default();
     assert_eq!(log.delivery(),None);
-    for t in 1..=10_000u64 {
+    for t in 1..=30_000u64 {
         let a=t*1_000_000;
         let last=if t==1 {0} else {a-5};
         let stages=[a+2,a+4,a+4,a+6];
@@ -2439,7 +2443,7 @@ fn publication_receipt_keeps_first_longest_and_refuses_gaps() {
                 assert_eq!(rank.sent(tick,now,sent,v),None);
             }
         }
-        let span=if t==9 || t==10_000 { 1_200_000 } else { t-1 };
+        let span=if t==9 || t==10_000 || t==30_000 { 1_200_000 } else { t-1 };
         rank.sent(t,a,a+span,stages).unwrap();
         assert_eq!(rank.sent(t,a,a+span,stages),None);
         if t==1 {
@@ -2448,9 +2452,9 @@ fn publication_receipt_keeps_first_longest_and_refuses_gaps() {
         }
     }
     rank.seal(log);
-    assert_eq!(log.delivery(),Some([10_000,9,9_000_002,9_000_004,9_000_004,9_000_006]));
-    assert_eq!(log.count(),Some(10_000));
-    println!("SEND_AUDIT attempts=10000 invalid=7 first_tie=9");
+    assert_eq!(log.delivery(),Some([30_000,9,9_000_002,9_000_004,9_000_004,9_000_006]));
+    assert_eq!(log.count(),Some(30_000));
+    println!("SEND_AUDIT attempts=30000 invalid=7 first_tie=9");
 }
 
 #[test]
@@ -2987,4 +2991,41 @@ mod phase_latch_simulation {
         assert_eq!(step(),5);
         println!("PHASE_IO exact=5 real_io=0");
     }
+}
+
+#[test]
+fn continuous_clock_and_neural_buckets() {
+    use slide_page::{SERVO_NS, record_second, stimulus};
+    assert_eq!(SERVO_NS, 30_000_000_000);
+    let mut counts = [0u64; 16];
+    for i in 0..750u64 {
+        if (150..=160).contains(&i) { continue; }
+        record_second(&mut counts, i / 25).unwrap();
+    }
+    for (word, &value) in counts.iter().enumerate() {
+        let expected = match word {
+            8 => 0x19190e,
+            2..=11 => 0x191919,
+            _ => 0,
+        };
+        assert_eq!(value, expected);
+    }
+    let old = counts;
+    for sec in [30,31,u64::MAX] {
+        assert_eq!(record_second(&mut counts, sec), None);
+        assert_eq!(counts, old);
+    }
+    for sec in 0..30 {
+        let mut v=[0u64;16];
+        for _ in 0..255 { record_second(&mut v, sec).unwrap(); }
+        let full=v;
+        assert_eq!(record_second(&mut v, sec), None);
+        assert_eq!(v, full);
+    }
+    for seq in 0..=901 {
+        assert_eq!(stimulus(seq,false),seq);
+        let expected=match seq { 0..=300=>seq,301..=600=>seq-300,601..=900=>seq-600,_=>1 };
+        assert_eq!(stimulus(seq,true),expected);
+    }
+    println!("CONTINUOUS_DESK slots=30000 frames=900 buckets=30 inferences=739 overflow=30");
 }

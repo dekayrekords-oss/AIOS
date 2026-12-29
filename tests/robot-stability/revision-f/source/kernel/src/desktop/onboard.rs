@@ -279,7 +279,7 @@ fn closing_capture(limits:[u64;4], now:u64, servo:bool, armed:bool, good:bool) -
     let [start,end,lab,revoked]=limits;
     servo && armed && good && start!=0 && lab==1 && revoked==1 &&
         end.checked_sub(start)==Some(super::slide_page::SERVO_NS) && now>=end &&
-        (now-start)/super::vision_wire::PERIOD==300
+        (now-start)/super::vision_wire::PERIOD==super::slide_page::SERVO_NS/super::vision_wire::PERIOD
 }
 
 impl Pair {
@@ -518,7 +518,7 @@ impl Pair {
             self.limits[3] = 1;
             self.publish_window();
             // An ordinary service turn that notices expiry before calling
-            // vision would otherwise lose frame 301. No catch-up: the
+            // vision would otherwise lose frame 901. No catch-up: the
             // existing Feed still checks slot, sequence and freshness.
             if natural && closing_capture(self.limits,self.revoke_at,super::robot_port::servo(),self.masks_seen,!self.bad) {
                 let state=self.stats();

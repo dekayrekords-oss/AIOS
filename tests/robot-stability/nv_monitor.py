@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "af234d37f533dcb30e32ffe3c7a3c88aa2aee72e95e9af4e95a06f2b834b2ffb",
+    "runner.py": "fd1ae67998beff17396b600bcf12de69bc8ce737bacb65a868943d2eac8db387",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -2616,7 +2616,7 @@ def edge_rest_controls():
 # and a runnable task is not necessarily running. Never adjust a deadline.
 class WakeTrace:
     fmt = struct.Struct("<QQQQQIB")
-    limit = 60000
+    limit = 160000
     period = 200_000
 
     def __init__(self,files,tid,allowed):
@@ -2726,7 +2726,7 @@ class ClockEdges:
         self.previous = (lo,size,hi)
 
     def sample(self, fd):
-        # The retired stream reaches ~1.37 MB. Our sub-MiB observer only
+        # The retired stream reaches ~4.10 MB. Our sub-MiB observer only
         # needs to witness its first byte. Leave the full bounded archive
         # and all its later validation to check_servo().
         if len(self.events) == 3:
@@ -2833,7 +2833,7 @@ def retired(run):
          "virtual boot pages or retired receipt")
     arm,ctrl,model,until=map(int,armed[0])
     ready=int(note[0])
-    need(ctrl!=model and until-arm==10_000_000_000 and arm>20_000_000 and
+    need(ctrl!=model and until-arm==30_000_000_000 and arm>20_000_000 and
          arm-20_000_000<=ready<until and raw.count(b"[ONBOARD] reaped lane=")==3 and
          raw.index(b"[ONBOARD] idle ")<raw.rindex(b"[ONBOARD] reaped lane=")<
          raw.index(b"[ONBOARD] armed=")<raw.index(b"[ONBOARD] activation_done=")<
@@ -2903,7 +2903,7 @@ def retired(run):
     snapshots=re.findall(rb"\[ONBOARD\] poll_budget=\[(\d+), (\d+), (\d+), (\d+), (\d+), (\d+)\]",raw)
     need(len(snapshots)==raw.count(b"[ONBOARD] poll_budget=")==1,"missing controller snapshot")
     frame,rate,calls,hints,extra,caps=map(int,snapshots[0])
-    need(0<frame<=301 and 100_000_000<=rate<=10_000_000_000 and 0<hints<=calls
+    need(0<frame<=901 and 100_000_000<=rate<=10_000_000_000 and 0<hints<=calls
          and 127*caps<=extra<=127*hints,"controller timing bounds")
     print("POLL_SNAPSHOT",frame,rate,calls,hints,extra,caps,flush=True)
     print("HINT_WORK",*work_counts(raw,(hints,extra)),flush=True)
@@ -2919,7 +2919,7 @@ def retired(run):
          "load evidence before controller retirement")
     durations = worker_costs(raw, (ctrl,model,vision))
     print("LOAD_COST_SUMS", *(sum(n) for n in durations),flush=True)
-    need(raw.count(b"[SERVO] khz-v1 duration_ms=10000 simulated_only=true") == 1, "profile")
+    need(raw.count(b"[SERVO] khz-v1 duration_ms=30000 simulated_only=true") == 1, "profile")
     return raw
 
 
@@ -2969,7 +2969,7 @@ def exercise(run, vm, verify):
                 if loaded is not None:
                     vm.cpu_policy.confirm_camera(stream,loaded)
             if b"[DESKTOP] boot screen=" in log:
-                need(b"[SERVO] khz-v1 duration_ms=10000 simulated_only=true" in log, "profile")
+                need(b"[SERVO] khz-v1 duration_ms=30000 simulated_only=true" in log, "profile")
             if capture.result is None:
                 reading = time.monotonic_ns()
                 buf += stream.read(65536)
@@ -2990,7 +2990,7 @@ def exercise(run, vm, verify):
                         need(chunk[4:5] == b"A" and chunk[5] == 6 and not seq, "late screen request")
                         need(dense_until is None and vm.cpu_policy.released, "arm order")
                         parsed_at=time.monotonic_ns()
-                        dense_until=parsed_at+11_000_000_000
+                        dense_until=parsed_at+31_000_000_000
                 if not seq and not buf:
                     last_short = reading
                 vm.display.drain(capture)
@@ -3281,7 +3281,7 @@ def verdict(epoch, rows):
     peak = []
     last = epoch
     for i, (tick, wake, now, sent, end, *_) in enumerate(rows, 1):
-        need(i == tick and last <= wake <= now <= sent <= end and now < epoch + 10**10, "release order "+str(i))
+        need(i == tick and last <= wake <= now <= sent <= end and now < epoch + 30_000_000_000, "release order "+str(i))
         idx = (now - epoch) // 1_000_000
         need(not windows or idx > windows[-1], "duplicate or catch-up release")
         windows.append(idx)
@@ -3293,7 +3293,7 @@ def verdict(epoch, rows):
             peak.append((max(wait, now-wake, sent-now, end-sent), idx, wait, now-wake, sent-now, end-sent))
         report.extend(struct.pack("<QII", now-epoch, sent-now, end-sent))
         last = end
-    return windows, sorted(set(range(10_000))-set(windows)), slow, report, sorted(peak, reverse=True)
+    return windows, sorted(set(range(30_000))-set(windows)), slow, report, sorted(peak, reverse=True)
 
 
 def camera_controls():
@@ -3341,12 +3341,31 @@ def camera_controls():
     print("GUEST_BATCH_CONTROLS good=1 refused="+str(len(bad)))
 
 
+def unpack_seconds(record):
+    need(len(record)==16 and all(type(v) is int and 0<=v<1<<24 for v in record[2:12]),
+         "bad packed seconds")
+    return tuple((record[2+s%10]>>(8*(s//10)))&255 for s in range(30))
+
+
+def check_seconds():
+    stamp=[0,0]+[i+(10+i)*256+(20+i)*65536 for i in range(10)]+[0]*4
+    need(unpack_seconds(stamp)==tuple(range(30)), "neural bin order")
+    for bad in [stamp[:-1],stamp+[0]]+[stamp[:2]+[x]+stamp[3:] for x in (-1,1<<24,True,0.5)]:
+        try:
+            unpack_seconds(bad)
+        except RuntimeError:
+            continue
+        raise RuntimeError("bad cadence accepted")
+    print("NEURAL_HISTORY seconds=30 invalid=6")
+
+
 def audit_controls():
+    check_seconds()
     def row(i, ns, end):
         return (i, ns, ns, ns+1, end)
-    base = [row(i+1, 10+i*1_000_000, 99+i*1_000_000) for i in range(10000)]
+    base = [row(i+1, 10+i*1_000_000, 99+i*1_000_000) for i in range(30000)]
     need(verdict(10, base)[1:3] == ([], []), "good grid")
-    need(verdict(10, base[:-1])[1] == [9999], "tail loss")
+    need(verdict(10, base[:-1])[1] == [29999], "tail loss")
     shifted = [(i-1, *rest) for i, *rest in base[1:]]
     need(verdict(10, shifted)[1] == [0], "head loss")
     need(verdict(10, [row(1, 10, 1_000_010)]+base[1:])[2] == [0], "exact edge")
@@ -3629,12 +3648,12 @@ def tail_controls():
 
 def check_servo(run, log):
     source = run / "vision.bin"
-    need(0 < source.stat().st_size <= 3*1024*1024, "bounded trace")
+    need(0 < source.stat().st_size <= 4*1024*1024, "bounded trace")
     events = source.read_bytes()
     r = unpack(events)
     print("GUEST_BATCH records=%d bytes=%d rejected=%d marker=%d sum=%016x" % r["D"][0])
     arm, end, period, count = r["B"][0]
-    need(arm > 0 and (end-arm, period, count) == (10**10, 1_000_000, 10_000), "contract")
+    need(arm > 0 and (end-arm, period, count) == (30_000_000_000, 1_000_000, 30_000), "contract")
     need(r["A"] == [(arm, 33_333_333, 90_000_000, 96, 64, 1)], "sensor contract")
     need(re.findall(rb"\[ONBOARD\] armed=(\d+) ", log) == [str(arm).encode()], "arm identity")
     ctrl = r["K"]
@@ -3659,10 +3678,11 @@ def check_servo(run, log):
     for row in peak[:12]:
         print("GUEST_DELAY",*row)
     m = r["N"][0]
-    print("GUEST_NETWORK complete",m[0],"max_ns",m[1],"within_2ms",m[13],"per_second",*m[2:12],
+    per_sec = unpack_seconds(m)
+    print("GUEST_NETWORK complete",m[0],"max_ns",m[1],"within_2ms",m[13],"per_second",*per_sec,
           "digest",m[12],"last_tick",m[14],"last_when",m[15])
     print("GUEST_CAMERA",len(r["C"]),len(r["R"]),len(r["P"]),"retired",*r["Z"][0])
-    need(sum(m[2:12]) == m[0] and m[0] >= 100 and min(m[2:12]) > 0 and
+    need(sum(per_sec) == m[0] and m[0] >= 300 and min(per_sec) > 0 and
          m[1] > 0 and 0 < m[14] <= len(ctrl) and ctrl[m[14]-1][2] <= m[15] < end,
          "inference throughout")
     shots = {}
@@ -3722,11 +3742,11 @@ def check_servo(run, log):
     input_times(log,ctrl)
     poll_times(log,arm,ctrl)
     tail_evidence(log,ctrl)
-    # All 300 intervals must return a classification to the controller.
-    # Exposure 301 is the terminal sample, with no further release due.
-    covered = (list(shots)==list(range(1,302)) and confirmed==set(range(1,301))
-               and len(r["R"])==301 and tuple(r["Z"][0])==(301,301,0,301,0,300,0,0))
-    neural = tuple(m[2:12])==(25,25,25,25,25,25,14,25,25,25) and m[0]==239
+    # All 900 live intervals plus the real terminal exposure. An advisory
+    # pause spans 450 ms in second seven. No gap or catch-up credit.
+    covered = (list(shots)==list(range(1,902)) and confirmed==set(range(1,901))
+               and len(r["R"])==901 and tuple(r["Z"][0])==(901,901,0,901,0,900,0,0))
+    neural = per_sec==(25,)*6+(14,)+(25,)*23 and m[0]==m[13]==739
     print("FULL_WORKLOAD exposures_and_labels",covered,"neural_cadence",neural,flush=True)
     return not missed and not late and covered and neural
 
@@ -3785,7 +3805,9 @@ def confirm_view(run, observations):
 # No real camera or training material is needed for this replay.
 
 def synthetic_view(seq, micrometres):
-    need(1 <= seq <= 301 and 0 <= micrometres <= 500000, "exposure geometry")
+    need(1 <= seq <= 901 and 0 <= micrometres <= 500000, "exposure geometry")
+    # Repeat the stimulus alone, preserving chronological IDs on the wire.
+    seq = (seq-1)%300+1
     millimetres = micrometres // 1000
     shift = seq % 200 + millimetres
     def belt(x, y):
@@ -3987,4 +4009,4 @@ if __name__ == "__main__":
         print("LOCK_ABSENT", not os.path.lexists(core.LOCK), flush=True)
     need(EVIDENCE == [True] and not os.path.lexists(core.LOCK), "guest deadline or full concurrent workload check failed")
     need(DISPLAY_EVIDENCE == [True], "missing or mismatched display proof")
-    print("GUEST_SERVO_PASS windows=10000 period_ns=1000000 missed=0 late=0 synthetic_only=true")
+    print("GUEST_SERVO_PASS windows=30000 period_ns=1000000 missed=0 late=0 synthetic_only=true")

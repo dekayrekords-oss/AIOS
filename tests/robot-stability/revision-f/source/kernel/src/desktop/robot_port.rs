@@ -76,7 +76,7 @@ pub(super) fn configure(port: &mut impl FwCfgPort) {
             VISION.store(true, Ordering::Release);
             if mode==1 && wants_servo(port) {
                 SERVO.store(true, Ordering::Release);
-                crate::kprintln!("[SERVO] khz-v1 duration_ms=10000 simulated_only=true");
+                crate::kprintln!("[SERVO] khz-v1 duration_ms=30000 simulated_only=true");
             }
             #[cfg(target_arch = "x86_64")]
             super::compositor::scanout_device::configure(port);

@@ -191,7 +191,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
             counts[0]+=1;
             counts[1]=counts[1].max(when-started);
             let second=(when-lease.arm)/(1000*MS);
-            if second<10 { counts[2+second as usize]+=1; }
+            crate::slide_page::record_second(&mut counts, second).ok_or(49isize)?;
             counts[12]=counts[12].rotate_left(7)^(y[0] as u64)^seen;
             counts[13]+=u64::from(when-sensed<=2*MS);
             counts[14]=seen;

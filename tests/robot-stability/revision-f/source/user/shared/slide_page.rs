@@ -31,24 +31,43 @@ pub const REPORT_WORDS: usize = 127;
 
 // Separate bounded QEMU experiment. A 1 ms slot at every point in
 // [arm,arm+10s), counted even if the process did not get CPU time.
-pub const SERVO_COUNT: usize = 10_000;
+pub const SERVO_COUNT: usize = 30_000;
 pub const SERVO_NS: u64 = SERVO_COUNT as u64 * MS;
 pub type NetworkCounts = Page<16>;
+
+// One byte per second in each of the ten existing words. Seconds
+// 0, 10 and 20 occupy the three low bytes of word 2, for example.
+// Keep full-width totals and tail metadata in their original words.
+#[cfg(not(target_os = "uefi"))]
+pub fn record_second(counts: &mut [u64;16], second: u64) -> Option<()> {
+    if second >= 30 { return None; }
+    let entry = &mut counts[2 + (second % 10) as usize];
+    let shift = (second / 10) * 8;
+    if (*entry >> shift) & 255 == 255 { return None; }
+    *entry += 1u64 << shift;
+    Some(())
+}
+
+// Only the visual stimulus cycles. Capture identity, time, state,
+// evidence, the servo lease and the model remain continuous.
+pub fn stimulus(seq: u64, servo: bool) -> u64 {
+    if servo && seq > 0 { (seq - 1) % 300 + 1 } else { seq }
+}
 const _: () = assert!(core::mem::size_of::<ModelStats>() <= 512
     && 512 + core::mem::size_of::<NetworkCounts>() <= 4096);
 
-// The original 10,000 records occupy 312.5 pages. Record the slow reads
+// The long-run lab uses 30,000 rows in 937.5 pages. Record the slow reads
 // in the otherwise unused final 2048 bytes, at the same base and
-// with the same page grant. Only this simulated profile maps ServoLog.
+// inside this bounded grant. Only this simulated profile maps ServoLog.
 pub const READ_PEAKS: usize = 16;
 #[repr(C)]
 // Keep the original count at word zero and use the six spare seal words.
 pub struct ServoLog([Page<15>; SERVO_COUNT], [Page<7>; READ_PEAKS], Page<7>);
 const _: () = assert!(core::mem::size_of::<Page<15>>() == 128
     && core::mem::size_of::<Page<7>>() == 64
-    && core::mem::offset_of!(ServoLog, 1) == 1_280_000
-    && core::mem::size_of::<ServoLog>() == 1_281_088
-    && SERVO_PAGES == 314);
+    && core::mem::offset_of!(ServoLog, 1) == 3_840_000
+    && core::mem::size_of::<ServoLog>() == 3_841_088
+    && SERVO_PAGES == 939);
 
 #[cfg(not(target_os = "uefi"))]
 #[derive(Default)]
@@ -273,7 +292,7 @@ impl ServoLog {
     // After mapping, before READY, the single controller still owns every
     // revision. A zero read() alone would also accept a busy writer. Test
     // revision words directly so even an odd or already sealed row refuses
-    // readiness. This covers all 313 recording pages without writing them.
+    // readiness. This covers all 938 recording pages without writing them.
     #[cfg(not(target_os = "uefi"))]
     pub fn virgin(&self, polls:&PollLog) -> bool {
         self.0.iter().all(|p|p.revision.load(Acquire)==0)
