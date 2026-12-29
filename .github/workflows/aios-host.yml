@@ -1,76 +1,48 @@
-name: AIOS public host checks
-run-name: B141G · Recheck the camera age fix and cross build the controller
-'on':
+name: Check independent CPU availability for software timing
+on:
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: aios-desktop-boot
+  group: servo-147-armcheck
   cancel-in-progress: false
-
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/robot-b141g-clock-20261227'
-    name: B141G host / ${{ matrix.check }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      max-parallel: 4
-      matrix:
-        check: [host-tests, bridge-worker-kernel, physical-ranges, reservations]
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '3'
-      CARGO_TERM_COLOR: never
-      SOURCE_SHA: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
-      REVISION: desktop-boot
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/servo-147-armcheck'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
     steps:
-      - name: Fetch the selected public source revision
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
-          persist-credentials: false
-          fetch-depth: 1
-      - name: Verify the source and compiler
+      - name: Check isolated topology and distribution files only
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          test "$(uname -m)" = x86_64
-          rustup show active-toolchain
-          rustc -Vv
-          test "$(rustc -V | cut -d' ' -f2)" = 1.98.0
-          echo "B141G portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Exercise 3024 timing traces and all 97 controller, vision and desktop tests
-        if: matrix.check == 'host-tests'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in receipt-age host-tests; do
-            bash tests/robot-stability/run.sh "$part"
+          umask 077
+          test "$RUNNER_OS" = Linux && test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = aarch64 && test "$(id -u)" != 0
+          uname -srmo
+          /usr/bin/python3 -I -B - <<'PY'
+          import os
+          from pathlib import Path
+          for cpu in sorted(os.sched_getaffinity(0)):
+              root=Path("/sys/devices/system/cpu")/f"cpu{cpu}"/"topology"
+              print("ELIGIBLE",cpu,*[(root/k).read_text().strip() for k in ("physical_package_id","core_id","thread_siblings_list")])
+          PY
+          for token in sched_getattr sched_setattr; do
+            grep -w "__NR_$token" /usr/include/asm-generic/unistd.h
           done
-      - name: Compile 33 programs, link UEFI and verify all 34 embeddings
-        if: matrix.check == 'bridge-worker-kernel'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in bridge-worker-kernel; do
-            bash tests/robot-stability/run.sh "$part"
+          dest=$(mktemp -d "$RUNNER_TEMP/timing.XXXXXXXX")
+          cd "$dest"
+          sudo -n apt-get -q update
+          names=(qemu-system-x86 qemu-system-modules-opengl ovmf python3-gi)
+          for pkg in "${names[@]}"; do
+            apt-cache policy "$pkg" | sed -n '1,5p'
           done
-      - name: Train on procedural images and test 3480 obstruction sequences
-        if: matrix.check == 'physical-ranges'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in physical-ranges; do
-            bash tests/robot-stability/run.sh "$part"
+          apt-get -q download "${names[@]}"
+          for pkg in ./*.deb; do
+            dpkg-deb -f "$pkg" Package Version Architecture
+            sha256sum "$pkg"
+            dpkg-deb -x "$pkg" "$dest/extract"
           done
-      - name: Exercise concurrent inference and ROS plus two simulated hours
-        if: matrix.check == 'reservations'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in concurrent endurance; do
-            bash tests/robot-stability/run.sh "$part"
-          done
+          cd "$dest/extract"
+          find usr -type f \( -name 'qemu-system-x86_64' -o -name ui-dbus.so -o -name OVMF_CODE_4M.fd -o -name OVMF_VARS_4M.fd \) -exec sha256sum '{}' +
+          echo 'TOPOLOGY_REPORT_ONLY no_simulation'
