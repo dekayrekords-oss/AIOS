@@ -568,3 +568,127 @@ fn retained_header_matches_full_camera_and_retries() {
     assert!(f.repeats_picture());
     assert_eq!(f.view().unwrap().reading, reading);
 }
+
+#[test]
+fn camera_credit_requires_uncovered_pixels() {
+    use aios_text_render::PixelFormat;
+    use robot_paint::{draw_for, Content};
+    use robot_view::CAMERA_BAND;
+    use wm::{Compositor, Rect, ScreenInfo, WinId};
+
+    // Check real client pixels underneath a front window. The transfer size
+    // by itself is identical even if none of the observation reaches scanout.
+    for fmt in [PixelFormat::GOP_BGR, PixelFormat::GOP_RGB, PixelFormat::Bgra8888] {
+        let pages = Pages::new();
+        let (cam, book) = (pages.camera(), pages.journal());
+        let mut feed = vision_feed::Feed::new().unwrap();
+        feed.service(cam, book, ARM, false, ARM, Some(&parked_joint(8, ARM, 67911)));
+        let mut rgb = [0; PIXELS];
+        let id = cam.newer(0, &mut rgb).unwrap();
+        let pred = classify(&rgb, WEIGHTS);
+        let reading = Reading { id, start: ARM + 12000, end: ARM + 223000, pred };
+        let mut row = [0; vision_wire::WIDTH];
+        row[0] = book.total() + 1;
+        row[1..9].copy_from_slice(&reading.words());
+        (row[9], row[10]) = limit(pred);
+        row[11] = 9;
+        row[12] = ARM + MS;
+        book.push(&row);
+        feed.drain(book);
+        feed.select(book, 9, ARM + 2 * MS);
+        assert_eq!(feed.view().unwrap().reading, reading);
+        let mut p = robot_view::Panel::new();
+        p.mock_open();
+        p.native = true;
+        p.used = 1;
+        p.current = Some(robot_packet::Frame {
+            tick: 9, position: 68, goal: 211, speed: 20, age_ms: 2, flags: 0, net_age_ms: 1,
+        });
+        p.history[0] = 68;
+        let mut wm = Compositor::new(ScreenInfo::new(1280, 800, fmt)).unwrap();
+        let frame = Rect::new(13, 231, 490, 546);
+        let robot = wm.create_window("Robot", frame).unwrap();
+        let cover = wm.create_window("Cover", frame).unwrap();
+        wm.with_window_surface(cover, |s| s.clear(0xff608521)).unwrap();
+        let client = wm.window_client_rect(robot).unwrap();
+        let visible = |w: &Compositor| w.client_region_visible(robot, CAMERA_BAND);
+        let send = |w: &mut Compositor| w.compose_and_present(|r, _, _| r.pixels);
+        let now = ARM + 3 * MS;
+        wm.damage_all();
+        assert_eq!(send(&mut wm), 1280 * 800);
+        let before = wm.back_buffer().to_vec();
+        assert_eq!(wm.with_window_surface(robot, |s| {
+            draw_for(&p, s, Content::Camera(Some(&feed)))
+        }), Some(true));
+        assert!(wm.damage_window_rect(robot, Rect::new(0, 128, 488, 396)));
+        assert_eq!(send(&mut wm), 488 * 396);
+        assert!(wm.back_buffer() == &before[..]);
+        assert!(!visible(&wm));
+        assert!(!feed.present_panel(9, now, visible(&wm)));
+        assert!(!feed.repeats_picture());
+        assert!(wm.raise(robot));
+        assert_eq!(wm.compose_and_present(|r, _, _| r.pixels - 1), 0);
+        assert!(!feed.repeats_picture());
+        assert_eq!(send(&mut wm), 1280 * 800);
+        assert!(visible(&wm));
+        for y in client.y + 352..client.y + 480 {
+            for x in client.x + 18..client.x + 210 {
+                let i = y as usize * 1280 + x as usize;
+                assert_eq!(wm.window_at(x, y), Some(robot));
+                assert_ne!(wm.back_buffer()[i], before[i]);
+            }
+        }
+        assert!(!feed.present_panel(9, ARM + MS, visible(&wm)));
+        assert!(!feed.present_panel(9, id.ns + vision_wire::TTL, visible(&wm)));
+        assert!(!feed.repeats_picture());
+        assert!(feed.present_panel(9, now, visible(&wm)));
+        assert!(feed.repeats_picture());
+        assert!(!feed.present_panel(9, now + 1, visible(&wm)));
+        assert_eq!(send(&mut wm), 0);
+        // A single pixel of the peer frame (including its chrome) suffices.
+        let x = client.x + CAMERA_BAND.right();
+        let y = client.y + CAMERA_BAND.bottom();
+        for (dx, dy, shown) in [(0, -1, true), (-1, 0, true), (-1, -1, false)] {
+            let peer = wm.create_window("Edge", Rect::new(x + dx, y + dy, 120, 96)).unwrap();
+            assert!(send(&mut wm) > 0);
+            assert_eq!(visible(&wm), shown);
+            assert_eq!(wm.window_at(x - 1, y - 1) == Some(robot), shown);
+            assert!(!feed.present_panel(10, now + 2, shown));
+            assert_eq!(feed.repeats_picture(), shown);
+            assert!(wm.destroy_window(peer));
+        }
+        assert!(!feed.repeats_picture());
+        assert!(send(&mut wm) > 0 && visible(&wm));
+        // Re-exposing an already credited image cannot add a second receipt.
+        assert!(!feed.present_panel(11, now + 3, visible(&wm)));
+        assert!(feed.repeats_picture());
+        wm.set_cursor_visible(true);
+        wm.set_pointer(x - 1, y - 1);
+        assert!(send(&mut wm) > 0 && !visible(&wm));
+        // Only a transparent corner of the sprite overlaps the camera band.
+        wm.set_pointer(client.x + CAMERA_BAND.x - 11, y - 1);
+        assert!(send(&mut wm) > 0 && visible(&wm));
+        wm.set_cursor_visible(false);
+        assert!(!wm.client_region_visible(WinId::INVALID, CAMERA_BAND));
+        for bad in [
+            Rect::new(0, 0, 0, 1), Rect::new(0, 0, 1, 0),
+            Rect::new(-1, 0, 1, 1), Rect::new(0, 0, u32::MAX, 1),
+            Rect::new(i32::MAX, i32::MAX, 2, 2), Rect::new(487, 523, 2, 2),
+        ] {
+            assert!(!wm.client_region_visible(robot, bad));
+        }
+        // A clipped client still accepts the damage mark. Other damage can
+        // make the transfer positive even when this entire band is offscreen.
+        for (x, y) in [(-18, 231), (792, 231), (13, 267), (13, 500), (13, -354)] {
+            let edge = wm.create_window("Clipped", Rect::new(x, y, 490, 546)).unwrap();
+            assert!(wm.damage_window_rect(edge, CAMERA_BAND));
+            assert!(wm.damage_window(cover));
+            assert!(send(&mut wm) > 0);
+            assert!(!wm.client_region_visible(edge, CAMERA_BAND));
+            assert!(wm.destroy_window(edge));
+        }
+        assert!(wm.destroy_window(robot));
+        assert!(!visible(&wm));
+        wm.dispose();
+    }
+}

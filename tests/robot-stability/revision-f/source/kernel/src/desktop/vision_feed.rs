@@ -344,6 +344,18 @@ impl Feed {
     pub(super) fn repeats_picture(&self) -> bool {
         self.visible != 0 && self.visible == self.sample[0] && self.view().is_some()
     }
+    // Credit only a complete observation that was still current at transfer.
+    // A covered window can have up-to-date backing pixels without delivering
+    // a picture. Do not retire that receipt until it can actually be seen.
+    pub fn present_panel(&mut self, tick: u64, ns: u64, visible: bool) -> bool {
+        if !visible || ns < self.draw || self.view().is_some_and(|v| !v.reading.id.unexpired(ns)) {
+            self.visible = 0;
+            return false;
+        }
+        let before = self.presented;
+        self.presented(tick, ns);
+        self.presented != before
+    }
     pub fn presented(&mut self, tick: u64, ns: u64) {
         let seq = self.view().map_or(0, |v| v.reading.id.seq);
         self.visible = if seq == 0 { 0 } else { self.sample[0] };

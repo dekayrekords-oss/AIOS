@@ -974,7 +974,7 @@ pub fn service() {
     let _transferred = compositor::present();
     #[cfg(target_os = "uefi")]
     if painted {
-        s.robot.presented(&mut super::robot_port::Com3, true, _transferred, now_tsc());
+        s.robot.presented(&mut super::robot_port::Com3, true, _transferred, now_tsc(), s.info);
     }
 }
 

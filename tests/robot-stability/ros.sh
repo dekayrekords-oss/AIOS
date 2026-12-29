@@ -5,8 +5,8 @@ test "$#" = 1 && test "$1" = simulation
 cd "$GITHUB_WORKSPACE"
 echo "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3  tests/robot-stability/replay.rs" | sha256sum --check
 echo "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d  tests/robot-stability/witness.py" | sha256sum --check
-echo "9e896c68cc39cdd29f7c1c952c578ba897aff11c0372c9ac1eca735c93864960  tests/robot-stability/guest.py" | sha256sum --check
-echo "11faebff14a342006d17840d4cd0eb61829ac18619b77e4927fa8879cbf63d5e  tests/robot-stability/runner.py" | sha256sum --check
+echo "7ae81801f751db13ff2ef761d5118cd771b55f0f8e6995a426cf7697178e0e5e  tests/robot-stability/guest.py" | sha256sum --check
+echo "d6ee7f643b7cf32398f4d769bd9fc3658fe81027e28312287ffce94b4ec465be  tests/robot-stability/runner.py" | sha256sum --check
 echo "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4  tests/robot-stability/observer.py" | sha256sum --check
 echo "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124  tests/robot-stability/recovery.py" | sha256sum --check
 echo "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9  tests/robot-stability/attention.rs" | sha256sum --check

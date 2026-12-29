@@ -23,7 +23,9 @@ assert "if now >= self.limits[1]" in src and "start < self.limits[1]" in src
 assert "clock().checked_add(3000 * MS)" in src
 body=src[src.index("pub fn service(&mut self, lab: bool)"):]
 assert body.count("protocol::fifo_turn(")==1 and body.count("&mut offer")==2
-tail=src[src.index("pub fn presented(&mut self, transferred: usize)"):src.index("pub fn service(&mut self, lab: bool)")]
+tail=src[src.index("pub fn presented(&mut self, transferred: usize, window: super::wm::WinId)"):src.index("pub fn service(&mut self, lab: bool)")]
+assert tail.count("super::wm::client_region_visible(window, super::robot_view::CAMERA_BAND)")==1
+assert tail.count("v.feed.present_panel(self.last, now, visible);")==1
 assert tail.count("self.tail.drain(")==1 and tail.count("port.chunk(")==1
 assert tail.index(".presented(now, self.drawn_stamp, self.last, self.painted)") < tail.index("self.tail.drain(")
 assert all(x in tail for x in ["transferred > 0", "self.uart", "onboard() == 1", "p.sight.is_some()", "p.masks_seen", "!p.stopping", "!p.bad", "p.limits[0] <= now", "now < p.limits[1]"])
