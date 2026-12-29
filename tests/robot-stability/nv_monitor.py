@@ -369,6 +369,73 @@ def placement_controls():
     print("ISOLATION_CONTROLS verified=3 refused=6", flush=True)
 
 
+def long_survey(mask, layout, scores, windows):
+    # Resolve close, sub-quarter-slot probes using the existing six
+    # background samples. These observations cannot delay or veto a boot.
+    need(len(mask)==4 and 0 in mask and mask==set(layout)==set(scores)
+         and len(set(layout.values()))==2 and len(windows)==6,"survey extent")
+    pair=sorted(n for n in mask if layout[n]!=layout[0])
+    need(len(pair)==2,"eligible pair")
+    a,b=pair
+    need(all(len(scores[n])==4 and type(scores[n][0]) is int and scores[n][0]>0
+             for n in (a,b)), "active score")
+    elapsed=0
+    busy={a:0,b:0}
+    for span,rows in windows:
+        need(type(span) is int and span>=12_000_000_000 and len(rows)==4 and
+             all(len(row)==4 and all(type(x) is int and x>=0 for x in row)
+                 for row in rows) and [row[0] for row in rows]==sorted(mask),
+             "background sample")
+        elapsed+=span
+        for n,runtime,_,_ in rows:
+            if n in busy: busy[n]+=runtime
+    original=min((a,b),key=lambda n:(scores[n],-n))
+    override=(max(scores[a][0],scores[b][0])<250_000 and
+              1000*abs(busy[a]-busy[b])>elapsed)
+    winner=min(busy,key=busy.get) if override else original
+    order={n:(int(n in busy and n!=winner),scores[n]) for n in mask}
+    return order,(a,b,busy[a],busy[b],elapsed,original,winner,int(override))
+
+
+def long_controls():
+    valid=denied=0
+    mask=set(range(4))
+    for peer in (1,2,3):
+        layout={n:int(n not in (0,peer)) for n in mask}
+        a,b=sorted(mask-{0,peer})
+        for delta in (-72_000_001,-72_000_000,0,72_000_000,72_000_001):
+            for gap in (249999,250000,250001):
+                for top in (a,b):
+                    for extra in (0,1000):
+                        scores={n:(gap-1 if n==top else gap,0,0,(0,0,0)) for n in mask}
+                        windows=[(12_000_000_000,[[n,0,0,0] for n in range(4)]) for _ in range(6)]
+                        windows[-1][1][a][1]=max(0,delta)
+                        windows[0][1][b][1]=max(0,-delta)
+                        windows[-1]=(12_000_000_000+extra,windows[-1][1])
+                        order,info=long_survey(mask,layout,scores,windows)
+                        override=(gap==249999 and abs(delta)==72_000_001 and extra==0)
+                        expected=(b if delta>0 else a) if override else top
+                        service,lanes=balanced_services(mask,layout,order)
+                        need(lanes[1]=={expected} and lanes[3]=={a,b}-{expected}
+                             and service=={0,peer} and info[5:]==(top,expected,int(override))
+                             and info[:5]==(a,b,max(0,delta),max(0,-delta),72_000_000_000+extra),
+                             "long survey boundary")
+                        valid+=1
+        scores[a]=scores[b]
+        tied=[(12_000_000_000,[[n,1,1,1] for n in range(4)]) for _ in range(6)]
+        need(long_survey(mask,layout,scores,tied)[1][5:]==(b,b,0),"survey tie")
+        valid+=1
+        rows=tied[0][1]
+        for malformed in [tied[1:],tied+tied[:1],[(1,rows)]*6,[(True,rows)]*6]+[
+             [(12_000_000_000,bad)]*6 for bad in (rows[1:],rows[::-1],rows[:3]+rows[1:2],
+             rows[:3]+[[3,1,-1,1]],rows[:3]+[[3,True,1,1]],rows[:3]+[[3,1,0]])]:
+            try: long_survey(mask,layout,scores,malformed)
+            except RuntimeError:denied+=1
+            else:raise AssertionError("invalid survey accepted")
+    need((valid,denied)==(183,30),"survey control count")
+    print("PREFLIGHT_CONTROLS valid=183 denied=30",flush=True)
+
+
 def servo_placement(allowed, layout, scores):
     # Do not put I/O, the observer or the AI worker beside the servo on a
     # dual-core SMT runner. The camera spends most of the time asleep.
@@ -980,6 +1047,8 @@ def workers():
     # deltas nor their rate can choose a host or delay the start.
     def total_by_cpu():
         return host_counts(before,Path("/proc/schedstat").read_text())
+    long_controls()
+    background=[]
     previous_cpu=total_by_cpu()
     for window in range(6):
         then_ns=time.monotonic_ns()
@@ -990,12 +1059,15 @@ def workers():
         need(len(differences)==4 and span_ns>=12_000_000_000 and
              all(len(vec)==4 and min(vec)>=0 for vec in differences),"prelaunch accounting")
         print("POST_BUILD",window,span_ns,json.dumps(differences,separators=(",",":")),flush=True)
+        background.append((span_ns,differences))
         previous_cpu=next_cpu
     time.sleep(12)
     free = re.findall(r"^MemAvailable: +([0-9]+) kB$", Path("/proc/meminfo").read_text(), re.M)
     need(len(free)==1 and int(free[0]) >= 3*1024*1024, "insufficient software runner memory")
     prior = lane_survey(before)
-    service = service_probe(before,layout,prior)
+    active = service_probe(before,layout,prior)
+    service,choice=long_survey(before,layout,active,background)
+    print("LOAD_CHOICE",*choice,flush=True)
     shared, lanes = balanced_services(before, layout, service)
     need(lanes[1]=={min((n for n in before if n not in shared),key=lambda n:(service[n],-n))},
          "live probe selection")
