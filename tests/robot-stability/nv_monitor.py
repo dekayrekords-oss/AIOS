@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "f69348bbc51074fe0be936d7b4e4f5fd150b9f9d7df81767205077d3a47a4afc",
+    "runner.py": "c94acb72e3d5fa75cd375fea8d814b9710bdc98f0a2a02a4b36c893f55320201",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -689,8 +689,8 @@ def restore_observer(shared):
 
 def controller_core(mask,layout,shared,lanes):
     # Check the four original roles before assigning the two physical cores.
-    # The controller may move to the camera's logical CPU. Every other
-    # job thread stays off the primary, including the emulator I/O pool.
+    # The controller may move to the camera's logical CPU. Keep the
+    # emulator I/O pool and observer away from this pair.
     home=distinct_lanes(mask,layout,shared,lanes)
     desk,pair,model,vision=control_pair(mask,layout,shared,home)
     need(len(mask)==4 and mask==set(range(4)) and 0 in shared and pair==home[1]|home[3]
@@ -810,6 +810,58 @@ def retained_controls():
     print("KEEP_CAMERA valid=12 refused=672",flush=True)
 
 
+def paired_plan(lanes,services,engine,current,selected):
+    # Keep the camera fixed. No other emulator thread on the primary.
+    # Only the normal scheduler may place the controller on the sibling.
+    fixed=sole_start(lanes,services,engine)
+    keep_camera(fixed,services,engine,fixed)
+    need(lanes==current and len(lanes[1])==2 and lanes[3]<lanes[1] and
+         lanes[1].isdisjoint(services) and lanes[1]-lanes[3]==fixed[1]=={selected},
+         "invalid pair with fixed camera")
+    return lanes
+
+
+def sibling_list(mask):
+    if len(mask)==1:
+        return str(next(iter(mask)))
+    a,b=sorted(mask)
+    return f"{a}-{b}" if b==a+1 else f"{a},{b}"
+
+
+def core_totals(mask,primary):
+    readings=host_counts(mask,Path("/proc/schedstat").read_text())
+    need(len(readings)==2, "two logical CPUs")
+    need(primary in readings, "controller survey")
+    return tuple(map(sum,zip(*readings.values()))),tuple(readings[primary])
+
+
+def paired_controls():
+    import itertools
+    need(sibling_list({2})=='2' and sibling_list({2,3})=='2-3' and sibling_list({1,3})=='1,3', 'CPU list encoding')
+    ok=bad=0
+    for a,b,c,d in itertools.permutations(range(4)):
+        if 0 not in (a,b):
+            continue
+        lanes=({a},{c,d},{b},{d})
+        need(paired_plan(lanes,{a,b},{b},lanes,c)==lanes,
+             "camera must stay on its own logical CPU")
+        ok+=1
+        for i in range(4):
+            for mask in (set(),{a},{b},{c},{d},{4},{a,b},{c,d}):
+                if mask==lanes[i]:
+                    continue
+                wrong=tuple(mask if j==i else lane for j,lane in enumerate(lanes))
+                for planned in (lanes,wrong):
+                    try:
+                        paired_plan(planned,{a,b},{b},wrong,c)
+                    except RuntimeError:
+                        bad+=1
+                    else:
+                        raise AssertionError("changed role admitted")
+    need((ok,bad)==(12,672),"unchanged vCPU plan coverage")
+    print("PAIR_CONTROLS valid=12 refused=672",flush=True)
+
+
 def camera_loaded(log):
     stamp=rb"\[ONBOARD\] loaded_ms=\[Some\((\d+)\), Some\((\d+)\), Some\((\d+)\)\]"
     found=re.findall(stamp,log)
@@ -920,8 +972,25 @@ def workers():
     handoff_controls()
     sole_controls()
     retained_controls()
+    cohort_controls()
+    paired_controls()
     # Let package creation and first-touch interpreter work settle before
     # one fixed survey. The guest clock starts later, once, at its own arm.
+    # The duration is fixed before any observation. Neither the CPU
+    # deltas nor their rate can choose a host or delay the start.
+    def total_by_cpu():
+        return host_counts(before,Path("/proc/schedstat").read_text())
+    previous_cpu=total_by_cpu()
+    for window in range(6):
+        then_ns=time.monotonic_ns()
+        time.sleep(12)
+        span_ns=time.monotonic_ns()-then_ns
+        next_cpu=total_by_cpu()
+        differences=[[n,*(b-a for a,b in zip(previous_cpu[n],next_cpu[n]))] for n in sorted(before)]
+        need(len(differences)==4 and span_ns>=12_000_000_000 and
+             all(len(vec)==4 and min(vec)>=0 for vec in differences),"prelaunch accounting")
+        print("POST_BUILD",window,span_ns,json.dumps(differences,separators=(",",":")),flush=True)
+        previous_cpu=next_cpu
     time.sleep(12)
     free = re.findall(r"^MemAvailable: +([0-9]+) kB$", Path("/proc/meminfo").read_text(), re.M)
     need(len(free)==1 and int(free[0]) >= 3*1024*1024, "insufficient software runner memory")
@@ -936,6 +1005,7 @@ def workers():
     need(shared and all(layout[c] != layout[ctrl] for c in shared),
          "auxiliary work on controller core")
     lanes,io=controller_core(before,layout,shared,lanes)
+    paired_plan(lanes,shared,io,lanes,ctrl)
     lanes=sole_start(lanes,shared,io)
     need(lanes[1]=={ctrl},"surveyed home")
     need(io==lanes[2] and io.isdisjoint(lanes[0]|lanes[1]) and
@@ -977,6 +1047,42 @@ def fair_quantum(current, lane, leader):
     return current if not leader and lane == 1 else shared
 
 
+def request_quantum(current, lane, leader):
+    # Preserve the ordinary policy, priority, weight, clamps and all
+    # service-role decisions. A time slice is a request, not a deadline.
+    prior=fair_quantum(current,lane,leader)
+    if leader or lane!=1:
+        return prior
+    return (*prior[:5],min(prior[5],100_000),*prior[6:])
+
+
+def request_controls(good):
+    cases=refused=0
+    for value in (1,99_999,100_000,100_001,249_999,250_000,250_001,2_100_000):
+        for nice in (-20,0,1,19):
+            raw=(*good[:3],nice,0,value,*good[6:])
+            for lane in range(4):
+                for leader in (False,True):
+                    chosen=request_quantum(raw,lane,leader)
+                    cap=100000 if not leader and lane==1 else 250000
+                    need(chosen[:5]+chosen[6:]==raw[:5]+raw[6:] and
+                         chosen[5]==(value if value<=cap else cap),"slice field changed")
+                    cases+=1
+    bad=[]
+    for i,value in enumerate((48,1,1,20,1,0,1,1,1025,1025)):
+        current=list(good)
+        current[i]=value
+        bad.append((tuple(current),1,False))
+    for lane,leader in [(-1,False),(4,False),(True,False),(1,0)]:
+        bad.append((good,lane,leader))
+    for trial in bad:
+        try: request_quantum(*trial)
+        except RuntimeError:refused+=1
+        else:raise AssertionError("invalid normal slice request")
+    need((cases,refused)==(256,14),"slice control count")
+    print("REQUEST_CONTROLS checked=256 refused=14 cap_ns=100000",flush=True)
+
+
 def slice_controls():
     good = (56, os.SCHED_OTHER, 0, 0, 0, 2800000, 0, 0, 0, 1024)
     cases = 0
@@ -1007,6 +1113,35 @@ def slice_controls():
         raise AssertionError("bad scheduler subject")
     print("DEFAULT_CONTROLS verified=80 refused=14",flush=True)
     print("SLICE_CONTROLS verified=16 refused=10", flush=True)
+    request_controls(good)
+
+
+def cohort_member(status, pid, tid, cpu, uid):
+    # Read the kernel's CPU list on the owned task path, not by global TID.
+    expected={"Tgid":str(pid), "Pid":str(tid), "Uid":" ".join([str(uid)]*4),
+              "Cpus_allowed_list":str(cpu)}
+    actual={}
+    for line in status.splitlines():
+        key,sep,raw=line.partition(":")
+        if key in expected:
+            need(sep and key not in actual, "duplicate cohort field")
+            actual[key]=" ".join(raw.split())
+    need(actual==expected, "owned cohort identity or affinity")
+
+
+def cohort_controls():
+    good="Tgid:\t71\nPid:\t73\nUid:\t44 44 44 44\nCpus_allowed_list:\t3\n"
+    cohort_member(good,71,73,3,44)
+    bad=[good+good,good.replace("71","72"),good.replace("73","72"),
+         good.replace("44 44","44 45"),good.replace("\t3","\t2"),
+         good.replace("\t3","\t2-3"),good.split("Cpus_allowed_list")[0]]
+    for x in bad:
+        try:
+            cohort_member(x,71,73,3,44)
+        except RuntimeError:
+            continue
+        raise RuntimeError("unexpected cohort admission")
+    print("COHORT_CONTROLS accepted 1 rejected",len(bad),flush=True)
 
 
 class Placement:
@@ -1015,6 +1150,8 @@ class Placement:
         self.shared, self.lanes, self.io = masks
         self.tasks = {}
         self.residence = []
+        self.cohort = []
+        self.dense_count = 0
         self.released = False
         self.base = Path("/proc",str(child.pid),"task")
 
@@ -1074,10 +1211,12 @@ class Placement:
         if start:
             current = get()
             print(prefix+"SLICE_OBSERVED", os.uname().release.split("-")[0], *current, flush=True)
-            self.scheduling[tid] = fair_quantum(current, lane, leader)
+            self.scheduling[tid] = request_quantum(current, lane, leader)
             if not leader and lane == 1:
-                need(current==self.scheduling[tid], "controller scheduling inherited")
-                print("CONTROL_INHERITED",current[5],"policy",current[1],flush=True)
+                target=self.scheduling[tid]
+                need(target[5]<=current[5] and target[:5]+target[6:]==current[:5]+current[6:],
+                     "controller fields")
+                print("CONTROL_REQUEST",current[5],"requested",target[5],"policy",current[1],flush=True)
             if current != self.scheduling[tid]:
                 raw = ct.create_string_buffer(record.pack(*self.scheduling[tid]), record.size)
                 identity()
@@ -1103,7 +1242,8 @@ class Placement:
                 os.sched_setaffinity(tid,home)
                 need(os.path.samestat(key,self.owned(tid)) and os.sched_getaffinity(tid)==home,
                      "controller bootstrap placement")
-                print("INITIAL_HOME",next(iter(home)),flush=True)
+                self.primary,=home
+                print("INITIAL_HOME",self.primary,flush=True)
             os.sched_setaffinity(tid,self.lanes[n])
             need(os.path.samestat(key,self.owned(tid)), "vCPU disappeared")
         self.leader_key = self.owned_leader()
@@ -1130,6 +1270,7 @@ class Placement:
             need(os.path.samestat(anchor,self.owned(tid)),"changed vCPU at arm")
         need(set(masks)==set(range(4)),"worker count at arm")
         plan=keep_camera(self.lanes,self.shared,self.io,tuple(masks[i] for i in range(4)))
+        need(plan[1]=={self.primary}, "surveyed home at arm")
         pending()
         self.released=True
         print("CAMERA_CONFIRMED",loaded,"prearm_bytes",0,
@@ -1169,6 +1310,85 @@ class Placement:
         print("ENGINE_CENSUS",next(iter(self.io)),helpers,flush=True)
         return stats
 
+    def sample_members(self):
+        pid=self.child.pid
+        uid=os.getuid()
+        need(self.child.poll() is None and uid>0 and self.released and
+             os.sched_getaffinity(0)==self.shared and
+             self.lanes[1].isdisjoint(self.shared|self.io), "cohort context")
+        names=os.listdir(self.base)
+        need(5<=len(names)<=128, "owned thread count")
+        stable=set()
+        gone=0
+        for name in names:
+            tid=int(name)
+            base=self.base/name
+            anchor=None
+            mask=self.io
+            if tid in self.tasks:
+                lane,anchor=self.tasks[tid]
+                mask=self.lanes[lane]
+            elif tid==pid:
+                anchor=self.leader_key
+            cpu=sibling_list(mask)
+            try:
+                key=base.stat()
+                status=(base/"status").read_text()
+                after=base.stat()
+            except (FileNotFoundError,ProcessLookupError):
+                need(anchor is None, "missing fixed member")
+                gone+=1
+                continue
+            need(os.path.samestat(key,after) and (anchor is None or os.path.samestat(anchor,key)),
+                 "cohort membership changed")
+            cohort_member(status,pid,tid,cpu,uid)
+            stable.add(tid)
+        need(self.child.poll() is None and set(self.tasks)|{pid}<=stable and
+             len(stable)+gone==len(names), "incomplete cohort census")
+        return len(stable)-len(self.tasks),gone
+
+    def export_cohort(self):
+        rows=self.cohort
+        need(2<=len(rows)<=8192 and len(rows)==self.dense_count, "cohort count")
+        # Emit deltas from a common first observation, never task IDs,
+        # absolute clocks, CPU totals, names or any raw process records.
+        epoch=rows[0][5:8]
+        baseline=rows[0][14:17]
+        packed=[]
+        for i,(idx,t1,t2,t3,t4,*rest) in enumerate(rows):
+            need(i==0 or rows[i-1][0]+1==idx,"cohort gap")
+            a,b=rest[:3],rest[3:6]
+            need(all(0<=x<=y<=z for x,y,z in zip(epoch,a,b)), "processor totals")
+            if i:
+                need(all(x<=y for x,y in zip(rows[i-1][8:11],a)), "processor rewind")
+            sample=rest[9:12]
+            prior=rows[i-1][14:17] if i else baseline
+            need(len(sample)==3 and all(x<=y for x,y in zip(prior,sample)), "camera rewind")
+            packed.append((idx,t1,t2,t3,t4,*(x-y for x,y in zip(a+b,epoch*2)),*rest[6:9],
+                           *(x-y for x,y in zip(sample,baseline))))
+        print("COHORT_SPLIT two_cpus=2 workers=2 stride=64",flush=True)
+        raw=json.dumps(packed,separators=(",",":")).encode("ascii")
+        buf=base64.b64encode(zlib.compress(raw,9)).decode("ascii")
+        print("COHORT_HOST",len(rows),digest(raw),len(buf))
+        for offset in range(0,len(buf),3000):
+            print("COHORT_TRACE",offset,buf[offset:offset+3000])
+        # The grouped sample alone cannot say which logical processor had
+        # other work. Reuse the same reads, storing only relative counts.
+        primary=rows[0][17:20]
+        split=[]
+        for n,row in enumerate(rows):
+            a,b=row[17:20],row[20:23]
+            need(len(row)==23 and all(0<=l<=m<=r for l,m,r in zip(primary,a,b)),
+                 "control processor bracket")
+            if n:
+                need(all(m<=r for m,r in zip(rows[n-1][20:23],a)),"control processor ordering")
+            split.append([row[0],*(x-y for x,y in zip(a+b,primary*2))])
+        raw=json.dumps(split,separators=(",",":")).encode("ascii")
+        buf=base64.b64encode(zlib.compress(raw,9)).decode("ascii")
+        print("LOGICAL_HOST",len(rows),digest(raw),len(buf))
+        for offset in range(0,len(buf),3000):
+            print("LOGICAL_TRACE",offset,buf[offset:offset+3000])
+
     def track_control(self, samples, dense):
         # Owned emulator only. Reuse an existing poll and never wake a guest.
         now = time.monotonic_ns()
@@ -1179,7 +1399,21 @@ class Placement:
         base = self.base/str(tid)
         need(os.path.samestat(key,base.stat()) and os.sched_getaffinity(tid)==self.lanes[1],
              "pinned controller identity")
+        if dense:
+            cam,cam_key=next((t,k) for t,(n,k) in self.tasks.items() if n==3)
+            peer=self.base/str(cam)
+            need(os.path.samestat(cam_key,peer.stat()),"camera scheduler identity")
+            start=time.monotonic_ns()
+            left,cpu_left=core_totals(self.lanes[1]|self.lanes[3],self.primary)
+            pre=time.monotonic_ns()
         counters = tuple(int(x) for x in (base/"schedstat").read_text().split())
+        if dense:
+            camera=tuple(int(x) for x in (peer/"schedstat").read_text().split())
+            post=time.monotonic_ns()
+            right,cpu_right=core_totals(self.lanes[1]|self.lanes[3],self.primary)
+            end=time.monotonic_ns()
+            need(len(camera)==3 and min(camera)>=0 and os.path.samestat(cam_key,peer.stat())
+                 and os.sched_getaffinity(cam)==self.lanes[3],"camera scheduler counters")
         changes = dict(s.split(":",1) for s in (base/"status").read_text().splitlines()
                        if s.startswith(("voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:")))
         voluntary = int(changes["voluntary_ctxt_switches"])
@@ -1192,9 +1426,18 @@ class Placement:
         need(len(self.residence)==len(samples),"controller sample alignment")
         samples.append((now, stamp, *counters, voluntary, involuntary, int(dense)))
         self.residence.append(cpu)
+        if dense:
+            need(now<=start<=pre<=post<=end<=stamp, "counter bracketing")
+            audit=time.monotonic_ns()
+            helpers,gone=self.sample_members() if self.dense_count%64==0 else (0,0)
+            cost=time.monotonic_ns()-audit
+            self.cohort.append((len(samples)-1,start-now,pre-now,post-now,end-now,
+                                *left,*right,helpers,gone,cost,*camera,*cpu_left,*cpu_right))
+            self.dense_count+=1
 
     def report(self):
         after = self.snapshot()
+        self.export_cohort()
         if self.released:
             print("STEADY_MAP",[sorted(x) for x in self.lanes],flush=True)
         print("CONTROL_RESIDENCE",len(self.residence),"".join(map(str,self.residence)),flush=True)
@@ -1350,14 +1593,65 @@ def supervisor_stats(raw,waits,width=8,limit=256):
     return g,n,c,waits+g-c
 
 
-def desktop_window(raw,waits,hz):
-    g,n,c,reads=supervisor_stats(raw,waits,32,64)
+def parse_idle_trace(raw,arm,hz,waits):
+    # Each group encodes four consecutive 64-bit words, lowest bit first
+    # within each word. The fixed-size last group has 224 zero pad bits.
+    tail=re.findall(rb"^\[ONBOARD\] idle_span ([1-9][0-9]{0,19}) ([1-9][0-9]{0,10}) ([1-9][0-9]{0,4})\r?$",raw,re.M)
+    rows=re.findall(rb"^\[ONBOARD\] idle_bits (0|[1-9][0-9]?) ([0-9a-f]{64})\r?$",raw,re.M)
+    need(len(tail)==raw.count(b"[ONBOARD] idle_span ")==1 and
+         len(rows)==raw.count(b"[ONBOARD] idle_bits ")==79 and
+         raw.rindex(b"[ONBOARD] idle_bits ")<raw.index(b"[ONBOARD] idle_span "),"idle capture length or order")
+    start,rate,hits=map(int,tail[0])
+    need(start==arm and rate==hz and hits<=min(waits,20000),"idle capture origin")
+    data=bytearray()
+    for i,(ordinal,line) in enumerate(rows):
+        need(int(ordinal)==i,"idle capture ordinal")
+        for j in range(0,64,16):
+            data.extend(int(line[j:j+16],16).to_bytes(8,"little"))
+    need(len(data)==2528 and not any(data[2500:]) and sum(bin(x).count("1") for x in data)==hits,
+         "idle capture padding or population")
+    return bytes(data[:2500])
+
+def idle_trace_controls():
+    arm=34567891
+    hz=2_596_284_881
+    vals=[0]*316
+    vals[0]=1|(1<<63)
+    vals[1]=1
+    vals[312]=1<<31
+    def fixture(words,tot):
+        rows=["[ONBOARD] idle_bits %d %s\r\n"%(i,''.join('%016x'%w for w in words[i*4:i*4+4])) for i in range(79)]
+        return (''.join(rows)+"[ONBOARD] idle_span %d %d %d\r\n"%(arm,hz,tot)).encode()
+    raw=fixture(vals,4)
+    read=lambda b:parse_idle_trace(b,arm,hz,20000)
+    sample=read(raw)
+    need(len(sample)==2500 and [i for i in range(20000) if sample[i//8]&(1<<(i%8))]==[0,63,64,19999] and
+         read(fixture([(1<<64)-1]*312+[(1<<32)-1,0,0,0],20000))==bytes([255])*2500,"idle wire reference")
+    rows=raw.splitlines(keepends=True)
+    bad=[b'',raw+raw,raw+rows[-1],raw[:-6],b''.join(rows[1:]),rows[0]+raw,
+         b''.join(rows[1:2]+rows[:1]+rows[2:]),b''.join(rows[-1:]+rows[:-1]),
+         raw.replace(b"bits 0 ",b"bits 00 "),raw.replace(b"bits 78 ",b"bits 79 "),
+         raw.replace(b"bits 1 ",b"bits 0 "),raw.replace(b"bits 0 8",b"bits 0 x"),
+         raw.replace(str(arm).encode()+b" ",b"1 "),raw.replace(str(hz).encode(),b"2"),
+         fixture(vals,5),fixture([0]*316,0),fixture(vals[:312]+[1<<32,0,0,0],4),
+         fixture(vals[:315]+[8],5)]
+    for row in bad:
+        try:read(row)
+        except RuntimeError:continue
+        raise AssertionError("bad idle capture accepted")
+    need(len(bad)==18,"idle trace fixture count")
+    print("IDLE_CONTROLS valid=2 denied=18",flush=True)
+
+def desktop_window(raw,waits,hz,width=32):
+    need(width in (32,256),"desktop read width")
+    groups=2048//width
+    g,n,c,reads=supervisor_stats(raw,waits,width,groups)
     stops=re.findall(rb"^\[ONBOARD\] bsp_stop expired=(\d{1,15}) capped=(\d{1,15}) long=(\d{1,15}) peak=(\d{1,20})\r?$",raw,re.M)
     need(raw.count(b"[ONBOARD] bsp_stop ")==len(stops)==1,"BSP stop receipt")
     expired,cap,slow,peak=map(int,stops[0])
     budget=hz//50000
     need(100000000<=hz<=10000000000 and expired+cap+c==waits and
-         waits+63*cap<=g and slow<=expired and peak<2**64 and
+         waits+(groups-1)*cap<=g and slow<=expired and peak<2**64 and
          (peak>=budget)==bool(expired) and (peak>=50*budget)==bool(slow),
          "BSP stop accounting")
     return (g,n,c,reads),(expired,cap,slow,peak)
@@ -1387,6 +1681,28 @@ def desktop_controls():
         raise AssertionError("invalid BSP window")
     need(len(bad)==16,"BSP window cases")
     print("WINDOW_CONTROLS valid=4 denied=16",flush=True)
+    def newcheck(row):
+        return desktop_window(row,10,2500000000,256)
+    base=receipt(17,3842,2,7,1,0,50000)
+    need(newcheck(base)==((17,3842,2,25),(7,1,0,50000)) and
+         newcheck(receipt(80,20480,0,0,10,0,49999))==((80,20480,0,90),(0,10,0,49999)) and
+         newcheck(receipt(10,10,10,0,0,0,0))==((10,10,10,10),(0,0,0,0)) and
+         newcheck(receipt(20,5120,0,10,0,1,2500000))==((20,5120,0,30),(10,0,1,2500000)),
+         "eight group references")
+    invalid=(b"",base+base,base.splitlines(keepends=True)[0],base+b"[ONBOARD] bsp_stop ",
+             receipt(17,3841,2,7,1,0,50000),receipt(17,4353,2,7,1,0,50000),
+             receipt(81,20736,0,10,0,0,50000),receipt(16,4096,0,9,1,0,50000),
+             receipt(17,3842,2,6,1,0,50000),receipt(17,3842,2,8,1,0,50000),
+             receipt(17,3842,2,7,1,0,49999),receipt(17,3842,2,7,1,0,2500000),
+             receipt(17,3842,2,7,1,8,2500000),receipt(17,3842,2,7,1,1,2499999),
+             receipt(17,3842,2,7,1,1,2**64),receipt(80,20480,0,0,10,0,50000))
+    for row in invalid:
+        try:newcheck(row)
+        except RuntimeError:continue
+        raise AssertionError("invalid eight group receipt")
+    need(len(invalid)==16,"invalid coast count")
+    print("COAST_CONTROLS valid=4 denied=16 width=256 groups=8",flush=True)
+    idle_trace_controls()
 
 
 def supervisor_controls():
@@ -1841,9 +2157,13 @@ def retired(run):
     need(len(reads)==raw.count(b"[ONBOARD] bsp_reads=")==1 and int(reads[0])>=1000,
          "expected bounded supervisor activity and restoration")
     print("BSP_READ_WAITS",int(reads[0]),"disabled=true",flush=True)
-    local,stops=desktop_window(raw,int(reads[0]),hz)
+    local,stops=desktop_window(raw,int(reads[0]),hz,256)
     print("BSP_ACTIVITY",*local,flush=True)
     print("BSP_STOP",*stops,flush=True)
+    witness=parse_idle_trace(raw,arm,hz,int(reads[0]))
+    print("IDLE_CLOCK",arm,hz,len(witness),hashlib.sha256(witness).hexdigest(),flush=True)
+    for i in range(0,len(witness),250):
+        print("IDLE_SAMPLE",i,witness[i:i+250].hex(),flush=True)
     snapshots=re.findall(rb"\[ONBOARD\] poll_budget=\[(\d+), (\d+), (\d+), (\d+), (\d+), (\d+)\]",raw)
     need(len(snapshots)==raw.count(b"[ONBOARD] poll_budget=")==1,"missing controller snapshot")
     frame,rate,calls,hints,extra,caps=map(int,snapshots[0])

@@ -25,6 +25,29 @@ fn camera_wait_ticks(lab: bool, arm: u64, now: u64, observed: u64, published: u6
 }
 
 // camera tail begin
+// The current exposure has been classified and published. During the
+// first half of the normal 10 ms polling tail, avoid competing with the
+// controller when no new RGB sequence is due. Four nominal 200 us ticks
+// are a wait hint only. Re-enter the clock, lease and sequence checks on
+// every wake. An overdue or unacknowledged exposure never uses the hint.
+#[derive(Debug,PartialEq,Eq)]
+enum CameraRest { Existing, Recheck, Revoked, Park(u64) }
+
+fn camera_rest(servo:bool,lab:bool,arm:u64,now:u64,observed:u64,published:u64,
+               live:impl FnOnce()->bool,sequence:impl FnOnce()->u64) -> CameraRest {
+    if !servo || !lab || arm==0 || now<arm || observed==0 || observed!=published {
+        return CameraRest::Existing;
+    }
+    let elapsed=now-arm;
+    let remaining=PERIOD-elapsed%PERIOD;
+    if elapsed/PERIOD+1!=observed || !(5_000_001..=10_000_000).contains(&remaining) {
+        return CameraRest::Existing;
+    }
+    if !live() { return CameraRest::Revoked; }
+    if sequence()!=observed { return CameraRest::Recheck; }
+    CameraRest::Park(4)
+}
+
 #[derive(Debug,PartialEq,Eq)]
 enum CameraIdle { Sleep, Retry, Revoked }
 
@@ -122,6 +145,16 @@ pub fn run(argc: isize, argv: *const *const u8, servo: bool) -> Result<(), isize
         let observed = camera.sequence();
         if observed <= seen {
             let published = if state[0] == seen { seen } else { 0 };
+            match camera_rest(servo,lease.lab,lease.arm,ns,observed,published,
+                              ||lease.live(ns),||camera.sequence()) {
+                CameraRest::Existing => (),
+                CameraRest::Recheck => continue,
+                CameraRest::Revoked => break,
+                CameraRest::Park(ticks) => {
+                    sleep_ticks(ticks);
+                    continue;
+                }
+            }
             match tail_wait(servo,lease.lab,lease.arm,ns,observed,published,
                             ||camera.sequence(),||lease.live(ns)) {
                 CameraIdle::Revoked => break,
