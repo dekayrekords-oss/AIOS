@@ -1,5 +1,5 @@
 name: AIOS public host checks
-run-name: B146 - Check opaque layers on the live control desktop
+run-name: B147 - Trace controller wake intervals against the Linux scheduler
 'on':
   workflow_dispatch:
 permissions:
@@ -10,8 +10,8 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/servo-146-opaqueboot'
-    name: B146 host / ${{ matrix.check }}
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/servo-147-witness'
+    name: B147 host / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -23,7 +23,7 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: '2b1d3b743004e30a3315fe39af171ce077c51cfb'
+      SOURCE_SHA: 'ea1ac4ff7d50923ec1294d19aa355e7ef2d61833'
       REVISION: desktop-boot
     steps:
       - name: Install Ubuntu software emulation and FAT tools
@@ -42,7 +42,7 @@ jobs:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '2b1d3b743004e30a3315fe39af171ce077c51cfb'
+          ref: 'ea1ac4ff7d50923ec1294d19aa355e7ef2d61833'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -54,7 +54,7 @@ jobs:
           rustup show active-toolchain
           rustc -Vv
           test "$(rustc -V | cut -d' ' -f2)" = 1.98.0
-          echo "B146 portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "B147 portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Fetch the pinned NVDriver Rust sources and notices
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -78,5 +78,5 @@ jobs:
           MODE: ${{ matrix.check }}
         run: |
           set -euo pipefail
-          echo "8364e19486ed3fe385933f792ff8bbc07e4cc30c7229ff78a12559ede44525be  tests/robot-stability/nvdisplay.sh" | sha256sum --check
+          echo "6abf8f517b81a8ba808282279f09f810f62950d971a009fd86e713a0c04e9a43  tests/robot-stability/nvdisplay.sh" | sha256sum --check
           bash tests/robot-stability/nvdisplay.sh "$MODE"
