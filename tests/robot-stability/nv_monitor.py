@@ -1486,6 +1486,7 @@ class Placement:
         self.fair(True, leader=True)
         self.files=CounterFiles(self.stack,self.base,ids,self.child.pid)
         self.control_tid=ids[1]
+        self.wake=WakeTrace(self.files,self.control_tid,self.lanes[1])
         self.before = self.snapshot()
         print("CPU_MAP guest", [sorted(x) for x in self.lanes],
               "shared",sorted(self.shared),flush=True)
@@ -1721,6 +1722,8 @@ class Placement:
         self.files.finish(self.control_tid,len(self.residence),self.dense_count)
         self.export_cohort()
         self.export_events()
+        if self.wake.origin is not None:
+            self.wake.export()
         if self.released:
             print("STEADY_MAP",[sorted(x) for x in self.lanes],flush=True)
         print("CONTROL_RESIDENCE",len(self.residence),"".join(map(str,self.residence)),flush=True)
@@ -2453,6 +2456,100 @@ def edge_rest_controls():
     print("EDGE_REST_CONTROLS valid=24 denied=8",flush=True)
 
 
+# Supplement the normal placement audit with short, timestamped samples
+# during existing observer sleeps. Use the same thread and retained files.
+# These samples can locate a stall. Kernel counters can lag the event,
+# and a runnable task is not necessarily running. Never adjust a deadline.
+class WakeTrace:
+    fmt = struct.Struct("<QQQQQIB")
+    limit = 60000
+    period = 200_000
+
+    def __init__(self,files,tid,allowed):
+        self.buf = bytearray(self.limit*self.fmt.size)
+        self.run_fd = files.fds[(tid,"schedstat")][0]
+        self.stat_fd = files.fds[(tid,"stat")][0]
+        self.tid = tid
+        self.allowed = set(allowed)
+        self.n = self.cost = self.next = self.size = 0
+        self.origin = None
+
+    def append(self,lo,hi,counters,record,size):
+        last_cpu(record,self.tid,self.allowed)
+        state = record.rsplit(") ",1)[1][0]
+        need(len(counters)==3 and all(type(x) is int and 0<=x<2**64 for x in counters)
+             and 0<lo<=hi<2**64 and lo>=self.next and self.size<=size<2**22
+             and self.n<self.limit,"wake sample")
+        self.fmt.pack_into(self.buf,self.n*self.fmt.size,lo,hi,*counters,size,ord(state))
+        self.n+=1
+        self.size=size
+        self.next=hi+self.period
+
+    def wait(self,fd,end):
+        # Avoid a burst of stale samples on resumption. Stop observing
+        # after the first retired byte, while preserving the outer wait.
+        while True:
+            stamp=time.monotonic_ns()
+            if stamp>=end:
+                return
+            due=end if self.size>80 else min(end,self.next)
+            if stamp<due:
+                time.sleep((due-stamp)/1e9)
+                continue
+            begin=time.thread_time_ns()
+            lo=time.monotonic_ns()
+            run=refreshed(self.run_fd)
+            state=refreshed(self.stat_fd)
+            size=os.fstat(fd).st_size
+            hi=time.monotonic_ns()
+            self.append(lo,hi,tuple(map(int,run.split())),state,size)
+            self.cost+=time.thread_time_ns()-begin
+
+    def export(self):
+        need(0<self.n<=self.limit and self.cost>0 and self.origin is not None,
+             "missing wake trace")
+        raw=bytes(memoryview(self.buf)[:self.n*self.fmt.size])
+        buf=base64.b64encode(zlib.compress(raw,6)).decode("ascii")
+        print("WAKE_FORMAT",self.fmt.size,self.period,self.origin,self.cost)
+        print("WAKE_HOST",self.n,digest(raw),len(buf))
+        for off in range(0,len(buf),3000):
+            print("WAKE_TRACE",off,buf[off:off+3000])
+
+
+def wake_controls():
+    class Fixture:
+        fds={(7,"schedstat"):(11,), (7,"stat"):(12,)}
+    def sample(cpu="2",state="S"):
+        return "7 (probe ) name) "+" ".join([state]+["0"]*35+[cpu])+"\n"
+    control=WakeTrace(Fixture(),7,{2})
+    def add(lo=900000,hi=900002,run=(3,1,4),info=sample(),size=80):
+        control.append(lo,hi,run,info,size)
+    add(1,2,(1,0,2),sample(state="R"),56)
+    add(200002,200003)
+    assert list(control.fmt.iter_unpack(control.buf[:control.fmt.size*2]))==[
+        (1,2,1,0,2,56,82),(200002,200003,3,1,4,80,83)]
+    invalid=[dict(lo=400002),dict(lo=900003),dict(hi=2**64),dict(run=(1,2)),
+             dict(run=(-1,2,3)),dict(run=(1,2,2**64)),dict(size=56),dict(size=2**22),
+             dict(info=sample("3")),dict(info=sample(state="Z")),
+             dict(info=sample().replace("7 (","71 ("))]
+    for change in invalid:
+        try:
+            add(**change)
+        except RuntimeError:
+            continue
+        raise RuntimeError("bad wake observation accepted")
+    need(control.n==2 and control.size==80 and control.next==400003,
+         "denied observation changed trace")
+    control.n=control.limit
+    try:
+        add()
+    except RuntimeError:
+        pass
+    else:
+        raise RuntimeError("wake overflow")
+    print("WAKE_CONTROLS valid=2 refused=12",flush=True)
+
+
 class ClockEdges:
     # A occupies [0,56), L uses [56,80), the first retired byte is #80.
     # Bracket visibility at the kernel file rather than the buffered reader.
@@ -2484,7 +2581,7 @@ class ClockEdges:
         size = os.fstat(fd).st_size
         self.add(lo,size,time.monotonic_ns())
 
-    def delay(self, fd, seconds, ready, accepted):
+    def delay(self, fd, seconds, ready, accepted, wake=None):
         # Keep the original outer budget. Ineligible waits have no inner
         # wakeups. Return to the parser on first visibility or a short read.
         end = time.monotonic_ns() + round(seconds*1e9)
@@ -2494,7 +2591,10 @@ class ClockEdges:
                 break
             phase,ns=edge_rest(ready,bool(self.events),accepted,left)
             self.rests[phase]+=1
-            time.sleep(ns/1e9)
+            if wake is not None and phase==3:
+                wake.wait(fd,end)
+            else:
+                time.sleep(ns/1e9)
             self.sample(fd)
             need(ready or not self.events,"premature stream")
             if not accepted and self.events:
@@ -2788,6 +2888,7 @@ def exercise(run, vm, verify):
                 print("SERIAL_OBSERVER reads", serial_reads, "scans", serial.scans, "equal", serial.hits,
                       "bytes_reused", serial.reused, "check_cpu_ns", serial.cpu_ns, flush=True)
                 vm.observations = (capture_mark,samples)
+                vm.cpu_policy.wake.origin=capture_mark
                 verify()
                 return
             loading=not vm.cpu_policy.released and b"[ONBOARD] init=" in log
@@ -2795,7 +2896,8 @@ def exercise(run, vm, verify):
             pause_ns=outer_pause_ns(loading,requested and capture.result is None,after_read,dense_until)
             if parsed_at is not None and activation_wait is None:
                 activation_wait=(after_read,pause_ns)
-            edges.delay(fd,pause_ns/1e9,vm.cpu_policy.released,parsed_at is not None)
+            trace=vm.cpu_policy.wake if dense_until and after_read<dense_until else None
+            edges.delay(fd,pause_ns/1e9,vm.cpu_policy.released,parsed_at is not None,trace)
     raise RuntimeError("no retirement before deadline")
 
 
@@ -3709,6 +3811,7 @@ def simulate(mode, run, media, verify):
     desk_controls()
     edge_controls()
     serial_controls()
+    wake_controls()
     timer_controls()
     exit_controls()
     hint_controls()
