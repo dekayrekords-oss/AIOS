@@ -905,7 +905,7 @@ def retained_controls():
 
 def paired_plan(lanes,services,engine,current,selected):
     # Keep the camera fixed. No other emulator thread on the primary.
-    # Only the normal scheduler may place the controller on the sibling.
+    # Only the normal scheduler may choose the camera CPU as a fallback.
     fixed=sole_start(lanes,services,engine)
     keep_camera(fixed,services,engine,fixed)
     need(lanes==current and len(lanes[1])==2 and lanes[3]<lanes[1] and
@@ -1112,11 +1112,14 @@ def workers():
          all(len(z)==1 for z in lanes) and set.union(*lanes)==before and
          len({layout[next(iter(z))]for z in lanes})==4 and
          all(layout[c]!=layout[ctrl] for c in before-{ctrl}),"distinct physical cores")
-    print("ARM_HOST separate_physical=4 service=0,1 control=2 camera=3",flush=True)
+    lanes=(lanes[0],lanes[1]|lanes[3],lanes[2],lanes[3])
+    need(paired_plan(lanes,shared,io,lanes,ctrl)==lanes and lanes[1]=={2,3}
+         and lanes[1]-lanes[3]=={ctrl},"controller migration boundary")
+    print("ARM_HOST separate_physical=4 service=0,1 control=2,3 home=2 camera=3",flush=True)
     print("SERVICE_CPU",sorted(shared),"prealloc_mib",1024,"available_kib",free[0],flush=True)
     print("SERVICE_PAIR desktop",next(iter(lanes[0])),"model_io",next(iter(io)),flush=True)
     print("CAM_LANES",ctrl,"control",sorted(lanes[1]),"services",sorted(shared),flush=True)
-    print("OBSERVER_MASK physical_core_excluded=true ram_prefaulted=true planned",
+    print("OBSERVER_MASK service_cores_excluded=true ram_prefaulted=true planned",
           sorted(shared), "servo",sorted(lanes[1]), "camera",sorted(lanes[3]), flush=True)
     print("CONTROL_AFFINITY avoid_cpu0=true separate_physical_checked=4", flush=True)
     pressure = job_pressure()
@@ -1467,8 +1470,10 @@ class Placement:
         for tid, (n,key) in self.tasks.items():
             need(os.path.samestat(key,self.owned(tid)), "changed vCPU")
             if n==1:
-                home=self.lanes[1]
-                need(sole_handoff(self.lanes,self.shared,self.io)[1]==home and
+                fixed=sole_start(self.lanes,self.shared,self.io)
+                home=fixed[1]
+                need(paired_plan(self.lanes,self.shared,self.io,self.lanes,2)==self.lanes and
+                     sole_handoff(fixed,self.shared,self.io)[1]==home=={2} and
                      home.isdisjoint(self.shared|self.io|self.lanes[3]),"control home")
                 os.sched_setaffinity(tid,home)
                 need(os.path.samestat(key,self.owned(tid)) and os.sched_getaffinity(tid)==home,
@@ -1490,8 +1495,8 @@ class Placement:
               "shared",sorted(self.shared),flush=True)
 
     def confirm_camera(self, feed, loaded):
-        # Camera keeps the sibling. The main loop and observer continue
-        # to use the service core only. This is still a pre-arm barrier.
+        # Camera stays on core 3. The main loop and observer continue
+        # to use service cores only. This is still a pre-arm barrier.
         def pending():
             need(self.child.poll() is None and not self.released and
                  os.fstat(feed.fileno()).st_size==0,"missed pre-arm boundary")
@@ -1503,8 +1508,8 @@ class Placement:
             masks[lane]=os.sched_getaffinity(tid)
             need(os.path.samestat(anchor,self.owned(tid)),"changed vCPU at arm")
         need(set(masks)==set(range(4)),"worker count at arm")
-        plan=keep_camera(self.lanes,self.shared,self.io,tuple(masks[i] for i in range(4)))
-        need(plan[1]=={self.primary}, "surveyed home at arm")
+        plan=paired_plan(self.lanes,self.shared,self.io,tuple(masks[i] for i in range(4)),self.primary)
+        need(plan[1]=={2,3} and plan[1]-plan[3]=={self.primary}=={2}, "surveyed home at arm")
         pending()
         self.released=True
         print("CAMERA_CONFIRMED",loaded,"prearm_bytes",0,
@@ -1724,6 +1729,8 @@ class Placement:
             self.wake.export()
         if self.released:
             print("STEADY_MAP",[sorted(x) for x in self.lanes],flush=True)
+        need(self.residence and set(self.residence)<={2,3} and self.primary==2 and
+             self.lanes[1]=={2,3} and self.lanes[3]=={3},"controller residence")
         print("CONTROL_RESIDENCE",len(self.residence),"".join(map(str,self.residence)),flush=True)
         for lane in (1,0,2,3):
             self.fair(False, lane=lane)
