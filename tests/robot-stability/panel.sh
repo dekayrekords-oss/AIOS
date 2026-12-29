@@ -10,7 +10,9 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the reviewed and pinned preparation only. No old suites run.
 source <(sed -n '1,46p' tests/robot-stability/run.sh)
-echo "f7f2666cb27a2a1062a7c82efab1e204d3ce42b49c019cc7544873fb9662909b  panel.rs" | sha256sum --check
+echo "d9b1449a2dd4efc5a9af4273a40e26c668481f7f5f74f994fed44a62f9ba433a  panel.rs" | sha256sum --check
+echo "3513d76e06742824566c7e3f1cca03bba945f5f3c85f5d0426cd5679dd391ba2  servo_infer.rs" | sha256sum --check
+echo "98fd0c3348b84151601e04b9302858ded74301ee9ff3b76a359c8d7333bd6041  $source_dir/sdk/m1_infer/weights.bin" | sha256sum --check
 echo "2e1f30b8d14557f2a8c6911ff9bc87a82982ef0afaccffec722b1745b31fdf26  revision-f/checks/check.rs" | sha256sum --check
 sha256sum panel.rs revision-f/source/kernel/src/desktop/{robot_paint,vision_feed,scanout}.rs
 train
@@ -37,6 +39,21 @@ if [[ "$1" == servo-profile ]]; then
   timeout 20 "$out/panel" --test-threads=1 --exact retained_header_matches_full_camera_and_retries | tee "$out/header.log"
   grep -Fx 'test retained_header_matches_full_camera_and_retries ... ok' "$out/header.log"
   grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;' "$out/header.log"
+  # The same freestanding integer implementation, with and without
+  # overflow checking. Every output must match the original SDK exactly.
+  rustc --edition=2021 -O -C overflow-checks=off -Dwarnings --test "$build/checks/panel_ci.rs" \
+    -L dependency="$out" --extern aios_bus="$out/libaios_bus.rlib" --extern m1_infer="$out/libm1_infer.rlib" \
+    --extern aios_text_render="$out/libaios_text_render.rlib" \
+    --extern aios_ps2kbd="$out/libaios_ps2kbd.rlib" -o "$out/panel-fast"
+  for variant in panel panel-fast; do
+    timeout 50 "$out/$variant" --test-threads=1 --nocapture servo_infer::dense:: | tee "$out/$variant-model.log"
+    grep -Fq 'test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured;' "$out/$variant-model.log"
+    grep -Fq 'MODEL_CODES rows=1024 triples=86016 distinct=753 bytes=454656' "$out/$variant-model.log"
+    grep -Fq 'MODEL_LANES extremes=729 mixed=8192' "$out/$variant-model.log"
+    grep -Fq 'MODEL_VECTORS cases=771 hidden=1024 outputs=4' "$out/$variant-model.log"
+    grep -Fq 'MODEL_PROPOSALS cases=256' "$out/$variant-model.log"
+    echo "MODEL_MATCH $variant triples=86016 vectors=771 proposals=256"
+  done
   check_inputs
   echo "752 inputs verified after $1"
   exit 0

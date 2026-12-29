@@ -5,7 +5,7 @@ test "$#" = 1
 test "$1" = "package" -o "$1" = "simulation"
 test "$PWD" = "$GITHUB_WORKSPACE"
 src=tests/robot-stability
-echo "a30601ac60b02397cfd1709775ac61a57afcb2760d180e01aabdade21bf2b3a0  $src/turns.sh" | sha256sum --check
+echo "5c146194156427b6205335d381eafacdb587cdcdeaf8f399ff5529f598fe2d3e  $src/turns.sh" | sha256sum --check
 echo "deafb8d3eba70eb6a5ddb4a6dc4f8846725a7211cf67256bd68864c1149f8af4  $src/inputs.sha256" | sha256sum --check
 # Use exactly the verified compiler and program inventory steps from the
 # prior branch. Stop before the other matrix arms and keep their workdir.
@@ -13,6 +13,26 @@ test -z "${AIOS_B146_SIM_PIT+x}"
 export AIOS_B146_SIM_PIT=paced-40ms-v2
 source <(sed -n '8,17p;20,57p' "$src/turns.sh")
 unset AIOS_B146_SIM_PIT
+# Check the exact ELF just rebuilt and verified in the kernel inventory.
+# Charge *all* file growth relative to the scalar build against the weight
+# budget too, so a second full bank cannot pass a struct-only size check.
+python3 -I -B - "$source_dir/kernel/embedded/m1_ai_worker" "$source_dir/sdk/m1_infer/weights.bin" "$out/inventory.log" <<'PY'
+import hashlib, sys
+from pathlib import Path
+worker, weights, inventory = (Path(x).read_bytes() for x in sys.argv[1:])
+if len(weights) != 266240 or hashlib.sha256(weights).hexdigest() != '98fd0c3348b84151601e04b9302858ded74301ee9ff3b76a359c8d7333bd6041':
+    raise SystemExit('wrong M1 weights')
+if not worker.startswith(b'\x7fELF') or worker.count(weights) != 1:
+    raise SystemExit('expected exactly one full M1 weight bank')
+if inventory.splitlines().count(f'EMBED_PRESENT m1_ai_worker {len(worker)}'.encode()) != 1:
+    raise SystemExit('M1 worker and embedded inventory disagree')
+growth = len(worker) - 362384
+tables = 188416
+budget_used = len(weights) + max(growth, tables)
+if growth <= 0 or budget_used > 512 * 1024:
+    raise SystemExit(f'M1 budget mismatch growth={growth} budget_used={budget_used}')
+print(f'MODEL_FOOTPRINT worker={len(worker)} copies=1 model={len(weights)} tables={tables} budget_used={budget_used}')
+PY
 echo "PIT_PROFILE paced-40ms-v2 simulation-only"
 check_inputs
 echo "9f740cc1a706311aca175f3613654aaf46af992e18467d6537750237e9dcf252  contact.rs" | sha256sum --check
