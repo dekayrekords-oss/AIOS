@@ -2614,6 +2614,133 @@ def edge_rest_controls():
 # during existing observer sleeps. Use the same thread and retained files.
 # These samples can locate a stall. Kernel counters can lag the event,
 # and a runnable task is not necessarily running. Never adjust a deadline.
+def wake_text(fd, read=os.pread):
+    # Retain the same bound and read through EOF, including after short
+    # reads. The initial offset is always zero, even for a retained fd.
+    raw = read(fd, 8192, 0)
+    if not raw:
+        raise RuntimeError("empty wake input")
+    more = read(fd, 8192, len(raw))
+    while more:
+        raw += more
+        if len(raw) > 65536:
+            raise RuntimeError("wake input size")
+        more = read(fd, min(8192, 65537-len(raw)), len(raw))
+    if raw[-1] != 10 or b"\x00" in raw:
+        raise RuntimeError("truncated wake input")
+    return raw.decode()
+
+
+def wake_state(record, prefix, allowed):
+    # Linux places the process name in parentheses. Its last ')' closes
+    # the name even if a thread includes separators in its own name.
+    if type(record) is not str or not 0 < len(record) < 8192 or not record.startswith(prefix):
+        raise RuntimeError("wake stat header")
+    _, sep, tail = record.rpartition(") ")
+    fields = tail.split(None, 37)
+    if not sep or len(fields) < 37 or len(fields[0]) != 1 or fields[0] not in "RSDTtWPI":
+        raise RuntimeError("wake stat fields")
+    cpu = fields[36]
+    if not (1 <= len(cpu) <= 4 and cpu.isascii() and cpu.isdecimal() and int(cpu) in allowed):
+        raise RuntimeError("wake cpu")
+    if not tail.startswith(fields[0]):
+        raise RuntimeError("wake task state")
+    return fields[0]
+
+
+def wake_reader_controls():
+    def check(parts, good):
+        def fetch(read, absolute):
+            i = offset = 0
+            def next_part(fd, length, at=None):
+                nonlocal i, offset
+                assert fd == 83 and (at == offset if absolute else at is None)
+                value = parts[i]
+                i += 1
+                assert 0 <= len(value) <= length <= 8192
+                offset += len(value)
+                return value
+            try:
+                if absolute:
+                    val = read(83, next_part)
+                else:
+                    val = read(83, lambda *_: 0, next_part)
+            except (RuntimeError, UnicodeDecodeError):
+                assert not good
+                return None
+            assert good and i == len(parts)
+            return val
+        assert fetch(refreshed, False) == fetch(wake_text, True)
+
+    for chunks in [[b"0 1 2\n", b""], [b"0",b" 1",b" 2\n",b""],
+                   [b"u\xc3",b"\xa9\n",b""], [b"z"*8192]*7+[b"x"*8191+b"\n",b""]]:
+        check(chunks, True)
+    for chunks in [[b""], [b"0 1",b""], [b"x\x00\n",b""],
+                   [b"x"*8192]*8+[b"\n"], [b"\xff\n",b""]]:
+        check(chunks, False)
+    def stat_row(state, cpu):
+        return "71 (engine ) ) id) " + " ".join([state]+["5"]*35+[cpu,"9","2"])+"\n"
+    for state in "RSDTtWPI":
+        for cpu in ("3","0003"):
+            line=stat_row(state,cpu)
+            assert last_cpu(line,71,{3})==3
+            assert wake_state(line,"71 (",{3})==state
+    valid=stat_row("S","3")
+    for line in [valid.replace("71 (","711 ("),valid.replace("71 (","7 ("),"71 (x) R 3",
+                 "71 (x cannot end",stat_row("Z","3"),stat_row("RR","3"),valid+"x"*8192,
+                 stat_row("S","2"),stat_row("S","-3"),stat_row("R","00003"),stat_row("P","٣")]:
+        for check_one in (lambda: last_cpu(line,71,{3}),lambda: wake_state(line,"71 (",{3})):
+            try:
+                check_one()
+            except RuntimeError:
+                continue
+            raise RuntimeError("malformed wake stat accepted")
+    print("WAKE_READER paired_inputs=9 paired_rows=27 exact_limit=65536",flush=True)
+
+
+def wake_reader_cost():
+    # Paired same-host observations of this test process only. Exercise
+    # the real Linux file interfaces before starting the simulation.
+    tid=os.getpid()
+    prefix=str(tid)+" ("
+    cpus=os.sched_getaffinity(0)
+    flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC
+    with contextlib.ExitStack() as stack:
+        def descriptor(name):
+            fd=os.open("/proc/thread-self/"+name,flags)
+            stack.callback(os.close,fd)
+            need(stat.S_ISREG(os.fstat(fd).st_mode) and not os.get_inheritable(fd),"reader identity")
+            return fd
+        run=descriptor("schedstat")
+        task=descriptor("stat")
+        def baseline():
+            timers=refreshed(run)
+            value=refreshed(task)
+            last_cpu(value,tid,cpus)
+            return tuple(map(int,timers.split())),value.rsplit(") ",1)[1][0]
+        def updated():
+            timers=wake_text(run)
+            value=wake_text(task)
+            return tuple(map(int,timers.split())),wake_state(value,prefix,cpus)
+        def bench(fn,count):
+            before=time.thread_time_ns()
+            last=0
+            for _ in range(count):
+                stats,state=fn()
+                need(len(stats)==3 and stats[0]>=last and state=="R","reader self test")
+                last=stats[0]
+            return time.thread_time_ns()-before
+        bench(baseline,64)
+        bench(updated,64)
+        rounds=[]
+        for i in range(8):
+            order=[baseline,updated] if i%2==0 else [updated,baseline]
+            both=[bench(fn,512) for fn in order]
+            rounds.append(both if i%2==0 else both[::-1])
+        need(len(rounds)==8 and all(min(row)>0 for row in rounds),"reader timing")
+        print("WAKE_READER_CPU rounds=8 samples=512 ns",json.dumps(rounds,separators=(",",":")),flush=True)
+
+
 class WakeTrace:
     fmt = struct.Struct("<QQQQQIB")
     limit = 60000
@@ -2623,14 +2750,15 @@ class WakeTrace:
         self.buf = bytearray(self.limit*self.fmt.size)
         self.run_fd = files.fds[(tid,"schedstat")][0]
         self.stat_fd = files.fds[(tid,"stat")][0]
+        need(type(tid) is int and tid>0, "wake task identity")
         self.tid = tid
+        self.prefix = str(tid) + " ("
         self.allowed = set(allowed)
         self.n = self.cost = self.next = self.size = 0
         self.origin = None
 
     def append(self,lo,hi,counters,record,size):
-        last_cpu(record,self.tid,self.allowed)
-        state = record.rsplit(") ",1)[1][0]
+        state = wake_state(record,self.prefix,self.allowed)
         need(len(counters)==3 and all(type(x) is int and 0<=x<2**64 for x in counters)
              and 0<lo<=hi<2**64 and lo>=self.next and self.size<=size<2**22
              and self.n<self.limit,"wake sample")
@@ -2652,8 +2780,8 @@ class WakeTrace:
                 continue
             begin=time.thread_time_ns()
             lo=time.monotonic_ns()
-            run=refreshed(self.run_fd)
-            state=refreshed(self.stat_fd)
+            run=wake_text(self.run_fd)
+            state=wake_text(self.stat_fd)
             size=os.fstat(fd).st_size
             hi=time.monotonic_ns()
             self.append(lo,hi,tuple(map(int,run.split())),state,size)
@@ -3967,6 +4095,8 @@ def simulate(mode, run, media, verify):
     edge_controls()
     serial_controls()
     wake_controls()
+    wake_reader_controls()
+    wake_reader_cost()
     timer_controls()
     exit_controls()
     hint_controls()
