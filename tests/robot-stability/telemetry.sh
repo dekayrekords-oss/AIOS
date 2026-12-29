@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "66b95f89b6583397aadec7719dca4c7e4699fa3269ce385a46f256bf663f6b22  telemetry.rs" | sha256sum --check
+echo "f1f3193b4b23d0fa340fd7632dfc3f811bb7d1630b13214707020518a49357c5  telemetry.rs" | sha256sum --check
 export LAB_COUNT_CAPTURE="$out/count_latch.rs"
 export LAB_EDGE_WAIT="$out/edge_wait.rs"
 export ARM_LEASE_SOURCE="$out/arm_lease.rs"
@@ -93,6 +93,9 @@ wire=Path("revision-f/source/user/shared/vision_wire.rs").read_text()
 assert "sleep_ticks(camera_wait_ticks(lease.lab, lease.arm, ns, observed, published))" in vision
 assert "if pause || ns < lease.arm" in vision and "lease.live(ns)" in vision and "camera.confirms(id)" in vision
 assert "let seq = (now - self.armed_at) / PERIOD + 1;" in Path("revision-f/source/kernel/src/desktop/vision_feed.rs").read_text()
+assert vision.count("let pause = vision_fault_pause(servo, lease.lab, lease.arm, ns);") == 1
+assert vision.index("if servo != lease.servo()") < vision.index("if !lease.live(ns)") < vision.index("let pause = vision_fault_pause(") < vision.index("if pause || ns < lease.arm") < vision.index("let observed = camera.sequence()")
+assert "mode == \"vision-khz\"" in Path("revision-f/source/user/m1_ai_worker/src/main.rs").read_text()
 i=vision.index("fn camera_wait_ticks(")
 assert "pub const PERIOD: u64 = 33_333_333;" in wire
 code+=vision[i:vision.index("\n}",i)+2]+"\n"
@@ -419,6 +422,7 @@ grep -Fq 'CAMERA_REST cases=119196 eligible=1204 revoked=1204 changed=2408 endpo
 grep -Fq 'WIRE_REUSE words=65536 histories=10000' "$out/wire.log"
 grep -Fq 'READ_PEAKS windows=30000 kept=16 pages=939 mapping_rejections=5' "$out/wire.log"
 grep -Fq 'READ_PEAK_REFUSALS rejected=9 sealed=1' "$out/wire.log"
+grep -Fq 'VISION_SPLIT frames=901 pauses=13 continuous=0 boundaries=10' "$out/wire.log"
 grep -Fq 'CONTINUOUS_DESK slots=30000 frames=900 buckets=30 inferences=739 overflow=30' "$out/wire.log"
 grep -Fq 'WIRE_BATCH rows=2703 bytes=259488 marker=120' "$out/wire.log"
 grep -Fq 'WIRE_BATCH_REFUSAL shapes=6 short=192 full=1 oversized=1' "$out/wire.log"

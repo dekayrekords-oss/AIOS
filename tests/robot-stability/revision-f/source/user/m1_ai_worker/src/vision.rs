@@ -25,6 +25,13 @@ fn camera_wait_ticks(lab: bool, arm: u64, now: u64, observed: u64, published: u6
 }
 
 // camera tail begin
+// The outage experiment stalls the classifier for thirteen frame periods.
+// The continuous servo profile is a distinct experiment. Its lease and
+// launch mode must agree before reaching this predicate.
+fn vision_fault_pause(servo: bool, lab: bool, arm: u64, ns: u64) -> bool {
+    lab && !servo && (500..513).contains(&(ns.saturating_sub(arm) / PERIOD))
+}
+
 // The current exposure has been classified and published. During the
 // first half of the normal 10 ms polling tail, avoid competing with the
 // controller when no new RGB sequence is due. Four nominal 200 us ticks
@@ -137,7 +144,7 @@ pub fn run(argc: isize, argv: *const *const u8, servo: bool) -> Result<(), isize
             break;
         }
         // Independent lab fault injection. The camera and M1 keep running.
-        let pause = lease.lab && (500..513).contains(&(ns.saturating_sub(lease.arm) / PERIOD));
+        let pause = vision_fault_pause(servo, lease.lab, lease.arm, ns);
         if pause || ns < lease.arm {
             sleep_ticks(1);
             continue;

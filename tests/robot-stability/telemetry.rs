@@ -3029,3 +3029,31 @@ fn continuous_clock_and_neural_buckets() {
     }
     println!("CONTINUOUS_DESK slots=30000 frames=900 buckets=30 inferences=739 overflow=30");
 }
+
+#[test]
+fn continuous_vision_preserves_the_separate_stall_fixture() {
+    let arm = 2_401_000_000u64;
+    let begin = arm + 500 * PERIOD;
+    let end = arm + 513 * PERIOD;
+    let mut stalled = 0;
+    for period in 0..=900 {
+        let start = arm + period * PERIOD;
+        for at in [start, start + PERIOD/2, start + PERIOD - 1] {
+            let original = begin <= at && at < end;
+            assert_eq!(vision_fault_pause(false, true, arm, at), original);
+            assert!(!vision_fault_pause(true, true, arm, at));
+            assert!(!vision_fault_pause(true, false, arm, at));
+            assert!(!vision_fault_pause(false, false, arm, at));
+            stalled += usize::from(original);
+        }
+    }
+    assert_eq!(stalled, 13 * 3);
+    for (epoch, ns) in [(arm, arm - 1), (0, u64::MAX), (u64::MAX, 0),
+                        (u64::MAX, u64::MAX)] {
+        assert!(!vision_fault_pause(false, true, epoch, ns));
+        assert!(!vision_fault_pause(true, true, epoch, ns));
+    }
+    assert!(vision_fault_pause(false, true, u64::MAX - 500 * PERIOD, u64::MAX));
+    assert!(!vision_fault_pause(true, true, u64::MAX - 500 * PERIOD, u64::MAX));
+    println!("VISION_SPLIT frames=901 pauses=13 continuous=0 boundaries=10");
+}
