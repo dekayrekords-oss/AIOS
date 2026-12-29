@@ -785,6 +785,54 @@ impl Pair {
     }
 }
 
+// Desktop RGB simulation deliberately cannot arm until two seconds of
+// loading time have elapsed. Count a stuck polling interval separately
+// from the four-second wall deadline so a fast clock reader cannot spend
+// the whole watchdog before the first eligible desktop turn.
+struct PreflightPoll {
+    until: u64,
+    next: u64,
+    previous: u64,
+    remaining: u32,
+    timed: bool,
+}
+
+impl PreflightPoll {
+    const MAX_POLLS: u32 = 4_000_000;
+
+    fn new(start: u64, timed: bool) -> Self {
+        Self {
+            until: start.saturating_add(4000 * MS),
+            next: 0,
+            previous: start,
+            remaining: Self::MAX_POLLS,
+            timed,
+        }
+    }
+
+    // None closes the lease. A service turn is never replayed after a gap.
+    fn poll(&mut self, now: u64) -> Option<bool> {
+        if now >= self.until || self.remaining == 0 {
+            return None;
+        }
+        if self.timed && (self.previous == 0 || now < self.previous) {
+            return None;
+        }
+        self.previous = now;
+        let service = now >= self.next;
+        if service {
+            if self.timed && self.next != 0 {
+                // The previous service set next at least one ms later.
+                // Repeated reads or sub-ms progress earn no fresh credit.
+                self.remaining = Self::MAX_POLLS;
+            }
+            self.next = now.saturating_add(MS);
+        }
+        self.remaining -= 1;
+        Some(service)
+    }
+}
+
 pub struct Lab {
     pair: Option<Pair>,
     opened: bool,
@@ -858,14 +906,10 @@ impl Lab {
         if self.opened {
             return;
         }
-        let until = clock().saturating_add(4000 * MS);
-        let mut next = 0;
-        for _ in 0..4_000_000 {
-            let now = clock();
-            if now >= until {
-                break;
-            }
-            if now >= next {
+        let timed = lab && super::robot_port::servo() && super::robot_port::vision();
+        let mut wait = PreflightPoll::new(clock(), timed);
+        while let Some(service) = wait.poll(clock()) {
+            if service {
                 let _ = self.service(lab);
                 let Some(pair) = self.pair.as_ref() else {
                     return;
@@ -873,7 +917,6 @@ impl Lab {
                 if pair.stopping || pair.masks_seen || pair.desktop_turns[0]!=0 {
                     return;
                 }
-                next = now.saturating_add(MS);
             }
             core::hint::spin_loop();
         }

@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "1ab59bb7cae34dccb7a8e49d32f7233949473b7dd642d65046f84231c3b7e560  telemetry.rs" | sha256sum --check
+echo "cc064c2033b14a5c05f1c8ac10682e14ce07fc9f80440fcb3ac40f35030361b9  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -44,6 +44,13 @@ code+="\n"+src[i:src.index("\n}",i)+2]+"\n"
 i=src.index("fn desk_turn(")
 code+="\n"+src[i:src.index("\n}",i)+2]+"\n"
 boot=src[src.index("pub fn prepare("):src.index("pub fn service(")]
+assert src.count("struct PreflightPoll {")==src.count("impl PreflightPoll {")==1
+i=src.index("struct PreflightPoll {")
+code+="\n"+src[i:src.index("\n}",src.index("impl PreflightPoll {",i))+2]+"\n"
+assert boot.count("let timed = lab && super::robot_port::servo() && super::robot_port::vision();")==1
+assert boot.count("let mut wait = PreflightPoll::new(clock(), timed);")==1
+assert boot.count("while let Some(service) = wait.poll(clock()) {")==1
+assert boot.index("if service {") < boot.index("let _ = self.service(lab);") < boot.index("pair.revoke();")
 assert boot.count("let _ = self.service(lab);")==1
 assert "if pair.stopping || pair.masks_seen || pair.desktop_turns[0]!=0 {\n                    return;" in boot
 assert src.count("match desk_turn(")==1 and src.count("desktop_turns: [0;2],")==1
@@ -333,6 +340,8 @@ grep -Fq 'WIRE_BATCH rows=903 bytes=86688 marker=120' "$out/wire.log"
 grep -Fq 'WIRE_BATCH_REFUSAL shapes=6 short=192 full=1 oversized=1' "$out/wire.log"
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
 grep -Fq "CAMERA_ARM sequences=16" "$out/wire.log"
+grep -Fq "FAST_PREFLIGHT probes=15000001 old_stop_ms=800 arm_ms=2000 turns=1000" "$out/wire.log"
+grep -Fq "PREFLIGHT_STALL frozen=1 slow=1 backward=1 invalid=2 overflow=1 no_catchup=1" "$out/wire.log"
 grep -Fq "STAGE_CLOCK cases=96" "$out/wire.log"
 grep -Fq "DESK_TURNS modes=11 sequences=3 rejected=17" "$out/wire.log"
 grep -Fq "VIRGIN_BANK pages=313 rows=10000 branches=7" "$out/wire.log"

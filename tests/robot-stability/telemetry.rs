@@ -2540,3 +2540,68 @@ fn wire_report_agrees_with_bitwise_reference_and_retained_history() {
     }
     println!("WIRE_REUSE words=65536 histories=10000");
 }
+
+#[test]
+fn preflight_fast_polling_preserves_the_full_eligibility_window() {
+    // At 200 ns per poll the old global loop was gone after 800 ms.
+    let start = 123_456_789;
+    let deadline = start + 3000 * MS;
+    let mut original = PreflightPoll::new(start, false);
+    let mut timed = PreflightPoll::new(start, true);
+    let mut turns = 0;
+    let mut first = None;
+    let mut last = None;
+    for i in 0..=15_000_000_u64 {
+        let at = start + i * 200;
+        let due = i % 5000 == 0;
+        if i <= 4_000_000 {
+            assert_eq!(original.poll(at), (i < 4_000_000).then_some(due));
+        }
+        assert_eq!(timed.poll(at), Some(due));
+        if due && stage_open(1, true, true, deadline, at) {
+            turns += 1;
+            first.get_or_insert(at);
+            last = Some(at);
+        }
+    }
+    assert_eq!(turns, 1000);
+    assert_eq!(first, Some(start + 2000 * MS));
+    assert_eq!(last, Some(deadline - MS));
+    assert_eq!(timed.poll(start + 4000 * MS - 1), Some(true));
+    assert_eq!(timed.poll(start + 4000 * MS), None);
+    println!("FAST_PREFLIGHT probes=15000001 old_stop_ms=800 arm_ms=2000 turns=1000");
+}
+
+#[test]
+fn preflight_stalls_regression_and_overflow_stay_bounded() {
+    let start = 29 * MS;
+    for frozen in [true, false] {
+        let mut wait = PreflightPoll::new(start, true);
+        for i in 0..4_000_000_u64 {
+            // Even a clock advancing by one ns every four reads never
+            // reaches the next service in this interval.
+            let at = start + if frozen { 0 } else { i / 4 };
+            assert_eq!(wait.poll(at), Some(i == 0));
+        }
+        assert_eq!(wait.poll(start + MS), None);
+    }
+    let mut wait = PreflightPoll::new(start, true);
+    assert_eq!(wait.poll(start), Some(true));
+    assert_eq!(wait.poll(start + MS - 1), Some(false));
+    assert_eq!(wait.poll(start + MS - 2), None);
+    assert_eq!(PreflightPoll::new(0, true).poll(1), None);
+    assert_eq!(PreflightPoll::new(1, true).poll(0), None);
+    let mut edge = PreflightPoll::new(u64::MAX - 2, true);
+    assert_eq!(edge.poll(u64::MAX - 2), Some(true));
+    assert_eq!(edge.poll(u64::MAX - 1), Some(false));
+    assert_eq!(edge.poll(u64::MAX), None);
+    let mut drift = PreflightPoll::new(start, true);
+    assert_eq!(drift.poll(start), Some(true));
+    let jump = start + 1500 * MS + 3;
+    assert_eq!(drift.poll(jump), Some(true));
+    assert_eq!(drift.poll(jump), Some(false));
+    assert_eq!(drift.poll(jump + MS - 1), Some(false));
+    assert_eq!(drift.poll(jump + MS), Some(true));
+    assert_eq!(drift.poll(start + 4000 * MS + 1), None);
+    println!("PREFLIGHT_STALL frozen=1 slow=1 backward=1 invalid=2 overflow=1 no_catchup=1");
+}
