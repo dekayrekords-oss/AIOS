@@ -6,6 +6,10 @@ use super::{
 };
 use aios_text_render::Surface;
 
+// Complete observation from the frame ID to the bottom of the detail
+// line, including the 192 by 128 image, classification and speed cap.
+#[cfg(any(test, target_os = "uefi"))]
+pub const CAMERA_BAND: super::wm::Rect = super::wm::Rect::new(16, 332, 472, 181);
 pub(super) const ONE_SCREEN: usize = 112;
 pub(super) const BASE: usize = 128;
 pub(super) const WIDTH: usize = 488;
@@ -177,13 +181,14 @@ impl Panel {
         painted: bool,
         transferred: usize,
         now: u64,
+        #[cfg(target_os = "uefi")] window: super::wm::WinId,
     ) {
         if self.dirty && painted && transferred > 0 {
             self.dirty = false;
             if self.native {
                 #[cfg(target_os = "uefi")]
                 if self.waiting_paint {
-                    self.lab.presented(transferred);
+                    self.lab.presented(transferred, window);
                 }
                 self.waiting_paint = false;
                 return;

@@ -902,10 +902,12 @@ impl Lab {
     pub(super) fn vision(&self) -> Option<&Feed> {
         self.pair.as_ref()?.sight.as_ref().map(|v| &v.feed)
     }
-    pub fn presented(&mut self, transferred: usize) {
+    pub fn presented(&mut self, transferred: usize, window: super::wm::WinId) {
         let now = clock();
         if let Some(v) = self.pair.as_mut().and_then(|p| p.sight.as_mut()) {
-            v.feed.presented(self.last, now)
+            // Keep panel throughput and transport independent of camera credit.
+            let visible = super::wm::client_region_visible(window, super::robot_view::CAMERA_BAND);
+            v.feed.present_panel(self.last, now, visible);
         }
         let age = now.saturating_sub(self.drawn_stamp);
         self.transfer[super::slide_page::bin(age)] += 1;

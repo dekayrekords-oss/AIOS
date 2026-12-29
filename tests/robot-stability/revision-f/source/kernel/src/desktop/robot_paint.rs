@@ -189,9 +189,9 @@ pub(super) fn damage_for(
     // now immediately precede the assistant's motion line. Pixels still
     // transfer sequentially, without claiming an atomic display swap.
     if let Content::Camera(feed) = mode {
-        let ok = if feed.is_some_and(|v| v.repeats_picture()) {
+        let ok = if feed.is_some_and(|v| v.retained_picture()) {
             // Only the age line and the ROS/M1/chat readout can change
-            // within the same fresh, already displayed camera receipt.
+            // within the same fresh, fully drawn camera observation.
             area(228, 418, WIDTH - 228, 14) && area(16, 499, WIDTH - 16, 14)
         } else {
             area(0, 324, WIDTH, HEIGHT - 324)
@@ -463,14 +463,14 @@ pub(super) fn refresh(p: &Panel, s: &mut Surface<'_>, prior: Option<(Frame, u16)
     draw(p, s)
 }
 
-// Only the same accepted picture on top of a clean acknowledged window
-// can be kept. An earlier failed display invalidates the caller's prior.
+// Only a complete, retained client can be reused. A failed transfer
+// invalidates the caller's prior even if the receipt is still fresh.
 pub(super) fn servo_draw_for(
     p: &Panel, s: &mut Surface<'_>, mode: Content<'_>, prior: Option<(Frame, u16)>,
 ) -> bool {
     let repeat = matches!((prior, p.current, mode),
         (Some((old, _)), Some(new), Content::Camera(Some(f)))
-            if p.native && !p.gap && p.used != 0 && new.tick > old.tick && f.repeats_picture());
+            if p.native && !p.gap && p.used != 0 && new.tick > old.tick && f.retained_picture());
     render(p, s, mode, repeat)
 }
 

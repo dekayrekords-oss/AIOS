@@ -568,3 +568,273 @@ fn retained_header_matches_full_camera_and_retries() {
     assert!(f.repeats_picture());
     assert_eq!(f.view().unwrap().reading, reading);
 }
+
+#[test]
+fn camera_credit_requires_uncovered_pixels() {
+    use aios_text_render::{PixelFormat, Surface};
+    use robot_paint::{draw_for, servo_damage_for, servo_draw_for, Content};
+    use robot_view::CAMERA_BAND;
+    use wm::{Compositor, Rect, ScreenInfo, WinId};
+
+    // Check real client pixels underneath a front window. The transfer size
+    // by itself is identical even if none of the observation reaches scanout.
+    for fmt in [PixelFormat::GOP_BGR, PixelFormat::GOP_RGB, PixelFormat::Bgra8888] {
+        let pages = Pages::new();
+        let (cam, book) = (pages.camera(), pages.journal());
+        let mut feed = vision_feed::Feed::new().unwrap();
+        feed.service(cam, book, ARM, false, ARM, Some(&parked_joint(8, ARM, 67911)));
+        let mut rgb = [0; PIXELS];
+        let id = cam.newer(0, &mut rgb).unwrap();
+        let pred = classify(&rgb, WEIGHTS);
+        let reading = Reading { id, start: ARM + 12000, end: ARM + 223000, pred };
+        let mut row = [0; vision_wire::WIDTH];
+        row[0] = book.total() + 1;
+        row[1..9].copy_from_slice(&reading.words());
+        (row[9], row[10]) = limit(pred);
+        row[11] = 9;
+        row[12] = ARM + MS;
+        book.push(&row);
+        feed.drain(book);
+        feed.select(book, 9, ARM + 2 * MS);
+        assert_eq!(feed.view().unwrap().reading, reading);
+        let mut p = robot_view::Panel::new();
+        p.mock_open();
+        p.native = true;
+        p.used = 1;
+        p.current = Some(robot_packet::Frame {
+            tick: 9, position: 68, goal: 211, speed: 20, age_ms: 2, flags: 0, net_age_ms: 1,
+        });
+        p.history[0] = 68;
+        let mut wm = Compositor::new(ScreenInfo::new(1280, 800, fmt)).unwrap();
+        let frame = Rect::new(13, 231, 490, 546);
+        let robot = wm.create_window("Robot", frame).unwrap();
+        let cover = wm.create_window("Cover", frame).unwrap();
+        wm.with_window_surface(cover, |s| s.clear(0xff608521)).unwrap();
+        let client = wm.window_client_rect(robot).unwrap();
+        let visible = |w: &Compositor| w.client_region_visible(robot, CAMERA_BAND);
+        let send = |w: &mut Compositor| w.compose_and_present(|r, _, _| r.pixels);
+        let mut now = ARM + 3 * MS;
+        // Compare every pixel of the full image and all text against a fresh
+        // render. Screen comparison also checks the exact overlay location.
+        let band_pixels = |w: &mut Compositor, p: &robot_view::Panel,
+                           f: &vision_feed::Feed, overlay: Option<(i32, i32, u32)>| {
+            let mut full = vec![0u32; 488 * 524];
+            let mut surface = Surface::new(&mut full, 488, 524, 488, fmt).unwrap();
+            assert!(draw_for(p, &mut surface, Content::Camera(Some(f))));
+            w.with_window_surface(robot, |s| {
+                for j in CAMERA_BAND.y..CAMERA_BAND.bottom() {
+                    let y = j as usize;
+                    let row = s.row(y).unwrap();
+                    assert_eq!(&row[16..488], &full[y * 488 + 16..(y + 1) * 488]);
+                }
+            }).unwrap();
+            let mut overlaid = 0;
+            for j in CAMERA_BAND.y..CAMERA_BAND.bottom() {
+                for i in CAMERA_BAND.x..CAMERA_BAND.right() {
+                    let (x, y) = (client.x + i, client.y + j);
+                    let mut expected = full[j as usize * 488 + i as usize];
+                    if let Some((_, _, pixel)) = overlay.filter(|&(a, b, _)| a == x && b == y) {
+                        assert_ne!(pixel, expected);
+                        expected = pixel;
+                        overlaid += 1;
+                    }
+                    assert_eq!(w.back_buffer()[y as usize * 1280 + x as usize], expected,
+                               "camera mismatch at {x},{y}");
+                }
+            }
+            assert_eq!(overlaid, usize::from(overlay.is_some()));
+        };
+        wm.damage_all();
+        assert_eq!(send(&mut wm), 1280 * 800);
+        let before = wm.back_buffer().to_vec();
+        assert_eq!(wm.with_window_surface(robot, |s| {
+            draw_for(&p, s, Content::Camera(Some(&feed)))
+        }), Some(true));
+        assert!(wm.damage_window_rect(robot, Rect::new(0, 128, 488, 396)));
+        assert_eq!(send(&mut wm), 488 * 396);
+        assert!(wm.back_buffer() == &before[..]);
+        assert!(!visible(&wm));
+        assert!(!feed.present_panel(9, now, visible(&wm)));
+        assert!(!feed.repeats_picture());
+        assert!(feed.retained_picture());
+        // Retention alone never authorizes a partial draw on a reset surface.
+        let mode = Content::Camera(Some(&feed));
+        let mut damage = Vec::new();
+        assert!(servo_damage_for(&p, None, mode, |r| { damage.push(r); true }));
+        assert_eq!(damage.as_slice(), &[Rect::new(0, 128, 488, 396)]);
+        let mut reset = vec![0x62748137; 488 * 524];
+        let mut reference = reset.clone();
+        assert!(servo_draw_for(&p, &mut Surface::new(&mut reset, 488, 524, 488, fmt).unwrap(),
+                                mode, None));
+        assert!(draw_for(&p, &mut Surface::new(&mut reference, 488, 524, 488, fmt).unwrap(), mode));
+        assert!(reset == reference && !feed.repeats_picture());
+        assert!(wm.raise(robot));
+        assert_eq!(wm.compose_and_present(|r, _, _| r.pixels - 1), 0);
+        assert!(!feed.repeats_picture());
+        assert_eq!(send(&mut wm), 1280 * 800);
+        assert!(visible(&wm));
+        band_pixels(&mut wm, &p, &feed, None);
+        for y in client.y + 352..client.y + 480 {
+            for x in client.x + 18..client.x + 210 {
+                let i = y as usize * 1280 + x as usize;
+                assert_eq!(wm.window_at(x, y), Some(robot));
+                assert_ne!(wm.back_buffer()[i], before[i]);
+            }
+        }
+        assert!(!feed.present_panel(9, ARM + MS, visible(&wm)));
+        assert!(!feed.present_panel(9, id.ns + vision_wire::TTL, visible(&wm)));
+        assert!(!feed.repeats_picture() && !feed.retained_picture());
+        // Repaint the complete observation below a peer covering one pixel.
+        let x = client.x + CAMERA_BAND.right();
+        let y = client.y + CAMERA_BAND.bottom();
+        // A non-focusing panel cannot cause the fallback whole-window focus
+        // repaint. The covered pixel is inside the photo, away from both
+        // always-changing text strips. Paint a color guaranteed to differ.
+        let (px, py) = (client.x + 97, client.y + 401);
+        let index = py as usize * 1280 + px as usize;
+        let original = wm.back_buffer()[index];
+        let ink = original ^ 0x000f55af;
+        assert_eq!(wm.focused(), Some(cover));
+        assert_eq!(wm.window_at(px, py), Some(robot));
+        let edge = wm.create_window_with("Dot", Rect::new(px, py, 1, 1),
+                                         wm::WindowKind::Panel).unwrap();
+        wm.with_window_surface(edge, |s| s.clear(ink)).unwrap();
+        assert_eq!(wm.focused(), Some(cover));
+        assert_eq!(wm.window_at(px, py), Some(edge));
+        let top = Some((x - 1, y - 1, wm::Theme::DEFAULT.border_focused.to_pixel(fmt)));
+        let photo = Rect::new(18, 352, 192, 128);
+        let mut first_area = 0usize;
+        let mut kept_area = 0usize;
+        for turn in 0..=8 {
+            let mut next = p.current.unwrap();
+            let prior = if turn == 0 { None } else { Some((next, p.history[0])) };
+            next.tick += 1;
+            next.age_ms += 1;
+            p.current = Some(next);
+            now += MS;
+            feed.select(book, next.tick as u64, now - 1);
+            let mode = Content::Camera(Some(&feed));
+            let mut marked = Vec::new();
+            assert!(servo_damage_for(&p, prior, mode, |r| {
+                marked.push(r);
+                wm.damage_window_rect(robot, r)
+            }));
+            let marked_area: usize = marked.iter().map(|r| r.w as usize * r.h as usize).sum();
+            if turn == 0 {
+                assert_eq!(marked.as_slice(), &[Rect::new(0, 128, 488, 396)]);
+                first_area = marked_area;
+            } else {
+                assert!(marked.iter().all(|r| r.intersect(&photo).is_none()));
+                assert!(marked_area < first_area / 4);
+                kept_area += marked_area;
+            }
+            assert_eq!(wm.with_window_surface(robot, |s| servo_draw_for(&p, s, mode, prior)),
+                       Some(true));
+            assert!(send(&mut wm) > 0 && !visible(&wm));
+            band_pixels(&mut wm, &p, &feed, Some((px, py, ink)));
+            assert!(!feed.present_panel(next.tick as u64, now, visible(&wm)));
+            assert!(feed.retained_picture() && !feed.repeats_picture());
+        }
+        println!("RETAINED_PANEL full={first_area} repeats=8 marked={kept_area} pixels={}",
+                 CAMERA_BAND.w * CAMERA_BAND.h);
+        assert!(wm.destroy_window(edge));
+        assert_eq!(wm.focused(), Some(cover));
+        assert_eq!(wm.window_at(px, py), Some(robot));
+        assert_eq!(wm.back_buffer()[index], ink);
+        // Only reveal damage can restore the photo pixel during this motion update.
+        let mut next = p.current.unwrap();
+        let prior = Some((next, p.history[0]));
+        next.tick += 1;
+        next.net_age_ms += 1;
+        p.current = Some(next);
+        now += MS;
+        feed.select(book, next.tick as u64, now - 1);
+        let mode = Content::Camera(Some(&feed));
+        assert!(servo_damage_for(&p, prior, mode, |r| {
+            assert!(r.intersect(&photo).is_none());
+            wm.damage_window_rect(robot, r)
+        }));
+        assert_eq!(wm.with_window_surface(robot, |s| servo_draw_for(&p, s, mode, prior)), Some(true));
+        let copied = wm.compose_and_present(|r, _, _| {
+            let mut hits = 0;
+            for part in r.rects() {
+                if (part.x..part.x + part.w).contains(&(px as usize))
+                    && (part.y..part.y + part.h).contains(&(py as usize))
+                {
+                    assert_eq!((part.w, part.h), (1, 1));
+                    hits += 1;
+                }
+            }
+            assert_eq!(hits, 1);
+            r.pixels
+        });
+        assert!(copied > 0 && visible(&wm));
+        assert_eq!(wm.back_buffer()[index], original);
+        band_pixels(&mut wm, &p, &feed, None);
+        let tick = next.tick as u64;
+        assert!(feed.present_panel(tick, now, visible(&wm)));
+        assert!(feed.repeats_picture());
+        assert!(!feed.present_panel(tick, now + 1, visible(&wm)));
+        assert_eq!(send(&mut wm), 0);
+        // A single pixel of the peer frame (including its chrome) suffices.
+        for (dx, dy, shown) in [(0, -1, true), (-1, 0, true), (-1, -1, false)] {
+            let peer = wm.create_window("Edge", Rect::new(x + dx, y + dy, 120, 96)).unwrap();
+            assert!(send(&mut wm) > 0);
+            assert_eq!(visible(&wm), shown);
+            assert_eq!(wm.window_at(x - 1, y - 1) == Some(robot), shown);
+            band_pixels(&mut wm, &p, &feed, if shown { None } else { top });
+            assert!(!feed.present_panel(tick, now + 2, shown));
+            assert_eq!(feed.repeats_picture(), shown);
+            assert!(wm.destroy_window(peer));
+        }
+        assert!(!feed.repeats_picture());
+        assert!(send(&mut wm) > 0 && visible(&wm));
+        // Re-exposing an already credited image cannot add a second receipt.
+        assert!(!feed.present_panel(tick, now + 3, visible(&wm)));
+        assert!(feed.repeats_picture());
+        wm.set_cursor_visible(true);
+        wm.set_pointer(x - 1, y - 1);
+        assert!(send(&mut wm) > 0 && !visible(&wm));
+        band_pixels(&mut wm, &p, &feed,
+            Some((x - 1, y - 1, wm::Theme::DEFAULT.cursor_outline.to_pixel(fmt))));
+        // Only a transparent corner of the sprite overlaps the camera band.
+        wm.set_pointer(client.x + CAMERA_BAND.x - 11, y - 1);
+        assert!(send(&mut wm) > 0 && visible(&wm));
+        band_pixels(&mut wm, &p, &feed, None);
+        let mut sprite = [[0u8; wm::CURSOR_W]; wm::CURSOR_H];
+        sprite[wm::CURSOR_H - 1][wm::CURSOR_W - 1] = 2;
+        assert!(wm.set_cursor_sprite(&sprite));
+        assert!(wm.set_cursor_hotspot(2, 3));
+        let (ox, oy) = (client.x + CAMERA_BAND.x, client.y + CAMERA_BAND.y);
+        let a = ox + 3 - wm::CURSOR_W as i32;
+        let b = oy + 4 - wm::CURSOR_H as i32;
+        wm.set_pointer(a, b);
+        assert!(send(&mut wm) > 0 && !visible(&wm));
+        band_pixels(&mut wm, &p, &feed, Some((ox, oy, wm::Theme::DEFAULT.cursor_fill.to_pixel(fmt))));
+        wm.set_pointer(a, b - 1);
+        assert!(send(&mut wm) > 0 && visible(&wm));
+        band_pixels(&mut wm, &p, &feed, None);
+        wm.set_cursor_visible(false);
+        assert!(!wm.client_region_visible(WinId::INVALID, CAMERA_BAND));
+        for bad in [
+            Rect::new(0, 0, 0, 1), Rect::new(0, 0, 1, 0),
+            Rect::new(-1, 0, 1, 1), Rect::new(0, 0, u32::MAX, 1),
+            Rect::new(i32::MAX, i32::MAX, 2, 2), Rect::new(487, 523, 2, 2),
+        ] {
+            assert!(!wm.client_region_visible(robot, bad));
+        }
+        // A clipped client still accepts the damage mark. Other damage can
+        // make the transfer positive even when this entire band is offscreen.
+        for (x, y) in [(-18, 231), (792, 231), (13, 267), (13, 500), (13, -354)] {
+            let edge = wm.create_window("Clipped", Rect::new(x, y, 490, 546)).unwrap();
+            assert!(wm.damage_window_rect(edge, CAMERA_BAND));
+            assert!(wm.damage_window(cover));
+            assert!(send(&mut wm) > 0);
+            assert!(!wm.client_region_visible(edge, CAMERA_BAND));
+            assert!(wm.destroy_window(edge));
+        }
+        assert!(wm.destroy_window(robot));
+        assert!(!visible(&wm));
+        wm.dispose();
+    }
+}

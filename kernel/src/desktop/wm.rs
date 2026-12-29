@@ -1259,6 +1259,41 @@ impl Compositor {
         self.index_of(win).map(|i| self.windows[i].client_rect())
     }
 
+    /// Called by the desktop immediately after a complete transfer. Damage
+    /// alone says nothing about which window supplied the final pixels.
+    #[cfg(any(test, target_os = "uefi"))]
+    pub fn client_region_visible(&self, win: WinId, local: Rect) -> bool {
+        let Some(i) = self.index_of(win) else { return false };
+        let client = self.windows[i].client_rect();
+        if local.is_empty() || local.x < 0 || local.y < 0
+            || (local.x as u32).saturating_add(local.w) > client.w
+            || (local.y as u32).saturating_add(local.h) > client.h
+        {
+            return false;
+        }
+        let (Some(x), Some(y)) = (client.x.checked_add(local.x), client.y.checked_add(local.y))
+        else { return false };
+        let area = Rect::new(x, y, local.w, local.h);
+        if area.clip_to_screen(&self.screen) != Some(area)
+            || self.windows[i + 1..].iter().any(|w| w.frame.intersect(&area).is_some())
+        {
+            return false;
+        }
+        if self.cursor_visible {
+            let sprite = Self::cursor_rect(self.pointer.x, self.pointer.y, self.cursor_hot);
+            if let Some(overlap) = sprite.intersect(&area) {
+                for cy in overlap.y..overlap.bottom() {
+                    for cx in overlap.x..overlap.right() {
+                        if self.cursor_sprite[(cy - sprite.y) as usize][(cx - sprite.x) as usize] != 0 {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// The title of `win`.
     #[cfg(test)]
     pub fn window_title(&self, win: WinId) -> Option<&str> {
@@ -2432,6 +2467,12 @@ pub fn window_rect(win: WinId) -> Option<Rect> {
 /// See [`Compositor::window_client_rect`].
 pub fn window_client_rect(win: WinId) -> Option<Rect> {
     with(|c| c.window_client_rect(win)).flatten()
+}
+
+/// A refused borrow cannot prove which window was visible.
+#[cfg(target_os = "uefi")]
+pub(super) fn client_region_visible(win: WinId, local: Rect) -> bool {
+    with(|c| c.client_region_visible(win, local)).unwrap_or(false)
 }
 
 /// See [`Compositor::window_title`]. Clones the title out of the global.
