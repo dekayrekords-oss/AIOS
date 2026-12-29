@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "efa464597cb014f0d73f1b7fd230368867e62b8219d68df4a1634240607f2d78",
+    "runner.py": "af234d37f533dcb30e32ffe3c7a3c88aa2aee72e95e9af4e95a06f2b834b2ffb",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -2247,7 +2247,7 @@ def pit_record(raw):
     return i,b,h,ob,oh
 
 
-def pit_bounds(raw):
+def pit_bounds(raw, measured=False):
     # First validate the complete deployed timer and scheduler transcript.
     chosen=pit_record(raw)
     tags=(b"[SERVO] edges ",b"[SERVO] raw_median ",b"[SERVO] ref ")
@@ -2255,6 +2255,9 @@ def pit_bounds(raw):
     need([raw.count(t) for t in tags]==[3,1,3] and len(rows)==7,"edge record counts")
     outer=[]
     spans=[]
+    mids=[]
+    if measured:
+        stamps,edge_choice=phase_rows(raw)
     for idx in range(3):
         m=re.fullmatch(rb"\[SERVO\] edges i=(\d) total=(\d{1,20}) pre=(\d{1,20}) post=(\d{1,20}) "
                        rb"low=(\d{1,20}) high=(\d{1,20}) bus=(\d{1,12}) hz=(\d{1,12})",rows[idx])
@@ -2265,8 +2268,19 @@ def pit_bounds(raw):
         cycles,freq,selected,polls=map(int,t.groups())
         shortest,longest=c-b,d-a
         need(polls>=2 and (total-shortest)*200<=shortest and
-             cycles==(shortest+longest)//2 and bus==freq and
+             bus==freq and
              hz==total*1193182//47727 and 10**6<=selected<=hz<=10**11,"edge calculation")
+        mid=(shortest+longest)//2
+        midhz=mid*1193182//47727
+        if measured:
+            check_fit(stamps[idx],shortest,longest,cycles)
+            need(10**6<=midhz<=hz,"edge midpoint rate")
+            for x,y in mids:
+                need(all(200*abs(p-q)<=min(p,q)
+                         for p,q in [(x,bus),(y,midhz),(x*midhz,bus*y)]),"unstable midpoint pair")
+            mids.append((bus,midhz))
+        else:
+            need(cycles==mid,"legacy midpoint")
         for x,y in outer:
             need(all(200*abs(p-q)<=min(p,q)
                      for p,q in [(x,bus),(y,hz),(x*hz,bus*y)]),"unstable outer pair")
@@ -2274,6 +2288,9 @@ def pit_bounds(raw):
         spans.append((shortest,longest,total-cycles))
     i=sorted(range(3),key=lambda k:outer[k][1])[1]
     need(rows[3]==b"[SERVO] raw_median i=%d hz=%d"%(i,outer[i][1]),"wrong raw median")
+    if measured:
+        j=sorted(range(3),key=lambda k:mids[k][1])[1]
+        need(edge_choice==(j,mids[j][1]),"edge median selection")
     return i,chosen[0],*spans[chosen[0]]
 
 
@@ -2316,6 +2333,72 @@ def pit_bound_controls(make):
     print("PIT_EDGES_CONTROLS valid=2 refused=%d"%len(invalid),flush=True)
 
 
+def phase_rows(raw):
+    tags=(b"[SERVO] phase ",b"[SERVO] edge_median ",b"[SERVO] edges ",b"[SERVO] raw_median ",
+          b"[SERVO] ref ",b"[SERVO] median ",b"[APIC] timer:",b"[ONBOARD] sched ")
+    rows=[s for s in raw.splitlines() if s.startswith(tags)]
+    order=[0,0,0,1,2,2,2,3,4,4,4,5,6,7]
+    need(len(rows)==len(order) and all(s.startswith(tags[k]) for s,k in zip(rows,order)) and
+         raw.count(tags[0])==3 and raw.count(tags[1])==1, "phase order")
+    stamps=[]
+    for i in range(3):
+        m=re.fullmatch(rb"\[SERVO\] phase i=(\d) n=64 short=(\d{1,20}) long=(\d{1,20}) ticks=(\d{1,10}) "
+                       rb"lo=(\d{1,20}) hi=(\d{1,20}) cycles=(\d{1,20})",rows[i])
+        need(m is not None and int(m[1])==i,"count latch fields")
+        stamps.append(tuple(map(int,m.groups()[1:])))
+    m=re.fullmatch(rb"\[SERVO\] edge_median i=(\d) hz=(\d{1,12})",rows[3])
+    need(m is not None,"count median fields")
+    return stamps,tuple(map(int,m.groups()))
+
+
+def check_fit(sample,shortest,longest,cycles):
+    a,b,delta,lo,hi,selected=sample
+    need(0<a<b<2**64 and b<=64*shortest and 64*30000<=delta<=64*45000,
+         "count latch span")
+    low=max(shortest,(a*47727)//(delta+64))
+    high=min(longest,-(-b*47727//(delta-64)))
+    guess=((a+b)*47727+delta)//(2*delta)
+    need(0<low==lo<=hi==high and 200*(hi-lo)<=lo and
+         selected==cycles==min(hi,max(lo,guess)),"count fit")
+
+
+def phase_controls(make):
+    def build(offset):
+        mid=80000000
+        hz=lambda n:n*1193182//47727
+        cycles=mid+offset
+        delta=64*38000
+        avg=(cycles*delta)//47727
+        rows=[b"[SERVO] phase i=%d n=64 short=%d long=%d ticks=%d lo=%d hi=%d cycles=%d" %
+              (i,avg-32,avg+32,delta,mid-28,mid+28,cycles) for i in range(3)]
+        rows+=[b"[SERVO] edge_median i=1 hz=%d"%hz(mid)]
+        rows+=[b"[SERVO] edges i=%d total=%d pre=12 post=28 low=%d high=%d bus=%d hz=%d" %
+               (i,mid+140,mid,mid+40,hz(40000000),hz(mid+140)) for i in range(3)]
+        rows+=[b"[SERVO] raw_median i=1 hz=%d"%hz(mid+140)]
+        return b"\r\n".join(rows)+b"\r\n"+make([(40000000,cycles)]*3)
+    x=build(7)
+    for delta in (-28,-9,0,7,28):
+        need(pit_bounds(build(delta),True)==(1,1,79999972,80000028,140-delta),
+             "valid two-phase record")
+    wrong=[x+x,build(29),build(-29),x.split(b"\n",1)[1],x.replace(b"n=64",b"n=63",1),
+           x.replace(b"short=",b"short=-",1),x.replace(b"long=",b"long=9",1),
+           x.replace(b"ticks=2432000",b"ticks=63",1),x.replace(b"lo=79999972",b"lo=79999973",1),
+           x.replace(b"hi=80000028",b"hi=80000027",1),x.replace(b"edge_median i=1",b"edge_median i=0"),
+           x.replace(b"edge_median",b"edge_other"),x.replace(b"cycles=80000007",b"cycles=80000008",1),
+           x.replace(b"phase i=0",b"phase i=2",1),x.replace(b"short=",b"short=18446744073709551616",1),
+           x.replace(b"short=",b"short=0 ",1), x.replace(b"ticks=2432000",b"ticks=2439999",1),
+           x.replace(b"edge_median i=1 hz=",b"edge_median i=1 hz=9",1)]
+    for bad in wrong:
+        need(bad!=x,"unmodified phase control")
+        try:
+            pit_bounds(bad,True)
+        except RuntimeError:
+            continue
+        raise AssertionError("invalid counter transcript")
+    need(len(wrong)==18,"count controls")
+    print("PHASE_CONTROLS valid=5 refused=18",flush=True)
+
+
 def pit_controls():
     def make(steps):
         def hz(n):return n*1193182//47727
@@ -2350,6 +2433,7 @@ def pit_controls():
             continue
         raise RuntimeError("false clock receipt")
     print("PIT_CONTROLS valid=2 refused=%d"%len(invalid),flush=True)
+    phase_controls(make)
     pit_bound_controls(make)
 
 
@@ -2770,7 +2854,7 @@ def retired(run):
     need(len(billing)==raw.count(b"[ONBOARD] in_place=")==1 and
          raw.index(b"[ONBOARD] activation_done=")<raw.index(b"[ONBOARD] in_place=")<
          raw.index(CLOSED),"retired billing")
-    print("PIT_BOUNDS",*pit_bounds(raw),flush=True)
+    print("PIT_BOUNDS",*pit_bounds(raw,True),flush=True)
     print("PIT_RECORD",*pit_record(raw),flush=True)
     print("ACK_RECORD",*acknowledged(raw),flush=True)
     continued,youngest,oldest=continued_slice(raw)

@@ -2866,7 +2866,7 @@ mod timer_span_trials {
                 WRITE.with(|k|k.set(0));
                 FROZEN.with(|k|k.set(frozen));
                 FEED.with(|k|k.set((vals,0)));
-                let sample=lab_pit_wait(47727,1_000_000_000);
+                let sample=lab_pit_wait(47727,1_000_000_000,|_,_| true);
                 let count=PIT_POLLS.load(Ordering::Relaxed) as usize;
                 assert_eq!(WRITE.with(|k|k.get()),3+count);
                 assert_eq!(FEED.with(|k|k.get().1),count);
@@ -2882,5 +2882,109 @@ mod timer_span_trials {
             assert_eq!(PIT_POLLS.load(Ordering::Relaxed),200000);
             println!("CLOCK_PORT cap=200000 valid=1 rejected=5 real_io=0");
         }
+    }
+}
+
+// The production estimator with synthesized, exactly known tick rates.
+// Vary transaction length, position, count rounding and reference error.
+#[test]
+fn running_counter_interval_encloses_the_original_tick_ratio() {
+    let mut n=0;
+    for factor in [128u64,521,1000,2763,4000,7391] {
+        for uncertainty in 1..=12u64 {
+            for bias in 0..=12u64 {
+                for phase in [0u64,3,10,53] {
+                    let hz=factor*1_193_182;
+                    let nominal=hz*(9940+bias*10)/10000;
+                    let actual=47_727*factor;
+                    let zero=7_000_000_000;
+                    let post=zero+factor;
+                    let edges=[zero-factor,post,zero+actual-16*factor,zero+actual+16*factor];
+                    let mut z=LabPhase::default();
+                    let mut first=Vec::new();
+                    let mut second=Vec::new();
+                    for j in 0..128 {
+                        let us=2000+32000*(j/64)+47*(j%64);
+                        let before=post+(us*nominal+999999)/1_000_000+phase;
+                        let after=before+factor*uncertainty/8;
+                        let captured=before+(after-before)*(1+j%11)/12;
+                        let value=47727-((captured-zero)/factor) as u16;
+                        assert!(z.observe(nominal,post,before,||(before,after,value)));
+                        assert_eq!(z.n,j as usize+1);
+                        if j<64 {first.push((before,after,value));}
+                        else {second.push((before,after,value));}
+                    }
+                    let [a,b,q,lo,hi,selected]=z.fit(edges).unwrap();
+                    let mut sum=[0u64;3];
+                    for (x,y) in first.iter().zip(&second) {
+                        sum[0]+=y.0-x.1;
+                        sum[1]+=y.1-x.0;
+                        sum[2]+=u64::from(x.2-y.2);
+                    }
+                    assert_eq!([a,b,q],sum);
+                    assert!(lo<=actual && actual<=hi && lo<=selected && selected<=hi);
+                    assert!(selected.abs_diff(actual)*10_000<=actual);
+                    assert!(z.observe(nominal,post,edges[2],||panic!("extra latch")));
+                    assert_eq!(z.n,128);
+                    assert_eq!(z.fit([zero-factor,post,zero+actual+150*factor,zero+actual+151*factor]),None);
+                    assert_eq!(z.fit([zero-factor,post,z.last-1,zero+actual+16*factor]),None);
+                    n+=1;
+                }
+            }
+        }
+    }
+    assert_eq!(n,3744);
+    println!("PHASE_ORACLE ratios={} observations={} flags=bounded",n,n*128);
+}
+
+#[test]
+fn malformed_samples_cannot_commit_a_partial_measurement() {
+    let mut z=LabPhase::default();
+    let early=2_000_001;
+    assert!(z.observe(1_000_000_000,1,early-1,||panic!("too early")));
+    assert_eq!(z.n,0);
+    assert!(!z.observe(1000,9,8,||panic!("reversed")));
+    assert!(!z.observe(1_000_000_000,1,early,||(early-1,early+3,40000)));
+    for count in [0,47728,u16::MAX] {
+        assert!(!z.observe(1_000_000_000,1,early,||(early,early+2,count)));
+    }
+    assert!(!z.observe(1_000_000_000,1,early,||(early,early,40000)));
+    assert_eq!(z.sums,[[0;3];2]);
+    assert!(z.observe(1_000_000_000,1,early,||(early,early+2,40000)));
+    assert!(!z.observe(1_000_000_000,1,early,||panic!("backwards")));
+    let saved=z.sums;
+    assert!(!z.observe(1_000_000_000,1,early+50000,||(early+50000,early+50002,40001)));
+    assert_eq!(z.sums,saved);
+    assert_eq!(z.fit([1,2,42000000,42000001]),None);
+    z.sums[0][1]=u64::MAX;
+    assert!(!z.observe(1_000_000_000,1,early+50000,||(early+50000,early+50002,39999)));
+    assert_eq!(z.n,1);
+    assert_eq!(z.sums[0][0],saved[0][0]);
+    for n in [0,63,64,127,128,129,usize::MAX] {
+        z.n=n;
+        assert_eq!(z.fit([0,1,u64::MAX-1,u64::MAX]),None);
+        assert_eq!(z.fit([100,100,101,102]),None);
+    }
+    println!("PHASE_REFUSAL early=true overflow=true reversal=true incomplete=true");
+}
+
+mod phase_latch_simulation {
+    use std::cell::Cell;
+    const PIT_COMMAND:u16=0x43;
+    const PIT_CHANNEL0:u16=0x40;
+    thread_local! { static STEP:Cell<usize>=const { Cell::new(0) }; }
+    fn step()->usize {STEP.with(|s|{let n=s.get();s.set(n+1);n})}
+    fn lab_stamp()->u64 {match step(){0=>210,2=>340,_=>panic!("stamp order")}}
+    unsafe fn out8(port:u16,cmd:u8){assert_eq!((port,cmd,step()),(0x43,0,1));}
+    unsafe fn in8(port:u16)->u8{
+        assert_eq!(port,0x40);
+        match step(){3=>0x34,4=>0x12,_=>panic!("byte order")}
+    }
+    include!(env!("LAB_COUNT_CAPTURE"));
+    #[test]
+    fn stamp_the_latch_and_consume_both_bytes() {
+        assert_eq!(lab_count_latch(),(210,340,0x1234));
+        assert_eq!(step(),5);
+        println!("PHASE_IO exact=5 real_io=0");
     }
 }

@@ -351,7 +351,108 @@ fn lab_stamp() -> u64 {
     ((hi as u64) << 32) | u64::from(lo)
 }
 
-fn lab_pit_wait(ticks: u16, reference_hz: u64) -> Result<[u64; 4], super::boot_policy::Refusal> {
+// Observe the SAME running mode-0 counter through identical transactions
+// early and late in each masked lab window. The count latch does not
+// reprogram the PIT. The existing status loop still owns termination.
+#[derive(Default)]
+struct LabPhase {
+    n: usize,
+    last: u64,
+    previous: u16,
+    sums: [[u64; 3]; 2],
+}
+
+impl LabPhase {
+    fn observe(
+        &mut self,
+        hz: u64,
+        post: u64,
+        stamp: u64,
+        latch: impl FnOnce() -> (u64, u64, u16),
+    ) -> bool {
+        if stamp < post || stamp < self.last || self.n > 128 {
+            return false;
+        }
+        if self.n == 128 {
+            return true;
+        }
+        let which = self.n / 64;
+        let us = 2_000 + 32_000 * which + 47 * (self.n % 64);
+        // Nominal frequency only chooses a sample instant. The estimate
+        // below uses observed counts and stamps, never a requested rate.
+        if (stamp - post) as u128 * 1_000_000 < hz as u128 * us as u128 {
+            return true;
+        }
+        let (before, after, left) = latch();
+        if before < stamp || after <= before || !(1..=47_727).contains(&left)
+            || (self.n != 0 && left > self.previous)
+        {
+            return false;
+        }
+        let values = [before - post, after - post, u64::from(left)];
+        let mut next = self.sums[which];
+        for (dst, src) in next.iter_mut().zip(values) {
+            let Some(v) = dst.checked_add(src) else { return false; };
+            *dst = v;
+        }
+        self.sums[which] = next;
+        self.n += 1;
+        self.last = after;
+        self.previous = left;
+        true
+    }
+
+    fn fit(&self, edges: [u64; 4]) -> Option<[u64; 6]> {
+        let [pre, post, low, high] = edges;
+        if self.n != 128 || !(pre < post && post <= self.last && self.last <= low && low < high) {
+            return None;
+        }
+        let [[a, b, c], [d, e, f]] = self.sums;
+        if !(a < b && b < d && d < e && c <= 64 * 47_727 && f >= 64)
+            || e as u128 > 64 * (self.last - post) as u128
+        {
+            return None;
+        }
+        let delta = c.checked_sub(f)?;
+        if !(64 * 30_000..=64 * 45_000).contains(&delta) {
+            return None;
+        }
+        // Each elapsed count differs from its integer difference by
+        // strictly less than one tick. Sum all 64 pairs, including the
+        // widest ones, then intersect with the actual terminal edge.
+        let short = (d - b) as u128;
+        let long = (e - a) as u128;
+        let ticks = u128::from(delta);
+        let bottom = (short * 47_727 / (ticks + 64)).max(u128::from(low - post));
+        let top = ((long * 47_727 + ticks - 65) / (ticks - 64)).min(u128::from(high - pre));
+        if bottom == 0 || bottom > top || top - bottom > bottom / 200 {
+            return None;
+        }
+        // Constrained nearest estimate inside the measured intersection.
+        let fit = ((short + long) * 47_727 + ticks) / (2 * ticks);
+        let cycles = fit.clamp(bottom, top);
+        Some([d - b, e - a, delta, bottom as u64, top as u64, cycles as u64])
+    }
+}
+
+fn lab_count_latch() -> (u64, u64, u16) {
+    // SAFETY: same masked simulator-only channel 0, low/high access
+    // format. Consume both bytes before the next status operation.
+    unsafe {
+        let before = lab_stamp();
+        out8(PIT_COMMAND, 0x00);
+        let after = lab_stamp();
+        let lo = in8(PIT_CHANNEL0);
+        let hi = in8(PIT_CHANNEL0);
+        (before, after, u16::from_le_bytes([lo, hi]))
+    }
+}
+
+fn lab_pit_wait(
+    ticks: u16,
+    reference_hz: u64,
+    mut observe: impl FnMut(u64, u64) -> bool,
+) -> Result<[u64; 4], super::boot_policy::Refusal> {
     // SAFETY: same masked BSP PIT transaction as pit_wait, in the
     // explicitly selected CI image. Never synthesize a terminal count.
     unsafe {
@@ -376,7 +477,12 @@ fn lab_pit_wait(ticks: u16, reference_hz: u64) -> Result<[u64; 4], super::boot_p
             bad_clock |= edge < previous || latched <= edge;
             previous = latched;
             match status {
-                0x30 => low = edge,
+                0x30 => {
+                    low = edge;
+                    if !bad_clock && !observe(post, latched) {
+                        bad_clock = true;
+                    }
+                }
                 0xb0 => high = latched,
                 _ => {}
             }
@@ -399,12 +505,17 @@ fn lab_calibrate(prior: (u64, u64)) -> Result<(u64, u64), super::boot_policy::Re
     let mut counts = [(0u32, 0u64, 0u32); 3];
     let mut outer = [(0, 0); 3];
     let mut bounds = [[0u64; 5]; 3];
+    let mut centers = [(0u64, 0u64); 3];
+    let mut fitted = [[0u64; 6]; 3];
     for (i, pair) in samples.iter_mut().enumerate() {
+        let mut phase = LabPhase::default();
         lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
         lapic_write(LAPIC_TIMER_DIV, TIMER_DIV_BY_1);
         lapic_write(LAPIC_TIMER_INITCNT, CAL_LAPIC_START);
         let start = rdtsc();
-        let ok = lab_pit_wait(WINDOW, prior.1);
+        let ok = lab_pit_wait(WINDOW, prior.1, |post, stamp| {
+            phase.observe(prior.1, post, stamp, lab_count_latch)
+        });
         let end = rdtsc();
         let remaining = lapic_read(LAPIC_TIMER_CURCNT);
         lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
@@ -419,14 +530,23 @@ fn lab_calibrate(prior: (u64, u64)) -> Result<(u64, u64), super::boot_policy::Re
             return Err(bad);
         }
         let edges = ok?;
-        let cycles = lab_span(start, end, edges).ok_or(bad)?;
+        let mid = lab_span(start, end, edges).ok_or(bad)?;
+        centers[i] = (outer[i].0, mid.checked_mul(PIT_HZ).ok_or(bad)? / u64::from(WINDOW));
+        fitted[i] = phase.fit(edges).ok_or(bad)?;
+        let cycles = fitted[i][5];
         *pair = (outer[i].0, cycles.checked_mul(PIT_HZ).ok_or(bad)? / u64::from(WINDOW));
         let [pre, post, low, high] = edges.map(|x| x - start);
         bounds[i] = [end - start, pre, post, low, high];
         counts[i] = (CAL_LAPIC_START - remaining, cycles, PIT_POLLS.load(Ordering::Relaxed));
     }
-    // Both triplets are mandatory. Never discard a sample as an outlier.
+    // All three triplets are mandatory. Never discard a sample as an outlier.
     let raw_index = lab_choose_clock(outer).ok_or(bad)?;
+    let mid_index = lab_choose_clock(centers).ok_or(bad)?;
+    for (i, &[a, b, delta, lo, hi, clocks]) in fitted.iter().enumerate() {
+        crate::kprintln!("[SERVO] phase i={} n=64 short={} long={} ticks={} lo={} hi={} cycles={}",
+            i, a, b, delta, lo, hi, clocks);
+    }
+    crate::kprintln!("[SERVO] edge_median i={} hz={}", mid_index, centers[mid_index].1);
     for (i, &(bus, hz)) in outer.iter().enumerate() {
         let [span, pre, post, low, high] = bounds[i];
         crate::kprintln!("[SERVO] edges i={} total={} pre={} post={} low={} high={} bus={} hz={}",
