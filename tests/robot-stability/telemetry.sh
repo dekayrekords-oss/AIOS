@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "4732eb487d1754180a19e2cd8086430c06d0619ebfe707186fe3fe81f95d8a29  telemetry.rs" | sha256sum --check
+echo "d30b899d344c1b85fee743fb93347231b48c45cc107272c92368359da9689ae1  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -42,7 +42,7 @@ code+="\n"+src[i:src.index("\n}",i)+2]+"\n"
 activation=src[src.index("fn maintain("):]
 assert activation.index("if now >= self.limits[1]")<activation.index("if affinity_fault(")<activation.index("&& stage_open(")<activation.index("&& self.masks == [2, 4]")<activation.index("let group_deadline=self.limits[1];")<activation.index("start < self.limits[1]")<activation.index("self.limits[0] = start + 20 * MS;")
 proc=Path("revision-f/source/kernel/src/proc.rs").read_text()
-for token in ["const LAB_WORKERS: u32 = ", "fn lab_bsp_budget(", "fn lab_bsp_tick(", "fn lab_bsp_poll(", "fn lab_bsp_window(", "fn lab_idle_allowed(", "fn lab_ticks_advanced(", "fn lab_wait_rank(", "fn lab_loaded(", "fn lab_keep_running("]:
+for token in ["const LAB_WORKERS: u32 = ", "fn lab_bsp_budget(", "fn lab_bsp_tick(", "fn lab_bsp_poll(", "fn lab_bsp_window(", "fn lab_bsp_coast(", "fn lab_bsp_measure(", "fn lab_bsp_bin(", "fn lab_bsp_sample(", "fn lab_queue_probe(", "fn lab_queue_clear(", "fn lab_idle_allowed(", "fn lab_ticks_advanced(", "fn lab_wait_rank(", "fn lab_loaded(", "fn lab_keep_running("]:
     assert proc.count(token)==1
     i=proc.index(token)
     j=proc.index(";",i)+1 if token.startswith("const ") else proc.index("\n}",i)+2
@@ -74,14 +74,30 @@ i=vision.index("fn camera_wait_ticks(")
 assert "pub const PERIOD: u64 = 33_333_333;" in wire
 code+=vision[i:vision.index("\n}",i)+2]+"\n"
 code+=vision[vision.index("// camera tail begin"):vision.index("// camera tail end")]+"\n"
+assert vision.index("let observed = camera.sequence()")<vision.index("match camera_rest(")<vision.index("CameraRest::Park(ticks) =>")<vision.index("match tail_wait(")
 assert vision.index("if !lease.live(ns)")<vision.index("let observed = camera.sequence()")<vision.index("match tail_wait(")<vision.index("CameraIdle::Revoked => break")<vision.index("sleep_ticks(camera_wait_ticks(")<vision.index("camera.newer(seen, &mut pixels)")<vision.index("!camera.confirms(id)")
 assert "||camera.sequence(),||lease.live(ns)" in vision
 wait=proc[proc.index("fn idle_spin() {"):]
 wait=wait[:wait.index("\n}")]
 assert wait.index('asm!("cli"') < wait.index("let runnable =") < wait.index("runq_has_runnable_for") < wait.index("if !runnable && tick_now() == before") < wait.index('asm!("sti", "hlt"') < wait.index("LAB_RESUMES")
-assert wait.index("if runnable {") < wait.index("if tick_now() >= deadline") < wait.index("lab_bsp_window(") < wait.index("for _ in 0..IDLE_PAUSES")
-assert wait.count("lab_bsp_window(budget,before,||slot.ticks(),crate::arch::x86_64::apic::rdtsc,")==1
-assert proc.count("lab_bsp_poll(budget,tick,64,")==1 and proc.count("lab_bsp_tick(tick,32,&mut read,counts)")==1
+assert wait.index("if runnable {") < wait.index("if tick_now() >= deadline") < wait.index("lab_bsp_sample(") < wait.index("for _ in 0..IDLE_PAUSES")
+assert wait.count("lab_bsp_sample(budget,before,||slot.ticks(),crate::arch::x86_64::apic::rdtsc,")==1
+assert proc.count("lab_bsp_poll(budget,tick,limit,")==1 and proc.count("lab_bsp_tick(tick,width,&mut read,counts)")==1
+assert proc.count("let quiet=lab_bsp_coast(budget,tick,read,||{")==1
+assert proc.count("fn lab_bsp_dump()")==1 and proc.count("lab_bsp_dump();")==1
+assert proc.index("let servo=LAB_IRQ_OWNER.swap(")<proc.index("lab_bsp_dump();")
+assert proc.count("BSP_GRID.store(now.checked_add(20_000_000).unwrap_or(0)")==1
+assert proc.count("lab_bsp_note(stamp);")==1 and wait.index("if quiet {")<wait.index("lab_bsp_note(stamp);")
+assert "idle.arm(start)" in activation and "self.limits[0] = start + 20 * MS;" in activation
+assert wait.index("runq_has_runnable_for(")<wait.index("lab_bsp_sample(")<wait.index("if stops[1]==1 {")<wait.index("lab_queue_probe(")
+assert wait.count("lab_queue_probe(")==wait.count("slot.reschedule_pending()")==1
+assert "lab_queue_probe(before,stamp,budget,||slot.ticks()," in wait
+assert "slot.timer_running(),slot.reschedule_pending()" in wait
+assert wait.count("take_reschedule()")==1 and wait.index("take_reschedule()")<wait.index("if runnable {")
+assert proc.count("lab_queue_report();")==1
+assert proc.index("LAB_IRQ_OWNER.swap(u32::MAX")<proc.index("lab_queue_report();")
+assert proc.count("lab_bsp_measure(budget,tick,256,8,read,clock,counts,stops)")==1
+assert proc.count("lab_bsp_measure(budget,tick,32,64,read,clock,counts,stops)")==1
 assert wait.count('asm!("sti", "hlt"')==1 and 'if cpu==0 && mask==LAB_WORKERS' in wait
 assert "self.limits[2] != 0 && self.sight.is_some()" in src
 assert src.index("clock().checked_add(3000 * MS)") < src.index("LabIdle::start(clock())") < src.index("let (ctrl, _)") < src.index("idle.arm(start)") < src.index("self.limits[0] = start + 20 * MS")
@@ -292,6 +308,7 @@ grep -Fq 'POLL_REFUSALS invalid=19 duplicate=1 sealed=1' "$out/wire.log"
 grep -Fq 'SEND_AUDIT attempts=10000 invalid=7 first_tie=9' "$out/wire.log"
 grep -Fq 'FLIP_SLOTS indices=32 small=65536' "$out/wire.log"
 grep -Fq 'CAMERA_EDGE changing=2048 revoked=8 guards=7 cap=2048' "$out/wire.log"
+grep -Fq 'CAMERA_REST cases=119196 eligible=1204 revoked=1204 changed=2408 endpoints=6' "$out/wire.log"
 grep -Fq 'WIRE_REUSE words=65536 histories=10000' "$out/wire.log"
 grep -Fq 'READ_PEAKS windows=10000 kept=16 pages=314 mapping_rejections=5' "$out/wire.log"
 grep -Fq 'READ_PEAK_REFUSALS rejected=9 sealed=1' "$out/wire.log"
@@ -317,6 +334,9 @@ grep -Fq "READ_EXACT samples=10000 prefix=46 tie=3,13" "$out/wire.log"
 grep -Fq "SERVO_HINT limits=1400028 cap_ns=128000" "$out/wire.log"
 grep -Fq "COUNTER_BUDGET boundaries=32508 revocations=2049 max_groups=128" "$out/wire.log"
 grep -Fq "BSP_WINDOW cases=36882 max_groups=64 max_reads=2048 probes=65" "$out/wire.log"
+grep -Fq "BSP_COAST cases=40980 max_groups=8 max_reads=2048 probes=9" "$out/wire.log"
+grep -Fq "BSP_PROBE edges=120006 transcripts=120 invalid=6" "$out/wire.log"
+grep -Fq "QUEUE_SCAN ticks=14336 pending=448 clocks=21 guards=960 cap=7" "$out/wire.log"
 grep -Fq "BSP_TICK cases=36882 max_groups=256 max_reads=2048" "$out/wire.log"
 grep -Fq "BSP_READ gates=9216 budgets=9" "$out/wire.log"
 grep -Fq "WIRE_IDLE checks=24576 supervision=26" "$out/wire.log"

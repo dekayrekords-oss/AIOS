@@ -176,6 +176,145 @@ fn fresh_supervisor_mirrors_match_original_per_page_and_refuse_in_place() {
 }
 
 #[test]
+fn idle_queue_preserves_supervision_and_all_wake_requests() {
+    // Every possible first tick transition, including the final read.
+    for n in 1u64..=14_336 {
+        let (mut reads,mut clocks,mut checks)=(0u64,0u64,0u64);
+        let got=lab_queue_probe(9,80,20,
+            ||{reads+=1; if reads==n {10} else {9}},
+            ||{clocks+=1;99},||{checks+=1;true});
+        let block=(n-1)/2048+1;
+        let guard=(n-1)/32+1;
+        assert_eq!((reads,clocks,checks),(n,block,guard));
+        assert_eq!(got,[block,block,n,guard,0,0,1,0]);
+    }
+    // A revocation or pending request must not be lost at any check.
+    for n in 1u64..=448 {
+        let (mut checks,mut reads)=(0u64,0u64);
+        let row=lab_queue_probe(1,9,20,||{reads+=1;1},||9,||{
+            checks+=1;
+            lab_queue_clear(1,LAB_WORKERS,2,7,true,checks==n)
+        });
+        let block=(n-1)/64+1;
+        assert_eq!(row,[block,block,32*(n-1),n,0,1,0,0]);
+        assert_eq!((reads,checks),(32*(n-1),n));
+    }
+    for n in 1u64..=7 {
+        for stop in [79u64,100,u64::MAX] {
+            let mut calls=0u64;
+            let row=lab_queue_probe(1,80,20,||1,||{
+                calls+=1;
+                if calls==n {stop} else {99}
+            },||true);
+            assert_eq!(row,[n,n-1,2048*(n-1),64*(n-1),1,0,0,0]);
+        }
+    }
+    assert_eq!(lab_queue_probe(0,0,0,||panic!(),||0,||panic!()),[1,0,0,0,1,0,0,0]);
+    assert_eq!(lab_queue_probe(0,1,9,||0,||2,||true),[7,7,14336,448,0,0,0,1]);
+    let mut valid=0;
+    for active in [0,1,2] { for mask in [0,4,8,12] { for rt in [0,1,2,3] {
+        for owner in [0,1,65534,65535,u32::MAX] { for timer in [false,true] { for pending in [false,true] {
+            let expected=(active,mask,rt,timer,pending)==(1,12,2,true,false) && matches!(owner,1|65534);
+            assert_eq!(lab_queue_clear(active,mask,rt,owner,timer,pending),expected);
+            valid+=u64::from(expected);
+        }}}
+    }}}
+    assert_eq!(valid,2);
+    println!("QUEUE_SCAN ticks=14336 pending=448 clocks=21 guards=960 cap=7");
+}
+
+#[test]
+fn desktop_probe_intervals_are_half_open_and_read_only() {
+    let arm=6_309_380_657u64;
+    let mut checked=0;
+    for hz in [100_000_000u64,2_596_284_881,10_000_000_000] {
+        let first_cycle=|ns:u64| ((ns as u128 * hz as u128).div_ceil(1_000_000_000)) as u64;
+        for edge in 0..=20_000u64 {
+            let exact=first_cycle(arm+edge*500_000);
+            for (sample,bin) in [(exact-1,edge.checked_sub(1)),(exact,(edge<20_000).then_some(edge))] {
+                let expected=bin.map(|i|((i/64)as usize,1u64<<(i%64)));
+                assert_eq!(lab_bsp_bin(sample,hz,arm),expected);
+                checked+=1;
+            }
+        }
+    }
+    assert_eq!(checked,120006);
+    for hz in [0,99_999_999,10_000_000_001,u64::MAX] {
+        assert_eq!(lab_bsp_bin(0,hz,arm),None);
+    }
+    assert_eq!(lab_bsp_bin(u64::MAX,100_000_000,arm),None);
+    assert_eq!(lab_bsp_bin(0,1_000_000_000,0),None);
+    let mut trials=0;
+    for changed in [0,1,255,256,257,1000,2047,2048] {
+        for start in [0u64,1,u64::MAX-2] {
+            for budget in [0u64,1,2,8,99] {
+                let run=|observe:bool| {
+                    let (mut reads,mut calls)=(0u64,0u64);
+                    let (mut counts,mut stops)=([0;3],[0;4]);
+                    let read=||{reads+=1;u64::from(reads>changed)};
+                    let clock=||{let c=start.wrapping_add(calls);calls+=1;c};
+                    let (quiet,first)=if observe {
+                        lab_bsp_sample(budget,0,read,clock,&mut counts,&mut stops)
+                    } else {
+                        (lab_bsp_coast(budget,0,read,clock,&mut counts,&mut stops),(budget!=0).then_some(start))
+                    };
+                    (quiet,first,reads,calls,counts,stops)
+                };
+                assert_eq!(run(true),run(false));
+                trials+=1;
+            }
+        }
+    }
+    assert_eq!(trials,120);
+    println!("BSP_PROBE edges={checked} transcripts={trials} invalid=6");
+}
+
+#[test]
+fn desktop_timer_probes_stop_at_any_tick_or_eight_blocks() {
+    let (mut probes,mut stops)=([0;3],[0;4]);
+    assert!(!lab_bsp_coast(0,0,||panic!(),||panic!(),&mut probes,&mut stops));
+    assert_eq!((probes,stops),([0;3],[0;4]));
+    let mut cases=0;
+    for tick in [0u64,u64::MAX] {
+        for delta in [0u64,1,2,3,19,20,21,999,1000,1001] {
+            for change in 1u64..=2049 {
+                let (mut reads,mut clocks)=(0u64,0u64);
+                let mut counts=[0;3];
+                let mut out=[0;4];
+                assert!(lab_bsp_coast(20,tick,||{
+                    reads+=1;
+                    if reads==change {tick.wrapping_add(1)} else {tick}
+                },||{
+                    let x=(u64::MAX-5).wrapping_add(clocks*delta);
+                    clocks+=1;
+                    x
+                },&mut counts,&mut out));
+                // Independent per-load model. A change on any boundary
+                // wins over the optional timestamp at that boundary.
+                let mut n=0u64;
+                let mut used=0u64;
+                let mut by_tick=false;
+                while n<2048 && used<20 {
+                    n+=1;
+                    if n==change {by_tick=true;break;}
+                    if n%256==0 {used+=delta;}
+                }
+                let by_time=used>=20;
+                let groups=n.div_ceil(256);
+                let changed=u64::from(by_tick);
+                assert_eq!((reads,clocks),(n,1+groups-changed));
+                assert_eq!(counts,[groups,n,changed]);
+                assert_eq!(out,[u64::from(by_time),u64::from(!by_time && !by_tick),
+                    u64::from(used>=1000),used]);
+                cases+=1;
+            }
+        }
+    }
+    assert_eq!(cases,40980);
+    println!("BSP_COAST cases={cases} max_groups=8 max_reads=2048 probes=9");
+}
+
+#[test]
 fn desktop_window_never_stretches_the_local_read_limit() {
     let (mut probes,mut stops)=([0;3],[0;4]);
     assert!(!lab_bsp_window(0,0,||panic!(),||panic!(),&mut probes,&mut stops));
@@ -2138,6 +2277,53 @@ fn publication_receipt_keeps_first_longest_and_refuses_gaps() {
     assert_eq!(log.delivery(),Some([10_000,9,9_000_002,9_000_004,9_000_004,9_000_006]));
     assert_eq!(log.count(),Some(10_000));
     println!("SEND_AUDIT attempts=10000 invalid=7 first_tie=9");
+}
+
+#[test]
+fn simulated_camera_only_rests_after_fresh_matching_publication() {
+    use CameraRest::*;
+    let base=7_000_000_000u64;
+    let mut cases=0;
+    let mut rests=0;
+    for id in 1..=301u64 {
+        let end=base+id*PERIOD;
+        for left in [PERIOD,PERIOD-1,10_000_001,10_000_000,9_999_999,6_000_000,
+                     5_000_001,5_000_000,4_999_999,1,0] {
+            let now=end-left;
+            for servo in [false,true] {
+                for lab in [false,true] {
+                    for observed in [id-1,id,id+1] {
+                        for done in [id-1,id,id+1] {
+                            let want=servo && lab && observed==id && done==id &&
+                                     now>=end-10_000_000 && now<end-5_000_000;
+                            let (mut leases,mut reads)=(0,0);
+                            let state=camera_rest(servo,lab,base,now,observed,done,
+                                ||{leases+=1;true},||{reads+=1;observed});
+                            if want {
+                                assert_eq!((state,leases,reads),(Park(4),1,1));
+                                assert_eq!(camera_rest(servo,lab,base,now,id,id,||false,||panic!()),Revoked);
+                                for changed in [id-1,id+1] {
+                                    assert_eq!(camera_rest(servo,lab,base,now,id,id,||true,||changed),Recheck);
+                                }
+                                rests+=1;
+                            } else {
+                                assert_eq!((state,leases,reads),(Existing,0,0));
+                            }
+                            cases+=1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (arm,now,observed) in [(0,PERIOD-7_000_000,1),(9,8,1),(1,u64::MAX,u64::MAX),
+                                (u64::MAX,u64::MAX,1),(1,PERIOD-7_000_000,0)] {
+        assert_eq!(camera_rest(true,true,arm,now,observed,observed,||panic!(),||panic!()),Existing);
+    }
+    let arm=u64::MAX-(PERIOD-7_000_000);
+    assert_eq!(camera_rest(true,true,arm,u64::MAX,1,1,||true,||1),Park(4));
+    assert_eq!((cases,rests),(119196,1204));
+    println!("CAMERA_REST cases=119196 eligible=1204 revoked=1204 changed=2408 endpoints=6");
 }
 
 #[test]
