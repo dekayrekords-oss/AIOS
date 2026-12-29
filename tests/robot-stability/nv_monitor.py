@@ -1076,6 +1076,13 @@ def workers():
         return host_counts(before,Path("/proc/schedstat").read_text())
     long_controls()
     quick_controls()
+    # One unconditional interval after the build, before the original
+    # CPU survey. Never wait on a load observation or shorten the run.
+    pause_start = time.monotonic_ns()
+    time.sleep(16)
+    pause_ns = time.monotonic_ns() - pause_start
+    need(pause_ns >= 16_000_000_000, "truncated pre-survey interval")
+    print("AFTER_BUILD_NS", pause_ns, flush=True)
     sample_ns=2_000_000_000
     print("FIXED_PROFILE samples=6 period_ns=2000000000 pad_ns=2000000000 entry_ns=4000000000",flush=True)
     background=[]
