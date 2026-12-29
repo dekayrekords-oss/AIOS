@@ -3576,7 +3576,7 @@ def unpack(buf):
          order[d:d+3] == ["D","Z","B"], "interleaved camera drain")
     start = sum(8*(1+kinds[k]) for k in order[:2])
     length = sum(8*(1+kinds[k]) for k in order[2:d])
-    need(0 < length <= 256*1024, "camera buffer bound")
+    need(0 < length <= 512*1024, "camera buffer bound")
     total = 0
     for byte in buf[start:start+length]:
         total = (((total << 7 | total >> 57) * 257) + byte) & 0xffffffffffffffff
@@ -3637,6 +3637,28 @@ def camera_controls():
     tail = drain+z+end
     valid = start+body+tail
     need(unpack(valid)["D"] == [stats], "valid capture refused")
+    # Exercise the real parser with an independent length and rolling sum.
+    # A full minute includes a final retirement after 1800 presentations.
+    def fixture(batch, count):
+        roll = 0
+        for byte in batch:
+            top, low = divmod(roll, 1 << 57)
+            roll = ((low * 128 + top) * 257 + byte) % (1 << 64)
+        return start + batch + msg("D", count, len(batch), 0, 120, roll) + z + end
+    full = (f + r + p) * 1801
+    close = (f + r + p) * 1820 + f + p
+    need(len(full) == 518688 and len(close) == 524256, "packet layout")
+    need(unpack(fixture(full, 5403))["D"][0][:3] == (5403, 518688, 0),
+         "one minute receipt refused")
+    need(unpack(fixture(close, 5462))["D"][0][:3] == (5462, 524256, 0),
+         "full block refused")
+    try:
+        unpack(fixture(close + p, 5463))
+    except RuntimeError as exc:
+        need(str(exc) == "camera buffer bound", "wrong refusal of oversized block")
+    else:
+        raise RuntimeError("oversized block accepted")
+    print("CAMERA_MINUTE accepted=518688,524256 refused=524304")
     bad = [
         a+body+tail, start+live+body+tail, a+msg("L",121,301)+body+tail,
         a+msg("L",120,300)+body+tail, a+c+live+f+r+p+tail,
