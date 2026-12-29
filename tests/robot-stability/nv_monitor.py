@@ -2392,6 +2392,37 @@ def guest_edges(raw, issued, ready, arm, until):
          and 3_000_000_000 <= c-arm < 5_000_000_000, "guest clock order")
     return marks
 
+def edge_rest(ready, seen, accepted, remaining):
+    # The camera check requires an empty stream. No regular input
+    # can arrive earlier, and any early data must still fail closed.
+    need(all(type(v) is bool for v in (ready,seen,accepted)) and
+         type(remaining) is int and 0<remaining<=40_000_000 and
+         (not seen or ready) and (not accepted or seen),"stream phase")
+    if not ready:
+        return 0,remaining
+    if accepted:
+        return 3,remaining
+    return (2 if seen else 1), min(remaining,110_000)
+
+
+def edge_rest_controls():
+    valid=denied=0
+    for limit in (1,109_999,110_000,110_001,3_000_000,40_000_000):
+        for step,args in enumerate(((False,False,False),(True,False,False),
+                                    (True,True,False),(True,True,True))):
+            pause=110_000 if step in (1,2) and limit>110_000 else limit
+            need(edge_rest(*args,limit)==(step,pause),"rest boundary")
+            valid+=1
+    for args in ((False,True,False,1),(False,True,True,1),(False,False,True,1),
+                 (True,False,True,1),(True,False,False,True),(True,False,False,0),
+                 (1,False,False,1),(True,False,False,40_000_001)):
+        try: edge_rest(*args)
+        except RuntimeError: denied+=1
+        else: raise AssertionError("illegal rest accepted")
+    need((valid,denied)==(24,8),"rest control coverage")
+    print("EDGE_REST_CONTROLS valid=24 denied=8",flush=True)
+
+
 class ClockEdges:
     # A occupies [0,56), L uses [56,80), the first retired byte is #80.
     # Bracket visibility at the kernel file rather than the buffered reader.
@@ -2399,6 +2430,7 @@ class ClockEdges:
         self.previous = None
         self.events = []
         self.count = 0
+        self.rests = [0,0,0,0]
 
     def add(self, lo, size, hi):
         p = self.previous
@@ -2422,18 +2454,21 @@ class ClockEdges:
         size = os.fstat(fd).st_size
         self.add(lo,size,time.monotonic_ns())
 
-    def delay(self, fd, seconds):
-        # Preserve the existing outer poll period and the bounded VM deadline.
-        # Only the already assigned service CPU observes the three edges.
+    def delay(self, fd, seconds, ready, accepted):
+        # Keep the original outer budget. Ineligible waits have no inner
+        # wakeups. Return to the parser on first visibility or a short read.
         end = time.monotonic_ns() + round(seconds*1e9)
         while True:
-            now = time.monotonic_ns()
-            if now >= end:
+            left=end-time.monotonic_ns()
+            if left<=0:
                 break
-            # Use only the existing poll cadence after observing the first byte.
-            fast = not self.events
-            time.sleep(min(end-now, 110_000 if fast else end-now) / 1e9)
+            phase,ns=edge_rest(ready,bool(self.events),accepted,left)
+            self.rests[phase]+=1
+            time.sleep(ns/1e9)
             self.sample(fd)
+            need(ready or not self.events,"premature stream")
+            if not accepted and self.events:
+                break
 
     def records(self, mark):
         need([e[0] for e in self.events]==[0,56,80] and
@@ -2442,6 +2477,7 @@ class ClockEdges:
         return [(o,a-mark,b-mark,n,m) for o,a,b,n,m in self.events]
 
 def edge_controls():
+    edge_rest_controls()
     def make(nums):
         return b"[SYNC_MARKS] " + b" ".join(str(n).encode() for n in nums) + b"\r\n"
     nums=[2,3,4_000_000_000,4_000_000_001,11_000_000_001,11_000_000_002]
@@ -2617,6 +2653,7 @@ def exercise(run, vm, verify):
     samples = []
     capture_mark = None
     dense_until = None
+    parsed_at = None
     last_short = None
     request_time = submit_time = observed_time = None
     capture = Capture()
@@ -2665,7 +2702,8 @@ def exercise(run, vm, verify):
                     elif not requested:
                         need(chunk[4:5] == b"A" and chunk[5] == 6 and not seq, "late screen request")
                         need(dense_until is None and vm.cpu_policy.released, "arm order")
-                        dense_until=time.monotonic_ns()+11_000_000_000
+                        parsed_at=time.monotonic_ns()
+                        dense_until=parsed_at+11_000_000_000
                 if not seq and not buf:
                     last_short = reading
                 vm.display.drain(capture)
@@ -2703,7 +2741,13 @@ def exercise(run, vm, verify):
                 for row in edges.records(capture_mark):
                     print("HOST_EDGE", *row, flush=True)
                 print("EDGE_SAMPLES", edges.count, flush=True)
-                print("EDGE_CADENCE after_first=outer_poll", flush=True)
+                first_dense=next(s[0] for s in samples if s[7])
+                opened=edges.events[0][2]
+                need(opened<=parsed_at<=first_dense<=capture_mark,"observed stream order")
+                print("EDGE_REST_COUNTS",*edges.rests,flush=True)
+                print("EDGE_ACTIVATION",opened-capture_mark,parsed_at-capture_mark,
+                      first_dense-capture_mark,flush=True)
+                print("EDGE_CADENCE first=return accepted=outer_poll", flush=True)
                 need(serial.scans > 0 and serial.scans + serial.hits == serial_reads >= len(samples),
                      "serial coverage")
                 print("SERIAL_OBSERVER reads", serial_reads, "scans", serial.scans, "equal", serial.hits,
@@ -2712,7 +2756,8 @@ def exercise(run, vm, verify):
                 verify()
                 return
             loading=not vm.cpu_policy.released and b"[ONBOARD] init=" in log
-            edges.delay(fd, .003 if loading or (requested and capture.result is None) else .005 if dense else .04)
+            seconds=.003 if loading or (requested and capture.result is None) else .005 if dense else .04
+            edges.delay(fd,seconds,vm.cpu_policy.released,parsed_at is not None)
     raise RuntimeError("no retirement before deadline")
 
 
