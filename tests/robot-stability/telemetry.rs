@@ -2777,3 +2777,110 @@ mod lease_fixture {
         println!("ARM_LEASE cap=20000 timeout_ms=4000 legacy_ticks=3 invalid=5");
     }
 }
+
+#[test]
+fn reference_midpoint_encloses_io_without_spending_the_outer_guard() {
+    let mut cases = 0;
+    for delay in [0,1,345,1800,127777] {
+        for on in 1..=16 {
+            for off in 1..=32 {
+                for tail in [0,1,40000,125000] {
+                    let min = 80_000_000;
+                    let length=delay+on+min+off+tail;
+                    for base in [1,1_000_000,u64::MAX-length] {
+                        let pre=base+delay;
+                        let post=pre+on;
+                        let lo=post+min;
+                        let hi=lo+off;
+                        let actual=lab_span(base,hi+tail,[pre,post,lo,hi]).unwrap();
+                        let sum=(lo as u128-post as u128)+(hi as u128-pre as u128);
+                        assert_eq!(actual as u128,sum/2);
+                        assert!(min<=actual && actual<=min+on+off);
+                        cases+=1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases,30720);
+    // Exact boundary: 2000 guaranteed cycles and 10 uncertain or external.
+    assert_eq!(lab_span(1,2011,[2,4,2004,2008]),Some(2003));
+    assert_eq!(lab_span(1,2012,[2,4,2004,2008]),None);
+    for top in [0,1,2,3,4,5] {
+        for bad in 0..=top {
+            let mut a=[1,2,4,2004,2008,2011];
+            a[top]=if bad==0 {0} else if top==1 || top==5 {a[bad-1]-1} else {a[bad-1]};
+            assert_eq!(lab_span(a[0],a[5],[a[1],a[2],a[3],a[4]]),None);
+        }
+    }
+    assert_eq!(lab_span(1,u64::MAX,[2,4,u64::MAX-1,u64::MAX]),
+               Some(u64::MAX-4));
+    assert_eq!(lab_span(u64::MAX-2,1,[u64::MAX-1,u64::MAX,0,1]),None);
+    println!("CLOCK_SPAN bounds=30720 order=21 overflow=2 guards=2");
+}
+
+mod timer_span_trials {
+    use super::lab_original_pit as boot_policy;
+    mod port {
+        use super::super::lab_poll_gap;
+        use super::boot_policy::Refusal::*;
+        use std::{cell::Cell,sync::atomic::{AtomicU32,Ordering}};
+        const PIT_CHANNEL0:u16=0x40;
+        const PIT_COMMAND:u16=0x43;
+        static PIT_POLLS:AtomicU32=AtomicU32::new(0);
+        thread_local! {
+            static FEED:Cell<([u8;4],usize)>=const { Cell::new(([0;4],0)) };
+            static EDGE:Cell<usize>=const { Cell::new(0) };
+            static FROZEN:Cell<bool>=const { Cell::new(false) };
+            static READ:Cell<u64>=const { Cell::new(0) };
+            static WRITE:Cell<usize>=const { Cell::new(0) };
+        }
+        fn rdtsc()->u64 { READ.with(|r|{r.set(r.get()+1000);r.get()}) }
+        fn lab_stamp()->u64 {
+            if FROZEN.with(|r|r.get()) { return 100; }
+            let v=[2,4,12,22,32,42,2004,2008,2010,2011];
+            EDGE.with(|n|{let j=n.get();n.set(j+1);v.get(j).copied().unwrap_or(2012+j as u64)})
+        }
+        unsafe fn out8(port:u16,value:u8) {
+            WRITE.with(|t|{
+                let i=t.get();
+                let wb=47727u16.to_le_bytes();
+                let expected=[(0x43,0x30),(0x40,wb[0]),(0x40,wb[1])];
+                assert_eq!((port,value),expected.get(i).copied().unwrap_or((0x43,0xe2)));
+                t.set(i+1);
+            });
+        }
+        unsafe fn in8(port:u16)->u8 {
+            assert_eq!(port,0x40);
+            FEED.with(|q|{
+                let (v,i)=q.get();
+                q.set((v,i+1));
+                v[i.min(3)]
+            })
+        }
+        include!(env!("LAB_EDGE_WAIT"));
+        #[test]
+        fn actual_latch_sequence_never_promotes_timeout_or_missing_low() {
+            let trial=|vals,frozen| {
+                EDGE.with(|k|k.set(0));
+                WRITE.with(|k|k.set(0));
+                FROZEN.with(|k|k.set(frozen));
+                FEED.with(|k|k.set((vals,0)));
+                let sample=lab_pit_wait(47727,1_000_000_000);
+                let count=PIT_POLLS.load(Ordering::Relaxed) as usize;
+                assert_eq!(WRITE.with(|k|k.get()),3+count);
+                assert_eq!(FEED.with(|k|k.get().1),count);
+                sample
+            };
+            assert_eq!(trial([0x70,0x30,0x30,0xb0],false),Ok([2,4,2004,2011]));
+            let high=trial([0xb0;4],false).unwrap();
+            assert_eq!(super::super::lab_span(1,2014,high),None);
+            assert_eq!(trial([0x30,0x30,0x30,0xb0],true),Err(BadCalibration));
+            assert_eq!(trial([0x30,0,0x30,0xb0],false),Err(PitZero));
+            assert_eq!(trial([0x30,0x31,0x30,0xb0],false),Err(PitBadStatus));
+            assert_eq!(trial([0x30;4],false),Err(PitTimeout));
+            assert_eq!(PIT_POLLS.load(Ordering::Relaxed),200000);
+            println!("CLOCK_PORT cap=200000 valid=1 rejected=5 real_io=0");
+        }
+    }
+}

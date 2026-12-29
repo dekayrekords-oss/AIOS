@@ -321,24 +321,74 @@ fn lab_poll_gap(reference_hz: u64, mut read: impl FnMut() -> u64) -> bool {
     previous > first
 }
 
-fn lab_pit_wait(ticks: u16, reference_hz: u64) -> Result<(), super::boot_policy::Refusal> {
+// Each I/O operation can include emulator service time. Enclose the
+// reload in the two reads around the final byte, and the terminal count
+// between the last confirmed low latch and the first high latch.
+// The midpoint minimizes the worst error inside this measured interval.
+fn lab_span(start: u64, end: u64, edges: [u64; 4]) -> Option<u64> {
+    let [pre, post, low, high] = edges;
+    if !(0 < start && start <= pre && pre < post && post < low && low < high && high <= end) {
+        return None;
+    }
+    let shortest = low - post;
+    let longest = high - pre;
+    // Refuse an uncertain correction beyond the paired-clock guard.
+    if end - start - shortest > shortest / 200 {
+        return None;
+    }
+    Some(shortest + (longest - shortest) / 2)
+}
+
+// Only used for the opt-in simulator. No change to normal RDTSC reads.
+fn lab_stamp() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: the same x86_64 counter with serialization at the I/O edges.
+    unsafe {
+        asm!("lfence", "rdtsc", "lfence", out("eax") lo, out("edx") hi,
+             options(nostack, preserves_flags));
+    }
+    ((hi as u64) << 32) | u64::from(lo)
+}
+
+fn lab_pit_wait(ticks: u16, reference_hz: u64) -> Result<[u64; 4], super::boot_policy::Refusal> {
     // SAFETY: same masked BSP PIT transaction as pit_wait, in the
     // explicitly selected CI image. Never synthesize a terminal count.
     unsafe {
         out8(PIT_COMMAND, 0x30);
         out8(PIT_CHANNEL0, (ticks & 0xFF) as u8);
+        let pre = lab_stamp();
         out8(PIT_CHANNEL0, (ticks >> 8) as u8);
+        let post = lab_stamp();
+        let mut previous = post;
+        let mut low = 0;
+        let mut high = 0;
         let mut bad_clock = false;
         let (polls, result) = super::boot_policy::wait_for_pit(|| {
             if !lab_poll_gap(reference_hz, rdtsc) {
                 bad_clock = true;
                 return 0;
             }
+            let edge = lab_stamp();
             out8(PIT_COMMAND, 0xE2);
-            in8(PIT_CHANNEL0)
+            let latched = lab_stamp();
+            let status = in8(PIT_CHANNEL0);
+            bad_clock |= edge < previous || latched <= edge;
+            previous = latched;
+            match status {
+                0x30 => low = edge,
+                0xb0 => high = latched,
+                _ => {}
+            }
+            status
         }, 200_000);
         PIT_POLLS.store(polls, Ordering::Relaxed);
-        if bad_clock { Err(super::boot_policy::Refusal::BadCalibration) } else { result }
+        result?;
+        if bad_clock {
+            Err(super::boot_policy::Refusal::BadCalibration)
+        } else {
+            Ok([pre, post, low, high])
+        }
     }
 }
 
@@ -347,6 +397,8 @@ fn lab_calibrate(prior: (u64, u64)) -> Result<(u64, u64), super::boot_policy::Re
     let bad = super::boot_policy::Refusal::BadCalibration;
     let mut samples = [(0, 0); 3];
     let mut counts = [(0u32, 0u64, 0u32); 3];
+    let mut outer = [(0, 0); 3];
+    let mut bounds = [[0u64; 5]; 3];
     for (i, pair) in samples.iter_mut().enumerate() {
         lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
         lapic_write(LAPIC_TIMER_DIV, TIMER_DIV_BY_1);
@@ -360,14 +412,27 @@ fn lab_calibrate(prior: (u64, u64)) -> Result<(u64, u64), super::boot_policy::Re
             crate::kprintln!("[SERVO] refused i={} ticks={} polls={}", i, WINDOW,
                 PIT_POLLS.load(Ordering::Relaxed));
         }
-        *pair = super::boot_policy::calibration_frequencies(
-            ok, CAL_LAPIC_START, remaining, start, end, PIT_HZ, WINDOW,
+        outer[i] = super::boot_policy::calibration_frequencies(
+            ok.map(|_| ()), CAL_LAPIC_START, remaining, start, end, PIT_HZ, WINDOW,
         )?;
         if remaining == 0 {
             return Err(bad);
         }
-        counts[i] = (CAL_LAPIC_START - remaining, end - start, PIT_POLLS.load(Ordering::Relaxed));
+        let edges = ok?;
+        let cycles = lab_span(start, end, edges).ok_or(bad)?;
+        *pair = (outer[i].0, cycles.checked_mul(PIT_HZ).ok_or(bad)? / u64::from(WINDOW));
+        let [pre, post, low, high] = edges.map(|x| x - start);
+        bounds[i] = [end - start, pre, post, low, high];
+        counts[i] = (CAL_LAPIC_START - remaining, cycles, PIT_POLLS.load(Ordering::Relaxed));
     }
+    // Both triplets are mandatory. Never discard a sample as an outlier.
+    let raw_index = lab_choose_clock(outer).ok_or(bad)?;
+    for (i, &(bus, hz)) in outer.iter().enumerate() {
+        let [span, pre, post, low, high] = bounds[i];
+        crate::kprintln!("[SERVO] edges i={} total={} pre={} post={} low={} high={} bus={} hz={}",
+            i, span, pre, post, low, high, bus, hz);
+    }
+    crate::kprintln!("[SERVO] raw_median i={} hz={}", raw_index, outer[raw_index].1);
     for (i, &(bus, tsc)) in samples.iter().enumerate() {
         let (elapsed, cycles, polls) = counts[i];
         crate::kprintln!("[SERVO] ref i={} ticks={} elapsed={} cycles={} bus={} tsc={} polls={}",

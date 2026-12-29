@@ -11,7 +11,8 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "cb217c1b4d7afa54059407373b12bc5dff530a977058a8705e1a7e1aba482589  telemetry.rs" | sha256sum --check
+echo "fad91e241c33bb4b9bcfd95aeb82a97d365ae7e7cc14955f941d9dd79de7576b  telemetry.rs" | sha256sum --check
+export LAB_EDGE_WAIT="$out/edge_wait.rs"
 export ARM_LEASE_SOURCE="$out/arm_lease.rs"
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
@@ -254,14 +255,33 @@ idx=app.index("fn lab_poll_gap(")
 code+=app[idx:app.index("\n}",idx)+2]+"\n"
 policy=Path("revision-f/source/kernel/src/arch/x86_64/boot_policy.rs").read_text()
 idx=policy.index("pub fn wait_for_pit(")
-code+="mod lab_original_pit { #[derive(Debug,PartialEq,Eq)] pub enum Refusal { PitZero, PitBadStatus, PitTimeout }\n"+policy[idx:policy.index("\n}",idx)+2]+"\n}\n"
+code+="mod lab_original_pit { #[derive(Debug,PartialEq,Eq)] pub enum Refusal { PitZero, PitBadStatus, PitTimeout, BadCalibration }\n"+policy[idx:policy.index("\n}",idx)+2]+"\n}\n"
 gap=app[app.index("fn lab_pit_wait("):app.index("fn lab_calibrate(")]
 assert gap.index("super::boot_policy::wait_for_pit(")<gap.index("lab_poll_gap(reference_hz, rdtsc)")<gap.index("out8(PIT_COMMAND, 0xE2)")<gap.index("in8(PIT_CHANNEL0)")<gap.index("}, 200_000);")
 assert gap.count("in8(")==1 and gap.count("return 0;")==1 and app.count("}, 200_000);")==2
+assert gap.index("let pre = lab_stamp()")<gap.index("out8(PIT_CHANNEL0, (ticks >> 8)")<gap.index("let post = lab_stamp()")
+assert gap.index("let edge = lab_stamp()")<gap.index("out8(PIT_COMMAND, 0xE2)")<gap.index("let latched = lab_stamp()")<gap.index("in8(PIT_CHANNEL0)")
+with Path(os.environ["LAB_EDGE_WAIT"]).open("x") as f:
+    f.write(gap)
+idx=app.index("fn lab_span(")
+code+=app[idx:app.index("\n}",idx)+2]+"\n"
 idx=app.index("fn lab_choose_clock(")
 code+=app[idx:app.index("\n}",idx)+2]+"\n"
 pit=app[app.index("fn lab_calibrate("):app.index("pub fn bus_hz()")]
 assert pit.count("super::boot_policy::calibration_frequencies(")==2
+assert pit.index("outer[i] = super::boot_policy::calibration_frequencies(")<pit.index("lab_span(start, end, edges)")<pit.index("lab_choose_clock(outer).ok_or(bad)?")<pit.index("lab_choose_clock(samples).ok_or(bad)?")
+# Validate the exact public log decoder before any guest runs.
+import re
+text=Path("nv_monitor.py").read_text()
+start=text.index("def pit_record(raw):")
+stop=text.index("    pit_bound_controls(make)\n",start)+len("    pit_bound_controls(make)\n")
+section=text[start:stop]
+assert hashlib.sha256(section.encode()).hexdigest()=="40768ff135776069eae038616b3b081df35c3308eaa5f023b38ca627602f413c"
+def check_edge(valid,reason):
+    if not valid: raise RuntimeError(reason)
+ns={"need":check_edge,"re":re}
+exec(compile(section,"checked_clock_receipts","exec"),ns)
+ns["pit_controls"]()
 assert "const WINDOW: u16 = 47_727;" in pit and "for (i, pair) in samples.iter_mut().enumerate()" in pit
 assert pit.index("lab_pit_wait(WINDOW, prior.1)")<pit.index("if remaining == 0")<pit.index("lab_choose_clock(samples).ok_or(bad)?")<pit.index("pit_wait(CAL_WINDOW_TICKS)")<pit.index('option_env!("AIOS_B146_SIM_PIT")')<pit.index('Some("paced-40ms-v2") if remaining != 0')<pit.index("BUS_HZ.store(bus_hz,")
 assert "None => (bus_hz, tsc_hz)," in pit and "}, 200_000);" in app
@@ -367,6 +387,8 @@ rustc --edition=2021 --crate-type rlib --crate-name m1_infer "${flags[@]}" "$sou
 rustc --edition=2021 --test -Dwarnings "${flags[@]}" --extern "aios_bus=$out/libaios_bus.rlib" --extern "m1_infer=$out/libm1_infer.rlib" telemetry.rs -o "$out/wire"
 "$out/wire" --nocapture --test-threads=1 | tee "$out/wire.log"
 grep -Fq 'ADVICE_RESERVE wakes=1000001 ordinary=750000 flags=160 extremes=6' "$out/wire.log"
+grep -Fq 'CLOCK_PORT cap=200000 valid=1 rejected=5 real_io=0' "$out/wire.log"
+grep -Fq 'CLOCK_SPAN bounds=30720 order=21 overflow=2 guards=2' "$out/wire.log"
 grep -Fq 'ARM_GAP groups=1536 reads=2048 retired=true' "$out/wire.log"
 grep -Fq 'ARM_LEASE cap=20000 timeout_ms=4000 legacy_ticks=3 invalid=5' "$out/wire.log"
 grep -Fq 'ARM_TAIL offset=4032 span=64 original=3200 peers=4096' "$out/wire.log"

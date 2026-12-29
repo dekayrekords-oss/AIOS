@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "ce37cd53ecd0df9df553d8b1d61c89699861091655167a65948e111e6cdbff40",
+    "runner.py": "efa464597cb014f0d73f1b7fd230368867e62b8219d68df4a1634240607f2d78",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -2247,6 +2247,75 @@ def pit_record(raw):
     return i,b,h,ob,oh
 
 
+def pit_bounds(raw):
+    # First validate the complete deployed timer and scheduler transcript.
+    chosen=pit_record(raw)
+    tags=(b"[SERVO] edges ",b"[SERVO] raw_median ",b"[SERVO] ref ")
+    rows=[s for s in raw.splitlines() if s.startswith(tags)]
+    need([raw.count(t) for t in tags]==[3,1,3] and len(rows)==7,"edge record counts")
+    outer=[]
+    spans=[]
+    for idx in range(3):
+        m=re.fullmatch(rb"\[SERVO\] edges i=(\d) total=(\d{1,20}) pre=(\d{1,20}) post=(\d{1,20}) "
+                       rb"low=(\d{1,20}) high=(\d{1,20}) bus=(\d{1,12}) hz=(\d{1,12})",rows[idx])
+        need(m is not None,"clock edge fields")
+        i,total,a,b,c,d,bus,hz=map(int,m.groups())
+        t=re.search(rb" cycles=(\d+) bus=(\d+) tsc=(\d+) polls=(\d+)$",rows[4+idx])
+        need(t is not None and i==idx and a<b<c<d<=total and total*1193182<2**64,"edge order")
+        cycles,freq,selected,polls=map(int,t.groups())
+        shortest,longest=c-b,d-a
+        need(polls>=2 and (total-shortest)*200<=shortest and
+             cycles==(shortest+longest)//2 and bus==freq and
+             hz==total*1193182//47727 and 10**6<=selected<=hz<=10**11,"edge calculation")
+        for x,y in outer:
+            need(all(200*abs(p-q)<=min(p,q)
+                     for p,q in [(x,bus),(y,hz),(x*hz,bus*y)]),"unstable outer pair")
+        outer.append((bus,hz))
+        spans.append((shortest,longest,total-cycles))
+    i=sorted(range(3),key=lambda k:outer[k][1])[1]
+    need(rows[3]==b"[SERVO] raw_median i=%d hz=%d"%(i,outer[i][1]),"wrong raw median")
+    return i,chosen[0],*spans[chosen[0]]
+
+
+def pit_bound_controls(make):
+    def build(values,drift=(0,0,0)):
+        rows=[]
+        ref=[]
+        for j,(elapsed,middle) in enumerate(values):
+            # Edge uncertainty on each side is 28 cycles. Include an
+            # independent outer prefix for the raw-median order checks.
+            total=middle+140+drift[j]
+            hz=total*1193182//47727
+            bus=elapsed*1193182//47727
+            rows.append(b"[SERVO] edges i=%d total=%d pre=12 post=28 low=%d high=%d bus=%d hz=%d" %
+                        (j,total,middle,middle+40,bus,hz))
+            ref.append(hz)
+        j=sorted(range(3),key=lambda k:ref[k])[1]
+        rows.append(b"[SERVO] raw_median i=%d hz=%d"%(j,ref[j]))
+        return b"\r\n".join(rows)+b"\r\n"+make(values)
+    c=(40000000,80000000)
+    x=build([c]*3)
+    y=build([c,(40000010,79999995),(39999990,80000002)],(0,120,0))
+    need(pit_bounds(x)==(1,1,79999972,80000028,140) and pit_bounds(y)[:2]==(2,0),"edge positives")
+    invalid=[x+x,x.split(b"\n",1)[1],x.replace(b"edges i=2",b"edges i=0",1),
+             x.replace(b"pre=12",b"pre=28",1),x.replace(b"post=28",b"post=80000000",1),
+             x.replace(b"low=80000000",b"low=80000040",1),
+             x.replace(b"high=80000040",b"high=80000141",1),
+             x.replace(b"low=80000000",b"low=79999996",1),
+             x.replace(b"total=80000140",b"total=80000142",1),
+             x.replace(b"post=28",b"post=29",1),x.replace(b"bus=",b"bus=1",1),
+             x.replace(b"hz=",b"hz=1",1),x.replace(b"polls=123",b"polls=1",1),
+             x.replace(b"raw_median i=1",b"raw_median i=2",1),
+             build([c]*3,(0,0,400000)),build([c,c,(40000000,80300000)],(0,0,110000))]
+    for bad in invalid:
+        try:
+            pit_bounds(bad)
+        except RuntimeError:
+            continue
+        raise RuntimeError("false edge receipt")
+    print("PIT_EDGES_CONTROLS valid=2 refused=%d"%len(invalid),flush=True)
+
+
 def pit_controls():
     def make(steps):
         def hz(n):return n*1193182//47727
@@ -2281,6 +2350,7 @@ def pit_controls():
             continue
         raise RuntimeError("false clock receipt")
     print("PIT_CONTROLS valid=2 refused=%d"%len(invalid),flush=True)
+    pit_bound_controls(make)
 
 
 def acknowledged(raw):
@@ -2700,6 +2770,7 @@ def retired(run):
     need(len(billing)==raw.count(b"[ONBOARD] in_place=")==1 and
          raw.index(b"[ONBOARD] activation_done=")<raw.index(b"[ONBOARD] in_place=")<
          raw.index(CLOSED),"retired billing")
+    print("PIT_BOUNDS",*pit_bounds(raw),flush=True)
     print("PIT_RECORD",*pit_record(raw),flush=True)
     print("ACK_RECORD",*acknowledged(raw),flush=True)
     continued,youngest,oldest=continued_slice(raw)
