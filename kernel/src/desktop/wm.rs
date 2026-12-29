@@ -1515,8 +1515,34 @@ impl Compositor {
         transferred
     }
 
-    /// Paint one clipped region: wallpaper, windows bottom to top, cursor.
+    // Every client blit is opaque, including BGRA. Start at the highest
+    // client that covers the *whole* damage rectangle. Chrome alone never
+    // qualifies. Upper windows and the cursor still paint in the usual order.
+    fn covered_base(&self, clip: Rect) -> Option<usize> {
+        if clip.is_empty() || clip.x < 0 || clip.y < 0
+            || clip.w as usize > self.screen.width.saturating_sub(clip.x as usize)
+            || clip.h as usize > self.screen.height.saturating_sub(clip.y as usize)
+        {
+            return None;
+        }
+        self.windows.iter().rposition(|window| {
+            let c = window.client_rect();
+            c.contains_rect(&clip)
+                && i64::from(clip.x) + i64::from(clip.w) <= i64::from(c.x) + i64::from(c.w)
+                && i64::from(clip.y) + i64::from(clip.h) <= i64::from(c.y) + i64::from(c.h)
+                && window.client_w == c.w as usize
+                && window.client_h == c.h as usize
+                && window.client_w.checked_mul(window.client_h)
+                    .is_some_and(|n| n <= window.client.words())
+        })
+    }
+
     fn paint(&mut self, clip: Rect) {
+        let base = self.covered_base(clip);
+        self.paint_layers(clip, base);
+    }
+
+    fn paint_layers(&mut self, clip: Rect, base: Option<usize>) {
         let screen = self.screen;
         let format = screen.format;
         let theme = self.theme;
@@ -1530,6 +1556,7 @@ impl Compositor {
         );
 
         match wallpaper {
+            _ if base.is_some() => {}
             Wallpaper::Solid(color) => {
                 canvas.fill(clip, clip, color.to_pixel(format));
             }
@@ -1554,70 +1581,71 @@ impl Compositor {
             }
         }
 
-        for window in self.windows.iter() {
+        for (index, window) in self.windows.iter().enumerate().skip(base.unwrap_or(0)) {
             if window.frame.intersect(&clip).is_none() {
                 continue;
             }
-            match window.kind {
-                WindowKind::Frame => {
-                    let focused = focus == Some(window.id);
-                    let border = if focused {
-                        theme.border_focused
-                    } else {
-                        theme.border
-                    };
-                    let title_bg = if focused {
-                        theme.title_bg_focused
-                    } else {
-                        theme.title_bg
-                    };
-                    canvas.fill(window.frame, clip, border.to_pixel(format));
-                    let bar = window.title_bar();
-                    canvas.fill(bar, clip, title_bg.to_pixel(format));
-                    // 8x8 glyphs at scale 2 are 16 px tall inside a 20 px bar.
-                    let scale = if window.title_bar_h >= 2 * GLYPH_H as i32 + 4 {
-                        2
-                    } else {
-                        1
-                    };
-                    let text_x = bar.x + 4;
-                    let text_y = bar.y + (window.title_bar_h - (GLYPH_H as i32) * scale) / 2;
-                    let title_clip =
-                        Rect::new(bar.x, bar.y, bar.w.saturating_sub(4), bar.h).intersect(&clip);
-                    if let Some(title_clip) = title_clip {
-                        canvas.text(
-                            window.title.as_str(),
-                            text_x,
-                            text_y,
-                            scale,
-                            title_clip,
-                            theme.title_fg.to_pixel(format),
-                        );
-                    }
-                    let client = window.client_rect();
-                    canvas.blit(
-                        // SAFETY: the surface is live while the window is.
-                        unsafe { window.client.as_slice() },
-                        window.client_w,
-                        window.client_w,
-                        window.client_h,
-                        client.x,
-                        client.y,
-                        clip,
+            let covered = base == Some(index);
+            if !covered && matches!(window.kind, WindowKind::Frame) {
+                let focused = focus == Some(window.id);
+                let border = if focused {
+                    theme.border_focused
+                } else {
+                    theme.border
+                };
+                let title_bg = if focused {
+                    theme.title_bg_focused
+                } else {
+                    theme.title_bg
+                };
+                canvas.fill(window.frame, clip, border.to_pixel(format));
+                let bar = window.title_bar();
+                canvas.fill(bar, clip, title_bg.to_pixel(format));
+                // 8x8 glyphs at scale 2 are 16 px tall inside a 20 px bar.
+                let scale = if window.title_bar_h >= 2 * GLYPH_H as i32 + 4 {
+                    2
+                } else {
+                    1
+                };
+                let text_x = bar.x + 4;
+                let text_y = bar.y + (window.title_bar_h - (GLYPH_H as i32) * scale) / 2;
+                let title_clip =
+                    Rect::new(bar.x, bar.y, bar.w.saturating_sub(4), bar.h).intersect(&clip);
+                if let Some(title_clip) = title_clip {
+                    canvas.text(
+                        window.title.as_str(),
+                        text_x,
+                        text_y,
+                        scale,
+                        title_clip,
+                        theme.title_fg.to_pixel(format),
                     );
                 }
-                WindowKind::Panel => {
-                    canvas.blit(
-                        // SAFETY: the surface is live while the window is.
-                        unsafe { window.client.as_slice() },
-                        window.client_w,
-                        window.client_w,
-                        window.client_h,
-                        window.frame.x,
-                        window.frame.y,
-                        clip,
-                    );
+            }
+            let client = window.client_rect();
+            // SAFETY: the surface is live while the window is.
+            let src = unsafe { window.client.as_slice() };
+            if covered {
+                // Both bounds were proved by covered_base. The client is
+                // packed, while the screen has its own independent width.
+                let x = (i64::from(clip.x) - i64::from(client.x)) as usize;
+                let y = (i64::from(clip.y) - i64::from(client.y)) as usize;
+                let width = clip.w as usize;
+                for dy in 0..clip.h as usize {
+                    let from = (y + dy) * window.client_w + x;
+                    let to = (clip.y as usize + dy) * canvas.width + clip.x as usize;
+                    canvas.buf[to..to + width].copy_from_slice(&src[from..from + width]);
                 }
+            } else {
+                canvas.blit(
+                    src,
+                    window.client_w,
+                    window.client_w,
+                    window.client_h,
+                    client.x,
+                    client.y,
+                    clip,
+                );
             }
         }
 
@@ -2725,4 +2753,154 @@ pub fn set_wallpaper(wallpaper: Wallpaper) {
 /// See [`Compositor::set_theme`].
 pub fn set_theme(theme: Theme) {
     with(|c| c.set_theme(theme));
+}
+
+#[cfg(test)]
+mod opaque_checks {
+    use super::*;
+
+    fn mix(c: &mut Compositor, win: WinId, salt: u32) {
+        c.with_window_surface(win, |s| {
+            for y in 0..s.height() {
+                for x in 0..s.width() {
+                    let color = (x as u32 * 7_919 ^ y as u32 * 65_539) ^ salt;
+                    s.fill_rect(x, y, 1, 1, color);
+                }
+            }
+        }).unwrap();
+    }
+
+    #[test]
+    fn clipped_rows_match_all_layers() {
+        let mut total = 0;
+        let mut fast = 0;
+        let mut slow = 0;
+        let mut under = 0;
+        for format in [PixelFormat::GOP_RGB, PixelFormat::GOP_BGR, PixelFormat::Bgra8888] {
+            let screen = ScreenInfo::new(233, 147, format);
+            let mut c = Compositor::new(screen).unwrap();
+            c.set_wallpaper(Wallpaper::Checker { a: Rgb::BLACK, b: Rgb::WHITE, cell: 7 });
+            let low = c.create_window_with("paper", Rect::new(-17,-11,199,143), WindowKind::Panel).unwrap();
+            let frame = c.create_window("Overlay", Rect::new(41,16,167,101)).unwrap();
+            let strip = c.create_window_with("edge",Rect::new(103,41,147,47),WindowKind::Panel).unwrap();
+            mix(&mut c,low,0x0000_f336);
+            mix(&mut c,frame,0x6521_3400);
+            mix(&mut c,strip,0xff95_00a5);
+            c.set_cursor_visible(true);
+            assert!(c.set_cursor_hotspot(4, 5));
+            c.set_pointer(104,43);
+            c.compose();
+            let whole = Rect::new(0,0,screen.width as u32,screen.height as u32);
+            assert_eq!(c.covered_base(whole),None);
+            for r in [
+                Rect::new(-1,0,3,2), Rect::new(232,146,2,1),
+                Rect::new(0,0,0,2), Rect::new(0,0,u32::MAX,u32::MAX),
+            ] {
+                assert_eq!(c.covered_base(r),None);
+            }
+            for round in 0..4 {
+                if round == 1 { assert!(c.raise(low)); }
+                if round == 2 { assert!(c.focus(frame)); }
+                if round == 3 {
+                    assert!(c.destroy_window(low));
+                    c.set_cursor_visible(false);
+                }
+                c.compose();
+                let set = |c: &mut Compositor, key: u32| {
+                    mix(c,frame,0x8baa_0000 ^ key);
+                    mix(c,strip,0x855a_0101 ^ key);
+                    if round < 3 { mix(c,low,0x0000_f336 ^ key); }
+                    c.wallpaper = Wallpaper::Checker {
+                        a: Rgb::BLACK, b: Rgb::rgb(key as u8,124,254), cell: 7
+                    };
+                };
+                set(&mut c,0);
+                c.paint_layers(whole,None);
+                let baseline = c.back_buffer().to_vec();
+                set(&mut c,0xf1);
+                c.paint_layers(whole,None);
+                let expected = c.back_buffer().to_vec();
+                assert!(baseline != expected);
+                let client = c.window_client_rect(frame).unwrap();
+                for i in 0..128 {
+                    let clip = match i {
+                        0 => client,
+                        1 => Rect::new(client.x,client.y,1,1),
+                        2 => Rect::new(client.right()-1,client.bottom()-1,1,1),
+                        3 => Rect::new(client.x-1,client.y,client.w+1,client.h),
+                        4 => Rect::new(0,0,182,132),
+                        5 => Rect::new(100,40,31,12),
+                        6 => Rect::new(103,41,130,47),
+                        7 => whole,
+                        _ => {
+                            let x = (i * 53 % 233) as i32;
+                            let y = (i * 61 % 147) as i32;
+                            Rect::new(x,y,1+(i*37%81),1+(i*47%51)).clip_to_screen(&screen).unwrap()
+                        }
+                    };
+                    // Start from the old composition. Change every client,
+                    // then require new pixels inside the clip only.
+                    set(&mut c,0);
+                    c.paint_layers(whole,None);
+                    set(&mut c,0xf1);
+                    let base = c.covered_base(clip);
+                    if let Some(k) = base {
+                        fast += 1;
+                        if c.windows[k+1..].iter().any(|w| w.frame.intersect(&clip).is_some()) {
+                            under += 1;
+                        }
+                    } else {
+                        slow += 1;
+                    }
+                    c.paint(clip);
+                    for (pos,&word) in c.back_buffer().iter().enumerate() {
+                        let (x,y) = ((pos%screen.width) as i32,(pos/screen.width) as i32);
+                        let want = if clip.contains(x,y) { expected[pos] } else { baseline[pos] };
+                        assert_eq!(word,want,"at {x},{y} in {clip:?} round {round}/{i}");
+                    }
+                    total += 1;
+                }
+                c.damage_rect(client);
+                assert_eq!(c.compose_and_present(|r,_,_| r.pixels-1),0);
+                let retry = c.compose();
+                assert!(retry.full && retry.pixels==screen.words() && c.back_buffer()==expected);
+            }
+        }
+        assert_eq!(total,1536);
+        assert!(fast>100 && slow>100 && under>5);
+        println!("OPAQUE_MATCH total={total} fast={fast} slow={slow} occluded={under}");
+    }
+
+    #[test]
+    fn camera_region_cost() {
+        use std::{hint::black_box, time::Instant};
+        let screen = ScreenInfo::new(1280,800,PixelFormat::GOP_BGR);
+        let mut c = Compositor::new(screen).unwrap();
+        let w = c.create_window("System info",Rect::new(12,242,490,544)).unwrap();
+        mix(&mut c,w,0x1020_3040);
+        let client = c.window_client_rect(w).unwrap();
+        let clip = Rect::new(client.x+16,client.y+332,472,181);
+        assert_eq!(c.covered_base(clip),Some(0));
+        c.compose();
+        let mut timed = |direct: bool| {
+            let t = Instant::now();
+            for _ in 0..64 {
+                if direct { c.paint(black_box(clip)); } else { c.paint_layers(black_box(clip),None); }
+                black_box(c.back_buffer());
+            }
+            (t.elapsed().as_nanos(),c.back_buffer().to_vec())
+        };
+        let mut original = [0u128;6];
+        let mut reduced = original;
+        for i in 0..6 {
+            let a=timed(i%2!=0);
+            let b=timed(i%2==0);
+            assert!(a.1==b.1);
+            (original[i],reduced[i]) = if i%2==0 { (a.0,b.0) } else { (b.0,a.0) };
+        }
+        original.sort_unstable();
+        reduced.sort_unstable();
+        let ns=|arr: [u128;6]| (arr[2]+arr[3])/128;
+        println!("OPAQUE_CPU pixels=85432 original_ns={} reduced_ns={}",ns(original),ns(reduced));
+    }
 }

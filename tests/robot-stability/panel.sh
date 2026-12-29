@@ -62,6 +62,11 @@ if [[ "$1" == servo-profile ]]; then
     grep -Fq 'ROW_EQUAL cases=1027 signed=1024 hidden=1024 outputs=4' "$out/$variant-row.log"
     grep -Eq 'ROW_BENCH rounds=8 count=128 old_ns=[0-9]+ new_ns=[0-9]+ check=[0-9]+' "$out/$variant-row.log"
     echo "MODEL_ROW $variant entries=4064 table=28792 cases=1027"
+    timeout 60 "$out/$variant" --test-threads=1 --nocapture wm::opaque_checks:: | tee "$out/$variant-opaque.log"
+    grep -Fq 'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured;' "$out/$variant-opaque.log"
+    grep -Fq 'OPAQUE_MATCH total=1536 ' "$out/$variant-opaque.log"
+    grep -Fq 'OPAQUE_CPU pixels=85432 ' "$out/$variant-opaque.log"
+    echo "LAYER_MATCH $variant spans=1536 pixels=85432"
   done
   check_inputs
   echo "752 inputs verified after $1"

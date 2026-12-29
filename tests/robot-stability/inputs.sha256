@@ -165,7 +165,7 @@ d1a6be0a978a36ff033417641456bdfbfe9a8e78952f871ef77d5f7ef7d6dc36  revision-f/sou
 6a27c663a2b54cb61ffd86ccfbe645c2ba08057e09c048a8f890a6e8550f844f  revision-f/source/kernel/src/desktop/vision_scene.rs
 2046ae6bd2171a312a455c97bebef176e1a797bd2b667d9883f2714fd6682858  revision-f/source/kernel/src/desktop/vt_policy.rs
 37e292bc1727238c830494a160dc4c0feebecb9e8d612cd7b08a55cdc468b2e9  revision-f/source/kernel/src/desktop/wall_clock.rs
-b1555b8598106e607df931e05e61629f9674ba44c1971d13b752f993341aaf3e  revision-f/source/kernel/src/desktop/wm.rs
+008ee6d1a8560b9de0f76dad167ce2039406ee2e6fba86a80cc75e80abf85728  revision-f/source/kernel/src/desktop/wm.rs
 3cd479b146d240459a8c540a4082eecd7ea754c2fd6985e0a6c9d3bd6b126d6e  revision-f/source/kernel/src/elf.rs
 da2f8dea64f9cfeaf934a430a3494741ab0d0c3db40c5a81cf5f0f373555362f  revision-f/source/kernel/src/elf_plan.rs
 a37f2ba0d567492b1f22801b1ea7d9fe9c283d92f9419108e3871dd790cb4198  revision-f/source/kernel/src/elf_progress.rs
