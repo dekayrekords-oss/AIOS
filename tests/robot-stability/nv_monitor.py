@@ -1115,7 +1115,7 @@ def workers():
     lanes=(lanes[0],lanes[1]|lanes[3],lanes[2],lanes[3])
     need(paired_plan(lanes,shared,io,lanes,ctrl)==lanes and lanes[1]=={2,3}
          and lanes[1]-lanes[3]=={ctrl},"controller migration boundary")
-    print("ARM_HOST separate_physical=4 service=0,1 control=2,3 home=2 camera=3",flush=True)
+    print("ARM_HOST separate_physical=4 service=0,1 control=2,3 home=2 camera=3->0,1",flush=True)
     print("SERVICE_CPU",sorted(shared),"prealloc_mib",1024,"available_kib",free[0],flush=True)
     print("SERVICE_PAIR desktop",next(iter(lanes[0])),"model_io",next(iter(io)),flush=True)
     print("CAM_LANES",ctrl,"control",sorted(lanes[1]),"services",sorted(shared),flush=True)
@@ -1495,8 +1495,8 @@ class Placement:
               "shared",sorted(self.shared),flush=True)
 
     def confirm_camera(self, feed, loaded):
-        # Camera stays on core 3. The main loop and observer continue
-        # to use service cores only. This is still a pre-arm barrier.
+        # Keep the original coverage and core checks until all roles are
+        # loaded. Only vCPU3 may join the two service CPUs before arm.
         def pending():
             need(self.child.poll() is None and not self.released and
                  os.fstat(feed.fileno()).st_size==0,"missed pre-arm boundary")
@@ -1510,6 +1510,20 @@ class Placement:
         need(set(masks)==set(range(4)),"worker count at arm")
         plan=paired_plan(self.lanes,self.shared,self.io,tuple(masks[i] for i in range(4)),self.primary)
         need(plan[1]=={2,3} and plan[1]-plan[3]=={self.primary}=={2}, "surveyed home at arm")
+        pending()
+        plan=handoff_layout(plan,self.shared,self.io)
+        need(plan==({0},{2,3},{1},{0,1}) and plan[1].isdisjoint(plan[3]),
+             "invalid control reserve")
+        [(camera,anchor)]=[(t,k) for t,(lane,k) in self.tasks.items() if lane==3]
+        need(os.path.samestat(anchor,self.owned(camera)) and
+             os.sched_getaffinity(camera)==masks[3]=={3},"camera subject")
+        pending()
+        os.sched_setaffinity(camera,plan[3])
+        need(os.path.samestat(anchor,self.owned(camera)) and
+             os.sched_getaffinity(camera)==plan[3],"camera move")
+        self.lanes=plan
+        pending()
+        self.snapshot()
         pending()
         self.released=True
         print("CAMERA_CONFIRMED",loaded,"prearm_bytes",0,
@@ -1688,14 +1702,14 @@ class Placement:
             peer=self.base/str(cam)
             need(os.path.samestat(cam_key,peer.stat()),"camera scheduler identity")
             start=time.monotonic_ns()
-            left,cpu_left=core_totals(self.lanes[1]|self.lanes[3],self.primary,self.files)
+            left,cpu_left=core_totals(self.lanes[1],self.primary,self.files)
             pre=time.monotonic_ns()
         counters = tuple(int(x) for x in self.files.get(tid,"schedstat").split())
         if dense:
             camera=tuple(int(x) for x in self.files.get(cam,"schedstat").split())
             self.event_sample(len(samples),now)
             post=time.monotonic_ns()
-            right,cpu_right=core_totals(self.lanes[1]|self.lanes[3],self.primary,self.files)
+            right,cpu_right=core_totals(self.lanes[1],self.primary,self.files)
             end=time.monotonic_ns()
             need(len(camera)==3 and min(camera)>=0 and os.path.samestat(cam_key,peer.stat())
                  and os.sched_getaffinity(cam)==self.lanes[3],"camera scheduler counters")
@@ -1730,7 +1744,8 @@ class Placement:
         if self.released:
             print("STEADY_MAP",[sorted(x) for x in self.lanes],flush=True)
         need(self.residence and set(self.residence)<={2,3} and self.primary==2 and
-             self.lanes[1]=={2,3} and self.lanes[3]=={3},"controller residence")
+             self.lanes[1]=={2,3} and self.lanes[3]==({0,1} if self.released else {3}),
+             "controller residence")
         print("CONTROL_RESIDENCE",len(self.residence),"".join(map(str,self.residence)),flush=True)
         for lane in (1,0,2,3):
             self.fair(False, lane=lane)
