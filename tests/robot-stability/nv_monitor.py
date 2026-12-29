@@ -879,12 +879,51 @@ def keep_camera(lanes,services,engine,current):
 
 def desktop_observer(lanes, services, engine, current):
     # This test changes only the calling observer after loading. Keep
-    # the original four vCPUs on their verified singleton masks.
+    # the original four singleton masks as a pre-transition requirement.
     desk, ctrl, model, camera = keep_camera(lanes, services, engine, lanes)
     need(current == services == (desk | engine) and model == engine and
          len(desk) == 1 and desk.isdisjoint(engine | ctrl | camera),
          "observer role does not match the launch plan")
     return set(desk)
+
+
+def desk_camera(initial,services,engine,primary,actual):
+    # Only the camera may share the desktop. Check the initial singleton
+    # plan independently, including both service CPUs and the home core.
+    desk,home,model,old_cam=keep_camera(initial,services,engine,initial)
+    need(type(primary) is int and home=={primary} and
+         len(desk)==1 and old_cam.isdisjoint(services|home) and
+         services==desk|model and engine==model, "camera launch layout")
+    target=(desk,home,model,set(desk))
+    need(target==actual and len(set.union(*actual))==3, "changed camera handoff")
+    return target
+
+
+def desk_camera_controls():
+    import itertools
+    ok=bad=0
+    for a,b,c,d in itertools.permutations(range(4)):
+        if 0 not in (a,b):
+            continue
+        start=({a},{c},{b},{d})
+        wanted=({a},{c},{b},{a})
+        accepted=desk_camera(start,{a,b},{b},c,wanted)
+        need(accepted==wanted and accepted[0] is not accepted[3]
+             and start[3]=={d},"camera sharing")
+        ok+=1
+        for j in range(4):
+            for mask in (set(),{a},{b},{c},{d},{4},{a,b},{c,d}):
+                if mask==wanted[j]:
+                    continue
+                current=tuple(mask if i==j else val for i,val in enumerate(wanted))
+                try:
+                    desk_camera(start,{a,b},{b},c,current)
+                except RuntimeError:
+                    bad+=1
+                else:
+                    raise AssertionError("foreign steady mask")
+    need((ok,bad)==(12,336),"camera coverage")
+    print("DESK_CAMERA_CONTROLS valid=12 refused=336",flush=True)
 
 
 def observer_controls():
@@ -955,6 +994,8 @@ def sibling_list(mask):
 
 def core_totals(mask,primary,files):
     readings=host_counts(mask,files.get(0,"schedstat"))
+    # Controller plus camera CPUs. At steady state the latter also runs
+    # the desktop and observer. These two logical CPUs are not siblings.
     need(len(readings)==2, "two logical CPUs")
     need(primary in readings, "controller survey")
     return tuple(map(sum,zip(*readings.values()))),tuple(readings[primary])
@@ -1098,6 +1139,7 @@ def workers():
     sole_controls()
     retained_controls()
     observer_controls()
+    desk_camera_controls()
     cohort_controls()
     paired_controls()
     counter_controls()
@@ -1527,8 +1569,8 @@ class Placement:
               "shared",sorted(self.shared),flush=True)
 
     def confirm_camera(self, feed, loaded):
-        # Camera keeps the sibling. The main loop and observer continue
-        # to use the service core only. This is still a pre-arm barrier.
+        # Put the camera on the desktop only after all worker images
+        # have loaded. Never move the controller or restart a stopped task.
         def pending():
             need(self.child.poll() is None and not self.released and
                  os.fstat(feed.fileno()).st_size==0,"missed pre-arm boundary")
@@ -1543,7 +1585,22 @@ class Placement:
         plan=keep_camera(self.lanes,self.shared,self.io,tuple(masks[i] for i in range(4)))
         need(plan[1]=={self.primary}, "surveyed home at arm")
         observer=desktop_observer(plan,self.shared,self.io,os.sched_getaffinity(0))
+        goal=desk_camera(plan,self.shared,self.io,self.primary,(*plan[:3],observer))
+        cam,=[tid for tid,(lane,_) in self.tasks.items() if lane==3]
+        anchor=self.tasks[cam][1]
         pending()
+        need(self.wake.n==0 and self.wake.origin is None and self.wake.allowed==plan[1]
+             and os.sched_getaffinity(cam)==plan[3] and os.path.samestat(anchor,self.owned(cam)),
+             "camera handoff owner")
+        os.sched_setaffinity(cam,goal[3])
+        need(os.path.samestat(anchor,self.owned(cam)) and
+             os.sched_getaffinity(cam)==goal[3],"camera handoff failed")
+        after={lane:os.sched_getaffinity(tid) for tid,(lane,_) in self.tasks.items()}
+        plan=desk_camera(plan,self.shared,self.io,self.primary,tuple(after[i] for i in range(4)))
+        self.lanes=plan
+        self.snapshot()
+        pending()
+        print("DESK_CAMERA",self.primary,sorted(plan[3]),flush=True)
         os.sched_setaffinity(0,observer)
         need(os.sched_getaffinity(0)==observer==self.lanes[0],
              "observer placement at arm")
