@@ -1128,6 +1128,39 @@ def request_quantum(current, lane, leader):
     return (*prior[:5],min(prior[5],100_000),*prior[6:])
 
 
+def event_request(current,lane,leader):
+    # Same policy and weights. Request a shorter fair slice only for
+    # the already identified event loop. The model keeps its old slice.
+    prior=request_quantum(current,lane,leader)
+    if not leader:
+        return prior
+    return (*prior[:5],min(100_000,prior[5]),*prior[6:])
+
+
+def event_controls(good):
+    checked=refused=0
+    for duration in (1,99_999,100_000,100_001,249_999,250_000,250_001,2_100_000):
+        for nice in (-20,0,1,19):
+            raw=(*good[:3],nice,0,duration,*good[6:])
+            for n in range(4):
+                for role in (False,True):
+                    want=100000 if role or n==1 else 250000
+                    got=event_request(raw,n,role)
+                    need(got==(*raw[:5],min(duration,want),*raw[6:]),"event worker slice")
+                    checked+=1
+    bad=[(good,l,r) for l,r in [(-1,True),(4,True),(True,True),(1,1)]]
+    for i,v in enumerate((48,1,1,20,1,0,1,1,1025,1025)):
+        invalid=list(good)
+        invalid[i]=v
+        bad.append((tuple(invalid),1,True))
+    for args in bad:
+        try:event_request(*args)
+        except RuntimeError:refused+=1
+        else:raise AssertionError("invalid event attributes")
+    need((checked,refused)==(256,14),"event controls")
+    print("EVENT_CONTROLS checked=256 refused=14 cap_ns=100000",flush=True)
+
+
 def request_controls(good):
     cases=refused=0
     for value in (1,99_999,100_000,100_001,249_999,250_000,250_001,2_100_000):
@@ -1186,6 +1219,7 @@ def slice_controls():
     print("DEFAULT_CONTROLS verified=80 refused=14",flush=True)
     print("SLICE_CONTROLS verified=16 refused=10", flush=True)
     request_controls(good)
+    event_controls(good)
 
 
 def cohort_member(status, pid, tid, cpu, uid):
@@ -1223,6 +1257,7 @@ class Placement:
         self.tasks = {}
         self.residence = []
         self.cohort = []
+        self.events = []
         self.dense_count = 0
         self.released = False
         self.base = Path("/proc",str(child.pid),"task")
@@ -1283,7 +1318,10 @@ class Placement:
         if start:
             current = get()
             print(prefix+"SLICE_OBSERVED", os.uname().release.split("-")[0], *current, flush=True)
-            self.scheduling[tid] = request_quantum(current, lane, leader)
+            self.scheduling[tid] = event_request(current, lane, leader)
+            if leader:
+                print("EVENT_REQUEST",current[5],"requested",self.scheduling[tid][5],
+                      "policy",current[1],flush=True)
             if not leader and lane == 1:
                 target=self.scheduling[tid]
                 need(target[5]<=current[5] and target[:5]+target[6:]==current[:5]+current[6:],
@@ -1419,6 +1457,51 @@ class Placement:
              len(stable)+gone==len(names), "incomplete cohort census")
         return len(stable)-len(self.tasks),gone
 
+    def event_sample(self,idx,origin):
+        # Only two already identified, owned subjects. Both have the
+        # same singleton affinity. No command line or identity is emitted.
+        pid=self.child.pid
+        [model]=[tid for tid,(lane,_) in self.tasks.items() if lane==2]
+        need(self.child.poll() is None and pid not in self.tasks and
+             self.lanes[2]==self.io and len(self.io)==1,"event pairing")
+        def one(tid,key):
+            p=self.base/str(tid)
+            def same():
+                need(os.path.samestat(key,p.stat()) and os.sched_getaffinity(tid)==self.io,
+                     "event identity")
+            same()
+            state=tuple(int(x) for x in (p/"schedstat").read_text().split())
+            [invol]=[int(x.split(":",1)[1]) for x in (p/"status").read_text().splitlines()
+                     if x.startswith("nonvoluntary_ctxt_switches:")]
+            same()
+            need(len(state)==3 and min(*state,invol)>=0,"event counters")
+            return (*state,invol)
+        start=time.monotonic_ns()
+        a=one(pid,self.leader_key)
+        mid=time.monotonic_ns()
+        b=one(model,self.tasks[model][1])
+        end=time.monotonic_ns()
+        need(self.child.poll() is None and origin<=start<=mid<=end,"event bracket")
+        self.events.append((idx,start-origin,mid-origin,end-origin,*a,*b))
+
+    def export_events(self):
+        need(len(self.events)==len(self.cohort)==self.dense_count>=2,"event coverage")
+        rows=[]
+        first=prior=self.events[0][4:]
+        for event,proof in zip(self.events,self.cohort):
+            idx,start,mid,end=event[:4]
+            now=event[4:]
+            need(idx==proof[0] and proof[2]<=start<=mid<=end<=proof[3] and
+                 len(now)==8 and all(0<=a<=b<2**64 for a,b in zip(prior,now)),
+                 "event order")
+            rows.append([idx,start,mid,end,*(n-b for n,b in zip(now,first))])
+            prior=now
+        raw=json.dumps(rows,separators=(",",":")).encode("ascii")
+        buf=base64.b64encode(zlib.compress(raw,9)).decode("ascii")
+        print("EVENT_HOST",len(rows),digest(raw),len(buf))
+        for offset in range(0,len(buf),3000):
+            print("EVENT_TRACE",offset,buf[offset:offset+3000])
+
     def export_cohort(self):
         rows=self.cohort
         need(2<=len(rows)<=8192 and len(rows)==self.dense_count, "cohort count")
@@ -1481,6 +1564,7 @@ class Placement:
         counters = tuple(int(x) for x in (base/"schedstat").read_text().split())
         if dense:
             camera=tuple(int(x) for x in (peer/"schedstat").read_text().split())
+            self.event_sample(len(samples),now)
             post=time.monotonic_ns()
             right,cpu_right=core_totals(self.lanes[1]|self.lanes[3],self.primary)
             end=time.monotonic_ns()
@@ -1510,6 +1594,7 @@ class Placement:
     def report(self):
         after = self.snapshot()
         self.export_cohort()
+        self.export_events()
         if self.released:
             print("STEADY_MAP",[sorted(x) for x in self.lanes],flush=True)
         print("CONTROL_RESIDENCE",len(self.residence),"".join(map(str,self.residence)),flush=True)
