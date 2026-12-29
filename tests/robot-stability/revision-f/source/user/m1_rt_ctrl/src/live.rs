@@ -212,6 +212,30 @@ fn publish_step(
     Ok((end,sent,[encoded,delivered,confirmed]))
 }
 
+// The lab opens its stage with 1000 ms left on the unarmed grant.
+// Avoid a full tick sleep near that edge on the dedicated controller CPU.
+// A group never authorizes a release. Return to Lease for every recheck.
+fn lead_idle(now: u64, pending: Option<u64>, used: &mut u64, mut stamp: impl FnMut() -> u64) -> bool {
+    use crate::slide_page::MS;
+    let Some(left) = pending.and_then(|end| end.checked_sub(now)) else { return false };
+    if now == 0 || *used >= 1536 || !(865 * MS..=1040 * MS).contains(&left) {
+        return false;
+    }
+    *used += 1;
+    let mut previous = now;
+    for _ in 0..2048 {
+        let t = stamp();
+        if t < previous {
+            return false;
+        }
+        if t - now >= 100_000 {
+            return true;
+        }
+        previous = t;
+    }
+    previous > now
+}
+
 // Rehearsal is never a release. Spending the lead-in is optional,
 // but missing any part of the fixed mission still fails the trial.
 fn has_lead(arm: u64, now: u64, margin: u64) -> bool {
@@ -415,7 +439,22 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
     }
     let mut rail = Rail::new();
     rail.data[31] = READY;
-    let lease = bus::Lease::open(window, || page.publish(&rail.data))?;
+    let mut startup = [0u64; 7];
+    let lease = if vision && map.mapped_len()==4096*crate::slide_page::SERVO_PAGES as usize {
+        startup[0] = clock_ns();
+        let mut used = 0;
+        let grant = bus::Lease::open_with_wait(window, || page.publish(&rail.data), |now, pending| {
+            startup[1] = now;
+            if !lead_idle(now, pending, &mut used, clock_ns) {
+                sleep_ticks(1);
+            }
+        })?;
+        startup[2] = clock_ns();
+        startup[6] = used;
+        grant
+    } else {
+        bus::Lease::open(window, || page.publish(&rail.data))?
+    };
     if let Some(v) = input.as_mut() {
         v.arm(lease.arm)
     }
@@ -448,9 +487,11 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
         // setup. Revisit code on this vCPU only in the existing lead-in.
         // No access to the live sender, diagnostic pages or camera writer.
         let before=clock_ns();
+        startup[3] = before;
         if has_lead(lease.arm,before,12*MS) && lease.live(before) {
             preflight(v,&rx,Some(&lease))?;
             let check=clock_ns();
+            startup[4] = check;
             if has_lead(lease.arm,check,8*MS) && lease.live(check) {
                 crate::slide_page::rehearse_timing().ok_or(65isize)?;
             }
@@ -467,6 +508,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
         let mut rank=crate::slide_page::PollRank::default();
         let mut finished=0;
         let mut previous_end=0;
+        startup[5] = clock_ns();
         'ticks: while due<lease.end {
             // Bracket each real probe. Diagnostics never select a clock,
             // release, lease, command or pacing budget.
@@ -556,6 +598,9 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
         peaks.seal(log);
         rank.seal(polls_log);
         tx.socket.close();
+        if let Some(maps) = &extra {
+            maps.seal_startup(&startup);
+        }
         return Ok(());
     }
     'run: loop {

@@ -20,6 +20,15 @@ impl Maps {
             report: Mapping::map(c, SHM_PROT_RW).map_err(|_| 63isize)?,
         })
     }
+    pub fn seal_startup(&self, row: &[u64; 7]) {
+        // The journal grant stays mapped until this controller exits.
+        let record = unsafe {
+            crate::vision_wire::Startup::mapped(self.report.base() as usize, self.report.mapped_len())
+        };
+        if let Some(record) = record {
+            let _ = record.seal(row);
+        }
+    }
     pub fn borrow(&self) -> Result<Input<'_>, isize> {
         // The grants keep all three normal-memory pages alive for this borrow.
         unsafe {

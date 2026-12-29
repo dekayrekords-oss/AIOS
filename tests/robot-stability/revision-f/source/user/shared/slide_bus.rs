@@ -85,6 +85,13 @@ fn window(map: &Mapping) -> Result<&Window, isize> {
 }
 impl Lease {
     pub fn open(id: u64, signal_ready: impl FnOnce()) -> Result<Self, isize> {
+        Self::open_with_wait(id, signal_ready, |_, _| userlib::sleep_ticks(1))
+    }
+    // Only the wait is replaceable. The same validated read admits every
+    // worker and no hint shortens the absolute or iteration guard.
+    pub fn open_with_wait(
+        id: u64, signal_ready: impl FnOnce(), mut wait: impl FnMut(u64, Option<u64>),
+    ) -> Result<Self, isize> {
         let map = Mapping::map(id, SHM_PROT_READ).map_err(|_| 33isize)?;
         window(&map)?;
         signal_ready();
@@ -98,6 +105,7 @@ impl Lease {
                 return Err(34);
             }
             left -= 1;
+            let mut pending = None;
             if let Some([arm, end, lab, stop]) = window(&map)?.read() {
                 if end <= now || lab > 1 || stop != 0 {
                     return Err(35);
@@ -108,8 +116,11 @@ impl Lease {
                     }
                     break (arm, end, lab);
                 }
+                if lab == 1 {
+                    pending = Some(end);
+                }
             }
-            userlib::sleep_ticks(1);
+            wait(now, pending);
         };
         Ok(Self {
             map,

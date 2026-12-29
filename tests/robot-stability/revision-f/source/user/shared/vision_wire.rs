@@ -343,3 +343,32 @@ impl Journal {
             .filter(|r| r[0] == index && index != 0)
     }
 }
+
+// The last cache line in the journal grant is a separate, single-writer
+// record. It is never consulted for lease validation or motor decisions.
+#[repr(C, align(64))]
+pub struct Startup(Page<7>);
+const _: () = assert!(core::mem::size_of::<Journal>() <= 4032);
+const _: () = assert!(core::mem::size_of::<Startup>() == 64);
+impl Startup {
+    /// # Safety
+    /// Same as Journal::mapped, for the entire 4096-byte grant.
+    pub unsafe fn mapped<'a>(p: usize, n: usize) -> Option<&'a Self> {
+        if p == 0 || n < 4096 || p.checked_add(n).is_none() {
+            return None;
+        }
+        unsafe { at(p.checked_add(4032)?, 64) }
+    }
+    #[cfg(not(target_os = "uefi"))]
+    pub fn seal(&self, row: &[u64; 7]) -> bool {
+        if self.0.read().is_some() {
+            return false;
+        }
+        self.0.publish(row);
+        true
+    }
+    #[cfg(any(target_os = "uefi", test))]
+    pub fn snapshot(&self) -> Option<[u64; 7]> {
+        self.0.read()
+    }
+}

@@ -772,6 +772,11 @@ impl Pair {
                         if let Some(row) = log.peak_delay() {
                             crate::kprintln!("[ONBOARD] peak={:?}", row);
                         }
+                        // Read only at reporting time, after worker retirement.
+                        let startup = unsafe { super::vision_wire::Startup::mapped(v.book, 4096) };
+                        if let Some(row) = startup.and_then(|s| s.snapshot()) {
+                            crate::kprintln!("[ONBOARD] startup_clock={:?}", row);
+                        }
                     }
                 }
             }

@@ -11,7 +11,8 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "4c6ee72f1fa3bd60914d1b91034c9344e546b307d785f9283d0335a311634a42  telemetry.rs" | sha256sum --check
+echo "cb217c1b4d7afa54059407373b12bc5dff530a977058a8705e1a7e1aba482589  telemetry.rs" | sha256sum --check
+export ARM_LEASE_SOURCE="$out/arm_lease.rs"
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -191,6 +192,11 @@ assert src.index("pair.live.iter().all(Option::is_none)") < src.index("trace(b'X
 assert "seen.is_some()" in ctrl and "let mut shadow=" in ctrl and "r[6]!=0" in ctrl
 inputs=Path("revision-f/source/user/m1_rt_ctrl/src/vision.rs").read_text()
 bus_src=Path("revision-f/source/user/shared/slide_bus.rs").read_text()
+assert bus_src.count("pub struct Lease {")==1
+assert ctrl.index("rehearse_timing()") < ctrl.index("rail.data[31] = READY;") < ctrl.index("bus::Lease::open_with_wait(") < ctrl.index("startup[2] = clock_ns();")
+assert ctrl.index("startup[5] = clock_ns();") < ctrl.index("'ticks: while") < ctrl.index("rank.seal(") < ctrl.index("maps.seal_startup(")
+with Path(os.environ["ARM_LEASE_SOURCE"]).open("x") as f:
+    f.write(bus_src[bus_src.index("pub struct Lease {"):])
 topic=next(s for s in bus_src.splitlines() if s.startswith("pub const CDR:"))
 assert ctrl.count("frame_preflight(")==2 and ctrl.count("frame_preflight()?;")==1
 assert ctrl.index("preflight(input.as_ref()") < ctrl.index("frame_preflight()?;") < ctrl.index("rehearse_timing()") < ctrl.index("rail.data[31] = READY;") < ctrl.index("bus::Lease::open(")
@@ -278,7 +284,7 @@ assert "if !lease.live(check)" in model and "if !fresh(sensed, finished, if fast
 assert "progress[8 + bin(finished - sensed)] += 1;" in model
 assert "model_wait combined={}" in src
 assert ctrl.count("if controller_can_sleep(")==1 and "vision, lease.lab, polls[0], watch.allow_timer(now), pace.can_park(due - now)," in ctrl
-for signature in ["fn reserve_due(", "fn optional_advice<", "fn diagnostic_flags(", "fn controller_can_sleep(", "fn poll_wait_cycles(", "fn servo_wait_cycles(", "fn servo_probe_group(", "fn distant_hint(", "fn next_hint_group(", "fn hint_runway(", "fn hint_group_cost(", "fn paced_probe(", "fn poll_ratio(", "fn poll_again("]:
+for signature in ["fn lead_idle(", "fn reserve_due(", "fn optional_advice<", "fn diagnostic_flags(", "fn controller_can_sleep(", "fn poll_wait_cycles(", "fn servo_wait_cycles(", "fn servo_probe_group(", "fn distant_hint(", "fn next_hint_group(", "fn hint_runway(", "fn hint_group_cost(", "fn paced_probe(", "fn poll_ratio(", "fn poll_again("]:
     assert ctrl.count(signature)==1
     ix=ctrl.index(signature)
     code+=ctrl[ix:ctrl.index("\n}",ix)+2]+"\n"
@@ -361,6 +367,9 @@ rustc --edition=2021 --crate-type rlib --crate-name m1_infer "${flags[@]}" "$sou
 rustc --edition=2021 --test -Dwarnings "${flags[@]}" --extern "aios_bus=$out/libaios_bus.rlib" --extern "m1_infer=$out/libm1_infer.rlib" telemetry.rs -o "$out/wire"
 "$out/wire" --nocapture --test-threads=1 | tee "$out/wire.log"
 grep -Fq 'ADVICE_RESERVE wakes=1000001 ordinary=750000 flags=160 extremes=6' "$out/wire.log"
+grep -Fq 'ARM_GAP groups=1536 reads=2048 retired=true' "$out/wire.log"
+grep -Fq 'ARM_LEASE cap=20000 timeout_ms=4000 legacy_ticks=3 invalid=5' "$out/wire.log"
+grep -Fq 'ARM_TAIL offset=4032 span=64 original=3200 peers=4096' "$out/wire.log"
 grep -Fq 'FIRST_FRAME rehearsal=5 rejected=30 live_grants=0 real_sdk=true' "$out/wire.log"
 grep -Fq 'REHEARSAL banks=16 lead_cases=18 live_writes=0' "$out/wire.log"
 grep -Fq 'POLL_TRACE windows=10000 retained=7 suffix_bytes=960 guards=4' "$out/wire.log"

@@ -2640,3 +2640,140 @@ fn preflight_stalls_regression_and_overflow_stay_bounded() {
     assert_eq!(drift.poll(start + 4000 * MS + 1), None);
     println!("PREFLIGHT_STALL frozen=1 slow=1 backward=1 invalid=2 overflow=1 no_catchup=1");
 }
+
+#[test]
+fn bounded_controller_arm_hint_cannot_substitute_for_a_lease() {
+    let now = 10*MS;
+    let mut used = 0;
+    for end in [None, Some(0), Some(now-1), Some(now), Some(now+865*MS-1),
+                Some(now+1040*MS+1), Some(u64::MAX)] {
+        assert!(!lead_idle(now, end, &mut used, || panic!()));
+    }
+    assert!(!lead_idle(0, Some(1000*MS), &mut used, || panic!()));
+    assert_eq!(used, 0);
+    for left in [865, 1000, 1040] {
+        let mut reads = 0;
+        assert!(lead_idle(now, Some(now+left*MS), &mut used, || {
+            reads += 1; now + reads*10_000
+        }));
+        assert_eq!(reads, 10);
+    }
+    let pending = Some(now+1000*MS);
+    let mut frozen = 0;
+    assert!(!lead_idle(now, pending, &mut used, || { frozen += 1; now }));
+    assert_eq!(frozen, 2048);
+    let mut back = [now+2, now+1].into_iter();
+    assert!(!lead_idle(now, pending, &mut used, || back.next().unwrap()));
+    assert!(!lead_idle(now, pending, &mut used, || 0));
+    let mut steps = 0;
+    assert!(lead_idle(now, pending, &mut used, || { steps += 1; now+steps }));
+    assert_eq!(steps, 2048);
+    assert_eq!(used, 7);
+    for _ in 7..1536 {
+        assert!(lead_idle(now, pending, &mut used, || now+100_000));
+    }
+    assert!(!lead_idle(now, pending, &mut used, || panic!()));
+    assert_eq!(used, 1536);
+    println!("ARM_GAP groups=1536 reads=2048 retired=true");
+}
+
+#[test]
+fn startup_tail_leaves_original_camera_and_timing_intact() {
+    use vision_wire::{Journal, Startup, WIDTH};
+    let mem = Ram::zeroed();
+    let p = mem.0.as_ptr() as usize;
+    let log = unsafe { Journal::mapped(p,4096) }.unwrap();
+    for (at, n) in [(0,4096),(p+1,4096),(p,4095),(p,usize::MAX),(usize::MAX-63,4096)] {
+        assert!(unsafe { Startup::mapped(at,n) }.is_none());
+    }
+    let rec = unsafe { Startup::mapped(p,4096) }.unwrap();
+    assert_eq!(rec as *const Startup as usize, p+4032);
+    assert_eq!(rec.snapshot(), None);
+    log.push_observed(&[17; WIDTH], [2,3,4,5,6]);
+    log.note_delay(&[11;7]);
+    let before: Vec<_> = mem.0.iter().map(|v|v.load(Relaxed)).collect();
+    let record = [1,2,3,4,0,6,1500];
+    assert!(rec.seal(&record));
+    assert!(!rec.seal(&[7;7]));
+    assert_eq!(rec.snapshot(), Some(record));
+    for (i,v) in mem.0.iter().enumerate() {
+        if !(504..512).contains(&i) { assert_eq!(v.load(Relaxed),before[i]); }
+    }
+    assert_eq!(log.get(17),Some([17; WIDTH]));
+    assert_eq!(log.poll_snapshot(),Some([17,2,3,4,5,6]));
+    assert_eq!(log.peak_delay(),Some([11;7]));
+    for k in 18..=4096 {
+        log.push(&[k; WIDTH]);
+        log.note_delay(&[k;7]);
+    }
+    assert_eq!(rec.snapshot(), Some(record));
+    println!("ARM_TAIL offset=4032 span=64 original=3200 peers=4096");
+}
+
+mod lease_fixture {
+    use super::{slide_page::{Window, MS, SERVO_NS}, Ram};
+    use std::{cell::Cell, rc::Rc};
+    const SHM_PROT_READ: u64 = 1;
+    thread_local! {
+        static RAM: Rc<Ram> = Rc::new(Ram::zeroed());
+        static NOW: Cell<u64> = const { Cell::new(1) };
+        static NAPS: Cell<u64> = const { Cell::new(0) };
+    }
+    struct Mapping(Rc<Ram>);
+    impl Mapping {
+        fn map(id:u64, mode:u64) -> Result<Self,()> {
+            assert_eq!(mode,SHM_PROT_READ);
+            if id == 0 { return Err(()); }
+            Ok(Self(RAM.with(Rc::clone)))
+        }
+        fn base(&self) -> usize { self.0.0.as_ptr() as usize }
+        fn mapped_len(&self) -> usize { 4096 }
+    }
+    mod sys { pub fn clock_ns() -> u64 { super::NOW.with(|v|v.get()) } }
+    mod userlib {
+        pub fn sleep_ticks(t:u64) {
+            assert_eq!(t,1);
+            super::NAPS.with(|v|v.set(v.get()+1));
+            super::NOW.with(|v|v.set(v.get()+super::MS));
+        }
+    }
+    include!(env!("ARM_LEASE_SOURCE"));
+    fn publish(row:[u64;4]) {
+        let m=Mapping::map(7,SHM_PROT_READ).unwrap();
+        window(&m).unwrap().publish(&row);
+    }
+    #[test]
+    fn live_lease_is_the_only_authority_even_with_a_resident_wait() {
+        let arm=100*MS;
+        let initial=[0,1000*MS,1,0];
+        let armed=[arm,arm+SERVO_NS,1,0];
+        let mut count=0;
+        let mut ready=0;
+        assert_eq!(Lease::open(0,||panic!()).err(),Some(33));
+        let x=Lease::open_with_wait(7,||{ready+=1; publish(initial)},|t,limit|{
+            assert_eq!((t,limit),(1,Some(initial[1])));
+            count+=1;
+            publish(armed);
+        }).unwrap();
+        assert_eq!((count,ready,x.arm,x.end),(1,1,arm,arm+SERVO_NS));
+        assert!(x.servo() && x.live(arm));
+        publish([arm,arm+SERVO_NS,1,1]);
+        assert!(!x.live(arm));
+        for bad in [[0,1,1,0],[0,arm,2,0],[0,arm,1,1],[arm,arm,1,0],[arm,arm+7_200_000*MS+1,1,0]] {
+            assert_eq!(Lease::open_with_wait(7,||publish(bad),|_,_|panic!()).err(),Some(35));
+        }
+        let halted=Lease::open_with_wait(7,||publish(initial),|_,_|publish([0,arm,1,1]));
+        assert_eq!(halted.err(),Some(35));
+        let mut cap=0;
+        assert_eq!(Lease::open_with_wait(7,||publish(initial),|_,_|cap+=1).err(),Some(34));
+        assert_eq!(cap,20_000);
+        assert_eq!(Lease::open_with_wait(7,||publish([0,5000*MS,0,0]),|_,limit|{
+            assert_eq!(limit,None);
+            NOW.with(|v|v.set(4000*MS+1));
+        }).err(),Some(34));
+        NOW.with(|v|v.set(1));
+        assert_eq!(Lease::open(7,||publish([0,3*MS,0,0])).err(),Some(35));
+        assert_eq!(NAPS.with(|v|v.get()),3);
+        println!("ARM_LEASE cap=20000 timeout_ms=4000 legacy_ticks=3 invalid=5");
+    }
+}
