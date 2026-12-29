@@ -903,6 +903,53 @@ def retained_controls():
     print("KEEP_CAMERA valid=12 refused=672",flush=True)
 
 
+def flip_workers(lanes):
+    desktop,ctrl,model,camera=lanes
+    return desktop,ctrl,camera,model
+
+
+def compute_pair(plan,services,engine,current):
+    # Keep all four surveyed singleton masks, permuting only roles 2
+    # and 3. Check the original bijection as well as the live role map.
+    need(type(plan) is tuple and len(plan)==4 and type(current) is tuple
+         and len(current)==4 and all(type(m) is set and len(m)==1 and
+         all(type(i) is int and 0<=i<4 for i in m) for m in plan+current)
+         and set.union(*plan)==set(range(4)) and current==plan,"compute plan")
+    orig=flip_workers(plan)
+    keep_camera(orig,services,engine,flip_workers(current))
+    need(sole_handoff(orig,services,engine)[1]==plan[1] and
+         plan[3]==engine and plan[0]|engine==services and
+         (plan[1]|plan[2])==set(range(4))-services,"compute pair mismatch")
+    return plan
+
+
+def compute_controls():
+    import itertools
+    ok=bad=0
+    for a,b,c,d in itertools.permutations(range(4)):
+        if 0 not in (a,b):
+            continue
+        original=({a},{c},{b},{d})
+        plan=flip_workers(original)
+        need(compute_pair(plan,{a,b},{b},plan)==({a},{c},{d},{b}),"inverse role map")
+        ok+=1
+        for i in range(4):
+            for mask in (set(),{a},{b},{c},{d},{4},{a,b},{c,d}):
+                if mask==plan[i]:
+                    continue
+                wrong=tuple(mask if j==i else lane for j,lane in enumerate(plan))
+                for proposed in (plan,wrong):
+                    try:compute_pair(proposed,{a,b},{b},wrong)
+                    except RuntimeError:bad+=1
+                    else:raise AssertionError("wrong compute mask accepted")
+        for wrong in (original,({a},{d},{c},{b}),({b},{c},{d},{a})):
+            try:compute_pair(plan,{a,b},{b},wrong)
+            except RuntimeError:bad+=1
+            else:raise AssertionError("role change accepted")
+    need((ok,bad)==(12,708),"compute controls count")
+    print("COMPUTE_CONTROLS valid=12 refused=708",flush=True)
+
+
 def paired_plan(lanes,services,engine,current,selected):
     # Keep the camera fixed. No other emulator thread on the primary.
     # Only the normal scheduler may place the controller on the sibling.
@@ -1065,6 +1112,7 @@ def workers():
     handoff_controls()
     sole_controls()
     retained_controls()
+    compute_controls()
     cohort_controls()
     paired_controls()
     counter_controls()
@@ -1116,7 +1164,12 @@ def workers():
     need(lanes[1]=={ctrl},"surveyed home")
     need(io==lanes[2] and io.isdisjoint(lanes[0]|lanes[1]) and
          io|lanes[0]==shared, "unexpected service pairing")
-    print("SERVICE_PAIR desktop",next(iter(lanes[0])),"model_io",next(iter(io)),flush=True)
+    lanes=flip_workers(lanes)
+    compute_pair(lanes,shared,io,lanes)
+    need(layout[ctrl]==layout[next(iter(lanes[2]))] and
+         layout[next(iter(io))]==layout[0]!=layout[ctrl],"physical pair mismatch")
+    print("SERVICE_PAIR desktop",next(iter(lanes[0])),"camera_io",next(iter(io)),flush=True)
+    print("COMPUTE_PAIR controller",ctrl,"model",next(iter(lanes[2])),flush=True)
     print("CAM_LANES",ctrl,"control",sorted(lanes[1]),"services",sorted(shared),flush=True)
     print("OBSERVER_MASK physical_core_excluded=true ram_prefaulted=true planned",
           sorted(shared), "servo",sorted(lanes[1]), "camera",sorted(lanes[3]), flush=True)
@@ -1470,8 +1523,8 @@ class Placement:
             need(os.path.samestat(key,self.owned(tid)), "changed vCPU")
             if n==1:
                 home=self.lanes[1]
-                need(sole_handoff(self.lanes,self.shared,self.io)[1]==home and
-                     home.isdisjoint(self.shared|self.io|self.lanes[3]),"control home")
+                need(compute_pair(self.lanes,self.shared,self.io,self.lanes)[1]==home and
+                     home.isdisjoint(self.shared|self.io|self.lanes[2]|self.lanes[3]),"control home")
                 os.sched_setaffinity(tid,home)
                 need(os.path.samestat(key,self.owned(tid)) and os.sched_getaffinity(tid)==home,
                      "controller bootstrap placement")
@@ -1491,8 +1544,8 @@ class Placement:
               "shared",sorted(self.shared),flush=True)
 
     def confirm_camera(self, feed, loaded):
-        # Camera keeps the sibling. The main loop and observer continue
-        # to use the service core only. This is still a pre-arm barrier.
+        # Camera shares the emulator I/O singleton. All roles must still
+        # match the prelaunch plan at the pre-arm barrier.
         def pending():
             need(self.child.poll() is None and not self.released and
                  os.fstat(feed.fileno()).st_size==0,"missed pre-arm boundary")
@@ -1504,7 +1557,7 @@ class Placement:
             masks[lane]=os.sched_getaffinity(tid)
             need(os.path.samestat(anchor,self.owned(tid)),"changed vCPU at arm")
         need(set(masks)==set(range(4)),"worker count at arm")
-        plan=keep_camera(self.lanes,self.shared,self.io,tuple(masks[i] for i in range(4)))
+        plan=compute_pair(self.lanes,self.shared,self.io,tuple(masks[i] for i in range(4)))
         need(plan[1]=={self.primary}, "surveyed home at arm")
         pending()
         self.released=True
@@ -1583,16 +1636,17 @@ class Placement:
         return len(stable)-len(self.tasks),gone
 
     def event_sample(self,idx,origin):
-        # Only two already identified, owned subjects. Both have the
-        # same singleton affinity. No command line or identity is emitted.
+        # Keep the leader and model samples separate. Guard each against
+        # its own planned singleton, on different reported cores.
         pid=self.child.pid
         [model]=[tid for tid,(lane,_) in self.tasks.items() if lane==2]
         need(self.child.poll() is None and pid not in self.tasks and
-             self.lanes[2]==self.io and len(self.io)==1,"event pairing")
-        def one(tid,key):
+             self.lanes[3]==self.io and len(self.io)==len(self.lanes[2])==1 and
+             self.lanes[2].isdisjoint(self.shared|self.lanes[1]),"event pairing")
+        def one(tid,key,mask):
             p=self.base/str(tid)
             def same():
-                need(os.path.samestat(key,p.stat()) and os.sched_getaffinity(tid)==self.io,
+                need(os.path.samestat(key,p.stat()) and os.sched_getaffinity(tid)==mask,
                      "event identity")
             same()
             state=tuple(int(x) for x in self.files.get(tid,"schedstat").split())
@@ -1602,9 +1656,9 @@ class Placement:
             need(len(state)==3 and min(*state,invol)>=0,"event counters")
             return (*state,invol)
         start=time.monotonic_ns()
-        a=one(pid,self.leader_key)
+        a=one(pid,self.leader_key,self.io)
         mid=time.monotonic_ns()
-        b=one(model,self.tasks[model][1])
+        b=one(model,self.tasks[model][1],self.lanes[2])
         end=time.monotonic_ns()
         need(self.child.poll() is None and origin<=start<=mid<=end,"event bracket")
         self.events.append((idx,start-origin,mid-origin,end-origin,*a,*b))
@@ -1647,6 +1701,7 @@ class Placement:
             packed.append((idx,t1,t2,t3,t4,*(x-y for x,y in zip(a+b,epoch*2)),*rest[6:9],
                            *(x-y for x,y in zip(sample,baseline))))
         print("COHORT_SPLIT two_cpus=2 workers=2 stride=64",flush=True)
+        print("COHORT_ROLES pair=control,model model=event8 camera=cohort14",flush=True)
         raw=json.dumps(packed,separators=(",",":")).encode("ascii")
         buf=base64.b64encode(zlib.compress(raw,9)).decode("ascii")
         print("COHORT_HOST",len(rows),digest(raw),len(buf))
@@ -1684,14 +1739,14 @@ class Placement:
             peer=self.base/str(cam)
             need(os.path.samestat(cam_key,peer.stat()),"camera scheduler identity")
             start=time.monotonic_ns()
-            left,cpu_left=core_totals(self.lanes[1]|self.lanes[3],self.primary,self.files)
+            left,cpu_left=core_totals(self.lanes[1]|self.lanes[2],self.primary,self.files)
             pre=time.monotonic_ns()
         counters = tuple(int(x) for x in self.files.get(tid,"schedstat").split())
         if dense:
             camera=tuple(int(x) for x in self.files.get(cam,"schedstat").split())
             self.event_sample(len(samples),now)
             post=time.monotonic_ns()
-            right,cpu_right=core_totals(self.lanes[1]|self.lanes[3],self.primary,self.files)
+            right,cpu_right=core_totals(self.lanes[1]|self.lanes[2],self.primary,self.files)
             end=time.monotonic_ns()
             need(len(camera)==3 and min(camera)>=0 and os.path.samestat(cam_key,peer.stat())
                  and os.sched_getaffinity(cam)==self.lanes[3],"camera scheduler counters")
