@@ -5,7 +5,7 @@ cd "$GITHUB_WORKSPACE"
 test "$#" -eq 1
 echo "ef004c1fc1179b8a83f72f3377cb0906070d2dd8aa5e812f691a96f40897fa59  user/m2_llm_worker/src/main.rs" | sha256sum --check
 echo "f33524271b2c4623c59dfabc04354ec0ec5565885633817586c8e09759137db6  tests/robot-stability/admit.sh" | sha256sum --check
-echo "47ba0b9577238bc5cfa0d6393345f89b0c6d1a37b4c4938127ed2f77fcca20dc  tests/robot-stability/continuity.sh" | sha256sum --check
+echo "2db52ea2c358df11f574607414c3aea87a846700dafc08b5966b7566cec6e2a9  tests/robot-stability/continuity.sh" | sha256sum --check
 case "$1" in
   memory-debug|memory-release)
     bash tests/robot-stability/admit.sh "$1"

@@ -1,6 +1,8 @@
 
 #[path = "../source/kernel/src/desktop/scanout.rs"]
 pub mod scanout;
+#[path = "../../servo_infer.rs"]
+pub mod servo_infer;
 
 #[cfg(test)]
 mod end_to_end {
