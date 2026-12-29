@@ -877,6 +877,38 @@ def keep_camera(lanes,services,engine,current):
     return lanes
 
 
+def desktop_observer(lanes, services, engine, current):
+    # This test changes only the calling observer after loading. Keep
+    # the original four vCPUs on their verified singleton masks.
+    desk, ctrl, model, camera = keep_camera(lanes, services, engine, lanes)
+    need(current == services == (desk | engine) and model == engine and
+         len(desk) == 1 and desk.isdisjoint(engine | ctrl | camera),
+         "observer role does not match the launch plan")
+    return set(desk)
+
+
+def observer_controls():
+    import itertools
+    valid = denied = 0
+    for a,b,c,d in itertools.permutations(range(4)):
+        if 0 not in (a,b):
+            continue
+        plan = ({a},{c},{b},{d})
+        services = {a,b}
+        checked = desktop_observer(plan,services,{b},services)
+        need(checked == {a} and checked is not plan[0], "observer primary")
+        valid += 1
+        for changed in (set(),{a},{b},{c},{d},{a,b,c},{a,b,d},{a,b,9}):
+            try:
+                desktop_observer(plan,services,{b},changed)
+            except RuntimeError:
+                denied += 1
+            else:
+                raise AssertionError("observer accepted a different calling mask")
+    need((valid,denied)==(12,96), "observer mask controls")
+    print("OBSERVER_CONTROLS accepted=12 denied=96",flush=True)
+
+
 def retained_controls():
     import itertools
     ok=bad=0
@@ -1065,6 +1097,7 @@ def workers():
     handoff_controls()
     sole_controls()
     retained_controls()
+    observer_controls()
     cohort_controls()
     paired_controls()
     counter_controls()
@@ -1509,7 +1542,14 @@ class Placement:
         need(set(masks)==set(range(4)),"worker count at arm")
         plan=keep_camera(self.lanes,self.shared,self.io,tuple(masks[i] for i in range(4)))
         need(plan[1]=={self.primary}, "surveyed home at arm")
+        observer=desktop_observer(plan,self.shared,self.io,os.sched_getaffinity(0))
         pending()
+        os.sched_setaffinity(0,observer)
+        need(os.sched_getaffinity(0)==observer==self.lanes[0],
+             "observer placement at arm")
+        self.shared=observer
+        pending()
+        print("OBSERVER_DESKTOP",next(iter(observer)),flush=True)
         self.released=True
         print("CAMERA_CONFIRMED",loaded,"prearm_bytes",0,
               "steady",[sorted(x) for x in plan],flush=True)
@@ -1721,6 +1761,10 @@ class Placement:
 
     def report(self):
         after = self.snapshot()
+        if self.released:
+            need(self.shared==self.lanes[0]==os.sched_getaffinity(0),
+                 "observer placement at report")
+            print("OBSERVER_DONE",next(iter(self.shared)),flush=True)
         self.files.finish(self.control_tid,len(self.residence),self.dense_count)
         self.export_cohort()
         self.export_events()
