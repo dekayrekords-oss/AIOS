@@ -203,6 +203,21 @@ fn stage_open(lab:u64,servo:bool,camera:bool,deadline:u64,now:u64)->bool {
     deadline>=3_000*MS && now>0 && now<deadline && deadline-now<=1_000*MS
 }
 
+// Only the desktop RGB servo. Return from boot preflight on the first
+// ready observation. Let one ordinary service and present finish before
+// publishing the lease. Both turns spend the original startup budget.
+fn desk_turn(lab:u64,servo:bool,camera:bool,deadline:u64,now:u64,turns:&mut [u64;2])->Option<bool> {
+    if lab!=1 || !servo || !camera { return Some(true); }
+    let valid=|at| stage_open(lab,servo,camera,deadline,at);
+    if !valid(now) { return None; }
+    match *turns {
+        [0,0] => { turns[0]=now; Some(false) }
+        [first,0] if valid(first) && first<now => { turns[1]=now; Some(false) }
+        [first,second] if valid(first) && valid(second) && first<second && second<now => Some(true),
+        _ => None,
+    }
+}
+
 fn defer_arm_log(lab:u64,servo:bool,camera:bool,armed:bool)->bool {
     lab==1 && servo && camera && armed
 }
@@ -243,6 +258,7 @@ struct Pair {
     failed_stop: bool,
     masks: [u8; 2],
     masks_seen: bool,
+    desktop_turns: [u64;2],
     stopping: bool,
     bad: bool,
     check: u64,
@@ -384,6 +400,7 @@ impl Pair {
             live: [None, None, None],
             masks: [0, 0],
             masks_seen: false,
+            desktop_turns: [0;2],
             stopping: false,
             bad: false,
             check: 0,
@@ -667,6 +684,16 @@ impl Pair {
                 self.revoke();
                 return false;
             };
+            match desk_turn(self.limits[2],super::robot_port::servo(),self.sight.is_some(),
+                self.limits[1],now,&mut self.desktop_turns) {
+                Some(false) => return false,
+                Some(true) => {}
+                None => {
+                    self.bad=true;
+                    self.revoke();
+                    return false;
+                }
+            }
             let group_deadline=self.limits[1];
             let start = clock();
             let span = if super::robot_port::servo() {
@@ -678,7 +705,7 @@ impl Pair {
             };
             let Some(end) = start
                 .checked_add(20 * MS + span)
-                .filter(|_| start != 0 && start < self.limits[1])
+                .filter(|_| start != 0 && start < self.limits[1] && (self.desktop_turns[0]==0 || start >= now))
             else {
                 self.bad = true;
                 self.revoke();
@@ -841,7 +868,7 @@ impl Lab {
                 let Some(pair) = self.pair.as_ref() else {
                     return;
                 };
-                if pair.stopping || pair.masks_seen {
+                if pair.stopping || pair.masks_seen || pair.desktop_turns[0]!=0 {
                     return;
                 }
                 next = now.saturating_add(MS);
@@ -949,6 +976,9 @@ impl Lab {
         }
         if pair.maintain(now) {
             if let Some(note)=pair.receipt.take() { note.print(true); }
+            if pair.desktop_turns[0]!=0 {
+                crate::kprintln!("[ONBOARD] desk_turns={} {}",pair.desktop_turns[0],pair.desktop_turns[1]);
+            }
             pair.summarize(self.painted, self.delivered);
             crate::kprintln!("[ONBOARD] transfer={:?}", self.transfer);
             crate::kprintln!("[ONBOARD] transfer_max={}", self.transfer_max);

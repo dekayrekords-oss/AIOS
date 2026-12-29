@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "da629f198edcc4eeba2a239724b934010e7b07ef61a2bd52abd12d5144f39df2",
+    "runner.py": "cf5774f6947d35ba1bb3ea28dbdd4911841ef107d6d5a9dbd37b10f1a651ae3f",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -2315,6 +2315,42 @@ def continuation_controls():
         raise RuntimeError("invalid continuation admitted")
     print("MID_CONTROLS valid=4 refused=%d"%len(bad),flush=True)
 
+def desk_turns(raw, bound, issued):
+    prefix=b"[ONBOARD] desk_turns="
+    boot=b"[DESKTOP:READY]"
+    done=b"[ONBOARD] activation_done="
+    rows=re.findall(rb"(?m)^\[ONBOARD\] desk_turns=([1-9]\d{0,19}) ([1-9]\d{0,19})\r?$",raw)
+    need(len(rows)==raw.count(prefix)==raw.count(boot)==raw.count(done)==raw.count(CLOSED)==1 and
+         raw.index(boot)<raw.index(done)<raw.index(prefix)<raw.index(CLOSED),
+         "desktop turn markers")
+    a,b=map(int,rows[0])
+    need(3_000_000_000<=bound<2**64 and bound-1_000_000_000<=a<b<issued<bound,
+         "desktop turn budget")
+    return a,b
+
+def desk_controls():
+    boot=b"[DESKTOP:READY]\r\n"
+    done=b"[ONBOARD] activation_done=6000000004 deferred=true\r\n"
+    prefix=b"[ONBOARD] desk_turns="
+    row=prefix+b"6000000000 6000000001\r\n"
+    end=CLOSED+b"\r\n"
+    valid=boot+done+row+end
+    def read_turns(raw):
+        return desk_turns(raw,7_000_000_000,6_000_000_003)
+    need(read_turns(valid)==(6_000_000_000,6_000_000_001),"desktop turn example")
+    bad=[boot+done+end,valid+row,valid+prefix,boot+row+done+end,
+         done+boot+row+end,boot+done+end+row,done+row+end,boot+valid]
+    for malformed in (b"0 6000000001",b"5999999999 6000000001",b"6000000001 6000000000",
+                      b"6000000000 6000000000",b"6000000000 6000000003",b"6000000000 7000000000",
+                      b"6000000000",b"6000000000 6000000001 2",b"6000000000 06000000001"):
+        bad.append(boot+done+prefix+malformed+b"\n"+end)
+    for raw in bad:
+        try: read_turns(raw)
+        except RuntimeError: continue
+        raise RuntimeError("bad desktop turn accepted")
+    need(len(bad)==17,"desktop turn controls")
+    print("DESK_REFUSALS",len(bad),flush=True)
+
 def guest_edges(raw, issued, ready, arm, until):
     rows = re.findall(rb"(?m)^\[SYNC_MARKS\] ((?:\d{1,20} ){5}\d{1,20})\r?$", raw)
     need(len(rows) == raw.count(b"[SYNC_MARKS]") == 1, "guest clock receipt")
@@ -2456,6 +2492,7 @@ def retired(run):
     issued=arm-20_000_000
     need(bound>=3_000_000_000 and 0<bound-issued<=1_000_000_000 and
          issued<=ready<arm,"startup budget")
+    print("DESK_TURNS",*desk_turns(raw,bound,issued),flush=True)
     print("BUDGET_CLOCK",bound-3_000_000_000,issued,bound,ready,arm,flush=True)
     print("BOOT_HANDOFF",arm,ready,until,arm-ready,flush=True)
     print("GUEST_EDGES",*guest_edges(raw,issued,ready,arm,until),flush=True)
@@ -3553,6 +3590,7 @@ def simulate(mode, run, media, verify):
     pit_controls()
     ack_controls()
     continuation_controls()
+    desk_controls()
     edge_controls()
     serial_controls()
     timer_controls()

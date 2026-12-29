@@ -29,6 +29,47 @@ fn readiness_stays_in_the_original_loading_budget() {
 }
 
 #[test]
+fn desktop_ready_turns_use_the_same_deadline() {
+    let bound=7_000*MS;
+    let first=bound-1_000*MS;
+    let second=first+MS;
+    let mut other=0;
+    for lab in [0,1,2] { for servo in [false,true] { for camera in [false,true] {
+        if lab==1 && servo && camera { continue; }
+        let mut turns=[0;2];
+        assert_eq!(desk_turn(lab,servo,camera,0,0,&mut turns),Some(true));
+        assert_eq!(turns,[0;2]);
+        other+=1;
+    }}}
+    assert_eq!(other,11);
+    for end in [3_000*MS,bound,u64::MAX] {
+        let mut turns=[0;2];
+        for (now,expected) in [(end-1_000*MS,false),(end-2,false),(end-1,true)] {
+            assert_eq!(desk_turn(1,true,true,end,now,&mut turns),Some(expected));
+        }
+        assert_eq!(turns,[end-1_000*MS,end-2]);
+    }
+    let mut refused=0;
+    for (deadline,now,initial) in [
+        (bound,0,[0,0]), (bound,first-1,[0,0]), (bound,bound,[0,0]),
+        (bound,first,[first,0]), (bound,first,[second,0]), (bound,bound,[first,0]),
+        (bound,second,[0,first]), (bound,second,[first-1,0]),
+        (bound,second+1,[second,first]), (bound,second+1,[first,first]),
+        (bound,second,[first,second]), (bound,first,[first,second]),
+        (bound,bound,[first,second]), (bound,u64::MAX,[first,second]),
+        (bound,second+1,[first-1,first]), (3_000*MS-1,2_999*MS,[0,0]),
+        (u64::MAX,u64::MAX,[u64::MAX-2,u64::MAX-1]),
+    ] {
+        let mut turns=initial;
+        assert_eq!(desk_turn(1,true,true,deadline,now,&mut turns),None);
+        assert_eq!(turns,initial);
+        refused+=1;
+    }
+    assert_eq!(refused,17);
+    println!("DESK_TURNS modes={other} sequences=3 rejected={refused}");
+}
+
+#[test]
 fn admission_does_not_seed_or_reuse_recorded_outputs() {
     use slide_page::{ServoLog,PollLog,SERVO_PAGES,SERVO_COUNT,READ_PEAKS,POLL_PEAKS};
     #[derive(Clone)]

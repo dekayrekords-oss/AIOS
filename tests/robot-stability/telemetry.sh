@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "5ee8a023e1f93c271a16f4c402856389bf1f562fcc75d4f18398132aae0866b1  telemetry.rs" | sha256sum --check
+echo "1ab59bb7cae34dccb7a8e49d32f7233949473b7dd642d65046f84231c3b7e560  telemetry.rs" | sha256sum --check
 export AFFINITY_SOURCE="$out/affinity.rs"
 python3 -I -B - <<'PY'
 import os, hashlib
@@ -39,7 +39,18 @@ b=src.index("\n}",a)+2
 code=src[a:b]
 i=src.index("fn stage_open(")
 code+="\n"+src[i:src.index("\n}",i)+2]+"\n"
+i=src.index("fn desk_turn(")
+code+="\n"+src[i:src.index("\n}",i)+2]+"\n"
+boot=src[src.index("pub fn prepare("):src.index("pub fn service(")]
+assert boot.count("let _ = self.service(lab);")==1
+assert "if pair.stopping || pair.masks_seen || pair.desktop_turns[0]!=0 {\n                    return;" in boot
+assert src.count("match desk_turn(")==1 and src.count("desktop_turns: [0;2],")==1
+session=Path("revision-f/source/kernel/src/desktop/session.rs").read_text()
+assert session.index("s.robot.prepare();")<session.index('crate::kprintln!("{}", READY_MARKER);')<session.index("super::assistant_window::start_transport();")<session.index("let painted = s.robot.service(s.info, now);")<session.index("let _transferred = compositor::present();")
 activation=src[src.index("fn maintain("):]
+assert activation.index("&& self.masks == [2, 4]")<activation.index("let [Some(ctrl), Some(model), _] = self.live")<activation.index("match desk_turn(")<activation.index("Some(false) => return false,")<activation.index("let group_deadline=self.limits[1];")<activation.index("let start = clock();")
+assert "(self.desktop_turns[0]==0 || start >= now)" in activation
+assert activation.index("if pair.maintain(now)")<activation.index("pair.receipt.take()")<activation.index("[ONBOARD] desk_turns=")<activation.index("pair.summarize(")
 assert activation.index("if now >= self.limits[1]")<activation.index("if affinity_fault(")<activation.index("&& stage_open(")<activation.index("&& self.masks == [2, 4]")<activation.index("let group_deadline=self.limits[1];")<activation.index("start < self.limits[1]")<activation.index("self.limits[0] = start + 20 * MS;")
 proc=Path("revision-f/source/kernel/src/proc.rs").read_text()
 for token in ["const LAB_WORKERS: u32 = ", "fn lab_bsp_budget(", "fn lab_bsp_tick(", "fn lab_bsp_poll(", "fn lab_bsp_window(", "fn lab_bsp_coast(", "fn lab_bsp_measure(", "fn lab_bsp_bin(", "fn lab_bsp_sample(", "fn lab_queue_probe(", "fn lab_queue_clear(", "fn lab_idle_allowed(", "fn lab_ticks_advanced(", "fn lab_wait_rank(", "fn lab_loaded(", "fn lab_keep_running("]:
@@ -321,6 +332,7 @@ grep -Fq 'WIRE_BATCH_REFUSAL shapes=6 short=192 full=1 oversized=1' "$out/wire.l
 grep -Fq "WIRE_AFFINITY checks=6048" "$out/wire.log"
 grep -Fq "CAMERA_ARM sequences=16" "$out/wire.log"
 grep -Fq "STAGE_CLOCK cases=96" "$out/wire.log"
+grep -Fq "DESK_TURNS modes=11 sequences=3 rejected=17" "$out/wire.log"
 grep -Fq "VIRGIN_BANK pages=313 rows=10000 branches=7" "$out/wire.log"
 grep -Fq "ARM_REPORT modes=32 deferred=1" "$out/wire.log"
 grep -Fq "RESELECT states=262144 eligible=1 boundaries=11" "$out/wire.log"
