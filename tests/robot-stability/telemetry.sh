@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "6cf3c136c2e7bf758043106b7ba7398c95364da62a6026cba405de3431a823bd  telemetry.rs" | sha256sum --check
+echo "1b5c24674c0f2df8dbcf85216a6158574faccc5e809378e508250c98e14b4541  telemetry.rs" | sha256sum --check
 export LAB_COUNT_CAPTURE="$out/count_latch.rs"
 export LAB_EDGE_WAIT="$out/edge_wait.rs"
 export LAB_FREQ_POLICY="$out/frequency_policy.rs"

@@ -3338,22 +3338,40 @@ fn lab_clock_order_is_required_in_both_profiles() {
 #[test]
 fn uninterrupted_and_injected_counts_are_disjoint() {
     use observation_window::Window;
+    let worker = include_str!("revision-f/source/user/m1_ai_worker/src/live.rs");
+    for expr in ["let mut due=lease.arm;", "extra.filter(|_|started>=due)", "due=started+(40*MS-(started-lease.arm)%(40*MS));"] {
+        assert_eq!(worker.matches(expr).count(), 1);
+    }
     let arm = 735 * MS;
     for mode in [None, Some("uninterrupted-60-v1")] {
         let w = Window::configured(true, true, arm, mode).unwrap();
         let mut by_second = [0u64; 60];
         let mut words = [0u64; 16];
         let mut eligible = 0;
+        let mut due = arm;
+        let mut releases = [None; 1500];
         for slot in 0..60_000u64 {
             let now = arm + slot * MS;
             let allowed = w.permits(now, now + 100);
             assert_eq!(allowed, mode.is_some() || !(6000..6450).contains(&slot));
             eligible += allowed as usize;
-            if allowed && slot % 40 == 0 {
+            // The live worker runs on the first fresh sample at or after due.
+            // A partially masked bucket is eligible again at 6450 ms.
+            if allowed && now >= due {
+                due = now + (40 * MS - (now - arm) % (40 * MS));
+                assert!(releases[(slot / 40) as usize].replace(slot).is_none());
                 by_second[(slot / 1000) as usize] += 1;
                 slide_page::record_second(&mut words, slot / 1000).unwrap();
             }
         }
+        // Separate oracle: enumerate the first permitted sample in each bucket.
+        for (bucket, actual) in releases.iter().enumerate() {
+            let begin = bucket as u64 * 40;
+            let first = (begin..begin + 40).find(|s| mode.is_some() || !(6000..6450).contains(s));
+            assert_eq!(*actual, first);
+        }
+        assert_eq!(releases[161], Some(if mode.is_none() { 6450 } else { 6440 }));
+        assert_eq!(releases[162], Some(6480));
         let mut expected = [25; 60];
         if mode.is_none() { expected[6] = 14; }
         assert_eq!(eligible, if mode.is_none() { 59_550 } else { 60_000 });
