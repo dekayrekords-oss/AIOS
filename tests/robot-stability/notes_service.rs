@@ -1,6 +1,9 @@
-//! Deterministic host implementation of Notes' private Home contract.
+//! In-memory implementation of the private Notes Home contract.
 //! A service is single-writer, with no exported Broker or arbitrary raw
 //! requests. Restart replays stable sectors, never grants, into a new mount.
+#![cfg_attr(not(test), no_std)]
+extern crate alloc;
+use alloc::{string::{String,ToString},vec::Vec};
 use aios_vfs::selected::{Broker,Fault,Grant,Right,Channel,Subject,Source::DesktopSelection};
 use desktop_apps::{clients::Endpoint, files_client::{Files,Intent,Place}};
 use desktop_apps::notes_client::{File,Home,Destination,Issue,LIMIT};
@@ -124,6 +127,23 @@ impl Vault {
     pub fn deny(&mut self,g:Grant){self.broker.revoke(g).unwrap();}
     pub fn arm(&mut self,id:usize,n:usize,at:Loss) {self.disks[id].arm(n,at);}
     pub fn count(&self,i:usize)->usize{self.disks[i].history.len()}
+    /// In a volatile workspace only, retire the block-operation trace after a
+    /// complete client turn. Never rotate an outstanding crash-injection trace.
+    #[cfg(volatile_turn)]
+    pub fn complete_turn(&mut self)->Answer<usize> {
+        self.identity()?;
+        if !self.disks.iter().all(Disk::can_trim_trace){return Err(Issue::Pending);}
+        let n=self.disks.iter().try_fold(0usize,|s,d|s.checked_add(d.history.len()))
+            .ok_or(Issue::Full)?;
+        for d in &mut self.disks {d.history.clear();}
+        Ok(n)
+    }
+    #[cfg(volatile_turn)]
+    pub fn release(&mut self,grant:Grant)->Answer<()> {
+        self.identity()?;
+        self.broker.revoke(grant)?;
+        Ok(())
+    }
     pub fn approve(&mut self,r:Right,name:&str)->Answer<Grant> {
         self.identity()?;
         let card=self.broker.present(DesktopSelection,self.user,self.caller,r,name.as_bytes(),name.len(),900)?;

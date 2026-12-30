@@ -1,4 +1,7 @@
 //! Deliberately small read-only profile. See ARCHIVE-READER.md.
+#![cfg_attr(not(test),no_std)]
+extern crate alloc;
+use alloc::{vec,vec::Vec,string::String,format,borrow::ToOwned};
 use aios_text_render::{PixelFormat,Surface};
 use aios_vfs::selected::Grant;
 use desktop_apps::{
@@ -10,7 +13,7 @@ use desktop_apps::{
 const MAX_ENTRIES:usize=12;
 #[derive(Debug,Copy,Clone,Eq,PartialEq)]
 pub enum Fault { Shape, Limit, Name, Duplicate, Checksum, Profile, Access, Surface }
-type Result<T>=std::result::Result<T,Fault>;
+type Result<T>=core::result::Result<T,Fault>;
 
 fn require(v:bool,e:Fault)->Result<()> { if v {Ok(())} else {Err(e)} }
 fn take(b:&[u8],start:usize,n:usize)->Result<&[u8]> {
@@ -31,7 +34,7 @@ fn crc(b:&[u8])->u32{
     !r
 }
 fn path(raw:&[u8])->Result<&str>{
-    let s=std::str::from_utf8(raw).map_err(|_|Fault::Name)?;
+    let s=core::str::from_utf8(raw).map_err(|_|Fault::Name)?;
     require((1..=64).contains(&raw.len()) && s.split('/').count()<=4,Fault::Name)?;
     for part in s.split('/') {
         let c=part.as_bytes();
@@ -53,7 +56,7 @@ impl<'a> Member<'a>{
         let suffix=self.name.rsplit_once('.')?.1;
         if !matches!(suffix,"rs"|"txt"|"md"|"toml") ||
             !self.bytes.iter().all(|&b|matches!(b,b' '..=b'~'|b'\n')) {return None;}
-        std::str::from_utf8(self.bytes).ok()
+        core::str::from_utf8(self.bytes).ok()
     }
 }
 pub struct Archive<'a>{entries:Vec<Member<'a>>}

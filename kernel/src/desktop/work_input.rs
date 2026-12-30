@@ -92,3 +92,63 @@ impl Driver {
         Some(Trace{sequence:item.sequence,input})
     }
 }
+
+use aios_ps2kbd::{SequencedInput,INPUT_QUEUE_CAPACITY};
+
+/// Consume full snapshots from a single trusted reader of the input queue.
+/// The owner must reset the decoders to a neutral state before attaching and
+/// interrupt on upstream loss. An audit verifies continuity, not provenance.
+pub struct Handoff {
+    driver:Driver,
+    prior:InputAudit,
+    base:u64,
+    left:bool,
+}
+impl Handoff {
+    pub fn attach(prior:InputAudit)->Option<Self>{
+        let n=[prior.desktop,prior.shell,prior.direct,prior.lost,prior.retired]
+            .into_iter().try_fold(0u64,u64::checked_add)?;
+        if prior.exhausted || n!=prior.issued || n==u64::MAX || prior.state_lost>prior.lost {
+            return None;
+        }
+        Some(Self{driver:Driver::new(),prior,base:n,left:false})
+    }
+    pub fn interrupt(&mut self){self.driver.interrupt();}
+    pub fn blocked(&self)->bool{self.driver.blocked()}
+    pub fn position(&self)->(i32,i32){self.driver.position()}
+    pub fn next(&mut self)->Option<Trace>{
+        let mut t=self.driver.next()?;
+        // This queue is private. Issued counts only grow by validated deltas.
+        t.sequence+=self.base;
+        Some(t)
+    }
+    fn inspect(&self,batch:&[SequencedInput],after:InputAudit)->Option<bool>{
+        if self.blocked() || !self.driver.queue.is_empty() || batch.len()>INPUT_QUEUE_CAPACITY {
+            return None;
+        }
+        let mut want=self.prior;
+        let mut left=self.left;
+        for item in batch {
+            want.issued=want.issued.checked_add(1)?;
+            want.desktop=want.desktop.checked_add(1)?;
+            if item.sequence!=want.issued || item.sequence==u64::MAX {return None;}
+            if let InputEvent::Button{button,pressed}=item.event {
+                if button!=MouseButton::Left || left==pressed {return None;}
+                left=pressed;
+            }
+        }
+        (want==after).then_some(left)
+    }
+    /// Validate the entire batch, including its end counters, before any
+    /// event can affect translation or the application.
+    pub fn accept(&mut self,batch:&[SequencedInput],after:InputAudit)->bool{
+        let Some(left)=self.inspect(batch,after) else {
+            self.interrupt();
+            return false;
+        };
+        for item in batch {self.driver.enqueue(item.event);}
+        self.prior=after;
+        self.left=left;
+        true
+    }
+}

@@ -1,8 +1,11 @@
-//! Host-only reference publication protocol for one already-selected name.
+//! In-memory publication protocol for one already-selected name.
 //! No driver dispatch or physical device adapter. Volatile cache state is
 //! intentionally separate from the MemoryBlock examined on restart.
+#![cfg_attr(not(test),no_std)]
+extern crate alloc;
+use alloc::vec::Vec;
 use aios_storage_block::{BlockDevice, MemoryBlock, SyncBehaviour, SyncError};
-use std::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 const SECTOR: usize = 512;
 const PAGES: usize = 8;
@@ -32,7 +35,7 @@ pub enum Failure {
     NotMounted, Stale, Full, Unsupported, Unconfirmed, Corrupt, Cancelled,
     NoProgress, TooMuch, Exhausted, Interrupted, Unknown,
 }
-type Result<T> = std::result::Result<T, Failure>;
+type Result<T> = core::result::Result<T, Failure>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Document {
@@ -142,6 +145,11 @@ impl Disk {
     pub fn stable(&self) -> &[u8] { self.media.bytes() }
     pub fn neighbor(&self) -> &[u8] { &self.stable()[NEIGHBOR * SECTOR..] }
     pub fn set_sync(&mut self, mode: SyncBehaviour) { self.media.set_sync(mode); }
+
+    #[cfg(volatile_turn)]
+    pub fn can_trim_trace(&self) -> bool {
+        self.live && !self.publishing && self.cut.is_none() && self.current.is_some()
+    }
 
     pub fn arm(&mut self, at: usize, fail: Loss) {
         self.history.clear();

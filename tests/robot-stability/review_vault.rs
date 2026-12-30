@@ -7,7 +7,7 @@ use aios_vfs::selected::Reader;
 use change_preview::{paint, Diff, Operation, Problem, Question};
 use project_reader::{Citation, Inspector, SourceId};
 
-type Result<T> = std::result::Result<T,Problem>;
+type Result<T> = core::result::Result<T,Problem>;
 
 #[derive(Copy,Clone,Debug,PartialEq,Eq)]
 pub struct Audit {
