@@ -227,8 +227,8 @@ impl Batch {
             tokens: 0,
         };
         self.active += 1;
+        self.max_active_seen = self.max_active_seen.max(self.active);
         self.admitted = self.admitted.saturating_add(1);
-        self.admitted += 1;
         Some(slot)
     }
 
