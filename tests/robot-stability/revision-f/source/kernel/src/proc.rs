@@ -159,6 +159,7 @@ const S_KILLED: u8 = 3;
 
 pub struct Proc {
     present: bool,
+    cpu_budget: Option<sched_model::cpu_budget::Budget>,
     pid: u16,
     /// Bumped every time this slot is handed to a new process, so a stale pid
     /// cannot name its successor — the same defence the thread table's
@@ -939,6 +940,162 @@ fn thread_cpu_allowed(t: &Thread, cpu: usize) -> bool {
         && sched_model::cpu_admits_class(t.affinity, cpu, t.sched_class, rt_isolated_cpus())
 }
 
+// The scheduler lock protects the process ledger. CPU zero provides a
+// single period clock even if the worker moves between local tick domains.
+fn budget_clock() -> u64 {
+    percpu::cpu_slot(0).ticks()
+}
+
+fn budget_available(sg: &mut SchedGuard, tid: u16, cpu: usize) -> bool {
+    if tid == IDLE_TID || tid as usize >= MAX_THREADS {
+        return false;
+    }
+    let pid = threads(sg)[tid as usize].pid as usize;
+    table(sg).get(pid).is_some_and(|p| {
+        p.cpu_budget.as_ref().is_none_or(|b| p.present && b.eligible(cpu, budget_clock()))
+    })
+}
+
+fn begin_cpu_charge(sg: &mut SchedGuard, tid: u16, cpu: usize, local: u64) -> bool {
+    let t = &threads(sg)[tid as usize];
+    let pid = t.pid as usize;
+    let allowed = t.present && t.state == ThreadState::Runnable && t.run_cpu == NO_CPU
+        && thread_cpu_allowed(t, cpu) && !t.sched_class.is_rt() && t.resident_hold_cpu == NO_CPU;
+    let id = thread_id_pack_locked(sg, tid);
+    let Some(p) = table(sg).get_mut(pid) else { return false };
+    let live = p.present;
+    p.cpu_budget.as_mut().is_none_or(|b| {
+        live && allowed && b.start(id, cpu, local, budget_clock())
+    })
+}
+
+fn cpu_charge_due(sg: &mut SchedGuard, tid: u16) -> bool {
+    let pid = threads(sg)[tid as usize].pid as usize;
+    let id = thread_id_pack_locked(sg, tid);
+    table(sg)[pid].cpu_budget.as_ref().is_some_and(|b| {
+        b.due(id, this_cpu(), tick_now(), budget_clock())
+    })
+}
+
+fn end_cpu_charge(sg: &mut SchedGuard, tid: u16) {
+    let t = &threads(sg)[tid as usize];
+    let pid = t.pid as usize;
+    let local = t.start_tick; // bill_ticks just sampled the local stop time
+    let id = thread_id_pack_locked(sg, tid);
+    if let Some(b) = table(sg)[pid].cpu_budget.as_mut() {
+        if !b.finish(id, this_cpu(), local, budget_clock()) {
+            // The failed ledger stays in place. Never invent fresh credit.
+            invariant_hit(Invariant::DuplicateExecution);
+        }
+    }
+}
+
+fn ordinary_cpus(isolated: u32) -> u32 {
+    (0..sched_cpus().min(32)).fold(0u32, |mask, cpu| {
+        if cpu_schedules(cpu) { mask | (1u32 << cpu) } else { mask }
+    }) & !isolated
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BudgetError {
+    Invalid, Stale, Denied, Exhausted, Unavailable,
+}
+
+/// SET_BUDGET is a restriction on the calling process, never a grant of
+/// priority. All checks precede a single commit while holding SCHED_LOCK.
+pub(crate) fn set_budget(period: u64, quota: u64, mask: u64, selector: u64)
+    -> Result<(), BudgetError>
+{
+    use sched_model::cpu_budget::{requested_thread, Budget, Limit};
+    if quota == 0 || quota > period || period > i64::MAX as u64
+        || mask > u64::from(u32::MAX) || selector & 0xffff_0000 != 0
+    {
+        return Err(BudgetError::Invalid);
+    }
+    let mut sg = lock_sched();
+    let tid = sched().current;
+    if tid == IDLE_TID || tid as usize >= MAX_THREADS {
+        return Err(BudgetError::Denied);
+    }
+    let cpu = this_cpu();
+    let caller = thread_id_pack_locked(&mut sg, tid);
+    let member = if selector == 0 { tid } else {
+        resolve_thread_locked(&mut sg, selector).map_err(|_| BudgetError::Stale)?
+    };
+    if !requested_thread(selector, caller, thread_id_pack_locked(&mut sg, member)) {
+        return Err(BudgetError::Stale);
+    }
+    let t = &threads(&mut sg)[tid as usize];
+    let pid = t.pid;
+    if !t.present || t.state != ThreadState::Running || t.run_cpu as usize != cpu
+        || t.kill_requested || pid == 0 || pid as usize >= MAX_PROCS
+    {
+        return Err(BudgetError::Denied);
+    }
+    let caller_mask = t.affinity;
+    let selected = &threads(&mut sg)[member as usize];
+    if selected.pid != pid || selected.state.is_dead() || selected.kill_requested {
+        return Err(BudgetError::Denied);
+    }
+    let available = ordinary_cpus(rt_isolated_cpus());
+    let limit = Limit::new(period, quota, mask, available & caller_mask).ok_or(BudgetError::Unavailable)?;
+    let p = &table(&mut sg)[pid as usize];
+    if !p.present || p.state != S_RUNNING || p.reaping {
+        return Err(BudgetError::Stale);
+    }
+    if let Some(b) = p.cpu_budget.as_ref() {
+        if b.pinned() || (mask != 0 && mask as u32 & !b.mask() != 0) {
+            return Err(BudgetError::Denied);
+        }
+    }
+    // Never convert parallel unmetered work into a partially metered
+    // group. Already running siblings must first reach a safe point.
+    for t in threads(&mut sg).iter().skip(1) {
+        if !t.present || t.pid != pid || t.state.is_dead() { continue; }
+        if t.sched_class.is_rt() || t.resident_hold_cpu != NO_CPU
+            || t.affinity & limit.mask() == 0
+        {
+            return Err(BudgetError::Denied);
+        }
+        if t.tid != tid && t.run_cpu != NO_CPU {
+            return Err(BudgetError::Unavailable);
+        }
+    }
+    let now = budget_clock();
+    let local = tick_now();
+    let slot = &mut table(&mut sg)[pid as usize].cpu_budget;
+    if let Some(b) = slot.as_mut() {
+        if !b.tighten(limit, caller) {
+            return Err(BudgetError::Denied);
+        }
+    } else {
+        // Admit the running slice before applying a possibly disjoint
+        // destination mask. It must be billed and switched on syscall exit.
+        let initial = Limit::new(period, quota, 0, available)
+            .ok_or(BudgetError::Unavailable)?;
+        let mut b = Budget::new(initial, false, now);
+        if !b.start(caller, cpu, local, now) || !b.tighten(limit, caller) {
+            return Err(BudgetError::Exhausted);
+        }
+        *slot = Some(b);
+    }
+    for index in 1..MAX_THREADS {
+        let t = &mut threads(&mut sg)[index];
+        if !t.present || t.pid != pid || t.state.is_dead() { continue; }
+        t.affinity &= limit.mask();
+        if t.run_cpu == NO_CPU && t.state == ThreadState::Runnable
+            && !cpu_allowed(t.affinity, t.assigned_cpu as usize)
+            && runq_take(&mut sg, index as u16)
+        {
+            runq_push(&mut sg, index as u16);
+            notify_target_cpu(&mut sg, index as u16);
+        }
+    }
+    if cpu_charge_due(&mut sg, tid) {
+        percpu::current().defer_preemption();
+    }
+    Ok(())
+}
 /// Reserve a mask of AP CPUs strictly for `SchedClass::Rt` threads (`mask == 0`
 /// clears isolation). Refuses CPU 0, non-scheduling CPUs, single-CPU configs, or
 /// masks leaving no CPU for `Normal` / `BestEffort` work.
@@ -968,6 +1125,16 @@ pub fn set_rt_isolated_cpus(mask: u32) -> bool {
 
     let nudge_mask = {
         let mut sg = lock_sched();
+        let allowed = ordinary_cpus(mask);
+        for tid in 1..MAX_THREADS {
+            let t = &threads(&mut sg)[tid];
+            if !t.present || t.state.is_dead() { continue; }
+            let pid = t.pid as usize;
+            let available = t.affinity & allowed;
+            if table(&mut sg)[pid].cpu_budget.as_ref().is_some_and(|b| b.mask() & available == 0) {
+                return false;
+            }
+        }
         lab_irq_revoke();
         RT_ISOLATED_CPUS.store(mask, Ordering::SeqCst);
         for tid in 1..MAX_THREADS {
@@ -1036,6 +1203,7 @@ pub fn init() {
                 ptr.add(i),
                 Proc {
                     present: false,
+                    cpu_budget: None,
                     pid: i as u16,
                     generation: 0,
                     name: [0; 16],
@@ -2267,6 +2435,7 @@ fn rq_runnable_count(sg: &mut SchedGuard, qcpu: usize, for_cpu: usize) -> usize 
         if tid as usize >= MAX_THREADS {
             continue;
         }
+        if !budget_available(sg, tid, for_cpu) { continue; }
         let t = &threads(sg)[tid as usize];
         if t.present && t.state == ThreadState::Runnable && thread_cpu_allowed(t, for_cpu) {
             n += 1;
@@ -2290,6 +2459,7 @@ fn rq_highest_class_for(
         if tid as usize >= MAX_THREADS {
             continue;
         }
+        if !budget_available(sg, tid, for_cpu) { continue; }
         let t = &threads(sg)[tid as usize];
         if t.present && t.state == ThreadState::Runnable && thread_cpu_allowed(t, for_cpu) {
             if best.is_none_or(|b| (t.sched_class as u8) > (b as u8)) {
@@ -2445,6 +2615,7 @@ fn rq_pop_for(sg: &mut SchedGuard, qcpu: usize, for_cpu: usize) -> Option<u16> {
                 invariant_hit(Invariant::BadQueueSlot);
                 continue;
             }
+            if !budget_available(sg, tid, for_cpu) { continue; }
             let t = &threads(sg)[tid as usize];
             if !t.present || t.state == ThreadState::Terminated || t.state == ThreadState::Faulted {
                 // A slot that died while queued. Dropping it is correct; counting
@@ -2537,6 +2708,7 @@ fn runq_peek_for(sg: &mut SchedGuard, cpu: usize) -> Option<u16> {
         if tid as usize >= MAX_THREADS {
             continue;
         }
+        if !budget_available(sg, tid, cpu) { continue; }
         let t = &threads(sg)[tid as usize];
         if t.present && t.state == ThreadState::Runnable && thread_cpu_allowed(t, cpu) {
             let prio = t.sched_class as u8;
@@ -2717,8 +2889,8 @@ pub fn irq_preempt(frame: &crate::arch::x86_64::apic::IrqFrame) {
         return;
     }
 
-    let (state, start_tick, higher_class_ready, held) = if current == IDLE_TID {
-        (None, 0, false, false)
+    let (state, start_tick, higher_class_ready, held, charge_due) = if current == IDLE_TID {
+        (None, 0, false, false, false)
     } else {
         let mut sg = lock_sched();
         if proof==0 && from_user && !in_syscall && this_cpu()==1 &&
@@ -2757,7 +2929,7 @@ pub fn irq_preempt(frame: &crate::arch::x86_64::apic::IrqFrame) {
             } else {
                 false
             };
-        (state, start_tick, higher_class_ready, held)
+        (state, start_tick, higher_class_ready, held, cpu_charge_due(&mut sg, current))
     };
     // What it means for an interrupt to see a *stable* scheduler: the thread
     // named by `current` is either Running, or it is not a thread this CPU may
@@ -2790,7 +2962,7 @@ pub fn irq_preempt(frame: &crate::arch::x86_64::apic::IrqFrame) {
         state,
         start_tick,
         now,
-        higher_class_ready,
+        higher_class_ready || charge_due,
     ) {
         Ok(()) => {}
         Err(sched_model::PreemptBlock::InSyscallWindow) => {
@@ -2817,7 +2989,7 @@ pub fn irq_preempt(frame: &crate::arch::x86_64::apic::IrqFrame) {
         let (cur_class, must_leave) = {
             let t = &threads(&mut sg)[current as usize];
             let cur_class = t.sched_class;
-            let must_leave = t.kill_requested
+            let must_leave = t.kill_requested || charge_due
                 || !cpu_allowed(t.affinity, this_cpu())
                 || !sched_model::cpu_admits_class(
                     t.affinity,
@@ -3016,6 +3188,9 @@ pub fn deferred_preemption_owed() -> bool {
 /// when a slot is reused.
 pub fn set_resident_hold(pid: u16, cpu: Option<usize>) -> bool {
     let mut sg = lock_sched();
+    if cpu.is_some() && table(&mut sg).get(pid as usize).is_some_and(|p| p.cpu_budget.is_some()) {
+        return false;
+    }
     for t in threads(&mut sg).iter_mut().skip(1) {
         if t.present && t.pid == pid {
             lab_irq_revoke();
@@ -4075,12 +4250,23 @@ fn drain_space(pid: u16) -> bool {
 }
 
 pub fn terminate(pid: u16, code: i64) -> bool {
+    terminate_checked(pid, code, None)
+}
+
+pub(crate) fn stop_budget_child(key: u64) -> bool {
+    terminate_checked(key as u16, -9, Some(key))
+}
+
+fn terminate_checked(pid: u16, code: i64, owner: Option<u64>) -> bool {
     if pid as usize >= MAX_PROCS || pid == 0 {
         return false;
     }
     let tid = {
         let mut sg = lock_sched();
         let p = &table(&mut sg)[pid as usize];
+        if owner.is_some_and(|k| k != (u64::from(pid) | (u64::from(p.generation) << 32))) {
+            return false;
+        }
         if !p.present {
             return false;
         }
@@ -4116,6 +4302,16 @@ pub fn terminate(pid: u16, code: i64) -> bool {
     // under it would race the CPU that is about to write its frame.
     let outcome = {
         let mut sg = lock_sched();
+        if let Some(k) = owner {
+            let p = &table(&mut sg)[pid as usize];
+            if !p.present || p.reaping || p.thread != tid || p.generation != (k >> 32) as u32 {
+                return false;
+            }
+            let t = &threads(&mut sg)[tid as usize];
+            if t.pid != pid || t.run_cpu != NO_CPU || t.affinity != 1 || this_cpu() != 0 {
+                return false;
+            }
+        }
         let local = {
             let t = &mut threads(&mut sg)[tid as usize];
             if !t.present || t.state.is_dead() {
@@ -4328,7 +4524,7 @@ fn sched_step_pick(pin: Option<u16>) -> StepOutcome {
             // it — which, now that queues are per-CPU, is not necessarily this
             // one. It fails only if the thread is not queued, which the caller
             // has already excluded.
-            Some(tid) if runq_take(&mut sg, tid) => Some(tid),
+            Some(tid) if budget_available(&mut sg, tid, cpu) && runq_take(&mut sg, tid) => Some(tid),
             Some(_) => None,
             None => pick_for_cpu(&mut sg, cpu),
         };
@@ -5521,6 +5717,12 @@ fn claim_thread_for_cpu(sg: &mut SchedGuard, tid: u16, cpu: usize) -> Option<(u1
         runq_push(sg, tid);
         return None;
     }
+    let local_start = tick_now();
+    if !begin_cpu_charge(sg, tid, cpu, local_start) {
+        runq_push(sg, tid);
+        return None;
+    }
+    let t = &mut threads(sg)[tid as usize];
     if t.run_cpu == cpu as u16 {
         // This CPU already holds it: it is being re-entered after a
         // preemption, which is the ordinary case, and not a duplicate.
@@ -5542,7 +5744,7 @@ fn claim_thread_for_cpu(sg: &mut SchedGuard, tid: u16, cpu: usize) -> Option<(u1
     let t = &mut threads(sg)[tid as usize];
     t.state = ThreadState::Running;
     t.sched_count = t.sched_count.saturating_add(1);
-    t.start_tick = tick_now();
+    t.start_tick = local_start;
     Some((tid, t.preemptions))
 }
 
@@ -5644,6 +5846,7 @@ fn finish_thread(tid: u16) {
     let waitq_cleanup = {
         let mut sg = lock_sched();
         let used = bill_ticks(&mut sg, tid);
+        end_cpu_charge(&mut sg, tid);
         let (wq_cleanup, kill_update, queue_state) = {
             let t = &mut threads(&mut sg)[tid as usize];
             t.switches = t.switches.saturating_add(1);
@@ -6140,6 +6343,7 @@ pub(crate) fn spawn_observed(
         class,
         default_quotas_for_class(class),
         times,
+        None,
     )
 }
 
@@ -6235,8 +6439,73 @@ fn spawn_with_grants_affinity(
     class: sched_model::SchedClass,
     quotas: ResourceQuotas,
 ) -> Result<(u16, alloc::vec::Vec<crate::ipc::Handle>), &'static str> {
-    spawn_profile(name, args, grants, affinity, class, quotas, None)
+    spawn_profile(name, args, grants, affinity, class, quotas, None, None)
 }
+
+/// Publish a fresh, CPU-zero test worker with its supervisor's ledger
+/// already attached. Failed setup leaves the reservation with the caller.
+pub(crate) fn spawn_capped_worker(
+    ledger: &mut Option<sched_model::cpu_budget::Budget>,
+) -> Result<u16, &'static str> {
+    if this_cpu() != 0 || !ledger.as_ref().is_some_and(|b| b.idle() && b.pinned() && b.mask() == 1) {
+        return Err("invalid worker reservation");
+    }
+    let class = sched_model::SchedClass::Normal;
+    spawn_profile("schedtask", &["budget-capped"], &[], Some(1), class,
+        default_quotas_for_class(class), None, Some(ledger)).map(|(pid, _)| pid)
+}
+
+/// A supervisor may move a pinned ledger, never clone or clear its credit.
+/// A dead thread can still be returning through finish_thread on a peer.
+pub(crate) fn take_finished_budget(key: u64) -> Option<sched_model::cpu_budget::Budget> {
+    let mut sg = lock_sched();
+    let pid = resolve_pid_locked(&mut sg, key).ok()?;
+    if pid == 0 || pid_pack_locked(&mut sg, pid) != key {
+        return None;
+    }
+    if threads(&mut sg).iter().skip(1).any(|t| t.present && t.pid == pid
+        && (!t.state.is_dead() || t.run_cpu != NO_CPU)) {
+        return None;
+    }
+    let p = &mut table(&mut sg)[pid as usize];
+    if p.reaping || !matches!(p.state, S_ZOMBIE | S_KILLED)
+        || !p.cpu_budget.as_ref().is_some_and(|b| b.pinned() && b.idle())
+    {
+        return None;
+    }
+    p.cpu_budget.take()
+}
+
+pub(crate) struct BudgetSample {
+    pub state: ThreadState,
+    pub exit: i64,
+    pub yields: u64,
+    pub wake: u64,
+    pub stopped: u64,
+    pub capped: bool,
+    pub usage: Option<sched_model::cpu_budget::Usage>,
+}
+
+/// Sample at a scheduler boundary. Only CPU zero may drive this cohort.
+pub(crate) fn budget_sample(key: u64) -> Option<BudgetSample> {
+    let mut sg = lock_sched();
+    let pid = resolve_pid_locked(&mut sg, key).ok()?;
+    if pid == 0 || this_cpu() != 0 || pid_pack_locked(&mut sg, pid) != key {
+        return None;
+    }
+    let p = &table(&mut sg)[pid as usize];
+    if p.reaping { return None; }
+    let tid = p.thread as usize;
+    let usage = p.cpu_budget.as_ref().map(|b| b.usage());
+    let capped = p.cpu_budget.as_ref().is_some_and(|b| !b.eligible(0, budget_clock()));
+    let t = threads(&mut sg).get(tid)?;
+    if !t.present || t.pid != pid || t.run_cpu != NO_CPU || t.affinity != 1 {
+        return None;
+    }
+    Some(BudgetSample { state: t.state, exit: t.exit_code, yields: t.yields,
+        wake: t.wake_tick, stopped: t.start_tick, capped, usage })
+}
+
 
 fn spawn_profile(
     name: &str,
@@ -6246,6 +6515,7 @@ fn spawn_profile(
     class: sched_model::SchedClass,
     quotas: ResourceQuotas,
     mut times: Option<&mut elf::LoadTimes>,
+    ledger: Option<&mut Option<sched_model::cpu_budget::Budget>>,
 ) -> Result<(u16, alloc::vec::Vec<crate::ipc::Handle>), &'static str> {
     elf::load_mark(&mut times, 0);
     let quotas = clamp_quotas(quotas);
@@ -6400,7 +6670,7 @@ fn spawn_profile(
             t.present = true;
             t.tid = tid;
             t.pid = pid;
-            t.generation = t.generation.wrapping_add(1);
+            t.generation += 1; // alloc_tid retires exhausted slots
             t.name = fresh_name(name);
             t.state = ThreadState::Blocked;
             t.exit_code = 0;
@@ -6463,7 +6733,8 @@ fn spawn_profile(
         p.state = S_RUNNING;
         // Monotonic per slot: a pid captured before this slot's previous
         // occupant was reaped can never match again.
-        p.generation = p.generation.wrapping_add(1);
+        p.generation += 1; // alloc_pid retires exhausted slots
+        p.cpu_budget = None;
         p.caps = syscall::CAP_CONSOLE_WRITE
             | syscall::CAP_CONSOLE_READ
             | syscall::CAP_IPC
@@ -6628,7 +6899,9 @@ fn spawn_profile(
             let t = &mut threads(&mut sg)[tid as usize];
             // A kill that landed after the process was published wins. Do not
             // resurrect the thread onto a runqueue.
-            if t.present && t.state == ThreadState::Blocked && !t.kill_requested {
+            if t.present && t.state == ThreadState::Blocked && !t.kill_requested
+                && (ledger.is_none() || t.resident_hold_cpu == NO_CPU)
+            {
                 if let Some(mask) = affinity {
                     t.affinity = mask;
                 }
@@ -6644,6 +6917,9 @@ fn spawn_profile(
             }
         };
         if queued {
+            if let Some(owner) = ledger {
+                table(&mut sg)[pid as usize].cpu_budget = owner.take();
+            }
             runq_push(&mut sg, tid);
             notify_target_cpu(&mut sg, tid);
         }
@@ -6759,6 +7035,12 @@ pub fn set_affinity(pid: u16, mask: u32) -> bool {
             if !p.present {
                 return false;
             }
+            if p.cpu_budget.as_ref().is_some_and(|b| mask & !b.mask() != 0
+                || mask & ordinary_cpus(rt_isolated_cpus()) == 0
+                || (b.pinned() && mask != b.mask()))
+            {
+                return false;
+            }
             p.thread
         };
         if tid == 0 || tid as usize >= MAX_THREADS {
@@ -6847,6 +7129,14 @@ impl Drop for ReapClaim {
 /// references by name. That check is otherwise unreachable, and dropping the
 /// handle table without releasing the counts is a silent port leak.
 pub fn reap(pid: u16) -> Option<i64> {
+    reap_checked(pid, None)
+}
+
+pub(crate) fn reap_budget_child(key: u64) -> Option<i64> {
+    reap_checked(key as u16, Some(key))
+}
+
+fn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {
     if pid == 0 || pid as usize >= MAX_PROCS {
         return None;
     }
@@ -6854,6 +7144,9 @@ pub fn reap(pid: u16) -> Option<i64> {
         let mut sg = lock_sched();
         let (tid, generation) = {
             let p = &table(&mut sg)[pid as usize];
+            if owner.is_some_and(|k| k != (u64::from(pid) | (u64::from(p.generation) << 32))) {
+                return None;
+            }
             if !p.present || p.reaping {
                 return None;
             }
@@ -7033,6 +7326,7 @@ pub fn reap(pid: u16) -> Option<i64> {
             // generation check.
             let outstanding = p.shm_frames.pages;
             p.retained = outstanding != 0;
+            p.cpu_budget = None;
             p.present = false;
             p.state = S_EMPTY;
             p.thread = if outstanding != 0 { PID_RESERVED } else { 0 };
@@ -8860,7 +9154,7 @@ const PID_RESERVED: u16 = u16::MAX;
 fn alloc_pid(sg: &mut SchedGuard) -> Result<u16, &'static str> {
     let procs = table(sg);
     for slot in procs.iter_mut().skip(1) {
-        if !slot.present && slot.thread != PID_RESERVED {
+        if !slot.present && slot.thread != PID_RESERVED && slot.generation != u32::MAX {
             slot.thread = PID_RESERVED;
             return Ok(slot.pid);
         }
@@ -8873,6 +9167,7 @@ fn release_pid(sg: &mut SchedGuard, pid: u16) {
         return;
     }
     let p = &mut table(sg)[pid as usize];
+    p.cpu_budget = None;
     p.present = false;
     p.state = S_EMPTY;
     p.thread = 0;
@@ -8882,7 +9177,7 @@ fn release_pid(sg: &mut SchedGuard, pid: u16) {
 fn alloc_tid(sg: &mut SchedGuard) -> Result<u16, &'static str> {
     let slots = threads(sg);
     for (tid, slot) in slots.iter_mut().enumerate().skip(1) {
-        if !slot.present {
+        if !slot.present && slot.generation != u32::MAX {
             // Reserved, not runnable and not dead: a second alloc skips it,
             // and reap/thread_is_dead will not tear down an in-progress spawn.
             slot.present = true;

@@ -715,6 +715,189 @@ fn run_real_gguf() -> bool {
     }
 }
 
+/// A single driving CPU and one owner for these children. All jobs have
+/// affinity 1. Revalidate the generation before cleanup, including errors.
+struct BudgetChild(Option<u64>);
+
+impl BudgetChild {
+    fn own(pid: u16) -> Self {
+        Self(Some(proc::pid_pack(pid)))
+    }
+
+    fn launch(mode: &str, class: proc::SchedClass) -> Result<Self, &'static str> {
+        let (pid, _) = proc::spawn_with_grants_affinity_and_class(
+            "schedtask", &[mode], &[], Some(1), class,
+        )?;
+        Ok(Self::own(pid))
+    }
+
+    fn key(&self) -> Result<u64, &'static str> {
+        self.0.ok_or("budget child retired")
+    }
+
+    fn sample(&self) -> Result<proc::BudgetSample, &'static str> {
+        proc::budget_sample(self.key()?).ok_or("budget worker identity or residency")
+    }
+
+    fn stop(&self) -> Result<(), &'static str> {
+        if self.sample()?.state.is_dead() || !proc::stop_budget_child(self.key()?) {
+            return Err("budget worker not live");
+        }
+        Ok(())
+    }
+
+    fn retire(&mut self, expected: i64) -> Result<(), &'static str> {
+        let sample = self.sample()?;
+        if !sample.state.is_dead() || sample.exit != expected {
+            return Err("unexpected budget worker exit");
+        }
+        if proc::reap_budget_child(self.key()?) != Some(expected) {
+            return Err("budget worker retained");
+        }
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for BudgetChild {
+    fn drop(&mut self) {
+        let Some(key) = self.0 else { return };
+        let _ = proc::stop_budget_child(key);
+        let _ = proc::reap_budget_child(key);
+    }
+}
+
+fn budget_live() -> Result<(u64, u64, u64), &'static str> {
+    use crate::sched_model::cpu_budget::{Budget, Limit};
+    use proc::SchedClass::{Normal, Rt};
+    if crate::percpu::current().cpu_id != 0 {
+        return Err("budget cohort requires driving cpu zero");
+    }
+
+    // First a user-controlled cap. Failure to install or any successful
+    // widening makes the child fail, even if every other metric looks good.
+    let mut probe = BudgetChild::launch("budget-self", Normal)?;
+    for _ in 0..4096 {
+        if probe.sample()?.state.is_dead() { break; }
+        let _ = proc::sched_step();
+    }
+    let u = probe.sample()?.usage.ok_or("self cap absent")?;
+    if u.cap_hits == 0 || u.charges != u.dispatches || u.charges < 2 {
+        return Err("self cap not enforced");
+    }
+    probe.retire(0)?;
+
+    // Kill a charged worker, reclaim only its quiescent ledger, then hand
+    // that same object to a fresh generation before it can enter the queue.
+    let limit = Limit::new(4, 1, 1, 1).ok_or("bad probe limit")?;
+    let mut ledger = Some(Budget::new(limit, true, proc::tick_now()));
+    let mut first = BudgetChild::own(proc::spawn_capped_worker(&mut ledger)?);
+    let old = first.key()?;
+    if ledger.is_some() || proc::take_finished_budget(old).is_some() {
+        return Err("live reservation escaped");
+    }
+    for _ in 0..4096 {
+        if first.sample()?.yields > 0 { break; }
+        let _ = proc::sched_step();
+    }
+    if first.sample()?.yields == 0 { return Err("worker never yielded"); }
+    first.stop()?;
+    ledger = proc::take_finished_budget(old);
+    let prior = ledger.as_ref().ok_or("missing stopped ledger")?.usage();
+    if prior.cap_hits == 0 || prior.charges != prior.dispatches
+        || proc::take_finished_budget(old).is_some()
+    {
+        return Err("incomplete or duplicated charges");
+    }
+    first.retire(-9)?;
+    let mut worker = BudgetChild::own(proc::spawn_capped_worker(&mut ledger)?);
+    if ledger.is_some() || worker.sample()?.usage != Some(prior)
+        || proc::budget_sample(old).is_some() || proc::take_finished_budget(old).is_some()
+    {
+        return Err("stale generation or reset credit");
+    }
+
+    // The foreground must make real voluntary progress while the capped
+    // competitor remains runnable. The RT child releases eight sleep jobs.
+    // Score each return to sleep (or final exit) before the next three-tick
+    // deadline from its scheduled wake. A delayed return is a miss even
+    // when the child eventually exits successfully.
+    let mut foreground = BudgetChild::launch("budget-normal", Normal)?;
+    let mut rt = BudgetChild::launch("budget-rt", Rt)?;
+    let mut release = None;
+    let mut completed = 0u64;
+    let mut misses = 0u64;
+    let mut progress = 0u64;
+    let start = proc::tick_now();
+    for _ in 0..262_144 {
+        if proc::tick_now().wrapping_sub(start) >= 512 {
+            return Err("budget cohort timed out");
+        }
+        let before = worker.sample()?;
+        let base = foreground.sample()?;
+        if before.state != proc::ThreadState::Runnable || base.state != proc::ThreadState::Runnable {
+            return Err("contention disappeared");
+        }
+        let _ = proc::sched_step();
+        let after = worker.sample()?;
+        let front = foreground.sample()?;
+        if after.state != proc::ThreadState::Runnable || front.state != proc::ThreadState::Runnable {
+            return Err("early background or foreground exit");
+        }
+        if before.capped && after.capped && before.usage == after.usage && front.yields > base.yields {
+            progress += front.yields - base.yields;
+        }
+        let sample = rt.sample()?;
+        let done = sample.state.is_dead();
+        let parked = sample.state == proc::ThreadState::Sleeping;
+        if done || (parked && release != Some(sample.wake)) {
+            if let Some(due) = release {
+                completed += 1;
+                if sample.stopped.wrapping_sub(due) >= 3 { misses += 1; }
+            }
+            if done { break; }
+            release = Some(sample.wake);
+        }
+    }
+    let w = worker.sample()?;
+    let u = w.usage.ok_or("replacement cap absent")?;
+    let hits = u.cap_hits.checked_sub(prior.cap_hits).ok_or("lost cap history")?;
+    if completed != 8 || w.yields == 0 || hits == 0 || progress == 0
+        || u.dispatches != u.charges || u.periods <= prior.periods
+    {
+        return Err("insufficient co-scheduled work");
+    }
+    rt.retire(0)?;
+    foreground.stop()?;
+    foreground.retire(-9)?;
+    worker.stop()?;
+    worker.retire(-9)?;
+    Ok((hits, progress, misses))
+}
+
+fn run_budget() -> bool {
+    let name = "m3.budget_cap_prevents_ai_starvation";
+    crate::kprintln!("[TEST:BEGIN] {name}");
+    match budget_live() {
+        Ok((hits, progress, misses)) => {
+            crate::kprintln!(
+                "m3: budget_cap_hits={hits} normal_progress={progress} rt_misses={misses}"
+            );
+            if misses == 0 {
+                crate::kprintln!("[TEST:PASS] {name}");
+                true
+            } else {
+                crate::kprintln!("[TEST:FAIL] {name} reason=\"late RT return\"");
+                false
+            }
+        }
+        Err(reason) => {
+            crate::kprintln!("[TEST:FAIL] {name} reason=\"{reason}\"");
+            false
+        }
+    }
+}
+
 pub fn run_all() -> (u32, u32, u32) {
     // The mandatory host verdict binds this suite to its producer. A hidden
     // hypervisor is inconclusive, never an implicit hardware qualification.
@@ -724,6 +907,11 @@ pub fn run_all() -> (u32, u32, u32) {
     }
     let mut passed = 0u32;
     let mut failed = 0u32;
+    if run_budget() {
+        passed += 1;
+    } else {
+        failed += 1;
+    }
     if run_supervisor() {
         passed += 1;
     } else {

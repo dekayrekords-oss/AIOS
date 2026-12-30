@@ -706,6 +706,45 @@ pub extern "C" fn prog_main(argc: isize, argv: *const *const u8) -> isize {
         return 2;
     }
     match arg_str(argv, 1) {
+        "budget-self" => {
+            // Invalid high mask bits must fail before narrowing. Restarting
+            // the same reservation must never mint a fresh allowance.
+            if userlib::set_budget(4, 1, (1u64 << 32) | 1, 0)
+                || userlib::set_budget(4, 1, 1, 1 << 16)
+                || !userlib::set_budget(4, 1, 1, 0)
+                || userlib::set_budget(4, 2, 1, 0)
+                || userlib::set_budget(5, 1, 1, 0)
+            {
+                return 1;
+            }
+            for _ in 0..3 {
+                if !userlib::set_budget(4, 1, 1, 0) || yield_() != 0 {
+                    return 2;
+                }
+            }
+            0
+        }
+        "budget-capped" => {
+            for _ in 0..4096 {
+                if userlib::set_budget(4, 1, 1, 0)
+                    || userlib::set_budget(4, 4, 1, 0) || yield_() != 0
+                {
+                    return 1;
+                }
+            }
+            2
+        }
+        "budget-normal" => {
+            for _ in 0..262_144 {
+                if yield_() != 0 { return 1; }
+            }
+            2
+        }
+        "budget-rt" => {
+            if userlib::set_budget(4, 1, 1, 0) { return 1; }
+            for _ in 0..8 { sleep_ticks(3); }
+            0
+        }
         // ── yield: voluntary round-robin ───────────────────────────────────
         // Prints a marker every `every` yields so the serial log shows the two
         // tasks interleaving rather than one finishing before the other starts.

@@ -83,6 +83,7 @@ pub const CPU_FEAT_AVX_SAVED: u64 = 1 << 7;
 pub const SYS_FILE_STAT: u64 = 40;
 /// See `kernel::syscall::SYS_FILE_SEEK`.
 pub const SYS_FILE_SEEK: u64 = 41;
+pub const SYS_SET_BUDGET: u64 = 42;
 
 /// Cursor anchor for [`file_seek`], matching the VFS/kernel seek contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,6 +409,12 @@ pub fn pid_live(packed: u64) -> Option<bool> {
 /// Monotonic milliseconds since boot (0 before the kernel calibrates its TSC).
 pub fn clock_ms() -> u64 {
     syscall(SYS_CLOCK_MS, 0, 0, 0)
+}
+
+/// Apply a group cap. Zero selector means self. A nonzero selector is a
+/// packed generation handle in this process. Durations use scheduler ticks.
+pub fn set_budget(period: u64, quota: u64, cpus: u64, selector: u64) -> bool {
+    syscall4(SYS_SET_BUDGET, period, quota, cpus, selector) == 0
 }
 
 /// Monotonic nanoseconds since boot (0 before the kernel calibrates its TSC).

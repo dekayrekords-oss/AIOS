@@ -170,6 +170,8 @@ pub const SYS_FILE_STAT: u64 = 40;
 /// whence (`0` start, `1` current, `2` end). Returns the new absolute offset or
 /// `u64::MAX`. Requires `CAP_FILE`.
 pub const SYS_FILE_SEEK: u64 = 41;
+/// Restrict an ordinary process to an aggregate allowance in scheduler ticks.
+pub const SYS_SET_BUDGET: u64 = 42;
 
 /// Capability bits (mirrors `userlib`; v1 semantics in SECURITY_MODEL.md).
 pub const CAP_CONSOLE_WRITE: u64 = 1 << 0;
@@ -759,6 +761,14 @@ pub fn dispatch_syscall(frame: &SyscallFrame) -> u64 {
             }
         }
         SYS_CLOCK_MS => clock_ms_now(),
+        SYS_SET_BUDGET => {
+            // R9 carries the saved user stack. R8 is unused by this call.
+            if frame.r8 == 0 && proc::set_budget(a0, a1, a2, a3).is_ok() {
+                0
+            } else {
+                u64::MAX
+            }
+        }
         SYS_CLOCK_NS => clock_ns_now(),
         SYS_IPC_LAST_SENDER => {
             if !proc::current_has_cap(CAP_IPC) {
