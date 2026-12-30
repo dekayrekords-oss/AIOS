@@ -148,7 +148,9 @@ impl Disk {
 
     #[cfg(volatile_turn)]
     pub fn can_trim_trace(&self) -> bool {
-        self.live && !self.publishing && self.cut.is_none() && self.current.is_some()
+        // live means a staging descriptor is in use, not a mounted volume.
+        self.retired() && self.namespace!=0 && self.current.is_some() &&
+            self.cut.is_none() && !self.publishing && self.dirty.iter().all(Option::is_none)
     }
 
     pub fn arm(&mut self, at: usize, fail: Loss) {

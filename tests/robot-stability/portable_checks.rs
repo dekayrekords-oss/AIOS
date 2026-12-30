@@ -171,3 +171,26 @@ fn preserve_fault_trace(){
     assert_eq!(v.complete_turn(),Err(Issue::Uncertain));assert_eq!(v.count(DRAFT),before);
     assert_eq!(Vault::mount(15,&v.image()).unwrap().draft().unwrap(),(1,None));
 }
+
+#[test]
+fn require_retirement_and_valid_mount(){
+    use publication::{Disk,Options};
+    let mut disk=Disk::format(None);
+    assert!(disk.retired() && !disk.can_trim_trace());
+    disk.recover().unwrap();
+    assert!(disk.retired() && disk.can_trim_trace());
+    let first=disk.token().unwrap();
+    disk.commit(first,1,b"complete",Options::default()).unwrap();
+    assert!(disk.retired() && disk.can_trim_trace());
+    let stable=disk.stable().to_vec();
+    disk.arm(0,Loss::Before);
+    assert!(!disk.can_trim_trace());
+    let token=disk.token().unwrap();
+    assert!(disk.commit(token,2,b"interrupted",Options::default()).is_err());
+    assert!(disk.token().is_err() && !disk.can_trim_trace());
+    assert_eq!(disk.stable(),stable);
+    let mut remount=Disk::from_stable(&stable);
+    assert!(!remount.can_trim_trace());
+    assert_eq!(remount.recover().unwrap().data.unwrap(),b"complete");
+    assert!(remount.can_trim_trace());
+}
