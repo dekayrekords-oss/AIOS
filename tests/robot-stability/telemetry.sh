@@ -3,6 +3,7 @@ set -euo pipefail
 umask 077
 test "$#" = 1
 case "$1" in
+    clock-sampler) flags=() ;;
     wire-checked) flags=(-C overflow-checks=on -C debuginfo=0) ;;
     wire-optimized) flags=(-O) ;;
     *) exit 2 ;;
@@ -11,6 +12,170 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
+# This independent host calibration has no guest or control outputs.
+# Sample only our own single-threaded child. No affinity or scheduler changes.
+if [[ "$1" == clock-sampler ]]; then
+python3 -I -B - <<'METER'
+import bisect, json, os, select, statistics, tempfile, time
+
+# Waking delays from run 52649624679, used only to select probe durations.
+# The 3376 delay crossed two deadlines. Never count it as two observations.
+LAGS = (1421245, 2922844, 1646185, 1299522, 1412741)
+N = 200
+INTERVAL = 200_000
+GAP = 250_000
+wall = time.monotonic_ns
+cpu = time.thread_time_ns
+assert os.geteuid() != 0 and __debug__
+
+def bounds(start, stop, spent, a, b):
+    # CPU samples bracket both remote reads. Pessimistically subtract
+    # *all* possible worker time outside the two inner sample edges.
+    if not (start <= a[0] <= a[1] < b[0] <= b[1] <= stop and spent >= 0):
+        raise ValueError("partial coverage")
+    if any(x < 0 for x in a+b) or any(y < x for x,y in zip(a[2:], b[2:])):
+        raise ValueError("reset")
+    low = max(0, spent - (a[1]-start) - (stop-b[0]))
+    high = min(spent, b[1]-a[0])
+    return low, high, b[2]-a[2]
+
+a, b = (10,11,1,8,4), (91,93,1,9,5)
+assert bounds(0,100,100,a,b)==(80,83,0)
+assert bounds(0,100,0,a,b)==(0,0,0)
+assert bounds(0,100,5,a,(91,93,101,9,5))==(0,5,100)
+for left,right in [(a,a),(b,a),(a,(91,101,1,9,5)),(a,(91,93,0,9,5)),
+                   (a,(91,93,1,7,5)),(a,(91,93,1,9,3))]:
+    try:
+        bounds(0,100,10,left,right)
+    except ValueError:
+        continue
+    raise RuntimeError("invalid sample accepted")
+print("CLOCK_BOUNDS known=3 rejected=6",flush=True)
+
+def worker(start_fd, finish_fd, output):
+    assert select.select([start_fd],[],[],5)[0] and os.read(start_fd,1)==b'1'
+    begun=wall()
+    results=[]
+    for repetition in range(N):
+        for i,duration in enumerate(LAGS):
+            order=(0,1) if (repetition+i)%2 else (1,0)
+            for busy in order:
+                start=wall()
+                before=cpu()
+                t=wall()
+                if busy:
+                    while wall()-t<duration:
+                        pass
+                else:
+                    time.sleep(duration/10**9)
+                u=wall()
+                elapsed=cpu()-before
+                end=wall()
+                assert start<=t and t+duration<=u<=end and 0<=elapsed
+                results.append([i,busy,start,t,u,end,elapsed])
+                assert end-begun<20*10**9
+    output.write(json.dumps(results).encode())
+    output.flush()
+    assert os.write(finish_fd,b'1')==1
+
+def observe():
+    with tempfile.TemporaryFile() as output:
+        go,start=os.pipe()
+        finish,complete=os.pipe()
+        pid=os.fork()
+        if pid==0:
+            os.close(start)
+            os.close(finish)
+            try:
+                worker(go,complete,output)
+            except BaseException:
+                os._exit(2)
+            os._exit(0)
+        os.close(go)
+        os.close(complete)
+        try:
+            fd=os.open(f"/proc/{pid}/task/{pid}/schedstat",os.O_RDONLY|os.O_CLOEXEC)
+            try:
+                assert os.write(start,b'1')==1
+                start_ns=wall()
+                c0=cpu()
+                rows=[]
+                read_cost=0
+                while not select.select([finish],[],[],0)[0]:
+                    a=wall()
+                    raw=os.pread(fd,128,0)
+                    b=wall()
+                    assert len(raw)<128 and len(raw.split())==3
+                    rows.append((a,b,*map(int,raw.split())))
+                    read_cost+=b-a
+                    assert b-start_ns<22*10**9 and len(rows)<=110000
+                    time.sleep(INTERVAL/10**9)
+                cost=cpu()-c0
+                span=wall()-start_ns
+                assert os.read(finish,1)==b'1'
+            finally:
+                os.close(fd)
+        finally:
+            os.close(start)
+            os.close(finish)
+            got,status=os.waitpid(pid,0)
+        assert pid==got and os.WIFEXITED(status) and os.WEXITSTATUS(status)==0
+        output.seek(0)
+        events=json.load(output)
+    assert len(events)==N*len(LAGS)*2 and len(rows)>100
+    assert all(a[1]<=b[0] and a[2]<=b[2] and a[3]<=b[3] and a[4]<=b[4]
+               for a,b in zip(rows,rows[1:]))
+    return events,rows,cost,span,read_cost
+
+events,rows,cost,span,read_cost=observe()
+starts=[r[0] for r in rows]
+ends=[r[1] for r in rows]
+assert all(a[5]<=b[2] for a,b in zip(events,events[1:]))
+def q(a,percent):
+    return sorted(a)[(len(a)*percent-1)//100]
+read=[r[1]-r[0] for r in rows]
+deltas=[b-a for a,b in zip(starts,starts[1:])]
+print("OBSERVER_COST",json.dumps(dict(polls=len(rows),cpu_ns=cost,elapsed_ns=span,
+    read_wall_ns=read_cost,read_p50_ns=q(read,50),read_p99_ns=q(read,99),
+    interval_p50_ns=q(deltas,50),interval_p99_ns=q(deltas,99)),sort_keys=True))
+for kind in (0,1):
+    for which,lag in enumerate(LAGS):
+        used=[]
+        samples=[]
+        zero=stale=low_delta=high_delta=waited=uncertain=0
+        for i,busy,start,t,u,end,spent in events:
+            if (which,kind)!=(i,busy):
+                continue
+            used.append(spent)
+            lo=bisect.bisect_left(starts,t)
+            hi=bisect.bisect_right(ends,u)-1
+            if hi<=lo:
+                continue
+            left,right=rows[lo],rows[hi]
+            lower,upper,charged=bounds(start,end,spent,left,right)
+            # The clocks are independent. Preserve anomalous brackets.
+            if lower>upper:
+                uncertain+=1
+                continue
+            samples.append(charged)
+            zero+=int(charged==0)
+            stale+=int(charged==0 and lower>=GAP)
+            low_delta+=int(charged+GAP<=lower)
+            high_delta+=int(charged>=upper+GAP)
+            waited+=int(right[3]>left[3])
+        assert len(used)==N and samples and len(samples)+uncertain<=N
+        assert stale<=min(zero,low_delta) and low_delta+high_delta<=len(samples)
+        print("CLOCK_CASE",json.dumps(dict(kind="busy" if kind else "sleep",request_ns=lag,
+            trials=N,covered=len(samples),partial=N-len(samples)-uncertain,clock_disagreement=uncertain,
+            cpu_p50_ns=q(used,50),cpu_p99_ns=q(used,99),charged_p50_ns=q(samples,50),zero=zero,
+            silent_busy=stale,under_by_250us=low_delta,over_by_250us=high_delta,wait_updates=waited),
+            sort_keys=True))
+print("PROBE_COMPLETE paired=1000 conditions=10 cadence_target_ns=200000 original_cause=unknown")
+METER
+check_inputs
+echo "752 inputs verified after $1"
+exit 0
+fi
 echo "35494953683eec3511d2f190b1173cc2c7f271f4e413e202a7307bccb33874bf  telemetry.rs" | sha256sum --check
 export LAB_COUNT_CAPTURE="$out/count_latch.rs"
 export LAB_EDGE_WAIT="$out/edge_wait.rs"
