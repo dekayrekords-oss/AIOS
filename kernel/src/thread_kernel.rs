@@ -176,7 +176,7 @@ mod live {
     unsafe impl Sync for Cells {}
     static THREADS: Cells = Cells(UnsafeCell::new(Table::new()));
 
-    pub struct Live;
+    pub(crate) struct Live;
 
     impl Kernel for Live {
         type Guard = SchedGuard;
