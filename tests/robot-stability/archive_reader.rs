@@ -200,8 +200,9 @@ fn paint(s:&mut Surface<'_>,items:&[Member<'_>],rows:&[&str],r:&Report,col:usize
     let body=h-84;
     band(s,0,0,w,44,SIDE);
     brand(s,16,12);
-    text(s,52,18,w-208,"PROJECT READER",INK);
-    text(s,w-166,18,160,"ZIP   /   READ ONLY",MINT);
+    band(s,112,13,1,14,SOFT);
+    text(s,128,16,w-304,"PROJECT READER",INK);
+    text(s,w-166,16,160,"ZIP   /   READ ONLY",MINT);
     band(s,0,44,sidebar,body,PANEL);
     let labels=(body-40)/24;
     let offset=(r.index+1).saturating_sub(labels);

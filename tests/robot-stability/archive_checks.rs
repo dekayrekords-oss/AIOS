@@ -245,3 +245,43 @@ fn modified_input_loss_and_retry(){
     assert_eq!(x.show(DOWN).index,1);
     assert_eq!(x.event(27),Ok(None));
 }
+
+#[test]
+fn rendered_header_keeps_three_disjoint_labels(){
+    use desktop_apps::app_surface::{brand,band,text,SIDE,SOFT,INK,MINT};
+    use aios_text_render::Surface;
+    let mut compared=0;
+    for (width,height)in [(482usize,202usize),(W,H),(1280,720)]{
+        let mut s=Server::new(ScreenInfo::new(width,height,MODE),&HEAP_PIXELS).unwrap();
+        let p=s.grant(77,true,MAX_BYTES).unwrap();
+        let mut v=documents(&project());
+        let g=v.approve(Right::Read,NAME).unwrap();
+        let rect=Rect::new(0,0,width as u32,height as u32);
+        let mut r=Viewer::open(&mut s.endpoint(p).unwrap(),&mut v,g,rect,MODE).unwrap();
+        assert!(r.step(&mut s.endpoint(p).unwrap(),&mut v).unwrap().is_some());
+        let w=width-2;
+        let mut ref_pixels=vec![0u32;44*w];
+        {
+            let mut m=Surface::new(&mut ref_pixels,w,44,w,MODE).unwrap();
+            band(&mut m,0,0,w,44,SIDE);
+            brand(&mut m,16,12);
+            band(&mut m,112,13,1,14,SOFT);
+            text(&mut m,128,16,112,"PROJECT READER",INK);
+            text(&mut m,w-166,16,152,"ZIP   /   READ ONLY",MINT);
+        }
+        assert!(s.present(|stats,words,_|{
+            for y in 0..44 {
+                let start=(21+y)*width+1;
+                let got=&words[start..start+w];
+                let wanted=&ref_pixels[y*w..y*w+w];
+                assert!(got==wanted,"header width={w} row={y}");
+                compared+=w;
+            }
+            stats.pixels
+        })>0);
+        r.close(&mut s.endpoint(p).unwrap()).unwrap();
+        assert_eq!(s.used(p),Ok(0));
+    }
+    assert_eq!(compared,44*(480+918+1278));
+    println!("ZIP_HEADER layouts=3 pixels={compared}");
+}
