@@ -370,6 +370,19 @@ impl Session {
     /// owns decoder loss detection and must supply a complete ordered batch.
     pub fn turn(&mut self,now_ms:u64,input:&[SequencedInput],audit:InputAudit,
                 send:impl FnOnce(&[u32])->usize)->Result<State>{
+        self.advance(now_ms,input,audit,true,None,send)
+    }
+
+    /// The trusted owner can report a sampled health packet together with
+    /// the input it observed. An unsettled input gap still advances time.
+    #[cfg(owner_link)]
+    pub fn supervised(&mut self,now_ms:u64,input:&[SequencedInput],audit:InputAudit,
+        neutral:bool,packet:Option<&[u8;48]>,send:impl FnOnce(&[u32])->usize)->Result<State>{
+        self.advance(now_ms,input,audit,neutral,packet,send)
+    }
+
+    fn advance(&mut self,now_ms:u64,input:&[SequencedInput],audit:InputAudit,
+        _neutral:bool,_packet:Option<&[u8;48]>,send:impl FnOnce(&[u32])->usize)->Result<State>{
         if let Some(stop)=self.stop{return Err(stop);}
         if now_ms<self.last{return Err(self.fail(Stop::Time));}
         self.last=now_ms;
@@ -381,17 +394,32 @@ impl Session {
         let update=self.lookup_tick();
         #[cfg(not(read_card))]
         let update=false;
+        #[cfg(owner_link)]
+        let (update,paint)=match self.reader_status(update,_packet) {
+            Ok(v)=>v,
+            Err(e)=>return Err(self.fail(e)),
+        };
+        #[cfg(not(owner_link))]
+        let paint=false;
+        #[cfg(owner_link)]
+        if !_neutral && input.is_empty() {
+            // Never create a quiet boundary from a partial input. Preserve a
+            // previous genuine boundary across a held Ctrl modifier.
+            if update { self.quiet=false; }
+            if update||paint { self.draw(send).map_err(|e|self.fail(e))?; }
+            return Ok(self.status);
+        }
         if input.is_empty() && self.frames>0{
             #[cfg(all(read_card, local_link))]
             let update=if !update && self.shown {
                 self.pump_reader().map_err(|e|self.fail(e))?
             }else{update};
             if self.shown && !self.held {self.quiet=true;}
-            if update{self.draw(send).map_err(|e|self.fail(e))?;}
+            if update||paint{self.draw(send).map_err(|e|self.fail(e))?;}
             return Ok(self.status);
         }
         let mut tail=update && before;
-        let mut dirty=update || self.frames==0;
+        let mut dirty=update || paint || self.frames==0;
         let mut changed=false;
         while let Some(t)=self.source.next(){
             let Some(mut i)=t.input else{continue};
@@ -431,7 +459,12 @@ impl Session {
         if changed && self.persist().is_err(){
             return Err(self.fail(Stop::Volume));
         }
-        if self.status==State::Exited{self.stop=Some(Stop::Ended);return Ok(self.status);}
+        if self.status==State::Exited{
+            #[cfg(all(read_card, local_link))]
+            {self.reader_link=None;}
+            self.stop=Some(Stop::Ended);
+            return Ok(self.status);
+        }
         if dirty{
             if let Err(e)=self.draw(send){return Err(self.fail(e));}
         }

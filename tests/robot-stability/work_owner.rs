@@ -9,6 +9,19 @@ use work_runtime::State;
 pub type Batch=[SequencedInput;INPUT_QUEUE_CAPACITY];
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Notice { Ready, Repaint(u64), Question(u64), Armed(u64) }
+#[cfg(owner_link)]
+pub use work_runtime::answers::link::Classifier;
+
+#[cfg(owner_link)]
+#[derive(Debug,Clone,Copy)]
+pub struct Epoch { first:u64, hz:u64 }
+#[cfg(owner_link)]
+impl Epoch {
+    pub fn elapsed(self,tick:u64)->Option<u64>{
+        Some((tick.checked_sub(self.first)? as u128*1000/self.hz as u128) as u64)
+    }
+}
+
 pub trait Device:Output{
     /// Obtain the input lane and discard inherited data before the first read.
     fn acquire(&mut self)->bool;
@@ -20,6 +33,14 @@ pub trait Device:Output{
     /// distinct from choosing the original memory session.
     fn project(&mut self)->Result<Option<work_runtime::Project>,Reason>{Ok(None)}
     fn counters(&mut self)->Option<work_shell::gauges::Counters>{None}
+    /// Off by default. Installation moves the only endpoint to a trusted
+    /// worker. Reports must be bounded samples, never inline inference.
+    #[cfg(owner_link)]
+    fn wants_reader(&self)->bool{false}
+    #[cfg(owner_link)]
+    fn install(&mut self,_worker:Classifier,_clock:Epoch)->bool{false}
+    #[cfg(owner_link)]
+    fn status(&mut self,_now_ms:u64)->Option<[u8;48]>{None}
     fn notify(&mut self,what:Notice);
     /// Also required for a failed acquisition. Never forward residual input.
     fn disarm(&mut self);
@@ -57,6 +78,14 @@ fn drive(d:&mut impl Device,px:&'static dyn PixelAllocator,hz:u64,r:&mut Report)
     if n!=0 || !seen.neutral{return Err(Reason::Loss);}
     let mut last=d.tick();
     path.poll(last,&[],seen,d)?;
+    #[cfg(owner_link)]
+    let epoch=Epoch{first,hz};
+    #[cfg(owner_link)]
+    let installed=if d.wants_reader(){
+        let endpoint=path.bind_reader().ok_or(Reason::Loss)?;
+        if !d.install(endpoint,epoch){return Err(Reason::Loss);}
+        true
+    }else{false};
     d.notify(Notice::Ready);
     let mut still=0u32;
     let mut armed=false;
@@ -72,6 +101,13 @@ fn drive(d:&mut impl Device,px:&'static dyn PixelAllocator,hz:u64,r:&mut Report)
         let (n,after)=sample(d,&mut buf)?;
         r.polls=r.polls.saturating_add(1);
         r.delivered=r.delivered.saturating_add(n as u64);
+        #[cfg(owner_link)]
+        let state=if installed{
+            let ms=epoch.elapsed(now).ok_or(Reason::Clock)?;
+            let status=d.status(ms);
+            path.poll_observed(now,&buf[..n],after,d,status.as_ref())?
+        }else{path.poll(now,&buf[..n],after,d)?};
+        #[cfg(not(owner_link))]
         let state=path.poll(now,&buf[..n],after,d)?;
         if state==State::Exited{return Ok(());}
         if path.counter_due(){

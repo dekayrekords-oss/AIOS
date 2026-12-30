@@ -197,7 +197,24 @@ impl Path{
         self.stopped=Some(r);
         r
     }
+    #[cfg(owner_link)]
+    pub fn bind_reader(&mut self)->Option<work_runtime::answers::link::Classifier>{
+        if self.stopped.is_some(){return None;}
+        self.session.bind_reader()
+    }
+
     pub fn poll(&mut self,at:u64,batch:&[SequencedInput],d:Drain,o:&mut impl Output)->Answer<State>{
+        self.advance(at,batch,d,o,None)
+    }
+
+    #[cfg(owner_link)]
+    pub fn poll_observed(&mut self,at:u64,batch:&[SequencedInput],d:Drain,
+        o:&mut impl Output,status:Option<&[u8;48]>)->Answer<State>{
+        self.advance(at,batch,d,o,status)
+    }
+
+    fn advance(&mut self,at:u64,batch:&[SequencedInput],d:Drain,o:&mut impl Output,
+        _status:Option<&[u8;48]>)->Answer<State>{
         if let Some(r)=self.stopped{return Err(r);}
         self.idle=false;
         if d.feed!=self.initial{return Err(self.stop(Reason::Loss));}
@@ -209,10 +226,15 @@ impl Path{
         // held key, pending prefix, partial packet or unread upstream data.
         if batch.is_empty() && !d.neutral{
             if d.audit!=self.after{return Err(self.stop(Reason::Loss));}
+            #[cfg(not(owner_link))]
             return Ok(self.state());
         }
         let plane=self.plane;
-        match self.session.turn(ms,batch,d.audit,|buf|plane.transfer(o,buf)){
+        #[cfg(owner_link)]
+        let next=self.session.supervised(ms,batch,d.audit,d.neutral,_status,|buf|plane.transfer(o,buf));
+        #[cfg(not(owner_link))]
+        let next=self.session.turn(ms,batch,d.audit,|buf|plane.transfer(o,buf));
+        match next{
             Ok(s)=>{
                 self.after=d.audit;
                 self.idle=batch.is_empty() && d.neutral && s==State::Ready;

@@ -138,6 +138,27 @@ impl Classifier {
 }
 
 impl Session {
+    #[cfg(owner_link)]
+    pub(crate) fn reader_status(&mut self,previous:bool,report:Option<&[u8;48]>)
+        ->Result<(bool,bool)> {
+        let Some(endpoint)=&self.reader_link else {
+            return if report.is_some(){Err(Stop::Integrity)}else{Ok((previous,false))};
+        };
+        let gone=endpoint.0.gone.load(SeqCst);
+        if report.is_none() && (!gone ||
+            !(self.desk.local() || self.desk.awaiting() || self.desk.metrics().is_some())) {
+            return Ok((previous,false));
+        }
+        let old=(self.desk.local(),self.desk.awaiting(),self.desk.health());
+        // A missing endpoint cannot be made ready by a queued good packet.
+        let bytes=if gone{&[][..]}else{report.ok_or(Stop::Integrity)?.as_slice()};
+        self.desk.refresh(self.last,bytes);
+        let retired=self.lookup_tick();
+        let changed=old!=(self.desk.local(),self.desk.awaiting(),self.desk.health());
+        let paint=matches!(self.desk.focus(),Some(work_shell::App::Monitor|work_shell::App::Settings));
+        Ok((previous||retired||changed,paint))
+    }
+
     /// Bind before enabling local answers. Replacing a lost worker requires
     /// fresh consent with the old permission off and no live dialog.
     pub fn bind_reader(&mut self) -> Option<Classifier> {
