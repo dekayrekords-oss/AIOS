@@ -119,8 +119,16 @@ impl Lab {
         self.press(0,ENTER);
         assert_eq!(self.d.files().unwrap().selected().unwrap().name,NAME);
         let Effect::Access(p)=self.press(0,ENTER)else{panic!("missing selected file");};
+        // The service reply has its own position. It is never a synthetic
+        // keyboard or pointer edge in the device delivery counters.
+        let before=self.d.focus();let count=self.d.counts();
+        assert_eq!((self.seen,before),(8,Some(App::Files)));
         let r=self.v.selected(p.clone()).unwrap();
         assert_eq!(self.d.open_choice(&mut self.v,&p,r),Ok(Effect::Open(App::Notes)));
+        assert_eq!(self.d.counts(),count);
+        self.d.verify_focus().unwrap();
+        let after=self.d.focus();assert_eq!(after,Some(App::Notes));
+        self.history.push_str(&format!("S{} choice {:?} {:?} 0 0\n",self.seen,before,after));
         let doc=self.display();
         if export {picture("entry",&doc);}
         r
