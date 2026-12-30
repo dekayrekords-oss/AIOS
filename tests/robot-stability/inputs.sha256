@@ -224,7 +224,7 @@ d14cd176e3cfc43fad7d32d6a89115b900f50c71206b95fd589b25c458ae2cfe  revision-f/sou
 6ee471913347cc67d3e27e83d41d347ab15e3cee2dd7ac4ec1d9427efdf005ce  revision-f/source/kernel/src/interrupt/schedtest.rs
 31d84b307e9b276f9db17ed324dc9863a1b66b865106399f22830a08e45c5d57  revision-f/source/kernel/src/interrupt/vector.rs
 6961a833d36f79cc1b72a93365cb1993aa8fbdb8b609639c2dc4d0d719c36816  revision-f/source/kernel/src/iommu.rs
-fb8640a0cbbff91968c3a82738e74077e756142a46c337343a74ae3c1b105b05  revision-f/source/kernel/src/ipc.rs
+76770e3fa15e54e4ea913d8ef6028004092d191124085130dfb5c53debb09bb6  revision-f/source/kernel/src/ipc.rs
 4118a053e7407e786528e3145c8a726e1b4caada9d9c3c92cf68f0ff838adef2  revision-f/source/kernel/src/ipc_lifetime.rs
 414e64057a54516cbd34c2e407cbc8586fbdd84bf8e8081fcab1d803f6320f48  revision-f/source/kernel/src/ipc_race_test.rs
 dbc0f69eda6b0d08aae205db48e1692f543fd4349e2eb80c2eb791d1722c5dda  revision-f/source/kernel/src/ipctest.rs
@@ -260,7 +260,7 @@ e0241ae22cc3471a3b7bbc364ecc26761403b51cf32c287eede21266406916f1  revision-f/sou
 b64e6e1c2f53b5a36a858e1023828c10f10eede57ae5c455954c63123f79d6bd  revision-f/source/kernel/src/percpu/mod.rs
 c0f0765f6667f416a8bad5135e5d4804f926e16d9874ebd4bc0f87eabae59278  revision-f/source/kernel/src/persist.rs
 15258d3acbe5376a876ae91542488f4326e40fd793062594c9fa630ed6e7b1ae  revision-f/source/kernel/src/pkgmgr.rs
-31d41745c41bf665950ba3398084951d86e50b704aaa820d0057451527adcafb  revision-f/source/kernel/src/proc.rs
+44939973a0eec86dcee02a8416c7456a5c912a59506e49abf94ea26dabd513d8  revision-f/source/kernel/src/proc.rs
 a533412bdc00f791f8e6c44006b71758cf2c02775e07af05fe1f7a9504491ebc  revision-f/source/kernel/src/reap_storage.rs
 f399415a88e0bcb6d36d3fbb6fc0de66bd0cf43b857c5de52349658131fd3769  revision-f/source/kernel/src/resilience.rs
 d9c4f092accfa2b14afca32a2d8e340018c69f94190971315a2c161f68a0f93a  revision-f/source/kernel/src/ring3_test.rs
@@ -281,8 +281,8 @@ c09bd03ba688ca6988adba6202fe4f1a26f7b35282c38fe40d494f384adf0b07  revision-f/sou
 3abbb47b66be6deb221e836cc009b0b16a3796f0a96a70cf2c8551c4b88b4153  revision-f/source/kernel/src/storage/probe.rs
 31c838ac69db37571fcdece32e5361d362f951f853362af4853f3b01f6247206  revision-f/source/kernel/src/storage/validate.rs
 56e5ad31f31355b571edc4ad1538721160e64dcb56dc802763afa74354517064  revision-f/source/kernel/src/storage/virtio_pci.rs
-7a98893f1540cdefd0a793f2201faa397695324d6f6b20a6170a3f66d0972f68  revision-f/source/kernel/src/svcmgr.rs
-68d320110522575ffc5c78068980ef637002511671ab1f10225afcb73df9a19a  revision-f/source/kernel/src/svcmgr_model.rs
+b75e2de6438535597e140c7bbcebda3d99125becf2b91f811f97f4cea7cffaf6  revision-f/source/kernel/src/svcmgr.rs
+371271cb7378c92843518be522ddfa59d557b22dcec2d853b18233978291ef91  revision-f/source/kernel/src/svcmgr_model.rs
 f100c0506ac18deed698e78e4b40d3ca161bd2e11e736bb40eea15473c74b93f  revision-f/source/kernel/src/sync.rs
 80115316d3b12458282efa01f7b38c5f6fd9dcbffb34b956bb16aab59523633f  revision-f/source/kernel/src/sync_diag.rs
 4b2c06874ea45263d15e786ec5c2d1ad5547b528ed30dc6507620136ad7972da  revision-f/source/kernel/src/syscall.rs

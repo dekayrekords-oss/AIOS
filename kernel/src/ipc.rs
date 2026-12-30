@@ -136,6 +136,16 @@ impl HandleTable {
         }
     }
 
+    /// Call only after the owner has accounted for each live reference.
+    /// Keep the slot history even across full process teardown.
+    pub(crate) fn retire_entries(&mut self) {
+        for entry in &mut self.entries {
+            entry.kind = ObjectKind::None;
+            entry.rights = Rights::empty();
+            entry.object_id = 0;
+        }
+    }
+
     /// Pack a slot index and its generation into one caller-visible handle.
     ///
     /// The slot occupies the low bits so `get`/`close` can index directly; the
@@ -186,7 +196,7 @@ impl HandleTable {
 
     pub fn allocate(&mut self, kind: ObjectKind, rights: Rights) -> Option<Handle> {
         let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
+        self.next_id = self.next_id.checked_add(1)?;
         self.allocate_with_object(kind, id, rights)
     }
 
@@ -197,8 +207,8 @@ impl HandleTable {
     /// port the granter named. Nothing about the granter's table is reachable
     /// through it, and the receiver cannot name any other object with it.
     ///
-    /// Everything else — slot search, generation advance, the wrap-skip — is
-    /// deliberately the same code [`Self::allocate`] uses, so a granted handle
+    /// Everything else, including retirement of generation-exhausted slots, is
+    /// shared with [`Self::allocate`], so a granted handle
     /// is indistinguishable from a created one in every respect that matters
     /// (staleness, reuse, `INVALID_HANDLE` avoidance).
     pub fn allocate_with_object(
@@ -207,22 +217,16 @@ impl HandleTable {
         object_id: u64,
         rights: Rights,
     ) -> Option<Handle> {
+        if kind == ObjectKind::None {
+            return None;
+        }
         for (i, entry) in self.entries.iter_mut().enumerate() {
-            if entry.kind == ObjectKind::None {
+            if entry.kind == ObjectKind::None && entry.generation != u32::MAX {
                 entry.kind = kind;
                 entry.object_id = object_id;
                 entry.rights = rights;
-                // Advance the generation *after* deciding this is the slot's
-                // new occupant, so the handle we mint cannot match a previous
-                // allocation of the same slot even if the table is recycled
-                // many times over one boot.
-                entry.generation = entry.generation.wrapping_add(1);
-                if entry.generation == 0 {
-                    // Wrapped past u32::MAX. Skip 0 rather than mint a handle
-                    // that `decode` would reject, and rather than hand out a
-                    // generation that aliases an ancient one.
-                    entry.generation = 1;
-                }
+                // Never revive an ancient handle, even after process reuse.
+                entry.generation += 1;
                 return Some(Self::encode(i, entry.generation));
             }
         }
@@ -1062,4 +1066,24 @@ pub fn status() {
         slots,
         created
     );
+}
+
+#[cfg(test)]
+#[test]
+fn exhausted_slots_cannot_revive_a_handle() {
+    let mut table = HandleTable::new();
+    table.entries[0].generation = u32::MAX - 1;
+    let last = table.allocate_with_object(ObjectKind::Port, 8, Rights::READ).unwrap();
+    assert_eq!(handle_generation(last), u32::MAX);
+    table.retire_entries();
+    let next = table.allocate_with_object(ObjectKind::Port, 8, Rights::READ).unwrap();
+    assert_eq!(handle_slot(next), 2);
+    assert!(table.get(last, Rights::READ).is_err());
+    assert!(table.get(HandleTable::encode(0, 1), Rights::READ).is_err());
+    for entry in &mut table.entries {
+        entry.generation = u32::MAX;
+    }
+    table.retire_entries();
+    assert!(table.allocate(ObjectKind::Port, Rights::READ).is_none());
+    assert_eq!(table.count(), 0);
 }

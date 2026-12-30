@@ -10,8 +10,8 @@ import sys
 
 ROOT = Path.cwd()
 TEMP = Path(os.environ["RUNNER_TEMP"])
-CATALOG = "501a297fc9950668405be7e3569e7042a06f9debff2a31b2f7e62525a4ad6593"
-CHECKED = "6ec4dbeca02725e3902c327bddd39db667ab6eed6bb9905e66985ecf51e39302"
+CATALOG = "d5fa97732ba32daa5da0ad011642ed410b8e61010bf6caf9343b9beefb04c64c"
+CHECKED = "d14ce9ce286d70f36b8be6532b99bfbd4cca27efbe6aed34d446553727fa442a"
 SELF = "tests/robot-stability/desktop_receipt.py"
 NV = "84225abe7d4097cf51fb43c7fbe33441f9d38603"
 
@@ -41,7 +41,7 @@ def verify_source():
     need(git("-C","nv-upstream","rev-parse","HEAD").decode().strip() == NV, "NVIDIA pin")
     need(not git("diff","--name-only","HEAD","--"), "tracked changes")
     names = sorted(git("ls-files","-z").decode().split("\0")[:-1])
-    need(SELF in names and len(names) == len(set(names)) == 1024, "source count")
+    need(SELF in names and len(names) == len(set(names)) == 1025, "source count")
     manifest = "".join(hashof(read(ROOT / f))+"  "+f+"\n" for f in names if f != SELF)
     need(hashof(manifest.encode()) == CHECKED, "source bytes")
     need(hashof(read(ROOT / SELF)) == os.environ["RECEIPT_PIN"], "checker pin")

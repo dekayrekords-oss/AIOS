@@ -4250,14 +4250,18 @@ fn drain_space(pid: u16) -> bool {
 }
 
 pub fn terminate(pid: u16, code: i64) -> bool {
-    terminate_checked(pid, code, None)
+    terminate_checked(pid, code, None, false)
 }
 
 pub(crate) fn stop_budget_child(key: u64) -> bool {
-    terminate_checked(key as u16, -9, Some(key))
+    terminate_checked(key as u16, -9, Some(key), true)
 }
 
-fn terminate_checked(pid: u16, code: i64, owner: Option<u64>) -> bool {
+pub(crate) fn stop_service(key: u64) {
+    let _ = terminate_checked(key as u16, -1, Some(key), false);
+}
+
+fn terminate_checked(pid: u16, code: i64, owner: Option<u64>, local_budget: bool) -> bool {
     if pid as usize >= MAX_PROCS || pid == 0 {
         return false;
     }
@@ -4308,7 +4312,7 @@ fn terminate_checked(pid: u16, code: i64, owner: Option<u64>) -> bool {
                 return false;
             }
             let t = &threads(&mut sg)[tid as usize];
-            if t.pid != pid || t.run_cpu != NO_CPU || t.affinity != 1 || this_cpu() != 0 {
+            if t.pid != pid || (local_budget && (t.run_cpu != NO_CPU || t.affinity != 1 || this_cpu() != 0)) {
                 return false;
             }
         }
@@ -4403,6 +4407,14 @@ fn terminate_checked(pid: u16, code: i64, owner: Option<u64>) -> bool {
             // answer; deferring it to some later scheduling point is not a promise
             // this function can keep.
             let mut sg = lock_sched();
+            if let Some(k) = owner {
+                let p = &table(&mut sg)[pid as usize];
+                if !p.present || p.reaping || p.thread != tid || p.generation != (k >> 32) as u32
+                    || threads(&mut sg)[tid as usize].pid != pid
+                {
+                    return false;
+                }
+            }
             let t = &mut threads(&mut sg)[tid as usize];
             if t.present && !t.state.is_dead() {
                 t.kill_requested = false;
@@ -6227,15 +6239,8 @@ pub fn spawn(name: &str, args: &[&str]) -> Result<u16, &'static str> {
 /// port to a process it is about to create, without ever exposing the raw
 /// port id itself as something the child could use directly. The grant list
 /// is applied while still holding the same `table()` borrow that just
-/// initialized `p.handles = HandleTable::new()` -- there is no intervening
-/// lock release, syscall boundary, or scheduling point between "handle table
-/// exists, empty" and "handle table exists, populated", so no other CPU can
-/// ever observe (or dispatch into) the process in between. Verified by
-/// reading every line from that assignment to the final `runq_push` this
-/// function shares with plain `spawn`: nothing in between touches a lock
-/// this function does not also hold, and `runq_push` -- the only point any
-/// other CPU could pick the new thread up -- comes after every grant is
-/// applied, not before.
+/// retired the old names, keeping slot generations. Grants are installed
+/// before the thread becomes runnable.
 ///
 /// Returns the handles in the same order as `grants`. Rollback on failure: if a
 /// grant cannot be applied -- a `Port` grant naming an id that no longer lives,
@@ -6292,6 +6297,17 @@ pub fn spawn_with_grants(
     )
 }
 
+/// Return the process identity established under the publication lock.
+/// A later pid_pack(pid) could instead identify a replacement process.
+pub(crate) fn spawn_service(
+    name: &str,
+    args: &[&str],
+    grants: &[HandleGrant],
+) -> Result<(u64, alloc::vec::Vec<crate::ipc::Handle>), &'static str> {
+    let class = sched_model::SchedClass::Normal;
+    spawn_profile(name, args, grants, None, class, default_quotas_for_class(class), None, None)
+}
+
 /// Spawn a process with startup handle grants and a specific [`SchedClass`] (`M1-2`).
 pub fn spawn_with_grants_and_class(
     name: &str,
@@ -6345,6 +6361,7 @@ pub(crate) fn spawn_observed(
         times,
         None,
     )
+    .map(|(key, handles)| (key as u16, handles))
 }
 
 /// Spawn a process with startup handle grants, optional affinity, [`SchedClass`],
@@ -6440,6 +6457,7 @@ fn spawn_with_grants_affinity(
     quotas: ResourceQuotas,
 ) -> Result<(u16, alloc::vec::Vec<crate::ipc::Handle>), &'static str> {
     spawn_profile(name, args, grants, affinity, class, quotas, None, None)
+        .map(|(key, handles)| (key as u16, handles))
 }
 
 /// Publish a fresh, CPU-zero test worker with its supervisor's ledger
@@ -6452,7 +6470,7 @@ pub(crate) fn spawn_capped_worker(
     }
     let class = sched_model::SchedClass::Normal;
     spawn_profile("schedtask", &["budget-capped"], &[], Some(1), class,
-        default_quotas_for_class(class), None, Some(ledger)).map(|(pid, _)| pid)
+        default_quotas_for_class(class), None, Some(ledger)).map(|(key, _)| key as u16)
 }
 
 /// A supervisor may move a pinned ledger, never clone or clear its credit.
@@ -6516,7 +6534,7 @@ fn spawn_profile(
     quotas: ResourceQuotas,
     mut times: Option<&mut elf::LoadTimes>,
     ledger: Option<&mut Option<sched_model::cpu_budget::Budget>>,
-) -> Result<(u16, alloc::vec::Vec<crate::ipc::Handle>), &'static str> {
+) -> Result<(u64, alloc::vec::Vec<crate::ipc::Handle>), &'static str> {
     elf::load_mark(&mut times, 0);
     let quotas = clamp_quotas(quotas);
     // Checked before anything is allocated, not after: a fresh process's
@@ -6655,6 +6673,7 @@ fn spawn_profile(
         }
     }
 
+    let published_owner;
     let granted_res: Result<alloc::vec::Vec<crate::ipc::Handle>, alloc::vec::Vec<u64>> = {
         // One critical section for the process record, its handle table, and the
         // port references those handles name. `ipc_state()`'s documented
@@ -6734,6 +6753,7 @@ fn spawn_profile(
         // Monotonic per slot: a pid captured before this slot's previous
         // occupant was reaped can never match again.
         p.generation += 1; // alloc_pid retires exhausted slots
+        published_owner = u64::from(pid) | (u64::from(p.generation) << 32);
         p.cpu_budget = None;
         p.caps = syscall::CAP_CONSOLE_WRITE
             | syscall::CAP_CONSOLE_READ
@@ -6751,7 +6771,7 @@ fn spawn_profile(
         p.aspace_pins = 0;
         p.aspace_sealed = false;
         p.reaping = false;
-        p.handles = crate::ipc::HandleTable::new();
+        p.handles.retire_entries();
         // Every per-process resource is stamped here, and the port counter
         // belongs with them: pids are recycled, and a count that survived into
         // the next occupant's slot would hand it a smaller allowance for no
@@ -6831,7 +6851,7 @@ fn spawn_profile(
             for object_id in p.handles.entries_naming_object_kind(crate::ipc::ObjectKind::File) {
                 files.push(object_id);
             }
-            p.handles = crate::ipc::HandleTable::new();
+            p.handles.retire_entries();
             p.open_files = 0;
             // Keep the PML4 published: reap_user_memory classifies mappings
             // through pml4_of and clears it only after reclamation completes.
@@ -6895,11 +6915,15 @@ fn spawn_profile(
 
     {
         let mut sg = lock_sched();
+        let p = &table(&mut sg)[pid as usize];
+        if !p.present || p.reaping || p.thread != tid || p.generation != (published_owner >> 32) as u32 {
+            return Err("process retired during publication");
+        }
         let queued = {
             let t = &mut threads(&mut sg)[tid as usize];
             // A kill that landed after the process was published wins. Do not
             // resurrect the thread onto a runqueue.
-            if t.present && t.state == ThreadState::Blocked && !t.kill_requested
+            if t.present && t.pid == pid && t.state == ThreadState::Blocked && !t.kill_requested
                 && (ledger.is_none() || t.resident_hold_cpu == NO_CPU)
             {
                 if let Some(mask) = affinity {
@@ -6929,7 +6953,7 @@ fn spawn_profile(
         "sched: spawn pid={pid} tid={tid} name={name} entry=0x{entry:x} cr3=0x{cr3:x} rsp=0x{rsp_init:x}"
     ));
     elf::load_mark(&mut times, 13);
-    Ok((pid, granted))
+    Ok((published_owner, granted))
 }
 
 /// Map the local APIC and I/O APIC MMIO windows into a process address space
@@ -7118,7 +7142,7 @@ impl Drop for ReapClaim {
     fn drop(&mut self) {
         let mut sg = lock_sched();
         let p = &mut table(&mut sg)[self.pid as usize];
-        if p.present && p.generation == self.generation {
+        if p.generation == self.generation {
             p.reaping = false;
         }
     }
@@ -7134,6 +7158,42 @@ pub fn reap(pid: u16) -> Option<i64> {
 
 pub(crate) fn reap_budget_child(key: u64) -> Option<i64> {
     reap_checked(key as u16, Some(key))
+}
+
+pub(crate) fn reap_service(key: u64) {
+    let _ = reap_checked(key as u16, Some(key));
+}
+
+pub(crate) fn service_status(key: u64) -> crate::svcmgr_model::ServiceStatus {
+    use crate::svcmgr_model::ServiceStatus::*;
+    let pid = key as u16;
+    let generation = (key >> 32) as u32;
+    if pid == 0 || pid as usize >= MAX_PROCS || generation == 0 || key & 0xffff_0000 != 0 {
+        return Pending;
+    }
+    let mut sg = lock_sched();
+    let p = &table(&mut sg)[pid as usize];
+    if p.generation != generation {
+        // alloc_pid only reuses a slot after all teardown barriers drain.
+        return if p.generation > generation { Retired } else { Pending };
+    }
+    if p.reaping || p.retained {
+        return Pending;
+    }
+    if !p.present {
+        return Retired;
+    }
+    let tid = p.thread as usize;
+    let Some(t) = threads(&mut sg).get(tid) else { return Pending };
+    if !t.present || t.pid != pid || t.kill_requested {
+        Pending
+    } else if !t.state.is_dead() {
+        Alive
+    } else if t.run_cpu != NO_CPU {
+        Pending
+    } else {
+        Dead
+    }
 }
 
 fn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {
@@ -7309,7 +7369,7 @@ fn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {
             table(&mut sg)[pid as usize].handles
                 .entries_naming_object_kind(crate::ipc::ObjectKind::Memory),
         );
-        table(&mut sg)[pid as usize].handles = crate::ipc::HandleTable::new();
+        table(&mut sg)[pid as usize].handles.retire_entries();
         for object_id in held.iter() {
             crate::ipc::ipc_state().release_ref(object_id);
         }
@@ -7333,7 +7393,7 @@ fn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {
             p.regions.clear();
             p.aspace_pins = 0;
             p.aspace_sealed = false;
-            p.reaping = false;
+            // ReapClaim keeps the slot reserved through SHM releases and commit.
             if outstanding == 0 {
                 p.shm_frames = shm_model::ShmFrameUsage::EMPTY;
             }
@@ -9154,7 +9214,7 @@ const PID_RESERVED: u16 = u16::MAX;
 fn alloc_pid(sg: &mut SchedGuard) -> Result<u16, &'static str> {
     let procs = table(sg);
     for slot in procs.iter_mut().skip(1) {
-        if !slot.present && slot.thread != PID_RESERVED && slot.generation != u32::MAX {
+        if !slot.present && !slot.reaping && slot.thread != PID_RESERVED && slot.generation != u32::MAX {
             slot.thread = PID_RESERVED;
             return Ok(slot.pid);
         }

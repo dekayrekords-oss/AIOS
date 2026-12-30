@@ -25,7 +25,7 @@ use core::cell::UnsafeCell;
 
 use crate::ipc::{Handle, ObjectKind, Rights};
 use crate::proc::{self, HandleGrant};
-use crate::svcmgr_model::{next_epoch, restart_allowed};
+use crate::svcmgr_model::{next_epoch, restart_allowed, ServiceStatus};
 
 pub const MAX_SERVICES: usize = 8;
 
@@ -55,7 +55,10 @@ pub enum State {
 
 struct Entry {
     spec: ServiceSpec,
-    pid: Option<u16>,
+    // This is captured at publication. A PID reused before the next poll
+    // cannot silently become this service.
+    owner: Option<u64>,
+    stopping: bool,
     handles: Vec<Handle>,
     /// Port ids this registration pins, one per port grant in `spec.grants`.
     pins: Vec<u64>,
@@ -85,6 +88,9 @@ pub fn register(spec: ServiceSpec) -> Result<(), &'static str> {
     if table().len() >= MAX_SERVICES {
         return Err("service table full");
     }
+    if spec.grants.len() > crate::ipc::MAX_HANDLES {
+        return Err("service grant limit");
+    }
     // Pin every port the spec grants *before* the entry exists, so a refusal
     // leaves nothing registered and nothing pinned. Roll back partially taken
     // pins on refusal: a half-pinned spec is a reference nobody owns.
@@ -105,7 +111,8 @@ pub fn register(spec: ServiceSpec) -> Result<(), &'static str> {
     }
     table().push(Entry {
         spec,
-        pid: None,
+        owner: None,
+        stopping: false,
         handles: Vec::new(),
         pins,
         epoch: 0,
@@ -134,6 +141,9 @@ pub fn unregister(name: &str) -> Result<(), &'static str> {
 }
 
 fn launch(e: &mut Entry) -> Result<u16, &'static str> {
+    if e.epoch == u16::MAX {
+        return Err("service epoch exhausted");
+    }
     let epoch = next_epoch(e.epoch);
     let epoch_s = epoch.to_string();
     let args: Vec<String> = e
@@ -159,12 +169,13 @@ fn launch(e: &mut Entry) -> Result<u16, &'static str> {
             rights: g.rights,
         })
         .collect();
-    let (pid, handles) = proc::spawn_with_grants(&e.spec.program, &refs, &grants)?;
-    e.pid = Some(pid);
+    let (owner, handles) = proc::spawn_service(&e.spec.program, &refs, &grants)?;
+    e.owner = Some(owner);
+    e.stopping = false;
     e.handles = handles;
     e.epoch = epoch;
     e.state = State::Running;
-    Ok(pid)
+    Ok(owner as u16)
 }
 
 /// Start a stopped service. Epoch 1 on the first start.
@@ -173,30 +184,46 @@ pub fn start(name: &str) -> Result<u16, &'static str> {
     if e.state == State::Running {
         return Err("service already running");
     }
+    let pid = launch(e)?;
     e.restarts = 0;
-    launch(e)
+    Ok(pid)
 }
 
-fn is_dead(pid: u16) -> bool {
-    match proc::thread_of(pid).and_then(proc::thread_stats) {
-        Some(st) => st.state.is_dead(),
-        None => true,
+// Exit alone does not retire a service. A resident thread, an outstanding
+// mapping or a refused reap keeps the registration and its pins reserved.
+// External waiters may have already completed teardown.
+fn retire(e: &mut Entry) -> Result<bool, &'static str> {
+    let key = e.owner.ok_or("running service has no owner")?;
+    match proc::service_status(key) {
+        ServiceStatus::Alive if !e.stopping => return Ok(false),
+        ServiceStatus::Alive => {
+            proc::stop_service(key);
+        }
+        ServiceStatus::Pending => return Err("service cleanup pending"),
+        ServiceStatus::Dead | ServiceStatus::Retired => {}
     }
+    if proc::service_status(key) == ServiceStatus::Dead {
+        proc::reap_service(key);
+    }
+    if proc::service_status(key) != ServiceStatus::Retired {
+        return Err("service cleanup pending");
+    }
+    e.owner = None;
+    e.handles.clear();
+    Ok(true)
 }
 
-/// Health check: if a running service has died, reap it and restart it within
-/// budget (new epoch) or mark it `Failed`. Returns the resulting state.
+/// Retry unfinished cleanup before making any restart decision.
 pub fn poll(name: &str) -> Result<State, &'static str> {
     let e = find(name).ok_or("no such service")?;
-    if e.state != State::Running {
+    if e.state != State::Running || !retire(e)? {
         return Ok(e.state);
     }
-    let pid = e.pid.ok_or("running service has no pid")?;
-    if !is_dead(pid) {
-        return Ok(State::Running);
+    if e.stopping {
+        e.stopping = false;
+        e.state = State::Stopped;
+        return Ok(e.state);
     }
-    let _ = proc::wait(pid);
-    e.pid = None;
     if !restart_allowed(e.restarts, e.spec.max_restarts) {
         e.state = State::Failed;
         return Ok(State::Failed);
@@ -218,16 +245,27 @@ pub fn poll(name: &str) -> Result<State, &'static str> {
 /// Stop a running service (kill and reap).
 pub fn stop(name: &str) -> Result<(), &'static str> {
     let e = find(name).ok_or("no such service")?;
-    if let Some(pid) = e.pid.take() {
-        let _ = proc::kill(pid);
-        let _ = proc::wait(pid);
+    if e.owner.is_some() {
+        // A failed stop must never turn into a crash restart on the next poll.
+        e.stopping = true;
+        retire(e)?;
     }
+    e.stopping = false;
     e.state = State::Stopped;
     Ok(())
 }
 
+fn live_owner(e: &Entry) -> Option<u64> {
+    e.owner.filter(|&key| !e.stopping && proc::service_status(key) == ServiceStatus::Alive)
+}
+
+/// Snapshot only. Every destructive operation revalidates the full identity.
+pub fn owner_of(name: &str) -> Option<u64> {
+    find(name).and_then(|e| live_owner(e))
+}
+
 pub fn pid_of(name: &str) -> Option<u16> {
-    find(name).and_then(|e| e.pid)
+    owner_of(name).map(|key| key as u16)
 }
 pub fn epoch_of(name: &str) -> Option<u16> {
     find(name).map(|e| e.epoch)
@@ -237,5 +275,8 @@ pub fn restarts_of(name: &str) -> Option<u32> {
 }
 /// Handles installed in the service's own table at its current start.
 pub fn handles_of(name: &str) -> Vec<Handle> {
-    find(name).map(|e| e.handles.clone()).unwrap_or_default()
+    find(name)
+        .filter(|e| live_owner(e).is_some())
+        .map(|e| e.handles.clone())
+        .unwrap_or_default()
 }
