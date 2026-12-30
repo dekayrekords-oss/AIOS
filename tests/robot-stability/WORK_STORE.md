@@ -1,0 +1,15 @@
+# Removable project snapshot format, version 1
+
+This host exercise wraps the desktop's eight documents and private draft. It has no device selection, no launcher and no hardware operation. Tests create a synthetic byte array. An exclusive caller must supply the matching volume identifier (16 nonzero-or-mixed bytes), numeric user and complete block object. This is a disposable offline format. Identity labels separate fixtures. They provide neither authentication nor encryption. A second writer or hostile storage is unsupported.
+
+## Layout
+
+The entire medium consists of 346 sectors of 512 bytes. Sectors 0 and 345 hold equal, immutable identity records. Sectors 1 and 2 are independently readable current selectors. Bank A is sectors 3 through 173, bank B is 174 through 344. Each contains nine complete existing 19-sector stable records in order, including their original protected neighbors. Their internal vault format is unchanged. Generations start at one. Odd selects A, even B. Private grants, handles, selected rows and input ownership never enter the snapshot.
+
+All integers are little-endian. Record bytes 0..8 hold MEOWVOL1 or MEOWSEL1, then volume ID (16), user (8), sector count (8), generation (8), payload CRC (4), zeros through offset 507, then IEEE CRC32 of bytes 0..508. Volume labels have zero generation and payload checksum. A zero or corrupted identity, mismatched owner, invalid committed payload, two lost selectors, equal generations disagreeing, or a generation gap greater than one stops opening. Only the newest valid selector is followed. The stored per-document checks and owner are verified again. The older private copy may still contain previous bytes. Never use real personal data.
+
+## Commit and restart
+
+After rechecking media and the previous generation, probe flush support. Repair a degraded selector pair first. Stage all 171 sectors of the other bank, flush and compare exact data. Publish each selector separately with flush and readback, then recheck both banks, identities and selector agreement. Only a completed sequence acknowledges the new revision. An interrupted write can leave either complete version. Drop the failed writer and reopen on an independent session before reporting state. Never repeat an uncertain operation automatically. A conflicting caller version is refused before I/O. An exact no-op on a healthy writable device has no write or flush.
+
+Portable regression tests exercise every write and barrier in either direction, delayed and torn writes, repair interruption, wrong users, read-only media, stale file grants, partial records and generation exhaustion. The fault model assumes a single writer and durable completed barriers. It cannot validate a real controller, platform flush promises or power-loss behavior. Tests use the same BlockDevice and Vault libraries as the workspace. A desktop still needs a commit barrier before showing saved, explicit recovery UI and a separately authorized boot-and-restart demonstration.
