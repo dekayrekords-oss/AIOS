@@ -3,9 +3,9 @@ set -euo pipefail
 umask 077
 cd "$GITHUB_WORKSPACE"
 test "$#" -eq 1
-echo "ef004c1fc1179b8a83f72f3377cb0906070d2dd8aa5e812f691a96f40897fa59  user/m2_llm_worker/src/main.rs" | sha256sum --check
+echo "73ad5ab3c47a94fb5398874aa0bbc1230e0c65f8134734fef3806a27ea26f297  user/m2_llm_worker/src/main.rs" | sha256sum --check
 echo "f33524271b2c4623c59dfabc04354ec0ec5565885633817586c8e09759137db6  tests/robot-stability/admit.sh" | sha256sum --check
-echo "fa10c7e728c27f6bb50824eacd3c32757354d923dea7b7cb743810e2295ba038  tests/robot-stability/continuity.sh" | sha256sum --check
+echo "1c8be670520ba61591ea73508c0861ae5037c03d3f6072d8ada482eac5a2d4a4  tests/robot-stability/continuity.sh" | sha256sum --check
 case "$1" in
   memory-debug|memory-release)
     bash tests/robot-stability/admit.sh "$1"

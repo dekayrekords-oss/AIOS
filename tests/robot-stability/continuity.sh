@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 cd "$GITHUB_WORKSPACE"
 test "$#" -eq 1
-echo "35ae866475c7e52b92ad365e558f3b6a212d52b441a5eb5f1c8aea12494eef28  tests/robot-stability/limits.sh" | sha256sum --check
+echo "81dc7549e66f53de160f7689a6ae7e9e336f2eaad35c499b84fd03f28f884f8e  tests/robot-stability/limits.sh" | sha256sum --check
 echo "409e3bddd98628a4264a2b6cd75c08bc750d6e3b576303f06f2e8446ac30c3e2  sdk/m2_gguf/src/model.rs" | sha256sum --check
 case "$1" in
   bounds-debug)   worker=checked ;;
