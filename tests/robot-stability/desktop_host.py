@@ -10,7 +10,7 @@ import subprocess as sp
 import sys
 from unittest.mock import patch
 
-BASE = "92328bfcdeb5ccc7e7dee92ef1154403951612e86aac2b6df39c803b62d52b6e"
+BASE = "f3d98e2fd5390f9dba2c84d637bb656509b5379f8cb261bb63344f8758b685af"
 SCRIPT = "tests/robot-stability/desktop_host.py"
 HOST = "x86_64-unknown-linux-gnu"
 ROOT = Path.cwd()
@@ -125,7 +125,7 @@ def before(ids, pin):
     need(git("rev-parse", "HEAD").decode().strip() == os.environ["SOURCE_SHA"], "head mismatch")
     need(not git("status", "--porcelain", "--untracked-files=all"), "unexpected input")
     files = sorted(git("ls-files", "-z").decode().split("\0")[:-1])
-    need(len(files) == len(set(files)) == 1130 and SCRIPT in files, "source count")
+    need(len(files) == len(set(files)) == 1131 and SCRIPT in files, "source count")
     receipt = "tests/robot-stability/desktop_receipt.py"
     need(receipt in files and sha(read(ROOT / receipt)) == os.environ["RECEIPT_PIN"], "receipt drift")
     compare(((name, ROOT / name) for name in files if name not in (SCRIPT, receipt)), BASE)
