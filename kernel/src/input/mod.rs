@@ -106,6 +106,9 @@ pub fn guest_checks() {
 /// what the terminal window drains.
 pub fn arm_shell() {
     i8042::arm_shell();
+    if crate::desktop::session::is_running() {
+        crate::desktop::wm::cancel_input();
+    }
     if !crate::desktop::session::is_running() && crate::desktop::session::fb_takeover_allowed() {
         fb::begin();
     }

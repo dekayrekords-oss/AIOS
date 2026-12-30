@@ -63,7 +63,10 @@ pub use classify::{
 };
 pub use decode::Decoder;
 pub use edit::{Damage, LineEdit, MARK_CAP};
-pub use events::{InputEvent, InputQueue, INPUT_QUEUE_CAPACITY};
+pub use events::{
+    ButtonLatch, InputAudit, InputConsumer, InputEvent, InputQueue, SequencedInput,
+    INPUT_QUEUE_CAPACITY,
+};
 pub use key::{Action, Key, KeyEvent, Modifiers};
 pub use mouse::{
     aux_enabled_mode, aux_enabled_mode_verified, bring_up_i8042, classify_irq12_override_policy,

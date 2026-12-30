@@ -62,9 +62,9 @@ c1649d2a53513c9b50e9a772a6160e64fa4e82ee912fc644f7de7212c23e1b16  revision-f/sou
 b5a9f3b5f711e0c85b0a1d114490c1aa1e62de7ab9ffcbe632f9c734ac1357ac  revision-f/source/drivers/ps2kbd/src/classify.rs
 5e624be3dd95797fdfb333611b8cfe5aae2a581ed01a437820067e3ca25bbe2f  revision-f/source/drivers/ps2kbd/src/decode.rs
 9313057d10912ad9c519c1293f5ff7c4e9de168c70fdc89a4c8d69beab2bab75  revision-f/source/drivers/ps2kbd/src/edit.rs
-4065d6f5c174a275677a8b792a15bbeca27eea5d3e4aa526438e70e4860911f4  revision-f/source/drivers/ps2kbd/src/events.rs
+8c299cb5afc4bfca979fa43cbfe54001bacf10fa4dcb7da61c0d5cbe05fc0213  revision-f/source/drivers/ps2kbd/src/events.rs
 311280da7be0d4befe6c6d153bc04795e05093a789508523a078c38ac8dd9777  revision-f/source/drivers/ps2kbd/src/key.rs
-bc204c1b39bad38d331d7627d4079e2ae31d05e389200ce8ee5e9783df7e6ba8  revision-f/source/drivers/ps2kbd/src/lib.rs
+ed9f5ad0f019a3662af11c7bf83f39081007aca1f6499d979ef4a46b3185982f  revision-f/source/drivers/ps2kbd/src/lib.rs
 61ef9ce283bbf38f052f64465421eaf54ac4ea455ab569558871eb15c03e3689  revision-f/source/drivers/ps2kbd/src/mouse.rs
 4ba8204413bf40de5463ca21847f4cb9e49fc171e8a7d091bd38804bc949fb5a  revision-f/source/drivers/ps2kbd/src/owner.rs
 9bac3f4ec5f596fb164dc4b3cd90be40e5deb540c80b1dab7039f521bac53319  revision-f/source/drivers/ps2kbd/src/queue.rs
@@ -165,7 +165,7 @@ d1a6be0a978a36ff033417641456bdfbfe9a8e78952f871ef77d5f7ef7d6dc36  revision-f/sou
 6a27c663a2b54cb61ffd86ccfbe645c2ba08057e09c048a8f890a6e8550f844f  revision-f/source/kernel/src/desktop/vision_scene.rs
 2046ae6bd2171a312a455c97bebef176e1a797bd2b667d9883f2714fd6682858  revision-f/source/kernel/src/desktop/vt_policy.rs
 37e292bc1727238c830494a160dc4c0feebecb9e8d612cd7b08a55cdc468b2e9  revision-f/source/kernel/src/desktop/wall_clock.rs
-008ee6d1a8560b9de0f76dad167ce2039406ee2e6fba86a80cc75e80abf85728  revision-f/source/kernel/src/desktop/wm.rs
+fe116412fd9007f76e961f5c6c8d8d473653d9deff12bd706819474894d74049  revision-f/source/kernel/src/desktop/wm.rs
 3cd479b146d240459a8c540a4082eecd7ea754c2fd6985e0a6c9d3bd6b126d6e  revision-f/source/kernel/src/elf.rs
 da2f8dea64f9cfeaf934a430a3494741ab0d0c3db40c5a81cf5f0f373555362f  revision-f/source/kernel/src/elf_plan.rs
 a37f2ba0d567492b1f22801b1ea7d9fe9c283d92f9419108e3871dd790cb4198  revision-f/source/kernel/src/elf_progress.rs
@@ -214,9 +214,9 @@ b713aeeac9fe15b9ea690d5399116c1a111b716966f9bfb370ab769f61f94182  revision-f/sou
 dd3c327ec7591dadcf9e30083e51b38e9b469196e3f2f03bdc7080e7901f81a4  revision-f/source/kernel/src/input/aux_service.rs
 06d506f41f8bd0687950e48cbd68cd4e805e71a51eef4aea69da96a8324da9e9  revision-f/source/kernel/src/input/fallback_notice.rs
 c55df7d6de3c1c6f5b0c21bba283245b74b4e1f0d670e473ef2e47f015c64527  revision-f/source/kernel/src/input/fb.rs
-5b84a8d21b2987281b051021750f73ac2fd39a3fe95a97137fb04e431d90881c  revision-f/source/kernel/src/input/i8042.rs
+e5a1f8c0ab789b12c537e4902320b70106450c2378c056c99c32e0949c64dfec  revision-f/source/kernel/src/input/i8042.rs
 9ce460e6111dd284d086b6f5a4788c76872cefbc6ac11e2de42ec873863fb4cd  revision-f/source/kernel/src/input/mirror.rs
-3f364809c212f26f3a79417df2633f4d1a6f1a324205b639cc6898f5db422de1  revision-f/source/kernel/src/input/mod.rs
+91ee878e74f90d362a80e71fd0123477a358c0bda67291580f9b9b2562892945  revision-f/source/kernel/src/input/mod.rs
 8cc95f79aff888d4c3925a2e2ede7f0e8d594fa7b80e8c82fc5b236f3b6e297d  revision-f/source/kernel/src/input/telemetry.rs
 324344ae8b1989b782963d4f9bea991301e04a46288db488ad43e6a2b0edc711  revision-f/source/kernel/src/interrupt/irqtest.rs
 d14cd176e3cfc43fad7d32d6a89115b900f50c71206b95fd589b25c458ae2cfe  revision-f/source/kernel/src/interrupt/mod.rs

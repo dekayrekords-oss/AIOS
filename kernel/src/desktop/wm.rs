@@ -980,6 +980,10 @@ pub struct Compositor {
     windows: Vec<Window>,
     next_id: u32,
     focus: Option<WinId>,
+    // Slot per decoded identity, independent of keyboard focus and z-order.
+    // 0 means untracked, MAX consumes the remainder of a cancelled chord.
+    key_owner: [WinId; 256],
+    tab_chord_held: bool,
     damage: DamageList,
     pointer: PointerState,
     cursor_visible: bool,
@@ -1038,6 +1042,8 @@ impl Compositor {
             windows: Vec::new(),
             next_id: 1,
             focus: None,
+            key_owner: [WinId::INVALID; 256],
+            tab_chord_held: false,
             damage,
             pointer: PointerState::ORIGIN,
             cursor_visible: false,
@@ -1097,7 +1103,7 @@ impl Compositor {
         kind: WindowKind,
         initialize: impl FnOnce(&mut Surface<'_>) -> Result<T, WmError>,
     ) -> Result<(WinId, T), WmError> {
-        if self.windows.len() >= MAX_WINDOWS {
+        if self.windows.len() >= MAX_WINDOWS || self.next_id == u32::MAX {
             return Err(WmError::TooManyWindows);
         }
         let title_bar_h = self.title_bar_h;
@@ -1742,8 +1748,8 @@ impl Compositor {
                     let min_y = 0;
                     let max_y = (self.screen.height as i32 - self.title_bar_h).max(0);
                     let new = Rect::new(
-                        (old.x + moved_x).clamp(min_x, max_x.max(min_x)),
-                        (old.y + moved_y).clamp(min_y, max_y.max(min_y)),
+                            old.x.saturating_add(moved_x).clamp(min_x, max_x.max(min_x)),
+                            old.y.saturating_add(moved_y).clamp(min_y, max_y.max(min_y)),
                         old.w,
                         old.h,
                     );
@@ -1887,13 +1893,32 @@ impl Compositor {
             previous
         })
     }
+    /// End capture without changing keyboard focus, click targets or geometry.
+    /// A decoder restart must not emit a stale release into a new owner.
+    pub fn cancel_input(&mut self) {
+        self.key_owner.fill(WinId(u32::MAX));
+        self.tab_chord_held = false;
+        self.pointer.buttons = 0;
+        self.pointer.drag = None;
+    }
+
 
     /// The routing half of [`handle_key`](crate::desktop::wm::handle_key): it decides
     /// where the event goes and performs everything that needs the borrow
     /// (focus cycling, queueing), and returns the [`KeyRoute`] so the caller
     /// can invoke a [`KeyHandler`] after the borrow has ended.
     pub fn route_key(&mut self, ev: &KeyEvent) -> KeyRoute {
+        use aios_ps2kbd::Action;
+        const SUPPRESSED: WinId = WinId(u32::MAX);
+        let key = ev.key as usize;
         if is_focus_chord(ev) {
+            // A repeat of an ordinary Tab cannot start a chord after a
+            // different key goes down, or steal the original key-up.
+            if ev.action == Action::Repeat && !self.tab_chord_held {
+                return KeyRoute::Nowhere;
+            }
+            self.tab_chord_held = true;
+            self.key_owner[key] = SUPPRESSED;
             let Some(next) = self.focus_successor(self.focus) else {
                 return KeyRoute::Nowhere;
             };
@@ -1901,8 +1926,32 @@ impl Compositor {
             return KeyRoute::Consumed(next);
         }
 
-        let Some(id) = self.focus else {
-            return KeyRoute::Nowhere;
+        if ev.key == Key::Tab && ev.action != Action::Repeat {
+            self.tab_chord_held = false;
+        }
+        let id = match ev.action {
+            Action::Press => {
+                let owner = self.focus.unwrap_or(SUPPRESSED);
+                self.key_owner[key] = owner;
+                owner
+            }
+            Action::Repeat => {
+                let owner = self.key_owner[key];
+                if self.focus != Some(owner) {
+                    return KeyRoute::Nowhere;
+                }
+                owner
+            }
+            Action::Release => {
+                let owner = core::mem::replace(&mut self.key_owner[key], WinId::INVALID);
+                // Compatibility for callers forwarding a standalone break.
+                // The production decoder already rejects spurious breaks.
+                if owner == WinId::INVALID {
+                    self.focus.unwrap_or(SUPPRESSED)
+                } else {
+                    owner
+                }
+            }
         };
         let Some(idx) = self.index_of(id) else {
             return KeyRoute::Nowhere;
@@ -2641,6 +2690,11 @@ pub fn with_back_buffer<R>(f: impl FnOnce(&[u32], ScreenInfo) -> R) -> Option<R>
 /// See [`Compositor::back_buffer_pixel`].
 pub fn back_buffer_pixel(x: usize, y: usize) -> Option<u32> {
     with(|c| c.back_buffer_pixel(x, y)).flatten()
+}
+
+/// Discard interrupted ownership even if no window currently has focus.
+pub fn cancel_input() {
+    let _ = with(|c| c.cancel_input());
 }
 
 /// See [`Compositor::handle_pointer`].

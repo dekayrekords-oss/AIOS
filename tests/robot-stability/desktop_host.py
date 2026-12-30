@@ -10,7 +10,7 @@ import subprocess as sp
 import sys
 from unittest.mock import patch
 
-BASE = "69aafabc195751b64be88390a6faf33937db81b821df6f057d86318181f4dc43"
+BASE = "6c45a2535e8e38f718da8929337026c93eb41ab27454d4cb1c9407244e18a49a"
 SCRIPT = "tests/robot-stability/desktop_host.py"
 HOST = "x86_64-unknown-linux-gnu"
 ROOT = Path.cwd()
@@ -261,13 +261,13 @@ def main():
     need(set(kbd) == {"aios_ps2kbd", *groups}, "keyboard products")
     kpath = Path("drivers/ps2kbd")
     unit = sum((names(kpath / "src" / (m + ".rs"), m + "::tests::") for m in ("events", "mouse")), [])
-    check("kbd-lib", kbd["aios_ps2kbd"], unit, 9, True)
+    check("kbd-lib", kbd["aios_ps2kbd"], unit, 13, True)
     for group, count in groups.items():
         check("kbd-"+group, kbd[group], names(kpath / "tests" / (group+".rs")), count, True)
     xtask = compile_tests("build-xtask", "xtask", ["--bin", "xtask"])
     need(set(xtask) == {"xtask"}, "xtask product")
     x = xtask["xtask"]
-    for module, count in [("i8042_fail_host",10), ("bootcfg_tests",15), ("desktop_tests",121),
+    for module, count in [("i8042_fail_host",10), ("bootcfg_tests",15), ("desktop_tests",129),
                           ("desktop_preview",42), ("assistant_tests",38), ("llm_start_gate_tests",4)]:
         cases = names("xtask/src/" + module + ".rs")
         if module == "i8042_fail_host":
@@ -275,9 +275,9 @@ def main():
         if module == "desktop_preview":
             cases = [("tests::" if n < 28 else "launcher_tests::")+c for n,c in enumerate(cases)]
         check(module.replace("_","-"), x, [module+"::"+c for c in cases], count)
-    need(len(totals) == 14 and sum(t[0] for t in totals.values()) == 287 and len(guarded) == 18, "incomplete run")
+    need(len(totals) == 14 and sum(t[0] for t in totals.values()) == 299 and len(guarded) == 18, "incomplete run")
     before(ids, pin)
-    print("HOST_SUITE steps=18 judge=10 rust=287 failed=0 ignored=0", json.dumps(totals, sort_keys=True))
+    print("HOST_SUITE steps=18 judge=10 rust=299 failed=0 ignored=0", json.dumps(totals, sort_keys=True))
 
 
 if __name__ == "__main__":

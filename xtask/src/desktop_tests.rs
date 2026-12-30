@@ -8242,3 +8242,193 @@ fn launcher_uninstalled_entries_log_and_keep_menu_open() {
     drop(cleanup);
     drop(lock);
 }
+
+#[test]
+fn press_owner_survives_focus_changes_but_text_does_not_cross() {
+    let mut c = comp(320, 200);
+    let a = c.create_window("a", Rect::new(0, 0, 130, 90)).unwrap();
+    let b = c.create_window("b", Rect::new(130, 0, 130, 90)).unwrap();
+    assert!(c.focus(a));
+    let down = key(Key::A, Action::Press, false);
+    let up = key(Key::A, Action::Release, false);
+    assert_eq!(c.handle_key(&down), Some(a));
+    assert_eq!(c.handle_key(&key(Key::Tab, Action::Press, true)), Some(b));
+    assert_eq!(c.handle_key(&key(Key::A, Action::Repeat, false)), None);
+    assert_eq!(c.handle_key(&key(Key::Tab, Action::Release, false)), None);
+    assert_eq!(c.handle_key(&up), Some(a));
+    assert_eq!(c.focused(), Some(b));
+    assert_eq!(c.poll_key(a), Some(down));
+    assert_eq!(c.poll_key(a), Some(up));
+    assert_eq!((c.pending_keys(a), c.pending_keys(b)), (0, 0));
+}
+
+#[test]
+fn absent_or_destroyed_owner_cannot_donate_a_break_to_the_next_window() {
+    let mut c = comp(320, 200);
+    let down = key(Key::X, Action::Press, false);
+    let up = key(Key::X, Action::Release, false);
+    assert_eq!(c.handle_key(&down), None);
+    let a = c.create_window("old", Rect::new(0, 0, 120, 90)).unwrap();
+    assert_eq!(c.handle_key(&up), None);
+    assert_eq!(c.handle_key(&down), Some(a));
+    assert!(c.destroy_window(a));
+    let b = c.create_window("new", Rect::new(0, 0, 120, 90)).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(c.handle_key(&up), None);
+    assert_eq!(c.poll_key(b), None);
+    assert_eq!(c.handle_key(&down), Some(b));
+    assert_eq!(c.handle_key(&up), Some(b));
+    assert_eq!(c.poll_key_byte(b), Some(b'x'));
+    assert_eq!(c.poll_key_byte(b), None);
+}
+
+#[test]
+fn decoder_combines_modifiers_and_both_enters_without_duplicate_shell_delivery() {
+    use aios_ps2kbd::{Decoder, InputConsumer, InputEvent, InputQueue, shell_byte};
+    let mut d = Decoder::new();
+    let mut q = InputQueue::new();
+    // Left Shift, A, release A, release Shift, Enter, keypad Enter, B.
+    for b in [0x2a,0x1e,0x9e,0xaa,0x1c,0x9c,0xe0,0x1c,0xe0,0x9c,0x30,0xb0] {
+        if let Some(ev) = d.push(b) {
+            q.push(InputEvent::Key(ev));
+        }
+    }
+    let mut c = comp(320, 200);
+    let w = c.create_window("focus", Rect::new(0, 0, 140, 90)).unwrap();
+    for sequence in 1..=4 {
+        let tagged = q.pop_for(InputConsumer::Desktop).unwrap();
+        assert_eq!(tagged.sequence, sequence);
+        let InputEvent::Key(ev) = tagged.event else { panic!("expected key"); };
+        assert_eq!(ev.mods.shift, sequence < 4);
+        assert_eq!(c.handle_key(&ev), Some(w));
+    }
+    assert_eq!(c.poll_key_byte(w), Some(b'A'));
+    assert_eq!(c.poll_key_byte(w), None);
+    assert!(c.destroy_window(w));
+    assert!(c.focused().is_none());
+    let mut bytes = Vec::new();
+    for sequence in 5..=10 {
+        let tagged = q.pop_for(InputConsumer::Shell).unwrap();
+        assert_eq!(tagged.sequence, sequence);
+        let InputEvent::Key(ev) = tagged.event else { panic!("expected key"); };
+        if let Some(byte) = shell_byte(ev) { bytes.push(byte); }
+    }
+    assert_eq!(&bytes[..], b"\n\nb");
+    assert!(q.pop_for(InputConsumer::Desktop).is_none());
+    let a = q.audit();
+    assert_eq!((a.issued, a.desktop, a.shell, a.lost, a.direct), (10, 4, 6, 0, 0));
+}
+
+#[test]
+fn controller_reset_suppresses_typematic_and_preserves_focus() {
+    let mut c = comp(320, 200);
+    c.create_window("a", Rect::new(0, 0, 120, 90)).unwrap();
+    let b = c.create_window("b", Rect::new(50, 50, 120, 90)).unwrap();
+    assert_eq!(c.handle_key(&key(Key::A, Action::Press, false)), Some(b));
+    assert_eq!(c.poll_key_byte(b), Some(b'a'));
+    c.cancel_input();
+    assert_eq!(c.handle_key(&key(Key::A, Action::Repeat, false)), None);
+    assert_eq!(c.handle_key(&key(Key::Tab, Action::Repeat, true)), None);
+    assert_eq!(c.handle_key(&key(Key::A, Action::Release, false)), None);
+    assert_eq!(c.focused(), Some(b));
+    assert_eq!(c.poll_key(b), None);
+    assert_eq!(c.handle_key(&key(Key::A, Action::Press, false)), Some(b));
+    assert_eq!(c.poll_key_byte(b), Some(b'a'));
+}
+
+#[test]
+fn drag_occlusion_reversal_and_release_beyond_both_screen_edges() {
+    let mut c = comp(320, 200);
+    let rect = Rect::new(50, 50, 140, 90);
+    let behind = c.create_window("behind", rect).unwrap();
+    let front = c.create_window("front", rect).unwrap();
+    c.set_pointer(75, 57);
+    let st = c.handle_pointer(0, 0, BUTTON_LEFT);
+    assert_eq!((st.drag, st.hover), (Some(front), Some(front)));
+    for _ in 0..128 {
+        assert_eq!(c.handle_pointer(-27, 11, BUTTON_LEFT).drag, Some(front));
+        assert_eq!(c.handle_pointer(27, -11, BUTTON_LEFT).drag, Some(front));
+    }
+    assert_eq!(c.window_rect(front), Some(rect));
+    c.handle_pointer(i32::MAX, i32::MIN, BUTTON_LEFT);
+    let after = c.window_rect(front);
+    assert_ne!(after, Some(rect));
+    let final_up = c.handle_pointer(i32::MIN, i32::MAX, 0);
+    assert_eq!((final_up.x, final_up.y, final_up.drag), (0, 199, None));
+    c.handle_pointer(18, -20, 0);
+    assert_eq!(c.window_rect(front), after);
+    assert_eq!(c.window_rect(behind), Some(rect));
+    assert_eq!(c.focused(), Some(front));
+}
+
+#[test]
+fn panel_occludes_drag_and_disconnected_contact_cannot_regrab() {
+    use aios_ps2kbd::ButtonLatch;
+    let mut c = comp(320, 200);
+    let rect = Rect::new(30, 30, 140, 90);
+    let frame = c.create_window("frame", rect).unwrap();
+    let panel = c.create_window_with("panel", rect, WindowKind::Panel).unwrap();
+    c.set_pointer(65, 37);
+    let hit = c.handle_pointer(0, 0, BUTTON_LEFT);
+    assert_eq!((hit.hover, hit.drag, c.focused()), (Some(panel), None, Some(frame)));
+    c.handle_pointer(0, 0, 0);
+    assert!(c.destroy_window(panel));
+    let drag = c.handle_pointer(0, 0, BUTTON_LEFT);
+    assert_eq!(drag.drag, Some(frame));
+    let mut latch = ButtonLatch::new();
+    latch.cancel(drag.buttons);
+    c.cancel_input();
+    assert_eq!((c.pointer_state().drag, c.pointer_state().buttons), (None, 0));
+    assert_eq!(c.handle_pointer(8, 0, latch.filter(BUTTON_LEFT)).drag, None);
+    assert_eq!(c.window_rect(frame), Some(rect));
+    c.handle_pointer(0, 0, latch.filter(0));
+    assert_eq!(c.handle_pointer(0, 0, latch.filter(BUTTON_LEFT)).drag, Some(frame));
+    assert!(c.destroy_window(frame));
+    let newer = c.create_window("new", rect).unwrap();
+    assert_eq!(c.handle_pointer(8, 0, BUTTON_LEFT).drag, None);
+    assert_eq!(c.window_rect(newer), Some(rect));
+}
+
+#[test]
+fn invalid_partial_and_overflow_packets_do_not_move_a_window() {
+    use aios_ps2kbd::MouseDecoder;
+    let mut m = MouseDecoder::new();
+    let mut c = comp(320, 200);
+    let rect = Rect::new(40, 40, 140, 90);
+    let w = c.create_window("frame", rect).unwrap();
+    c.set_pointer(70, 47);
+    for b in [0, 1, 0x49, 0xff, 43, 0x09, 6] {
+        assert!(m.push(b).is_none());
+    }
+    m.resync();
+    assert_eq!(m.overflow_dropped(), 1);
+    assert!(m.resync_dropped() >= 2);
+    assert_eq!(c.window_rect(w), Some(rect));
+    for b in [0x09, 0, 0, 0x19, 246, 0, 0x08, 0, 0] {
+        if let Some(packet) = m.push(b) {
+            c.handle_pointer(packet.dx, packet.dy, packet.buttons);
+        }
+    }
+    assert_eq!(m.packets(), 3);
+    assert_eq!(c.window_rect(w), Some(Rect::new(30, 40, 140, 90)));
+    assert_eq!(c.pointer_state().drag, None);
+}
+
+#[test]
+fn driver_handoff_has_one_owner_and_an_exclusive_fallback() {
+    let driver = include_str!("../../kernel/src/input/i8042.rs");
+    let input = include_str!("../../kernel/src/input/mod.rs");
+    assert_eq!(driver.matches("d.queue.pop_for(").count(), 2);
+    assert_eq!(driver.matches("InputConsumer::Desktop").count(), 1);
+    assert_eq!(driver.matches("InputConsumer::Shell").count(), 1);
+    assert!(!driver.contains("d.queue.pop()"));
+    assert!(driver.contains("before.state_lost != after.state_lost"));
+    assert!(driver.contains("d.button_latch.filter(packet.buttons)"));
+    let route = input.split_once("pub fn poll_shell_byte()").unwrap().1;
+    let (focused, rest) = route.split_once("return byte;").unwrap();
+    assert!(focused.contains("wm::focused().is_some()"));
+    assert_eq!(focused.matches("i8042::drain_input_events(").count(), 1);
+    assert!(!focused.contains("or_else(i8042::poll_shell_byte)"));
+    assert!(rest.contains("or_else(i8042::poll_shell_byte)"));
+    assert!(focused.find("wm::is_focus_chord").unwrap() < focused.find("session::route_key").unwrap());
+}

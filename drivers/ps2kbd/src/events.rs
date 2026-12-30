@@ -30,6 +30,56 @@ impl InputEvent {
 /// Sixty-four events: a short typing/motion burst, not an unbounded log.
 pub const INPUT_QUEUE_CAPACITY: usize = 64;
 
+/// Sequence numbers describe ingress order, before any overflow decision.
+/// A gap is a loss or retirement, never permission to synthesize a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SequencedInput {
+    pub sequence: u64,
+    pub event: InputEvent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputConsumer {
+    Desktop,
+    Shell,
+    Direct,
+}
+
+/// Cumulative accounting over a queue lifetime. The legacy dropped() counter
+/// still resets on clear. A handoff counts removal, not application success.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputAudit {
+    pub issued: u64,
+    pub desktop: u64,
+    pub shell: u64,
+    pub direct: u64,
+    pub lost: u64,
+    pub retired: u64,
+    /// Subset of lost events that could change key or button state.
+    pub state_lost: u64,
+    pub exhausted: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ButtonLatch(u8);
+
+impl ButtonLatch {
+    pub const fn new() -> Self {
+        Self(0)
+    }
+
+    /// Never turn a contact spanning a stream reset into a fresh click.
+    pub fn cancel(&mut self, held: u8) {
+        self.0 |= held;
+    }
+
+    pub fn filter(&mut self, observed: u8) -> u8 {
+        self.0 &= observed;
+        observed & !self.0
+    }
+}
+
+
 /// Fixed, allocation-free queue shared by keyboard and mouse producers.
 ///
 /// Overflow drops events in three tiers while preserving order among the events
@@ -41,7 +91,8 @@ pub const INPUT_QUEUE_CAPACITY: usize = 64;
 ///    every queued event is a release.
 #[derive(Clone, Debug)]
 pub struct InputQueue {
-    buf: [Option<InputEvent>; INPUT_QUEUE_CAPACITY],
+    buf: [Option<SequencedInput>; INPUT_QUEUE_CAPACITY],
+    audit: InputAudit,
     head: usize,
     len: usize,
     dropped: u32,
@@ -51,6 +102,10 @@ impl InputQueue {
     pub const fn new() -> Self {
         Self {
             buf: [None; INPUT_QUEUE_CAPACITY],
+            audit: InputAudit {
+                issued: 0, desktop: 0, shell: 0, direct: 0,
+                lost: 0, retired: 0, state_lost: 0, exhausted: false,
+            },
             head: 0,
             len: 0,
             dropped: 0,
@@ -58,12 +113,19 @@ impl InputQueue {
     }
 
     pub fn push(&mut self, event: InputEvent) {
+        let Some(sequence) = self.audit.issued.checked_add(1) else {
+            self.audit.exhausted = true;
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        };
+        self.audit.issued = sequence;
         if self.len == INPUT_QUEUE_CAPACITY {
             if let Some(drop_at) = self.find_oldest(|ev| ev.is_pointer_move()) {
                 self.remove_at(drop_at);
             } else if event.is_pointer_move() {
                 // Never evict a discrete key or button event to admit a pointer
                 // motion delta.
+                self.audit.lost += 1;
                 self.dropped = self.dropped.saturating_add(1);
                 return;
             } else {
@@ -72,7 +134,7 @@ impl InputQueue {
             }
         }
         let idx = (self.head + self.len) % INPUT_QUEUE_CAPACITY;
-        self.buf[idx] = Some(event);
+        self.buf[idx] = Some(SequencedInput { sequence, event });
         self.len += 1;
     }
 
@@ -80,7 +142,7 @@ impl InputQueue {
         for i in 0..self.len {
             let idx = (self.head + i) % INPUT_QUEUE_CAPACITY;
             if let Some(ev) = self.buf[idx].as_ref() {
-                if pred(ev) {
+                if pred(&ev.event) {
                     return Some(i);
                 }
             }
@@ -89,6 +151,10 @@ impl InputQueue {
     }
 
     fn remove_at(&mut self, drop_at: usize) {
+        let victim = self.buf[(self.head + drop_at) % INPUT_QUEUE_CAPACITY];
+        if matches!(victim, Some(next) if !next.event.is_pointer_move()) {
+            self.audit.state_lost += 1;
+        }
         if drop_at == 0 {
             self.buf[self.head] = None;
             self.head = (self.head + 1) % INPUT_QUEUE_CAPACITY;
@@ -103,10 +169,11 @@ impl InputQueue {
             self.buf[last] = None;
             self.len -= 1;
         }
+        self.audit.lost += 1;
         self.dropped = self.dropped.saturating_add(1);
     }
 
-    pub fn pop(&mut self) -> Option<InputEvent> {
+    fn take(&mut self) -> Option<SequencedInput> {
         if self.len == 0 {
             return None;
         }
@@ -114,6 +181,24 @@ impl InputQueue {
         self.head = (self.head + 1) % INPUT_QUEUE_CAPACITY;
         self.len -= 1;
         event
+    }
+
+    pub fn pop_for(&mut self, consumer: InputConsumer) -> Option<SequencedInput> {
+        let next = self.take()?;
+        match consumer {
+            InputConsumer::Desktop => self.audit.desktop += 1,
+            InputConsumer::Shell => self.audit.shell += 1,
+            InputConsumer::Direct => self.audit.direct += 1,
+        }
+        Some(next)
+    }
+
+    pub fn pop(&mut self) -> Option<InputEvent> {
+        self.pop_for(InputConsumer::Direct).map(|next| next.event)
+    }
+
+    pub const fn audit(&self) -> InputAudit {
+        self.audit
     }
 
     pub fn len(&self) -> usize {
@@ -129,7 +214,9 @@ impl InputQueue {
     }
 
     pub fn clear(&mut self) {
-        while self.pop().is_some() {}
+        while self.take().is_some() {
+            self.audit.retired += 1;
+        }
         self.dropped = 0;
     }
 }
@@ -330,5 +417,149 @@ mod tests {
         }
         assert_eq!(rel.pop(), Some(k2));
         assert_eq!(rel.pop(), None);
+    }
+
+    #[test]
+    fn sequenced_pressure_and_retirement_preserve_single_ownership() {
+        let mut q = InputQueue::new();
+        let first = key(Action::Press);
+        q.push(first);
+        q.push(motion());
+        for _ in 2..INPUT_QUEUE_CAPACITY {
+            q.push(key(Action::Release));
+        }
+        q.push(first); // Sequence 2 is the only motion and is evicted.
+        q.push(motion()); // No surviving motion to replace.
+        assert_eq!(q.dropped(), 2);
+        assert_eq!(q.audit().state_lost, 0);
+        let mut seq = [0; INPUT_QUEUE_CAPACITY];
+        for (i, slot) in seq.iter_mut().enumerate() {
+            let owner = if i % 2 == 0 { InputConsumer::Desktop } else { InputConsumer::Shell };
+            *slot = q.pop_for(owner).unwrap().sequence;
+        }
+        assert_eq!(seq[0], 1);
+        assert!(seq[1..].iter().copied().eq(3..=65));
+        assert!(q.pop().is_none());
+        let counts = q.audit();
+        assert_eq!((counts.issued, counts.desktop, counts.shell, counts.lost), (66, 32, 32, 2));
+        q.push(first);
+        q.clear();
+        assert_eq!(q.dropped(), 0);
+        assert_eq!(q.audit().retired, 1);
+        q.push(first);
+        assert_eq!(q.pop_for(InputConsumer::Direct).unwrap().sequence, 68);
+        assert_eq!(q.audit().direct, 1);
+    }
+
+    #[test]
+    fn mixed_consumers_match_a_linear_eviction_oracle() {
+        let mut shadow = [None; INPUT_QUEUE_CAPACITY];
+        let mut live = 0usize;
+        let mut q = InputQueue::new();
+        let mut a = InputAudit::default();
+        let mut rng = 0x3d11_0587u32;
+        for _ in 0..40_000 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let op = rng >> 24;
+            if op == 0 {
+                a.retired += live as u64;
+                live = 0;
+                q.clear();
+            } else if op <= 72 {
+                let consumer = match op % 3 {
+                    0 => InputConsumer::Desktop,
+                    1 => InputConsumer::Shell,
+                    _ => InputConsumer::Direct,
+                };
+                let got = q.pop_for(consumer);
+                if live == 0 {
+                    assert!(got.is_none());
+                } else {
+                    assert_eq!(got, shadow[0]);
+                    match consumer {
+                        InputConsumer::Desktop => a.desktop += 1,
+                        InputConsumer::Shell => a.shell += 1,
+                        InputConsumer::Direct => a.direct += 1,
+                    }
+                    shadow.copy_within(1..live, 0);
+                    live -= 1;
+                }
+            } else {
+                let event = match rng % 5 {
+                    0 => motion(),
+                    1 => key(Action::Release),
+                    2 => InputEvent::Button { button: MouseButton::Left, pressed: false },
+                    3 => key(Action::Repeat),
+                    _ => key(Action::Press),
+                };
+                a.issued += 1;
+                q.push(event);
+                let mut insert = true;
+                if live == shadow.len() {
+                    a.lost += 1;
+                    let motion_index = shadow.iter().position(|item| matches!(
+                        item, Some(SequencedInput { event: InputEvent::PointerMove { .. }, .. })
+                    ));
+                    let drop_index = if let Some(i) = motion_index {
+                        Some(i)
+                    } else if matches!(event, InputEvent::PointerMove { .. }) {
+                        None
+                    } else {
+                        a.state_lost += 1;
+                        Some(shadow.iter().position(|item| matches!(
+                            item, Some(SequencedInput { event: InputEvent::Key(KeyEvent {
+                                action: Action::Press | Action::Repeat, .. }), .. })
+                        )).unwrap_or(0))
+                    };
+                    if let Some(i) = drop_index {
+                        shadow.copy_within(i+1..live, i);
+                        live -= 1;
+                    } else {
+                        insert = false;
+                    }
+                }
+                if insert {
+                    shadow[live] = Some(SequencedInput { sequence: a.issued, event });
+                    live += 1;
+                }
+            }
+            assert_eq!(q.audit(), a);
+            assert_eq!(q.len(), live);
+            assert_eq!(a.issued, a.shell + a.desktop + a.direct + a.retired + a.lost + live as u64);
+        }
+        assert!(a.state_lost > 100 && a.lost > a.state_lost && a.retired > 100);
+    }
+
+    #[test]
+    fn sequence_space_never_aliases_after_wrap_or_clear() {
+        let mut q = InputQueue::new();
+        q.audit.issued = u64::MAX - 1;
+        q.audit.retired = q.audit.issued;
+        q.push(motion());
+        q.push(key(Action::Release));
+        assert!(q.audit().exhausted);
+        assert_eq!(q.pop_for(InputConsumer::Desktop).unwrap().sequence, u64::MAX);
+        q.clear();
+        q.push(motion());
+        assert!(q.is_empty());
+        assert_eq!(q.audit().issued, u64::MAX);
+        assert_eq!(q.dropped(), 1);
+    }
+
+    #[test]
+    fn independent_button_contacts_require_a_real_release_after_a_gap() {
+        for held in 0u8..8 {
+            for first in 0u8..8 {
+                for second in 0u8..8 {
+                    let mut latch = ButtonLatch::new();
+                    latch.cancel(held);
+                    latch.cancel(held);
+                    assert_eq!(latch.filter(first), first & !held);
+                    assert_eq!(latch.filter(second), second & !(held & first));
+                    assert_eq!(latch.filter(0), 0);
+                    assert_eq!(latch.filter(7), 7);
+                }
+            }
+        }
     }
 }

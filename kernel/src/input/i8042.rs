@@ -71,6 +71,7 @@ struct Driver {
     class: Classifier,
     mouse: MouseDecoder,
     buttons: u8,
+    button_latch: aios_ps2kbd::ButtonLatch,
     ready: bool,
     mouse_ready: bool,
     controller_isolated: bool,
@@ -99,6 +100,7 @@ static DRIVER: DriverCell = DriverCell(UnsafeCell::new(Driver {
     class: Classifier::new(),
     mouse: MouseDecoder::new(),
     buttons: 0,
+    button_latch: aios_ps2kbd::ButtonLatch::new(),
     ready: false,
     mouse_ready: false,
     controller_isolated: false,
@@ -244,6 +246,7 @@ pub fn arm_shell() {
     aux_clear();
     d.dec = Decoder::new();
     d.mouse = MouseDecoder::new();
+    d.button_latch.cancel(d.buttons);
     d.buttons = 0;
     d.queue.clear();
     d.class.cancel();
@@ -266,7 +269,8 @@ pub fn poll_shell_byte() -> Option<u8> {
         // Shell thread only. `service` itself does not log, allocate, or draw.
         crate::kprintln!("[KBD] queue overflow dropped={dropped_now}");
     }
-    while let Some(event) = d.queue.pop() {
+    while let Some(next) = d.queue.pop_for(aios_ps2kbd::InputConsumer::Shell) {
+        let event = next.event;
         // Without a desktop, pointer events are drained and ignored rather
         // than mistaken for keys. The keyboard's original byte path is intact.
         if let InputEvent::Key(event) = event {
@@ -294,7 +298,8 @@ pub fn drain_input_events<F: FnMut(InputEvent)>(mut f: F) -> u32 {
     }
     service(d, SERVICE_BUDGET);
     let mut handed = 0u32;
-    while let Some(event) = d.queue.pop() {
+    while let Some(next) = d.queue.pop_for(aios_ps2kbd::InputConsumer::Desktop) {
+        let event = next.event;
         f(event);
         handed += 1;
     }
@@ -313,6 +318,7 @@ pub fn take_line_kbd_bytes() -> u32 {
 }
 
 fn service(d: &mut Driver, budget: u32) {
+    let before = d.queue.audit();
     scan_controller(
         budget,
         d.mouse_ready,
@@ -331,16 +337,51 @@ fn service(d: &mut Driver, budget: u32) {
     // Move the decoder out while the callback updates the remaining Driver fields.
     // IRQ12 only publishes to the aux ring and never accesses the Driver.
     let mut mouse = core::mem::replace(&mut d.mouse, MouseDecoder::new());
+    let interrupted = core::cell::Cell::new(!d.mouse_ready);
     let discarded = aux_service::drain(
         budget,
         d.mouse_ready,
         &mut mouse,
-        || aux_pop(),
-        |packet| push_mouse_packet(d, packet),
+        || {
+            let (byte, gap) = aux_pop()?;
+            if gap {
+                interrupted.set(true);
+            }
+            Some((byte, gap))
+        },
+        |mut packet| {
+            if interrupted.replace(false) {
+                cancel_contact(d);
+            }
+            packet.buttons = d.button_latch.filter(packet.buttons);
+            push_mouse_packet(d, packet);
+        },
     );
+    if interrupted.get() {
+        cancel_contact(d);
+    }
     d.mouse = mouse;
     if discarded != 0 {
         AUX_DROPPED.fetch_add(discarded, Ordering::Relaxed);
+    }
+    // A missing movement only reduces resolution. Missing an edge makes
+    // pending contact and key ownership ambiguous. Retire this burst and
+    // demand a fresh make; never replay an unknown held contact as a click.
+    let after = d.queue.audit();
+    if before.state_lost != after.state_lost || (!before.exhausted && after.exhausted) {
+        d.queue.clear();
+        d.button_latch.cancel(d.buttons);
+        d.buttons = 0;
+        if crate::desktop::session::is_running() {
+            crate::desktop::wm::cancel_input();
+        }
+    }
+}
+
+fn cancel_contact(d: &mut Driver) {
+    if d.buttons != 0 {
+        d.button_latch.cancel(d.buttons);
+        push_mouse_packet(d, MousePacket { dx: 0, dy: 0, buttons: 0 });
     }
 }
 
