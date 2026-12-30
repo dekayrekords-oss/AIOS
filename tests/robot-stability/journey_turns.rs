@@ -52,6 +52,12 @@ impl Trail {
     fn open(&mut self,name:&str){
         self.alt(1,App::Files);
         self.key(19,"r",State::Ready);
+        // Refresh retains the selected object. Start a search at row zero.
+        if name=="a.pbm"{
+            assert_eq!(self.ui.s.inspect().files().unwrap().selected().unwrap().name,"m.txt");
+        }
+        self.key(34,"g",State::Ready);
+        assert_eq!(self.ui.s.inspect().files().unwrap().selected().unwrap().name,"a.pbm");
         for _ in 0..8{
             if self.ui.s.inspect().files().unwrap().selected().unwrap().name==name{break;}
             self.key(36,"j",State::Ready);
