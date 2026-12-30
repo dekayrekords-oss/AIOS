@@ -88,6 +88,8 @@ mod bootcfg_tests;
 #[cfg(test)]
 mod sched_model_tests;
 #[cfg(test)]
+mod thread_tree_guards;
+#[cfg(test)]
 mod primes_report_tests;
 mod shootdown_tests;
 mod storage_validate_tests;

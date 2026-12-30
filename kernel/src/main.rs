@@ -87,6 +87,18 @@ mod syscall;
 mod waitq;
 #[allow(dead_code)]
 mod waitq_model;
+#[allow(dead_code)]
+mod thread_model;
+#[allow(dead_code)]
+mod thread_group;
+// `thread_model` mirrors four kernel constants so it can compile on the host
+// without `crate::` paths. The build fails here if any copy drifts.
+const _: () = assert!(
+    thread_model::PAGE_SIZE == mm::PAGE_SIZE
+        && thread_model::USER_STACK_VA_TOP == mm::stack::USER_STACK_VA_TOP
+        && thread_model::USER_MIN == mm::audit::USER_MIN
+        && thread_model::USER_TOP == mm::audit::USER_TOP
+);
 // Lock diagnostics (Gate 5C). No `crate::` dependencies and no allocator, so
 // `xtask/src/sync_diag_tests.rs` compiles the same file on the host and tests
 // the diagnostics the kernel will run. The kernel `LockSource` lives in
