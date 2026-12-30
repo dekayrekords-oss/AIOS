@@ -312,14 +312,19 @@ assert text.count("with_cpu_report(run_guest, report_cpu)")==1
 exec(compile(failure_probe,"failure_reporting","exec"),ns)
 ns["check_cpu_report"]()
 seconds=text[text.index('def unpack_seconds('):text.index('def audit_controls():')]
-assert hashlib.sha256(seconds.encode()).hexdigest()=="98221362e5bf782dc0f49dfe0819546b444f21c155ea55f24724eb34c5a9ea1a"
+assert hashlib.sha256(seconds.encode()).hexdigest()=="7b3de92a2a62370d0cc91beec30f456d651dc464d2ef352e011cf249be40c7b4"
+original_seconds=seconds[:seconds.index('def full_rate(')]+seconds[seconds.index('def check_seconds('):]
+assert hashlib.sha256(original_seconds.encode()).hexdigest()=="98221362e5bf782dc0f49dfe0819546b444f21c155ea55f24724eb34c5a9ea1a"
 exec(compile(seconds,"neural_seconds","exec"),ns)
 ns["check_seconds"]()
+ns["full_rate_controls"]()
+assert text.count("neural = full_rate(per_sec, m[0], m[13])")==1
 assert text.count('print("PIT_BOUNDS",*pit_bounds(raw,True),flush=True)')==1
 assert "const WINDOW: u16 = 47_727;" in pit and "for (i, pair) in samples.iter_mut().enumerate()" in pit
 assert pit.index("lab_pit_wait(WINDOW, prior.1,")<pit.index("if remaining == 0")<pit.index('lab_choose_clock(samples).ok_or_else(|| lab_reject("phase-agreement", 3, 384, bad))?')<pit.index("pit_wait(CAL_WINDOW_TICKS)")<pit.index('option_env!("AIOS_B146_SIM_PIT")')<pit.index('Some("paced-40ms-v2") if remaining != 0')<pit.index("BUS_HZ.store(bus_hz,")
 assert "None => (bus_hz, tsc_hz)," in pit and "}, 200_000);" in app
 package=Path("package.sh").read_text()
+assert package.index('test -z "${MEOW_OS_M1_LAB_PROFILE+x}"') < package.index("export MEOW_OS_M1_LAB_PROFILE=uninterrupted-60-v1") < package.index("source <(sed") < package.index("unset AIOS_B146_SIM_PIT MEOW_OS_M1_LAB_PROFILE")
 assert package.index('test -z "${AIOS_B146_SIM_PIT+x}"')<package.index("export AIOS_B146_SIM_PIT=paced-40ms-v2")<package.index("source <(sed")<package.index("unset AIOS_B146_SIM_PIT")
 dispatch=app[app.index("pub extern \"C\" fn apic_irq_dispatch("):]
 assert dispatch.count("    eoi();")==1
