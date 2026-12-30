@@ -467,6 +467,10 @@ def main():
     ulibs=temp/"bridge"
     libs(ulibs,"efi",["--target",TARGET,"-Cpanic=abort","-Copt-level=2","-Cembed-bitcode=yes"],artifacts)
     direct=deps(nvlibs)+ext("aios_nvdriver",nvrlib)+deps(ulibs)
+    # The four imports are themselves consumers of Cargo libraries. Keep
+    # exactly the same transitive search roots in the final compiler.
+    for folder in sorted({p.parent for p in artifacts.values()}):
+        direct+=deps(folder)
     for name in ("work_shell","desktop_apps","work_owner","work_path"):
         direct+=ext(name,ulibs/("lib"+name+".rlib"))
     kernel_log=run("kernel",["cargo","+1.100.0","rustc",*cargo_flags,"-p","aios-kernel","--bin","aios-kernel",
