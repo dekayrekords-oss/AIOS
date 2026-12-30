@@ -97,6 +97,70 @@ EDITS = {
       "$NEW",
       "@work_entry.rs"
     ]
+  ],
+  "storage/vfs/src/lib.rs": [
+    [
+      "        next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))\n            .map(Self)",
+      "        next.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))\n            .map(Self)"
+    ]
+  ],
+  "kernel/src/percpu/bringup.rs": [
+    [
+      "            self.0.fetch_update(\n                Ordering::SeqCst,",
+      "            self.0.try_update(\n                Ordering::SeqCst,"
+    ]
+  ],
+  "kernel/src/sync_diag.rs": [
+    [
+      "                d.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| \u007b\n                    if v == u8::MAX \u007b",
+      "                d.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| \u007b\n                    if v == u8::MAX \u007b"
+    ],
+    [
+      "                d.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| \u007b\n                    if v == 0 \u007b",
+      "                d.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| \u007b\n                    if v == 0 \u007b"
+    ]
+  ],
+  "kernel/src/desktop/client_windows.rs": [
+    [
+      "    let epoch = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))\n        .map_err(|_| Error::Exhausted)?;",
+      "    let epoch = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))\n        .map_err(|_| Error::Exhausted)?;"
+    ]
+  ],
+  "kernel/src/desktop/project_inspector.rs": [
+    [
+      "        let id=SourceId(NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |i|i.checked_add(1))\n            .map_err(|_|Error::Limit)?);",
+      "        let id=SourceId(NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |i|i.checked_add(1))\n            .map_err(|_|Error::Limit)?);"
+    ]
+  ],
+  "kernel/src/desktop/change_preview.rs": [
+    [
+      "        let id=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1))\n            .map_err(|_|Problem::Limit)?;",
+      "        let id=NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1))\n            .map_err(|_|Problem::Limit)?;"
+    ]
+  ],
+  "kernel/src/desktop/work_controls.rs": [
+    [
+      "fn serial()->Option<usize>\u007bSERIAL.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).ok()\u007d\n",
+      "fn serial()->Option<usize>\u007bSERIAL.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).ok()\u007d\n"
+    ]
+  ],
+  "kernel/src/desktop/work_access.rs": [
+    [
+      "        let serial=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|i|i.checked_add(1))\n            .map_err(|_|Fault::Transfer)?;",
+      "        let serial=NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|i|i.checked_add(1))\n            .map_err(|_|Fault::Transfer)?;"
+    ]
+  ],
+  "kernel/src/desktop/wm.rs": [
+    [
+      "    if SURFACE_REFUSAL_AFTER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| \u007b\n        left.checked_sub(1)",
+      "    if SURFACE_REFUSAL_AFTER.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| \u007b\n        left.checked_sub(1)"
+    ]
+  ],
+  "tests/robot-stability/atomic_publication.rs": [
+    [
+      "        self.namespace = NAMESPACE.fetch_update(Ordering::Relaxed, Ordering::Relaxed,\n            |v| v.checked_add(1)).map_err(|_| Failure::Exhausted)?;",
+      "        self.namespace = NAMESPACE.try_update(Ordering::Relaxed, Ordering::Relaxed,\n            |v| v.checked_add(1)).map_err(|_| Failure::Exhausted)?;"
+    ]
   ]
 }
 PAIRS = {
@@ -139,6 +203,46 @@ PAIRS = {
   "kernel/src/work_entry.rs": [
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "c104059b680143926c922a4113fe624e515675c35e320af234df1d300471d2fb"
+  ],
+  "storage/vfs/src/lib.rs": [
+    "5556f584453e73e3f10fd274e22d765f20854224775b1b30fceaf738cede4c89",
+    "d3b776fe16cef573225667f8e3b79e6748c3277d012b1b98534f4ac253fefb4a"
+  ],
+  "kernel/src/percpu/bringup.rs": [
+    "e0241ae22cc3471a3b7bbc364ecc26761403b51cf32c287eede21266406916f1",
+    "f108a5d177e5e56a6ec66e594f23b0c63de8b5105a4e153dfb0d6db916229d81"
+  ],
+  "kernel/src/sync_diag.rs": [
+    "80115316d3b12458282efa01f7b38c5f6fd9dcbffb34b956bb16aab59523633f",
+    "57c1e8703afce89377f4c11f15b83a65ba035284237476f4f881ee4831457df1"
+  ],
+  "kernel/src/desktop/client_windows.rs": [
+    "6933aad52e35d4b61354a91f469d01828b52e89cd383d88c585859378b1479dd",
+    "3e38c4c089605055607fa4296c66adf906391987c497328d9abc2b8a33736329"
+  ],
+  "kernel/src/desktop/project_inspector.rs": [
+    "00510a147f313d9f3e25b6833500d4485ddcb1f63c73c674c21fd517ab4ac1bc",
+    "018a001e5eeb9f0bb656dcb7300de4b60dd194ba865a6d6a817ece492bebff81"
+  ],
+  "kernel/src/desktop/change_preview.rs": [
+    "f0faa5133c1042fa6ad4d5a05ac5d76f3f8d164385557f0c67bb25b71df811d7",
+    "db66b1019ee4b13f84b3626fb853e7ce32a9b62e84ce01ae4dd9d6425c1a6000"
+  ],
+  "kernel/src/desktop/work_controls.rs": [
+    "ec4e2cc4fa9e95781342c7da906bc8539dd09aeabe0b7042a91ca554cd609cfb",
+    "d282a70f269cf281f00618ed06dae2d03d09bbfad3206c0352435c42b231f449"
+  ],
+  "kernel/src/desktop/work_access.rs": [
+    "da15c4972860acca76f809c5eacca6fb064338a48dc4101b841643f6a29f0136",
+    "8eddeb6c09e1413f7167c02ab7670cbb3f47eafe79742e6917963a2568a5ddb1"
+  ],
+  "kernel/src/desktop/wm.rs": [
+    "fe116412fd9007f76e961f5c6c8d8d473653d9deff12bd706819474894d74049",
+    "f18172f749c30c959c4763cd4784c1ddd4cfdfad98f9b5f037db0d0310e25916"
+  ],
+  "tests/robot-stability/atomic_publication.rs": [
+    "cda2ea6094bebce96f8b4bfee5f4adba255569af159762e5764ec8a6d4297f16",
+    "c1640f55e5ecd84813b7056fd7814278c83f20c70c4df8b378948cfa4625840e"
   ]
 }
 CARGO = {"aios_text_render":"aios-text-render","aios_ps2kbd":"aios-ps2kbd",
@@ -245,8 +349,15 @@ def main():
     src = temp/"source"
     shutil.copytree(original,src,symlinks=True)
     need(old==tree(src), "source copy")
+    # These supplementary host and bridge modules live outside the stock Cargo tree.
+    support=["tests/robot-stability/atomic_publication.rs","tests/robot-stability/files_window.rs","tests/robot-stability/notes_service.rs","tests/robot-stability/archive_reader.rs","tests/robot-stability/work_owner.rs","tests/robot-stability/review_vault.rs"]
+    (src/"tests/robot-stability").mkdir(parents=True,mode=0o700)
+    for rel in support:
+        record(src/rel,read(ROOT/rel))
+    initial={**old,**{rel:pin(ROOT/rel) for rel in support}}
+    need(len(initial)==len(old)+len(support) and initial==tree(src),"bridge inputs")
     bound = overlay(src)
-    need({k for k in bound if bound[k]!=old.get(k)}==set(EDITS) and set(old)<=set(bound), "unexpected delta")
+    need({k for k in bound if bound[k]!=initial.get(k)}==set(EDITS) and set(initial)<=set(bound), "unexpected delta")
     print("WORK_OVERLAY",len(old),len(bound),len(PAIRS),flush=True)
     target = temp/"cargo"
     target.mkdir(mode=0o700)
@@ -301,7 +412,7 @@ def main():
                 p=place/("lib"+name+".rlib")
                 need(not os.path.lexists(p), "output already exists")
                 run(tag+"-"+name,["rustc","+1.100.0","--edition=2021","-Dwarnings","--crate-name",name,
-                    "--crate-type=rlib",*flags,*mapped(),*externs,*define,ROOT/source,"-o",p])
+                    "--crate-type=rlib",*flags,*mapped(),*externs,*define,src/source,"-o",p])
             externs+=ext(name,p)
         return externs
     for mode,flags in [("checked",["-Cdebug-assertions=yes","-Coverflow-checks=yes"]),
