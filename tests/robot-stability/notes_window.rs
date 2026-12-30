@@ -2,7 +2,7 @@
 #[path="notes_service.rs"] mod service;
 use service::{DRAFT,Vault};
 use aios_text_render::PixelFormat;
-use aios_vfs::selected::{Broker,Fault,Grant,Right};
+use aios_vfs::selected::{Broker,Fault,Right};
 use desktop_apps::clients::{Server,Principal,Error,EVENTS,MAX_BYTES};
 use desktop_apps::files_client::{Files,Intent as Pick};
 use desktop_apps::notes_client::*;
