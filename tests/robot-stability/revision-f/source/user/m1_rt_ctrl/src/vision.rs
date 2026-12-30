@@ -20,6 +20,25 @@ impl Maps {
             report: Mapping::map(c, SHM_PROT_RW).map_err(|_| 63isize)?,
         })
     }
+    // Only this process has the controller's RW journal. The kernel and
+    // controller reserve page zero for Journal + Startup in every profile.
+    pub fn continuation(&self, servo: bool)
+        -> Result<Option<&crate::slide_page::ServoLog>, isize>
+    {
+        use crate::slide_page::{ServoLog, PollLog, HALF_HOUR, SERVO_PAGES};
+        let len = self.report.mapped_len();
+        if !servo || !HALF_HOUR {
+            return if len == 4096 { Ok(None) } else { Err(66) };
+        }
+        if len != SERVO_PAGES as usize * 4096 { return Err(66); }
+        let p = self.report.base() as usize;
+        // SAFETY: same owned mapping as borrow(), disjoint from its
+        // header, retained by self until the controller leaves the loop.
+        let log = unsafe { ServoLog::mapped(p, len) }.ok_or(66isize)?;
+        let polls = unsafe { PollLog::mapped(p, len) }.ok_or(66isize)?;
+        if !log.virgin(polls) { return Err(66); }
+        Ok(Some(log))
+    }
     pub fn seal_startup(&self, row: &[u64; 7]) {
         // The journal grant stays mapped until this controller exits.
         let record = unsafe {

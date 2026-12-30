@@ -20,6 +20,9 @@ use crate::{
 struct Region(u64);
 impl Region {
     fn new(pages: u64) -> Result<Self, &'static str> {
+        if super::slide_page::HALF_HOUR && pages == super::slide_page::SERVO_PAGES {
+            return shm::create_with_flags(pages, 0).map(Self);
+        }
         shm::create(pages).map(Self)
     }
     fn grant(&self, writable: bool) -> HandleGrant {
@@ -101,10 +104,23 @@ impl Sight {
     fn new(servo: bool) -> Result<Self, &'static str> {
         let image = Region::new(FRAME_PAGES)?;
         let result = Region::new(1)?;
-        let journal = Region::new(1)?;
+        let extended = servo && super::slide_page::HALF_HOUR;
+        let journal_pages = if extended { super::slide_page::SERVO_PAGES } else { 1 };
+        let journal = Region::new(journal_pages)?;
         let base = shm::phys_base(image.0).ok_or("camera pages")? as usize;
         let found = result.single()?;
-        let book = journal.single()?;
+        let book = if extended {
+            let p = shm::phys_base(journal.0).ok_or("journal backing")? as usize;
+            let len = journal_pages as usize * 4096;
+            // SAFETY: same controller-only grant as before. The new rows
+            // and unused seals start after the entire journal header.
+            if shm::page_count(journal.0) != Some(journal_pages)
+                || unsafe { super::slide_page::ServoLog::mapped(p, len) }.is_none()
+            {
+                return Err("invalid journal backing");
+            }
+            p
+        } else { journal.single()? };
         let limit = base
             .checked_add(FRAME_PAGES as usize * 4096)
             .ok_or("camera range")?;
@@ -1068,6 +1084,7 @@ impl Lab {
                 "[ONBOARD] tail turns={} blocks={} completions={} busy={}",
                 self.tail.turns, self.tail.blocks, self.tail.completions, self.tail.busy
             );
+            let trace_region = pair.sight.as_ref().and_then(|v| v.feed.trace_region());
             let extra = pair.sight.as_mut().map(|v| {
                 v.finish();
                 [v.image.0, v.result.0, v.journal.0]
@@ -1133,9 +1150,23 @@ impl Lab {
                                 trace(b'Y',&extension);
                             }
                         }
+                        // Recheck the second grant only after all writers retired.
+                        // Missing or swapped storage yields an incomplete drain.
+                        let continuation = if super::slide_page::HALF_HOUR {
+                            pair.sight.as_ref().and_then(|v| {
+                                if v.journal.0 == pair._report.0
+                                    || shm::page_count(v.journal.0) != Some(SERVO_PAGES)
+                                    || shm::phys_base(v.journal.0) != Some(v.book as u64)
+                                {
+                                    return None;
+                                }
+                                // SAFETY: Sight retains the full region until below.
+                                unsafe { ServoLog::mapped(v.book, SERVO_PAGES as usize * 4096) }
+                            })
+                        } else { None };
                         let mut dumped=0;
                         for i in 0..SERVO_COUNT {
-                            if let Some(values)=log.row(i) { trace(b'K',&values); dumped+=1; }
+                            if let Some(values)=log.row_at(continuation, i) { trace(b'K',&values); dumped+=1; }
                         }
                         trace(b'X',&[dumped]);
                         crate::kprintln!("[SERVO] drained={} after_reap=true",dumped);
@@ -1181,6 +1212,7 @@ impl Lab {
             let released = owned
                 .iter()
                 .chain(extra.iter().flatten())
+                .chain(trace_region.iter())
                 .all(|id| shm::phys_base(*id).is_none());
             let restored = proc::rt_isolated_cpus() == 2 && proc::set_rt_isolated_cpus(0);
             if let Some(count) = tail.filter(|_| released && restored) {

@@ -723,7 +723,7 @@ fn lab_program_rate(bus: u64, prior: u64) -> Result<(u64, u64), super::boot_poli
     let fail = |stage| lab_reject(stage, 3, 384, super::boot_policy::Refusal::BadCalibration);
     match option_env!("MEOW_OS_M1_LAB_PROFILE") {
         None | Some("uninterrupted-60-v1") => Ok((bus, prior)),
-        Some("uninterrupted-300-v1" | "uninterrupted-600-v1") => {
+        Some("uninterrupted-300-v1" | "uninterrupted-600-v1" | "uninterrupted-1800-v1") => {
             let (ticks, lo, hi, hz) = lab_extended_rate(prior, lab_stamp, lab_count_latch)
                 .ok_or_else(|| fail("long-counter"))?;
             crate::kprintln!("[RATE] ticks={} prior={} lo={} hi={} hz={}", ticks, prior, lo, hi, hz);

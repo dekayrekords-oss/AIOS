@@ -40,12 +40,17 @@ pub const TEN_MINUTES: bool = match option_env!("MEOW_OS_M1_LAB_PROFILE") {
     Some(name) => matches!(name.as_bytes(), b"uninterrupted-600-v1"),
     None => false,
 };
-pub const SERVO_COUNT: usize = if TEN_MINUTES { 600_000 } else if FIVE_MINUTES { 300_000 } else { 60_000 };
+pub const HALF_HOUR: bool = match option_env!("MEOW_OS_M1_LAB_PROFILE") {
+    Some(name) => matches!(name.as_bytes(), b"uninterrupted-1800-v1"),
+    None => false,
+};
+pub const SERVO_COUNT: usize = if HALF_HOUR { 1_800_000 } else if TEN_MINUTES { 600_000 } else if FIVE_MINUTES { 300_000 } else { 60_000 };
 pub const SERVO_NS: u64 = SERVO_COUNT as u64 * MS;
-const CLOCK_BITS: u32 = if FIVE_MINUTES || TEN_MINUTES { 44 } else { 48 };
+const CLOCK_BITS: u32 = if HALF_HOUR { 43 } else if FIVE_MINUTES || TEN_MINUTES { 44 } else { 48 };
 const _: () = assert!(SERVO_COUNT < (1usize << (64 - CLOCK_BITS))
-    && SERVO_COUNT % 1000 == 0 && SERVO_COUNT / 1000 <= 600);
-pub const NETWORK_WORDS: usize = if TEN_MINUTES { 86 } else if FIVE_MINUTES { 46 } else { 16 };
+    && SERVO_COUNT % 1000 == 0 && SERVO_COUNT / 1000 <= 1800
+    && SERVO_NS < (1u64 << CLOCK_BITS) && SERVO_COUNT / 100 * 3 + 1 <= u16::MAX as usize);
+pub const NETWORK_WORDS: usize = if HALF_HOUR { 236 } else if TEN_MINUTES { 86 } else if FIVE_MINUTES { 46 } else { 16 };
 const _: () = assert!((NETWORK_WORDS - 16) % 10 == 0
     && (NETWORK_WORDS - 16) * 8 + 60 >= SERVO_COUNT / 1000);
 pub type NetworkCounts = Page<NETWORK_WORDS>;
@@ -55,8 +60,8 @@ pub type NetworkCounts = Page<NETWORK_WORDS>;
 // seconds 30, 40 and 50. The top two bytes stay zero.
 // Keep full-width totals and tail metadata in their original words.
 // Extra seconds start at word 16, packed eight per little-endian word.
-// The ten-minute profile appends seven whole ten-word packets. Only the
-// first 540 bytes are bins. The remaining 20 bytes must stay zero.
+// The 10 and 30 minute profiles append 7 and 22 ten-word packets.
+// There are 540 and 1740 extra bins respectively plus 20 zero bytes.
 #[cfg(not(target_os = "uefi"))]
 pub fn record_second(counts: &mut [u64;NETWORK_WORDS], second: u64) -> Option<()> {
     if second >= SERVO_NS / (1000 * MS) { return None; }
@@ -81,16 +86,22 @@ const _: () = assert!(core::mem::size_of::<ModelStats>() <= 512
 
 // The 600,000 rows end exactly on a page boundary. Allocate a final
 // page for the read and poll records and leave its last 2048 bytes unused.
-// The two shorter profiles fit both records in the last half-page.
+// All other bank sizes fit both records in their last half page.
+// A single 30 minute array would exceed the 64 MiB region ceiling.
+// The journal has the same writer. Its separate mapping holds rows
+// 900001..1800000 after page zero. Only the primary holds peak seals.
+pub const BANK_ROWS: usize = if HALF_HOUR { SERVO_COUNT / 2 } else { SERVO_COUNT };
+const _: () = assert!((!HALF_HOUR || BANK_ROWS * 2 == SERVO_COUNT)
+    && SERVO_PAGES <= 16384);
 pub const READ_PEAKS: usize = 16;
 #[repr(C)]
 // Keep the original count at word zero and use the six spare seal words.
-pub struct ServoLog([Page<7>; SERVO_COUNT], [Page<7>; READ_PEAKS], Page<7>);
+pub struct ServoLog([Page<7>; BANK_ROWS], [Page<7>; READ_PEAKS], Page<7>);
 const _: () = assert!(core::mem::size_of::<Page<15>>() == 128
     && core::mem::size_of::<Page<7>>() == 64
-    && core::mem::offset_of!(ServoLog, 1) == 64 * SERVO_COUNT
-    && core::mem::size_of::<ServoLog>() == 64 * SERVO_COUNT + 1088
-    && SERVO_PAGES == if TEN_MINUTES { 9377 } else if FIVE_MINUTES { 4689 } else { 939 });
+    && core::mem::offset_of!(ServoLog, 1) == 64 * BANK_ROWS
+    && core::mem::size_of::<ServoLog>() == 64 * BANK_ROWS + 1088
+    && SERVO_PAGES == if HALF_HOUR { 14064 } else if TEN_MINUTES { 9377 } else if FIVE_MINUTES { 4689 } else { 939 });
 
 #[cfg(not(target_os = "uefi"))]
 #[derive(Default)]
@@ -310,7 +321,7 @@ pub fn rehearse_timing() -> Option<()> {
 }
 
 pub const SERVO_PAGES:u64 = 1 + (core::mem::size_of::<ServoLog>() as u64).div_ceil(4096);
-const _: () = assert!(SERVO_PAGES <= if TEN_MINUTES { 9377 } else if FIVE_MINUTES { 4689 } else { 1024 });
+const _: () = assert!(SERVO_PAGES <= if HALF_HOUR { 14064 } else if TEN_MINUTES { 9377 } else if FIVE_MINUTES { 4689 } else { 1024 });
 impl ServoLog {
     // After mapping, before READY, the single controller still owns every
     // revision. A zero read() alone would also accept a busy writer. Test
@@ -337,7 +348,7 @@ impl ServoLog {
 
     /// # Safety
     /// Only an owned contiguous zero-filled RW report backing of the exact
-    /// size is valid. Never alias the first 4096 bytes (Report + History).
+    /// size is valid. Never alias the first page (report/history or journal/startup).
     /// One publisher, immutable readers after retirement. Caller holds the
     /// mapping for at least the borrow lifetime.
     pub unsafe fn mapped<'a>(base: usize, len: usize) -> Option<&'a Self> {
@@ -362,8 +373,8 @@ impl ServoLog {
     }
 
     // Only for this bounded simulated run. Keep the timestamps absolute
-    // and exact in nanoseconds. For longer profiles use 44 clock bits and
-    // 20 identity bits in the first three words (over four hours from boot).
+    // and exact in nanoseconds. The first three words use 43+21 bits
+    // at 30 minutes, 44+20 at 5/10 minutes, 48+16 at 60 seconds.
     // Other clocks keep 48 bits. Refuse any field that would truncate.
     #[cfg(not(target_os = "uefi"))]
     fn encode(data: &[u64; 15]) -> Option<[u64; 7]> {
@@ -400,6 +411,33 @@ impl ServoLog {
 
     pub fn row(&self, i: usize) -> Option<[u64; 15]> {
         Self::decode(self.0.get(i)?)
+    }
+
+    // An index is always lease-relative. Never wrap, reuse a row,
+    // or treat a missing continuation as a shorter experiment.
+    pub fn layout_ok(&self, other: Option<&Self>) -> bool {
+        match (HALF_HOUR, other) {
+            (true, Some(b)) => (self as *const Self as usize)
+                .abs_diff(b as *const Self as usize) >= SERVO_PAGES as usize * 4096,
+            (false, None) => true,
+            _ => false,
+        }
+    }
+
+    fn bank<'a>(&'a self, other: Option<&'a Self>, i: usize) -> Option<(&'a Self, usize)> {
+        if i >= SERVO_COUNT || !self.layout_ok(other) { return None; }
+        if i < BANK_ROWS { Some((self, i)) } else { Some((other?, i - BANK_ROWS)) }
+    }
+
+    #[cfg(not(target_os = "uefi"))]
+    pub fn output_at<'a>(&'a self, other: Option<&'a Self>, tick: u64) -> Option<&'a Page<7>> {
+        let (bank, offset) = self.bank(other, usize::try_from(tick.checked_sub(1)?).ok()?)?;
+        bank.output(offset as u64 + 1)
+    }
+
+    pub fn row_at(&self, other: Option<&Self>, i: usize) -> Option<[u64; 15]> {
+        let (bank, offset) = self.bank(other, i)?;
+        bank.row(offset).filter(|r| r[0] == i as u64 + 1)
     }
 }
 // The first 24 counters keep their layout. The trailing four occupy
