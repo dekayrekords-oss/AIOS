@@ -84,8 +84,18 @@ class Coverage:
     def disagreement(self):
         # Incompatible with a common origin-adjusted unit rate anywhere.
         # Passing this negative test is NOT proof of a timing bound.
+        # G, M, R origins must coexist. The difference of the raw and
+        # monotonic offsets must intersect the raw-minus-monotonic band.
+        # Nonempty individual bands alone are necessary but insufficient.
         return any(z.excluded_ns != 0 for z in
-                   (self.guest_mono, self.guest_raw, self.mono_raw))
+                   (self.guest_mono, self.guest_raw, self.mono_raw)) or self.phase_conflict
+
+    @property
+    def phase_conflict(self):
+        gm, gr, mr = self.guest_mono, self.guest_raw, self.mono_raw
+        lower = max(mr.offset_lower_ns, gr.offset_lower_ns - gm.offset_upper_ns)
+        upper = min(mr.offset_upper_ns, gr.offset_upper_ns - gm.offset_lower_ns)
+        return lower > upper
 
 
 class Transitions:
