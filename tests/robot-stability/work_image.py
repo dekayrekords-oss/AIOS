@@ -404,10 +404,11 @@ def main():
         place.mkdir(mode=0o700)
         externs=deps(place)
         if cargo:
-            externs+=deps(cargo)
+            for folder in sorted({p.parent for p in cargo.values()}):
+                externs+=deps(folder)
         for name,source,define in MODS:
             if cargo and name in CARGO:
-                p,=cargo.glob("lib"+CARGO[name].replace("-","_")+"-*.rlib")
+                p=cargo[name]
             else:
                 p=place/("lib"+name+".rlib")
                 need(not os.path.lexists(p), "output already exists")
@@ -430,10 +431,41 @@ def main():
     need(verify()==source_receipt and old==tree(original) and tree(src)==bound, "before compilation")
     cargo_flags=["--locked","--offline","--release","--target",TARGET]
     packages=[a for package in CARGO.values() for a in ("-p",package)]
-    run("dependencies",["cargo","+1.100.0","build",*cargo_flags,*packages])
-    cargo_deps=target/TARGET/"release/deps"
+    result=run("dependencies",["cargo","+1.100.0","build","--message-format=json-render-diagnostics",
+                               *cargo_flags,*packages],export=False)
+    # Read the actual output of each selected package. Cargo may choose a
+    # target-specific library name, suffix hash or build directory.
+    artifacts={}
+    finished=0
+    libraries={str(src/path):name for name,path,_ in MODS if name in CARGO}
+    for line in result.splitlines():
+        if not line.lstrip().startswith(bytes([123])):
+            continue
+        event=json.loads(line)
+        if event["reason"]=="build-finished":
+            need(event["success"] is True,"incomplete Cargo build")
+            finished+=1
+        if event["reason"]!="compiler-artifact":
+            continue
+        unit=event["target"]
+        name=libraries.get(unit["src_path"])
+        print("WORK_UNIT",unit["name"],unit["kind"],event["profile"]["opt_level"],
+              [Path(s).name for s in event["filenames"]],flush=True)
+        need(name in CARGO and name not in artifacts,"non-unique library target")
+        manifest=Path(unit["src_path"]).parent.parent/"Cargo.toml"
+        need(event["manifest_path"]==str(manifest) and unit["name"]==CARGO[name].replace("-","_")
+             and unit["kind"]==["lib"] and not event["profile"]["test"]
+             and event["profile"]["opt_level"]=="3","unexpected cargo library "+name)
+        paths=[Path(s)for s in event["filenames"]if s.endswith(".rlib")]
+        need(len(paths)==1,"missing archive for "+name)
+        lib=paths[0]
+        need(lib.is_absolute() and lib==lib.resolve() and lib.is_relative_to(target/TARGET/"release")
+             and stat.S_ISREG(lib.lstat().st_mode) and lib.stat().st_size>0,"unbound "+name)
+        artifacts[name]=lib
+        print("WORK_LIBRARY",name,lib.name,binary(lib),flush=True)
+    need(finished==1 and artifacts.keys()==CARGO.keys() and len(set(artifacts.values()))==5,"incomplete dependencies")
     ulibs=temp/"bridge"
-    libs(ulibs,"efi",["--target",TARGET,"-Cpanic=abort","-Copt-level=2","-Cembed-bitcode=yes"],cargo_deps)
+    libs(ulibs,"efi",["--target",TARGET,"-Cpanic=abort","-Copt-level=2","-Cembed-bitcode=yes"],artifacts)
     direct=deps(nvlibs)+ext("aios_nvdriver",nvrlib)+deps(ulibs)
     for name in ("work_shell","desktop_apps","work_owner","work_path"):
         direct+=ext(name,ulibs/("lib"+name+".rlib"))
