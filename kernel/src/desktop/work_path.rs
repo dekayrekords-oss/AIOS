@@ -132,10 +132,17 @@ pub struct Path{
 impl Path{
     pub fn begin(d:Drain,pixels:&'static dyn PixelAllocator,hz:u64,at:u64,
                  o:&mut impl Output)->Answer<Self>{
+        Self::mount(d,pixels,hz,at,o,None)
+    }
+    pub fn mount(d:Drain,pixels:&'static dyn PixelAllocator,hz:u64,at:u64,
+                 o:&mut impl Output,project:Option<work_runtime::Project>)->Answer<Self>{
         if !d.neutral || !d.feed.valid(){return Err(Reason::Loss);}
         if !(1_000_000..=20_000_000_000).contains(&hz){return Err(Reason::Clock);}
         let plane=o.mode().and_then(Plane::bind).ok_or(Reason::Display)?;
-        let mut session=Session::start(d.audit,pixels).map_err(Reason::Session)?;
+        let mut session=match project{
+            Some(volume)=>Session::resume(d.audit,pixels,volume),
+            None=>Session::start(d.audit,pixels)
+        }.map_err(Reason::Session)?;
         if !plane.clear(o){return Err(Reason::Display);}
         session.turn(0,&[],d.audit,|buf|plane.transfer(o,buf)).map_err(Reason::Session)?;
         Ok(Self{session,plane,start:at,hz,last:at,initial:d.feed,after:d.audit,stopped:None,idle:false})

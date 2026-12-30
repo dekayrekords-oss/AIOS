@@ -283,6 +283,10 @@ impl Files {
     /// Resolve the live capabilities on each paint. A preview contains only
     /// an opaque grant between paints, never a retained copy of private text.
     pub fn paint(&mut self, app:&mut Endpoint<'_>, places:&mut [Place<'_>])->Result<(),WindowError> {
+        self.paint_backing(app,places,false)
+    }
+    pub fn paint_backing(&mut self,app:&mut Endpoint<'_>,places:&mut [Place<'_>],mounted:bool)
+        ->Result<(),WindowError>{
         if places.len()>MAX_PLACES {self.fail(Fault::Capacity);}
         if let Some(l)=&self.active {
             if let Err(e)=fresh(l,places) { self.fail(e); }
@@ -300,10 +304,10 @@ impl Files {
         for p in places.iter_mut().take(MAX_PLACES) {
             folders.push(p.service.folder(p.list).ok());
         }
-        self.window.paint(app, |s| self.draw(s,&folders,preview.as_deref()))
+        self.window.paint(app, |s| self.draw(s,&folders,preview.as_deref(),mounted))
     }
 
-    fn draw(&self,s:&mut Surface<'_>,places:&[Option<Folder>],body:Option<&str>) {
+    fn draw(&self,s:&mut Surface<'_>,places:&[Option<Folder>],body:Option<&str>,mounted:bool) {
         use ui::{band,text,NIGHT,SIDE,PANEL,SELECT,INK,SOFT,MINT,RED,AMBER};
         let (w,h)=(s.width(),s.height());
         let rows=visible(self.receipt().area);
@@ -378,6 +382,7 @@ impl Files {
             Some(Notice::Binary)=>("Preview unavailable for binary data.",AMBER),
             Some(Notice::TooLarge)=>("Preview limit is 4096 bytes.",AMBER),
             None if body.is_some()=>("Preview only. Long lines and files may be clipped.",MINT),
+            None if self.active.is_some() && mounted=>("Project volume   /   Saved files",MINT),
             None if self.active.is_some()=>("Local memory   /   Unsaved on disk",SOFT),
             None=>("Choose a folder to start.",SOFT),
         };

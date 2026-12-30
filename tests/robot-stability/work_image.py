@@ -30,6 +30,7 @@ MODS = [["aios_vfs","storage/vfs/src/lib.rs",[]],
         ["vault","tests/robot-stability/notes_service.rs",["--cfg","work_profile","--cfg","review_control","--cfg","volatile_turn"]],
         ["archive_reader","tests/robot-stability/archive_reader.rs",[]],
         ["work_input","kernel/src/desktop/work_input.rs",[]],
+        ["work_store","kernel/src/desktop/work_store.rs",[]],
         ["work_runtime","kernel/src/desktop/work_runtime.rs",[]],
         ["work_path","kernel/src/desktop/work_path.rs",[]],
         ["work_owner","tests/robot-stability/work_owner.rs",[]]]

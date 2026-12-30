@@ -131,6 +131,7 @@ pub struct Desk {
     server:Server, room:Channel, list:Grant, entries:[Option<Slot>;5], order:Vec<App>,
     watched:Option<aios_vfs::selected::Folder>,
     drawings:bool,
+    mounted:bool,
     board:Option<gauges::Board>,
     panel:Controls, canvas:Sketch, last:Count, down:bool, held:Target,
     picker:Option<Destination>, note_ready:bool, message:Option<Fault>, back:Vec<u32>,
@@ -143,13 +144,17 @@ fn page()->Answer<Vec<u32>>{
 }
 impl Desk {
     pub fn new(home:&impl Cabinet,list:Grant,alloc:&'static dyn PixelAllocator,quota:usize)->Answer<Self>{
+        Self::with_backing(home,list,alloc,quota,false)
+    }
+    pub fn with_backing(home:&impl Cabinet,list:Grant,alloc:&'static dyn PixelAllocator,
+                        quota:usize,mounted:bool)->Answer<Self>{
         let room=home.identity()?;
         if !(1..=MAX_BYTES).contains(&quota){return Err(Error::Invalid.into());}
         Ok(Self{server:Server::new(ScreenInfo::new(W,H,FORMAT),alloc)?,room,list,
             watched:None,
             entries:core::array::from_fn(|_|None),order:Vec::with_capacity(5),
             drawings:false,
-            board:None,
+            board:None,mounted,
             panel:Controls::new(),canvas:Sketch::fresh(),last:Count::default(),
             held:Target::Empty,down:false,picker:None,note_ready:false,message:None,back:page()?,
             image:page()?,painted:false,charge:quota})
@@ -587,12 +592,12 @@ impl Desk {
             let e=self.entries[a as usize].as_mut().ok_or(Fault::Missing)?;
             let mut app=self.server.endpoint(e.owner)?;
             match &mut e.body {
-                Body::Directory(f)=>f.paint(&mut app,&mut[h.directory(self.list)?])?,
+                Body::Directory(f)=>f.paint_backing(&mut app,&mut[h.directory(self.list)?],self.mounted)?,
                 Body::Text(n)=>n.paint(&mut app)?,
                 Body::Tool(w)=>w.paint(&mut app,|s|match a{
                     App::Canvas=>self.canvas.draw(s,self.drawings),
                     App::Monitor=>if let Some(b)=self.board{
-                        b.draw(s,self.panel.observed_at());
+                        b.draw(s,self.panel.observed_at(),self.mounted);
                     }else{self.panel.monitor(s)},
                     _=>self.panel.settings(s),
                 })?,

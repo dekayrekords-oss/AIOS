@@ -16,6 +16,9 @@ pub trait Device:Output{
     fn read(&mut self,out:&mut Batch)->Option<(usize,Drain)>;
     fn tick(&mut self)->u64;
     fn wait(&mut self);
+    /// Supply at most one pre-opened, exclusive project store. Failure is
+    /// distinct from choosing the original memory session.
+    fn project(&mut self)->Result<Option<work_runtime::Project>,Reason>{Ok(None)}
     fn counters(&mut self)->Option<work_shell::gauges::Counters>{None}
     fn notify(&mut self,what:Notice);
     /// Also required for a failed acquisition. Never forward residual input.
@@ -46,7 +49,8 @@ fn drive(d:&mut impl Device,px:&'static dyn PixelAllocator,hz:u64,r:&mut Report)
     if count!=0{return Err(Reason::Loss);}
     if original!=d.mode(){return Err(Reason::Display);}
     let first=d.tick();
-    let mut path=Path::begin(initial,px,hz,first,d)?;
+    let project=d.project()?;
+    let mut path=Path::mount(initial,px,hz,first,d,project)?;
     r.frames=path.frames();
     // Reject input accumulated while the first screen was still being transferred.
     let (n,seen)=sample(d,&mut buf)?;

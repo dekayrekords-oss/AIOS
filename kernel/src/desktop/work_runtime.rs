@@ -19,9 +19,12 @@ const USER:u64=7;
 const FIELD:&[u8]=b"FIELD NOTES\n\nKeep changes in this session only.\n";
 const GUIDE:&[u8]=b"KEYBOARD GUIDE\n\nAlt 1 through 5   Open an app\nAlt Tab   Switch apps\nCtrl S   Save in memory\nCtrl W   Close an app\nCtrl Q   Leave the session\n\nFiles   J / K to move, Enter to open, R to refresh\nCanvas   Arrow keys and Space to draw\n";
 const GREEN:&str="Saved in session memory.";
+const SAVED:&str="Saved to the project volume and verified.";
+/// Only a host or a trusted kernel owner can supply this typed, mounted object.
+pub type Project=work_store::Store<aios_storage_block::BoxBlockDevice>;
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Stop { Input, Time, Transfer, Memory, Integrity, Ended }
+pub enum Stop { Input, Time, Transfer, Memory, Integrity, Volume, Ended }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum State { Ready, Question, Exited }
 type Result<T>=core::result::Result<T,Stop>;
@@ -60,23 +63,48 @@ pub struct Session {
     ask:Option<Choice>, drawing:Option<Grant>, message:Option<&'static str>,
     last:u64, frames:u64, stop:Option<Stop>, shown:bool, quiet:bool,
     sampled:Option<u64>,
+    project:Option<Project>,
     tap:Option<u16>, held:bool, muted:bool, pointer:bool, status:State,
 }
 impl Session {
     pub fn start(neutral:InputAudit,pixels:&'static dyn PixelAllocator)->Result<Self>{
+        Self::open(neutral,pixels,None)
+    }
+    pub fn resume(neutral:InputAudit,pixels:&'static dyn PixelAllocator,project:Project)->Result<Self>{
+        Self::open(neutral,pixels,Some(project))
+    }
+    fn open(neutral:InputAudit,pixels:&'static dyn PixelAllocator,project:Option<Project>)->Result<Self>{
         let source=Handoff::attach(neutral).ok_or(Stop::Input)?;
-        let mut volume=Vault::seed(USER,&[("Field-notes.txt",FIELD),("Guide.txt",GUIDE)])
-            .map_err(|_|Stop::Memory)?;
+        let mut volume=if let Some(mount)=project.as_ref(){
+            if mount.user()!=USER || !mount.writable(){return Err(Stop::Volume);}
+            let image=mount.image().map_err(|_|Stop::Volume)?;
+            Vault::mount(USER,&image).map_err(|_|Stop::Volume)?
+        }else{
+            Vault::seed(USER,&[("Field-notes.txt",FIELD),("Guide.txt",GUIDE)])
+                .map_err(|_|Stop::Memory)?
+        };
         let list=volume.approve(Right::List,"").map_err(|_|Stop::Integrity)?;
-        let mut desk=Desk::new(&volume,list,pixels,MAX_BYTES).map_err(|_|Stop::Memory)?;
+        let mut desk=Desk::with_backing(&volume,list,pixels,MAX_BYTES,project.is_some())
+            .map_err(|_|Stop::Memory)?;
         desk.watch_directory(&mut volume).map_err(|_|Stop::Integrity)?;
         desk.enable_drawings(&volume).map_err(|_|Stop::Integrity)?;
         let mut layer=Vec::new();
         layer.try_reserve_exact(W*H).map_err(|_|Stop::Memory)?;
         layer.resize(W*H,0);
         Ok(Self{list,source,volume,desk,layer,ask:None,drawing:None,message:None,last:0,frames:0,
-            sampled:None,
+            sampled:None,project,
             stop:None,shown:false,quiet:false,tap:None,held:false,muted:false,pointer:false,status:State::Ready})
+    }
+    pub fn project_version(&self)->Option<u64>{
+        if matches!(self.stop,Some(Stop::Volume)){return None;}
+        self.project.as_ref().map(Project::version)
+    }
+    fn persist(&mut self)->Result<()>{
+        if let Some(d)=self.project.as_mut(){
+            let expected=d.version();
+            d.commit(expected,&self.volume.image()).map_err(|_|Stop::Volume)?;
+        }
+        Ok(())
     }
     fn saved(&mut self)->Result<()>{
         let next=self.volume.approve(Right::List,"").map_err(|_|Stop::Integrity)?;
@@ -86,7 +114,7 @@ impl Session {
         }
         let old=core::mem::replace(&mut self.list,next);
         self.volume.release(old).map_err(|_|Stop::Integrity)?;
-        self.message=Some(GREEN);
+        self.message=Some(if self.project.is_some(){SAVED}else{GREEN});
         Ok(())
     }
     pub fn counter_due(&self)->bool{
@@ -142,7 +170,7 @@ impl Session {
     fn decide(&mut self,choice:Choice)->Result<()>{
         let name=choice.target();
         match choice.request {
-            Request::Leave=>{self.status=State::Exited;self.stop=Some(Stop::Ended);}
+            Request::Leave=>{self.status=State::Exited;}
             Request::Read(p)=>{
                 let grant=match self.volume.selected(p.clone()){
                     Ok(g)=>g,
@@ -256,6 +284,7 @@ impl Session {
         let (x,y)=self.source.position();
         let pointer=self.pointer && !self.decision();
         let empty=self.focus().is_none();
+        let mounted=self.project.is_some();
         let layer=&mut self.layer;
         let c=self.ask.as_ref();
         let message=self.message;
@@ -263,11 +292,11 @@ impl Session {
         let r=self.desk.present(&mut self.volume,self.last,|frame|{
             layer.copy_from_slice(frame);
             let Ok(mut s)=Surface::new(layer,W,H,W,PixelFormat::GOP_BGR)else{return 0};
-            if empty {welcome(&mut s);}
-            if let Some(q)=c{card(&mut s,q);}
+            if empty {welcome(&mut s,mounted);}
+            if let Some(q)=c{card(&mut s,q,mounted);}
             else if let Some(m)=message{
                 band(&mut s,0,H-44,805,42,SIDE);
-                text(&mut s,20,H-27,776,m,if m==GREEN{MINT}else{AMBER});
+                text(&mut s,20,H-27,776,m,if m==GREEN || m==SAVED{MINT}else{AMBER});
             }
             if pointer{cursor(&mut s,x as usize,y as usize);}
             send(layer)
@@ -295,6 +324,7 @@ impl Session {
         }
         let mut tail=false;
         let mut dirty=self.frames==0;
+        let mut changed=false;
         while let Some(t)=self.source.next(){
             let Some(mut i)=t.input else{continue};
             if i==Input::Disconnect{return Err(self.fail(Stop::Input));}
@@ -322,9 +352,18 @@ impl Session {
                 Ok(changed)=>tail=changed,
                 Err(e)=>return Err(self.fail(e)),
             }
-            if self.status==State::Exited{return Ok(self.status);}
-            if self.volume.complete_turn().is_err(){return Err(self.fail(Stop::Integrity));}
+            match self.volume.complete_turn(){
+                Ok(n)=>changed|=n!=0,
+                Err(_)=>return Err(self.fail(Stop::Integrity)),
+            }
+            if self.status==State::Exited{break;}
         }
+        // A single batch can contain several edits. Finish one complete
+        // snapshot before the first possible success frame or clean exit.
+        if changed && self.persist().is_err(){
+            return Err(self.fail(Stop::Volume));
+        }
+        if self.status==State::Exited{self.stop=Some(Stop::Ended);return Ok(self.status);}
         if dirty{
             if let Err(e)=self.draw(send){return Err(self.fail(e));}
         }
@@ -344,7 +383,7 @@ fn shortcut(x:i32,y:i32)->Option<u16>{
     if !(318..442).contains(&y){return None;}
     (0..3).find(|i| (152+i*276..410+i*276).contains(&x)).map(|i|49+i as u16)
 }
-fn welcome(s:&mut Surface<'_>){
+fn welcome(s:&mut Surface<'_>,mounted:bool){
     band(s,0,66,W,H-112,NIGHT);
     let x=152;
     brand(s,x,174);
@@ -352,7 +391,7 @@ fn welcome(s:&mut Surface<'_>){
     draw_text(s,x,222,"Your workspace",INK,3);
     text(s,x,274,807,"Choose an app or hold Alt and press its number.",SOFT);
     for (i,(key,title,hint)) in [
-        ("ALT 1","Files","Open the sample notes"),
+        ("ALT 1","Files",if mounted{"Browse project files"}else{"Open the sample notes"}),
         ("ALT 2","Notes","Write and edit text"),
         ("ALT 3","Canvas","Draw a small bitmap"),
     ].into_iter().enumerate(){
@@ -364,15 +403,21 @@ fn welcome(s:&mut Surface<'_>){
         text(s,pos+20,411,222,hint,SOFT);
     }
     band(s,x,494,810,1,SELECT);
-    text(s,x,518,809,"Session memory only. Files and drawings disappear when you leave.",AMBER);
+    if mounted{
+        text(s,x,518,809,"Project volume   /   Saves and Notes drafts survive a restart.",MINT);
+    }else{
+        text(s,x,518,809,"Session memory only. Files and drawings disappear when you leave.",AMBER);
+    }
     text(s,x,547,800,"Ctrl Q   Leave workspace      /      Alt 4   Monitor      /      Alt 5   Settings",SOFT);
 }
-fn card(s:&mut Surface<'_>,q:&Choice){
+fn card(s:&mut Surface<'_>,q:&Choice,mounted:bool){
     let (title,detail,confirm)=match &q.request{
         Request::Read(_)=>("Open selected file?","Only this file will be opened.","Open"),
+        Request::Save(Destination::Replace(_),_) if mounted=>("Replace this note?","Replace the selected revision on your project volume.","Replace"),
         Request::Save(Destination::Replace(_),_)=>("Replace this note?","The previous text in this session will be replaced.","Replace"),
         Request::Save(_,true)=>("Name your drawing","Enter a new name, then review it in Canvas.","Review"),
         Request::Save(_,false)=>("Name your note","Enter a new name. Existing files are protected.","Create"),
+        Request::Leave if mounted=>("Leave workspace?","Your saved projects and Notes draft will stay on the volume.","End session"),
         Request::Leave=>("Leave workspace?","All files and drawings in session memory will be lost.","End session"),
     };
     let danger=matches!(q.request,Request::Leave|Request::Save(Destination::Replace(_),_));
@@ -380,11 +425,12 @@ fn card(s:&mut Surface<'_>,q:&Choice){
     band(s,255,212,630,288,NIGHT);
     band(s,246,202,628,286,PANEL);
     band(s,246,202,628,4,accent);
-    text(s,282,232,533,"MEOW OS     /     SESSION MEMORY",accent);
+    text(s,282,232,533,if mounted{"MEOW OS     /     PROJECT VOLUME"}else{"MEOW OS     /     SESSION MEMORY"},accent);
     draw_text(s,282,263,title,INK,2);
     text(s,282,303,553,detail,SOFT);
     band(s,282,330,556,48,NIGHT);
-    let line=if matches!(q.request,Request::Leave){String::from("This action clears the entire temporary workspace.")}
+    let line=if matches!(q.request,Request::Leave) && mounted{String::from("Unsaved Canvas marks will be lost.")}
+        else if matches!(q.request,Request::Leave){String::from("This action clears the entire temporary workspace.")}
         else if q.editing() && q.name.is_empty(){String::from("Type a name here")}
         else {format!("Projects  /  {}",q.target())};
     text(s,298,350,521,&line,INK);

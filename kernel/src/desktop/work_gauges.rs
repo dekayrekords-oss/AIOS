@@ -42,12 +42,12 @@ impl Board {
         self.read.map_or(View::Offline,View::Snapshot)
     }
     pub fn stamp(&self)->u64{self.stamp}
-    pub(super) fn draw(self,s:&mut Surface<'_>,now:u64){
+    pub(super) fn draw(self,s:&mut Surface<'_>,now:u64,mounted:bool){
         s.clear(NIGHT.to_pixel(s.format()));
         let w=s.width();
         band(s,0,0,w,58,SIDE);
         text(s,24,24,235,"SYSTEM MONITOR",INK);
-        text(s,w-207,24,190,"MEMORY WORKSPACE",MINT);
+        text(s,w-207,24,190,if mounted{"PROJECT VOLUME"}else{"MEMORY WORKSPACE"},MINT);
         let status=self.view(now);
         let View::Snapshot(r)=status else{
             let label=if status==View::Stale{"Waiting for fresh readings"}else{"Counters unavailable"};
@@ -63,14 +63,14 @@ impl Board {
         metric(s,130,"PAGE POOL",&label,c.allocated_pages,c.total_pages,MINT);
         let heap=format!("{} / {} MiB in use",mib(c.used_bytes as u64),mib(c.heap_bytes as u64));
         metric(s,195,"KERNEL HEAP",&heap,c.used_bytes as u64,c.heap_bytes as u64,SOFT);
-        let held=format!("{} / {} files in session memory",r.files,r.slots);
+        let held=format!("{} / {} files {}",r.files,r.slots,if mounted{"on project volume"}else{"in session memory"});
         metric(s,260,"PROJECTS",&held,r.files as u64,r.slots as u64,AMBER);
         band(s,0,316,w,50,SIDE);
         band(s,24,337,8,8,MINT);
         text(s,43,337,242,"File service ready",INK);
         text(s,312,337,w-340,"Model worker offline",SOFT);
         text(s,24,388,322,&format!("Sample at {} ms",self.stamp),SOFT);
-        text(s,351,388,w-370,"Changes stay in memory",AMBER);
+        text(s,351,388,w-370,if mounted{"Volume mounted"}else{"Changes stay in memory"},if mounted{MINT}else{AMBER});
     }
 }
 fn mib(b:u64)->alloc::string::String{
