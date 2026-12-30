@@ -209,3 +209,11 @@ impl Home for Vault {
         Ok(File{name,revision})
     }
 }
+
+#[cfg(work_profile)]
+impl work_shell::Cabinet for Vault {
+    fn directory(&mut self,list:Grant)->Answer<Place<'_>>{
+        let id=self.identity()?;
+        Ok(Place{service:self.broker.request(id),list})
+    }
+}
