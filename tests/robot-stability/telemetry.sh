@@ -286,7 +286,7 @@ assert pit.index("phase.observe(prior.1, post, stamp, lab_count_latch)")<pit.ind
 assert pit.index('lab_choose_clock(centers).ok_or_else(|| lab_reject("center-agreement", 3, 384, bad))?')<pit.index('lab_choose_clock(samples).ok_or_else(|| lab_reject("phase-agreement", 3, 384, bad))?')
 assert pit.index("outer[i] = super::boot_policy::calibration_frequencies(")<pit.index("lab_span(start, end, edges)")<pit.index('lab_choose_clock(outer).ok_or_else(|| lab_reject("raw-agreement", 3, 384, bad))?')<pit.index('lab_choose_clock(samples).ok_or_else(|| lab_reject("phase-agreement", 3, 384, bad))?')
 # Keep the calibration, publication and refusal branches byte for byte.
-stage=app[app.index("fn lab_calibrate("):app.index("/// The measured APIC bus frequency")]
+stage=app[app.index("fn lab_calibrate("):app.index("fn lab_extended_rate(")]
 assert stage.count('option_env!("AIOS_B146_SIM_PIT")')==3
 assert stage.count("lab_reject(")==10 and stage.count("CALIBRATED.store(true")==1
 with Path(os.environ["LAB_CALIBRATION_PATH"]).open("x") as f:
@@ -294,6 +294,7 @@ with Path(os.environ["LAB_CALIBRATION_PATH"]).open("x") as f:
     assert stage.count("lab_program_rate(bus, tsc)")==1
     assert extra.count('option_env!("MEOW_OS_M1_LAB_PROFILE")')==1 and extra.count("lab_reject(")==1
     assert extra.count("lab_extended_rate(prior, lab_stamp, lab_count_latch)")==1
+    assert stage+extra==app[app.index("fn lab_calibrate("):app.index("/// The measured APIC bus frequency")]
     f.write(stage+extra)
 freq=policy.index("pub fn calibration_frequencies(")
 with Path(os.environ["LAB_FREQ_POLICY"]).open("x") as f:
