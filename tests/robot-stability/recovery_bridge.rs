@@ -37,6 +37,7 @@ fn produce(){
     let image=src.image();
     assert_eq!(first[..DRAFT],image[..DRAFT]);
     let mut cold=Vault::mount(31,&image).unwrap();
+    cold.read_only();
     assert_eq!(cold.draft().unwrap(),(3,Some(CONTENT.as_bytes().to_vec())));
     assert_eq!(cold.image(),image);
     emit("draft.disk",&image[DRAFT]);
@@ -54,6 +55,11 @@ fn consume(){
     let text=std::str::from_utf8(&bytes).unwrap();
     let mut dst=Vault::seed(54,&[("keep.txt",b"private")]).unwrap();
     let original=dst.image();
+    let mut blocked=Vault::mount(54,&original).unwrap();
+    let granted=blocked.approve(Right::Create,"Recovery.txt").unwrap();
+    blocked.read_only();
+    assert!(blocked.store(granted,Destination::Create,text).is_err());
+    assert_eq!(blocked.image(),original);
     let denied=dst.approve(Right::Read,"keep.txt").unwrap();
     assert!(dst.store(denied,Destination::Create,text).is_err());
     assert_eq!(dst.image(),original);
