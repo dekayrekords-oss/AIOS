@@ -16,7 +16,7 @@ source <(sed -n '1,51p' tests/robot-stability/run.sh)
 # Sample only our own single-threaded child. No affinity or scheduler changes.
 if [[ "$1" == clock-sampler ]]; then
 python3 -I -B - <<'METER'
-import bisect, json, os, select, statistics, tempfile, time
+import bisect, json, os, select, struct, tempfile, threading, time
 
 # Waking delays from run 52649624679, used only to select probe durations.
 # The 3376 delay crossed two deadlines. Never count it as two observations.
@@ -53,6 +53,14 @@ for left,right in [(a,a),(b,a),(a,(91,101,1,9,5)),(a,(91,93,0,9,5)),
 print("CLOCK_BOUNDS known=3 rejected=6",flush=True)
 
 def worker(start_fd, finish_fd, output):
+    # The worker itself supplies its own thread clock on the private pipe.
+    tid=threading.get_native_id()
+    assert tid==os.getpid()
+    cid=time.pthread_getcpuclockid(threading.get_ident())
+    before=cpu()
+    probe=time.clock_gettime_ns(cid)
+    assert before<=probe<=cpu()
+    assert os.write(finish_fd,struct.pack("=ii",tid,cid))==8
     assert select.select([start_fd],[],[],5)[0] and os.read(start_fd,1)==b'1'
     begun=wall()
     results=[]
@@ -77,6 +85,8 @@ def worker(start_fd, finish_fd, output):
     output.write(json.dumps(results).encode())
     output.flush()
     assert os.write(finish_fd,b'1')==1
+    # Keep the clock valid even if the final sample straddles the done byte.
+    assert select.select([start_fd],[],[],5)[0] and os.read(start_fd,1)==b'2'
 
 def observe():
     with tempfile.TemporaryFile() as output:
@@ -94,6 +104,11 @@ def observe():
         os.close(go)
         os.close(complete)
         try:
+            assert select.select([finish],[],[],5)[0]
+            tid,cid=struct.unpack("=ii",os.read(finish,8))
+            # Only accept the forked child's Linux per-thread scheduler clock.
+            assert tid==pid and cid<0 and (~(cid>>3))==pid and (cid&7)==6
+            assert time.clock_gettime_ns(cid)>=0
             fd=os.open(f"/proc/{pid}/task/{pid}/schedstat",os.O_RDONLY|os.O_CLOEXEC)
             try:
                 assert os.write(start,b'1')==1
@@ -103,16 +118,23 @@ def observe():
                 read_cost=0
                 while not select.select([finish],[],[],0)[0]:
                     a=wall()
-                    raw=os.pread(fd,128,0)
+                    # Alternate ordering. Both counters use the same outer bracket.
+                    if len(rows)%2==0:
+                        direct=time.clock_gettime_ns(cid)
+                        raw=os.pread(fd,128,0)
+                    else:
+                        raw=os.pread(fd,128,0)
+                        direct=time.clock_gettime_ns(cid)
                     b=wall()
-                    assert len(raw)<128 and len(raw.split())==3
-                    rows.append((a,b,*map(int,raw.split())))
+                    assert len(raw)<128 and len(raw.split())==3 and direct>=0
+                    rows.append((a,b,*map(int,raw.split()),direct))
                     read_cost+=b-a
                     assert b-start_ns<22*10**9 and len(rows)<=110000
                     time.sleep(INTERVAL/10**9)
                 cost=cpu()-c0
                 span=wall()-start_ns
                 assert os.read(finish,1)==b'1'
+                assert os.write(start,b'2')==1
             finally:
                 os.close(fd)
         finally:
@@ -123,7 +145,7 @@ def observe():
         output.seek(0)
         events=json.load(output)
     assert len(events)==N*len(LAGS)*2 and len(rows)>100
-    assert all(a[1]<=b[0] and a[2]<=b[2] and a[3]<=b[3] and a[4]<=b[4]
+    assert all(a[1]<=b[0] and a[2]<=b[2] and a[3]<=b[3] and a[4]<=b[4] and a[5]<=b[5]
                for a,b in zip(rows,rows[1:]))
     return events,rows,cost,span,read_cost
 
@@ -142,6 +164,9 @@ for kind in (0,1):
     for which,lag in enumerate(LAGS):
         used=[]
         samples=[]
+        direct_samples=[]
+        direct_under=direct_over=direct_zero=direct_stale=0
+        only_sched=only_direct=both=0
         zero=stale=low_delta=high_delta=waited=uncertain=0
         for i,busy,start,t,u,end,spent in events:
             if (which,kind)!=(i,busy):
@@ -158,6 +183,17 @@ for kind in (0,1):
                 uncertain+=1
                 continue
             samples.append(charged)
+            direct=right[5]-left[5]
+            direct_samples.append(direct)
+            direct_zero+=int(direct==0)
+            direct_stale+=int(direct==0 and lower>=GAP)
+            direct_under+=int(direct+GAP<=lower)
+            direct_over+=int(direct>=upper+GAP)
+            err1=charged+GAP<=lower or charged>=upper+GAP
+            err2=direct+GAP<=lower or direct>=upper+GAP
+            only_sched+=int(err1 and not err2)
+            only_direct+=int(err2 and not err1)
+            both+=int(err1 and err2)
             zero+=int(charged==0)
             stale+=int(charged==0 and lower>=GAP)
             low_delta+=int(charged+GAP<=lower)
@@ -165,12 +201,20 @@ for kind in (0,1):
             waited+=int(right[3]>left[3])
         assert len(used)==N and samples and len(samples)+uncertain<=N
         assert stale<=min(zero,low_delta) and low_delta+high_delta<=len(samples)
-        print("CLOCK_CASE",json.dumps(dict(kind="busy" if kind else "sleep",request_ns=lag,
+        assert direct_stale<=min(direct_zero,direct_under)
+        assert only_sched+both==low_delta+high_delta
+        assert only_direct+both==direct_under+direct_over
+        assert len(samples)==len(direct_samples)>=only_direct+both+only_sched
+        print("CLOCK_CASE",json.dumps(dict(
+            direct_zero=direct_zero,direct_silent_busy=direct_stale,direct_p50_ns=q(direct_samples,50),
+            direct_under_by_250us=direct_under,direct_over_by_250us=direct_over,
+            only_sched=only_sched,only_direct=only_direct,both=both,
+            kind="busy" if kind else "sleep",request_ns=lag,
             trials=N,covered=len(samples),partial=N-len(samples)-uncertain,clock_disagreement=uncertain,
             cpu_p50_ns=q(used,50),cpu_p99_ns=q(used,99),charged_p50_ns=q(samples,50),zero=zero,
             silent_busy=stale,under_by_250us=low_delta,over_by_250us=high_delta,wait_updates=waited),
             sort_keys=True))
-print("PROBE_COMPLETE paired=1000 conditions=10 cadence_target_ns=200000 original_cause=unknown")
+print("PROBE_COMPLETE own_thread_clock=1 paired=1000 conditions=10 cadence_target_ns=200000 original_cause=unknown")
 METER
 check_inputs
 echo "752 inputs verified after $1"
