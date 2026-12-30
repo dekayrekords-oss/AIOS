@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 test "$#" = 1 && test "$1" = package
 cd "$GITHUB_WORKSPACE"
-echo "c9f26242face56c454b1fc42a612e2548812a83ec5fbaa564c0d45e0b6bf70bf  tests/robot-stability/runner.py" | sha256sum --check
+echo "8751536dd8d1e4933cc7f4a248c66b5024b7f9eb699a36d702939bc68c161964  tests/robot-stability/runner.py" | sha256sum --check
 python3 -I -B tests/robot-stability/runner.py package
 shopt -s nullglob
 directories=("$RUNNER_TEMP"/virtual-*/aios-host.*/output)

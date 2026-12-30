@@ -7,7 +7,7 @@ echo "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3  tests/ro
 echo "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d  tests/robot-stability/witness.py" | sha256sum --check
 echo "22c62c63ecd99fff553853d46f6d5894314d48d3600f022844fec13eaf6e85c6  tests/robot-stability/nv_capture.py" | sha256sum --check
 echo "4178ec8a062b825589c7df785f3ddb337eaa87378849548aabea1d8240d1dac8  tests/robot-stability/nv_monitor.py" | sha256sum --check
-echo "c9f26242face56c454b1fc42a612e2548812a83ec5fbaa564c0d45e0b6bf70bf  tests/robot-stability/runner.py" | sha256sum --check
+echo "8751536dd8d1e4933cc7f4a248c66b5024b7f9eb699a36d702939bc68c161964  tests/robot-stability/runner.py" | sha256sum --check
 echo "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4  tests/robot-stability/observer.py" | sha256sum --check
 echo "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124  tests/robot-stability/recovery.py" | sha256sum --check
 echo "1ee378e9373c9d819ee0c0460895501a6571246075a722279ee7b7136d3ba4c9  tests/robot-stability/attention.rs" | sha256sum --check

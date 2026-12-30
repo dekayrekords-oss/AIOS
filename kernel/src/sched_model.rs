@@ -634,3 +634,203 @@ pub const fn canonical_user(addr: u64) -> bool {
 pub const fn pages_needed(bytes: u64, page: u64) -> u64 {
     bytes.div_ceil(page)
 }
+
+/// Optional aggregate CPU reservation. The caller holds the scheduler lock.
+/// A reservation has one owner at a time across all threads and CPUs. Moving
+/// the ledger to a replacement worker preserves the entire charge history.
+pub mod cpu_budget {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Limit {
+        period: u64,
+        quota: u64,
+        mask: u32,
+    }
+
+    impl Limit {
+        pub fn new(period: u64, quota: u64, mask: u64, eligible: u32) -> Option<Self> {
+            let raw = u32::try_from(mask).ok()?;
+            let mask = if raw == 0 { eligible } else { raw & eligible };
+            if quota == 0 || quota > period || period > i64::MAX as u64 || mask == 0 {
+                return None;
+            }
+            Some(Self { period, quota, mask })
+        }
+
+        pub const fn mask(self) -> u32 {
+            self.mask
+        }
+
+        fn permits(self, cpu: usize) -> bool {
+            cpu < 32 && self.mask & (1u32 << cpu) != 0
+        }
+    }
+
+    /// Only exact, generation-qualified members of the caller's group.
+    pub fn requested_thread(selector: u64, caller: u64, member: u64) -> bool {
+        let target = if selector == 0 { caller } else { selector };
+        let valid = |id: u64| id >> 32 != 0 && (id as u32) > 0 && (id as u32) < super::MAX_THREADS as u32;
+        valid(caller) && valid(member) && member == target
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Running {
+        thread: u64,
+        cpu: usize,
+        local: u64,
+        global: u64,
+    }
+
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub struct Usage {
+        pub dispatches: u64,
+        pub charges: u64,
+        pub cap_hits: u64,
+        pub overruns: u64,
+        pub elapsed: u64,
+        pub charged: u64,
+        pub periods: u64,
+    }
+
+    // Deliberately neither Clone nor Copy. There is only one ledger, even
+    // between supervisor incarnations. Time in a previous period cannot be
+    // reclaimed by calling the syscall again or changing CPU.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Budget {
+        limit: Limit,
+        pinned: bool,
+        phase: u64,
+        debit: u128,
+        active: Option<Running>,
+        usage: Usage,
+    }
+
+    impl Budget {
+        pub fn new(limit: Limit, pinned: bool, now: u64) -> Self {
+            Self {
+                limit,
+                pinned,
+                phase: now,
+                debit: 0,
+                active: None,
+                usage: Usage::default(),
+            }
+        }
+
+        pub const fn mask(&self) -> u32 {
+            self.limit.mask
+        }
+
+        pub const fn pinned(&self) -> bool {
+            self.pinned
+        }
+
+        pub const fn idle(&self) -> bool {
+            self.active.is_none()
+        }
+
+        pub const fn usage(&self) -> Usage {
+            self.usage
+        }
+
+        /// Keep original phase, outstanding debt and the live dispatch.
+        pub fn tighten(&mut self, next: Limit, thread: u64) -> bool {
+            if self.pinned
+                || next.period != self.limit.period
+                || next.quota > self.limit.quota
+                || next.mask & !self.limit.mask != 0
+                || self.active.is_none_or(|r| r.thread != thread)
+            {
+                return false;
+            }
+            self.limit = next;
+            true
+        }
+
+        // Replenishment has a fixed phase. Subtract exactly one allowance
+        // per elapsed period and discard unused credit. A delayed return can
+        // incur multiple periods of debt. No per-tick loop on a long sleep.
+        fn projected(&self, now: u64) -> Option<(u64, u128)> {
+            let age = now.wrapping_sub(self.phase);
+            if age > i64::MAX as u64 {
+                return None;
+            }
+            let periods = age / self.limit.period;
+            let paid = u128::from(periods) * u128::from(self.limit.quota);
+            Some((periods, self.debit.saturating_sub(paid)))
+        }
+
+        pub fn remaining(&self, now: u64) -> u64 {
+            if !self.idle() {
+                return 0;
+            }
+            self.projected(now).map_or(0, |(_, debit)| {
+                u128::from(self.limit.quota).saturating_sub(debit) as u64
+            })
+        }
+
+        pub fn eligible(&self, cpu: usize, now: u64) -> bool {
+            self.limit.permits(cpu) && self.remaining(now) != 0
+        }
+
+        pub fn start(&mut self, thread: u64, cpu: usize, local: u64, now: u64) -> bool {
+            if !requested_thread(0, thread, thread) || !self.eligible(cpu, now) {
+                return false;
+            }
+            let Some((periods, debit)) = self.projected(now) else {
+                return false;
+            };
+            self.phase = self.phase.wrapping_add(periods * self.limit.period);
+            self.debit = debit;
+            self.usage.periods = self.usage.periods.saturating_add(periods);
+            self.active = Some(Running { thread, cpu, local, global: now });
+            self.usage.dispatches = self.usage.dispatches.saturating_add(1);
+            true
+        }
+
+        /// Global time advances on CPU 0. A local timer may run ahead. Use
+        /// the larger elapsed amount, including a delayed syscall return.
+        pub fn due(&self, thread: u64, cpu: usize, local: u64, now: u64) -> bool {
+            let Some(r) = self.active else { return true };
+            let elapsed = local.wrapping_sub(r.local).max(now.wrapping_sub(r.global));
+            r.thread != thread || cpu != r.cpu || !self.limit.permits(cpu)
+                || now.wrapping_sub(self.phase) >= self.limit.period
+                || self.debit.saturating_add(u128::from(elapsed)) >= u128::from(self.limit.quota)
+        }
+
+        pub fn finish(&mut self, thread: u64, cpu: usize, local: u64, now: u64) -> bool {
+            let Some(r) = self.active else { return false };
+            if r.thread != thread || r.cpu != cpu {
+                return false;
+            }
+            let elapsed = local.wrapping_sub(r.local).max(now.wrapping_sub(r.global));
+            if elapsed > i64::MAX as u64 || now.wrapping_sub(self.phase) > i64::MAX as u64 {
+                return false;
+            }
+            let charge = elapsed.max(1);
+            self.debit = self.debit.saturating_add(u128::from(charge));
+            let cap = u128::from(self.limit.quota);
+            self.usage.elapsed = self.usage.elapsed.saturating_add(elapsed);
+            self.usage.charged = self.usage.charged.saturating_add(charge);
+            self.usage.charges = self.usage.charges.saturating_add(1);
+            if self.debit >= cap {
+                self.usage.cap_hits = self.usage.cap_hits.saturating_add(1);
+            }
+            if self.debit > cap {
+                self.usage.overruns = self.usage.overruns.saturating_add(1);
+            }
+            // Any part that actually ran after a boundary is charged to
+            // the current window too, even with unused previous allowance.
+            let age = now.wrapping_sub(self.phase);
+            let periods = age / self.limit.period;
+            if periods != 0 {
+                let tail = age % self.limit.period;
+                let paid = u128::from(periods) * cap;
+                self.debit = self.debit.saturating_sub(paid).max(u128::from(tail));
+                self.phase = now.wrapping_sub(tail);
+                self.usage.periods = self.usage.periods.saturating_add(periods);
+            }
+            self.active = None;
+            true
+        }
+    }
+}

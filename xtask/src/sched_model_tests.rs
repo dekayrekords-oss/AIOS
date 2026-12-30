@@ -1154,3 +1154,216 @@ fn higher_class_overrides_slice_left_without_bypassing_guards() {
         false
     ));
 }
+
+// Reservation behavior is exercised through the very same module as the
+// kernel. The slow oracle below advances one tick at a time.
+mod cpu_budget_cases {
+    use super::sched_model::cpu_budget::{requested_thread, Budget, Limit};
+    use super::sched_model::MAX_THREADS;
+
+    fn handle(slot: u16, generation: u32) -> u64 {
+        (u64::from(generation) << 32) | u64::from(slot)
+    }
+
+    fn limit(period: u64, quota: u64) -> Limit {
+        Limit::new(period, quota, 0, 0b111).unwrap()
+    }
+
+    #[test]
+    fn widths_and_generation_are_exact() {
+        let t = handle(1, 4);
+        let b = handle(2, 7);
+        assert!(requested_thread(0, t, t));
+        assert!(requested_thread(b, t, b));
+        for bad in [1, 2, t | (1 << 16), t | (1 << 31), handle(1, 3), u64::MAX] {
+            assert!(!requested_thread(bad, t, t));
+        }
+        for bad in [0, 1, handle(0, 4), handle(MAX_THREADS as u16, 3), u64::MAX] {
+            assert!(!requested_thread(0, bad, bad));
+        }
+        for (p, q, m, eligible) in [
+            (0, 0, 1, 1), (32, 0, 1, 1), (4, 5, 1, 1), (1, 1, 0, 0),
+            (32, 4, 2, 1), (32, 4, 1u64 << 32 | 1, 1), (u64::MAX, 1, 1, 1)
+        ] {
+            assert_eq!(Limit::new(p, q, m, eligible), None);
+        }
+        assert_eq!(limit(5, 5).mask(), 7);
+        assert_eq!(Limit::new(1, 1, 6, 3).unwrap().mask(), 2);
+    }
+
+    #[test]
+    fn repeated_and_tighter_requests_never_reset_the_charge() {
+        let t = handle(1, 1);
+        let mut b = Budget::new(limit(20, 6), false, 0);
+        assert!(b.start(t, 0, 100, 0) && b.finish(t, 0, 103, 3));
+        assert!(b.start(t, 1, 0, 4));
+        for _ in 0..256 {
+            assert!(b.tighten(limit(20, 6), t));
+            assert!(!b.due(t, 1, 2, 6));
+            assert!(b.due(t, 1, 3, 7));
+        }
+        assert!(!b.tighten(limit(20, 3), handle(1, 2)));
+        assert!(!b.tighten(limit(20, 7), t));
+        assert!(!b.tighten(limit(21, 5), t));
+        assert!(b.tighten(Limit::new(20, 4, 2, 7).unwrap(), t));
+        assert!(!b.tighten(limit(20, 4), t));
+        assert!(b.due(t, 1, 1, 5));
+        assert!(b.finish(t, 1, 1, 5));
+        assert!(!b.tighten(limit(20, 4), t));
+        assert_eq!(b.remaining(19), 0);
+        assert!(!b.eligible(0, 20));
+        assert!(b.eligible(1, 20));
+        assert_eq!(b.remaining(20), 4);
+        assert_eq!(b.usage().charged, 4);
+    }
+
+    #[test]
+    fn generation_crash_and_replacement_preserve_group_debt() {
+        let mut b = Budget::new(limit(100, 8), true, 20);
+        let before = handle(1, 41);
+        let after = handle(1, 42);
+        assert!(b.pinned() && b.start(before, 0, 9, 20));
+        assert!(!b.tighten(limit(100, 8), before));
+        assert!(!b.tighten(limit(100, 1), before));
+        assert!(!b.finish(after, 0, 17, 28));
+        assert!(!b.finish(before, 1, 17, 28));
+        assert!(!b.idle() && !b.start(after, 1, 0, 27));
+        assert!(b.finish(before, 0, 19, 30));
+        assert!(!b.finish(before, 0, 19, 30));
+        let mut replacement = b;
+        assert!(!replacement.start(after, 2, 0, 119));
+        assert_eq!(replacement.remaining(120), 6);
+        assert!(replacement.start(after, 2, 1, 121));
+        assert!(!replacement.finish(before, 2, 2, 122));
+        assert!(replacement.finish(after, 2, 7, 127));
+        let u = replacement.usage();
+        assert_eq!((u.dispatches, u.charges, u.cap_hits, u.overruns, u.charged), (2, 2, 2, 1, 16));
+        assert_eq!(replacement.remaining(219), 0);
+        assert_eq!(replacement.remaining(220), 8);
+    }
+
+    #[test]
+    fn fanout_and_voluntary_requeues_cannot_multiply_allowance() {
+        let mut b = Budget::new(limit(100, 5), true, 0);
+        for i in 0..5 {
+            let active = handle(i + 1, 7);
+            assert!(b.start(active, 0, 3, 0));
+            for peer in 1..MAX_THREADS {
+                for cpu in 0..3 {
+                    assert!(!b.start(handle(peer as u16, 7), cpu, 3, 0));
+                }
+            }
+            assert!(b.finish(active, 0, 3, 0));
+        }
+        for i in 1..MAX_THREADS {
+            assert!(!b.start(handle(i as u16, 7), 2, 900, 99));
+        }
+        assert_eq!(b.remaining(100), 5);
+        assert_eq!(b.remaining(1_000_000), 5);
+        assert_eq!((b.usage().charged, b.usage().elapsed), (5, 0));
+    }
+
+    #[test]
+    fn clock_domains_and_wrapped_periods_account_every_tick() {
+        let t = handle(1, 3);
+        let mut b = Budget::new(limit(10, 3), true, u64::MAX - 8);
+        assert!(!b.eligible(32, u64::MAX - 8));
+        assert!(b.start(t, 1, u64::MAX - 1, u64::MAX - 1));
+        assert!(!b.due(t, 1, u64::MAX, u64::MAX));
+        assert!(b.due(t, 1, 0, 1));
+        assert!(b.finish(t, 1, 1, 2));
+        assert_eq!(b.remaining(2), 2);
+        assert!(b.start(t, 2, 400, 2));
+        assert!(b.due(t, 2, 402, 2));
+        assert!(b.finish(t, 2, 402, 2));
+        assert!(!b.eligible(2, 10));
+        assert_eq!(b.remaining(11), 3);
+        assert!(!b.eligible(2, 0));
+        assert!(b.start(t, 2, 902, 11));
+        assert!(!b.finish(t, 2, 901, 11));
+        assert!(!b.eligible(1, 100));
+        assert!(b.finish(t, 2, 903, 14));
+        assert_eq!(b.usage().charged, 9);
+    }
+
+    #[test]
+    fn aggregate_debits_match_independent_tick_oracle() {
+        let mut seed = 0x736e_d7a3_0198_4021u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 33
+        };
+        let mut cases = 0;
+        for period in 1..=24 {
+            for quota in 1..=period {
+                let mut b = Budget::new(limit(period, quota), true, 0);
+                let (mut now, mut debt, mut billed, mut admits) = (0u64, 0u64, 0u64, 0u64);
+                for step in 0..500 {
+                    for _ in 0..random() % (period * 3 + 1) {
+                        now += 1;
+                        if now % period == 0 {
+                            debt = debt.saturating_sub(quota);
+                        }
+                    }
+                    let cpu = (random() % 5) as usize;
+                    let t = handle(1 + (random() % 8) as u16, 1 + step / 7);
+                    let gap = random() % (period * 3 + 1);
+                    let ok = cpu < 3 && debt < quota;
+                    assert_eq!(b.remaining(now), quota.saturating_sub(debt));
+                    assert_eq!(b.start(t, cpu, 1000, now), ok);
+                    if ok {
+                        admits += 1;
+                        assert!(!b.start(t, cpu, 1001, now + 1));
+                        let expect_due = gap + debt >= quota || now % period + gap >= period;
+                        assert_eq!(b.due(t, cpu, 1000 + gap, now + gap), expect_due);
+                        for _ in 0..gap {
+                            now += 1;
+                            debt += 1;
+                            if now % period == 0 {
+                                debt = debt.saturating_sub(quota);
+                            }
+                        }
+                        debt += u64::from(gap == 0);
+                        billed += gap.max(1);
+                        assert!(b.finish(t, cpu, 1000 + gap, now));
+                    }
+                    let u = b.usage();
+                    assert_eq!((u.dispatches, u.charges, u.charged), (admits, admits, billed));
+                    assert_eq!(b.remaining(now), quota.saturating_sub(debt));
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 150_000);
+    }
+
+    #[test]
+    fn sustained_mixed_ready_queue_keeps_control_and_foreground_live() {
+        let mut b = Budget::new(limit(100, 12), true, 0);
+        let mut total = [0u32; 3];
+        for window in 0..4_000 {
+            let mut counts = [0u32; 3];
+            for slot in 0..100 {
+                let tick = window * 100 + slot;
+                if slot % 5 == 0 {
+                    counts[0] += 1;
+                } else {
+                    let t = handle(1 + (slot % 8) as u16, 1 + (tick / 317) as u32);
+                    if b.start(t, (slot % 3) as usize, tick, tick) {
+                        assert!(b.finish(t, (slot % 3) as usize, tick + 1, tick + 1));
+                        counts[2] += 1;
+                    } else {
+                        counts[1] += 1;
+                    }
+                }
+            }
+            assert_eq!(counts, [20, 68, 12]);
+            for i in 0..3 {
+                total[i] += counts[i];
+            }
+        }
+        assert_eq!(total, [80_000, 272_000, 48_000]);
+        let u = b.usage();
+        assert_eq!((u.overruns, u.cap_hits, u.charges), (0, 4_000, 48_000));
+    }
+}
