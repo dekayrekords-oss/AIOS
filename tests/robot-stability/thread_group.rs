@@ -355,7 +355,7 @@ mod traces {
         assert!(b.approve(Desk,4,&pending).is_err());
         assert!(b.request(a).save(grant,None,b"bad",3,false,||false).is_err());
         let new=b.bind(subject).unwrap();
-        assert_ne!(a,new);
+        assert!(a != new);
         assert!(b.request(new).save(grant,None,b"bad",3,false,||false).is_err());
         let shown=b.present(Desk,4,new,Right::Create,b"demo",4,50).unwrap();
         let own=b.approve(Desk,4,&shown).unwrap();
