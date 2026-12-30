@@ -1287,6 +1287,23 @@ mod cpu_budget_cases {
     }
 
     #[test]
+    fn unused_credit_expires_at_the_first_partial_period() {
+        let t = handle(2, 1);
+        for local_elapsed in [4, 5, 6] {
+            let mut b = Budget::new(limit(3, 2), true, 0);
+            assert!(b.start(t, 0, 1000, 38));
+            assert!(b.finish(t, 0, 1000 + local_elapsed, 43));
+            // The interval covers 1, 3 and 1 ticks in successive windows.
+            // The first window has one unused tick that cannot pay later debt.
+            assert_eq!(b.remaining(43), 0);
+            assert_eq!(b.remaining(44), 0);
+            assert_eq!(b.remaining(45), if local_elapsed == 6 { 1 } else { 2 });
+            assert_eq!(b.usage().overruns, 1);
+            assert_eq!(b.usage().charged, local_elapsed.max(5));
+        }
+    }
+
+    #[test]
     fn aggregate_debits_match_independent_tick_oracle() {
         let mut seed = 0x736e_d7a3_0198_4021u64;
         let mut random = || {

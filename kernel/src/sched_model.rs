@@ -807,25 +807,35 @@ pub mod cpu_budget {
                 return false;
             }
             let charge = elapsed.max(1);
-            self.debit = self.debit.saturating_add(u128::from(charge));
             let cap = u128::from(self.limit.quota);
+            let age = now.wrapping_sub(self.phase);
+            let periods = age / self.limit.period;
+            let until_edge = self.limit.period - r.global.wrapping_sub(self.phase);
+            let remaining = cap.saturating_sub(self.debit) as u64;
             self.usage.elapsed = self.usage.elapsed.saturating_add(elapsed);
             self.usage.charged = self.usage.charged.saturating_add(charge);
             self.usage.charges = self.usage.charges.saturating_add(1);
-            if self.debit >= cap {
+            if charge >= remaining {
                 self.usage.cap_hits = self.usage.cap_hits.saturating_add(1);
             }
-            if self.debit > cap {
+            if charge > remaining.min(until_edge) {
                 self.usage.overruns = self.usage.overruns.saturating_add(1);
             }
-            // Any part that actually ran after a boundary is charged to
-            // the current window too, even with unused previous allowance.
-            let age = now.wrapping_sub(self.phase);
-            let periods = age / self.limit.period;
-            if periods != 0 {
-                let tail = age % self.limit.period;
-                let paid = u128::from(periods) * cap;
-                self.debit = self.debit.saturating_sub(paid).max(u128::from(tail));
+            if periods == 0 {
+                self.debit = self.debit.saturating_add(u128::from(charge));
+            } else {
+                // Settle the first partial period before charging subsequent
+                // full periods. Old unused allowance expires at that first
+                // edge. Debt, in contrast, must survive every boundary.
+                let period = self.limit.period;
+                let first = self.debit.saturating_add(u128::from(until_edge));
+                let full = u128::from(periods - 1) * u128::from(period - self.limit.quota);
+                let tail = age % period;
+                let extra = charge - now.wrapping_sub(r.global);
+                self.debit = first.saturating_sub(cap)
+                    .saturating_add(full)
+                    .saturating_add(u128::from(tail))
+                    .saturating_add(u128::from(extra));
                 self.phase = now.wrapping_sub(tail);
                 self.usage.periods = self.usage.periods.saturating_add(periods);
             }
