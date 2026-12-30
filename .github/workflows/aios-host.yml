@@ -10,7 +10,7 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/servo-147-stagea2'
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/servo-147-stagea2r2'
     name: B147 host / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -311,7 +311,12 @@ jobs:
           need(not triple.exists(),"occupied kernel output")
           log=run("kernel-build",["cargo","build","--frozen","--release","-p","aios-kernel","--target","x86_64-unknown-uefi"])
           need("unexpected `cfg` condition" not in log,"undeclared cfg")
-          efi=read(triple/"aios-kernel.efi")
+          uplift=triple/"aios-kernel.efi"
+          linked=sorted((triple/"deps").glob("aios_kernel-*.efi"))
+          need(len(linked)==1,"kernel deps image")
+          a,b=uplift.lstat(),linked[0].lstat()
+          need(uplift.resolve()==uplift and linked[0].resolve()==linked[0] and stat.S_ISREG(a.st_mode) and a.st_nlink==2 and (a.st_dev,a.st_ino)==(b.st_dev,b.st_ino),"kernel image link")
+          efi=uplift.read_bytes()
           need(efi.startswith(b"MZ"),"kernel image")
           info=sorted((triple/"deps").glob("aios_kernel-*.d"))
           need(len(info)==1,"kernel dep-info")
