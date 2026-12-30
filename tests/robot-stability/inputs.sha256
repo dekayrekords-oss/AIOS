@@ -138,7 +138,7 @@ c894f0c7ad854f26a0d7b144a4d510b86b1d7f279a70e27e378bda7136d20487  revision-f/sou
 c0266115e1d74a27f61bd271b2e4e6d7da616bb6d7f8de829b655b5241d74415  revision-f/source/kernel/src/desktop/llm_bridge/helper.rs
 5008c6c9d1ec9b29d13f33a365c2540494590600244a09d32c008a438407f50d  revision-f/source/kernel/src/desktop/llm_bridge/protocol.rs
 5ad1c3fd463b10ccce5b9b607289c9f595a1d8418f8d49edf77be0eb182af4e4  revision-f/source/kernel/src/desktop/llm_bridge/stop.rs
-fe3d2a4c61aec48e39db2067e6dfde0fd988f493f1f026e72a96205d571d4be2  revision-f/source/kernel/src/desktop/llm_bridge_glue.rs
+49984f807fafa5cfab03292ed49f81ca4265735cc4f4224afad8a2059a1f934e  revision-f/source/kernel/src/desktop/llm_bridge_glue.rs
 826acccf7400a5220164e8060b92891ec0e1eec5644641dbe17ea3f7c2445566  revision-f/source/kernel/src/desktop/llm_bridge_recovery.rs
 33ca641a74cc8cc47e1f741ac60d02337ae533a617daab608d9a1d655ee6018e  revision-f/source/kernel/src/desktop/llm_start_gate.rs
 abbae66181574d0f3359fdc45e9b2d9dc0df06ca536fa9645314f853c11c6c76  revision-f/source/kernel/src/desktop/local_assistant.rs
@@ -337,7 +337,7 @@ d4dbeb88a6347eff08bb34c95c1324332c148f3598610215b2e4cbce0702fa4f  revision-f/sou
 2f7fd8ac5b45db11a84aebc2f2d9d391061da6ab41a57202448689b8f84bb27d  revision-f/source/sdk/m2_gguf/Cargo.toml
 945e2dd5b91ca36d9c0fbfe24c7278767e67beed74efc621c132582f27124bfe  revision-f/source/sdk/m2_gguf/examples/qwen_forward.rs
 1e33a078a266b48a2f4926fb044dfa35909aa8903cfa4e8a2fe08c9f50769016  revision-f/source/sdk/m2_gguf/src/error.rs
-b5f296131e88146b230be1113ae1b2710f04963ad1ab55b2bd3d767f2770ac46  revision-f/source/sdk/m2_gguf/src/fixture.rs
+e62bd492470ae8260d9794af038de3842b34d701eb8a941fb715c85a13a7cdfa  revision-f/source/sdk/m2_gguf/src/fixture.rs
 5e84a328933495d3682a543d029fab494e983699c43cf91c55ab6542406d6d0f  revision-f/source/sdk/m2_gguf/src/gguf.rs
 516eb504895931deafd4c640f94e7155d12f0733856b49d40b3f08e464491801  revision-f/source/sdk/m2_gguf/src/kv.rs
 a3778d04d4b9fbcadfb667223694ede12dc7c8fd14d808cdef51ef6f78b2c332  revision-f/source/sdk/m2_gguf/src/lib.rs
@@ -705,7 +705,7 @@ e55b052d11ceb97213897ba8ddabfbc1dfd7e827a49e3a8b538fe0e6e54a31cb  revision-f/sou
 be5d54e94205ad5cc4b926f689c33b80286c4c07193e1dd25db72d1a34fa5c0c  revision-f/source/user/m1_rt_ctrl/src/vision.rs
 2a7b5516b76c7d6dbd8ad5d5b8b8abf1882e59de06441c0c9a3a813ee051bb4f  revision-f/source/user/m2_llm_worker/Cargo.toml
 22d2902cf360da6e9d879d5351b0a272fcf3b1d9ffb6ca3861612fb405a631f0  revision-f/source/user/m2_llm_worker/build.rs
-ef004c1fc1179b8a83f72f3377cb0906070d2dd8aa5e812f691a96f40897fa59  revision-f/source/user/m2_llm_worker/src/main.rs
+73ad5ab3c47a94fb5398874aa0bbc1230e0c65f8134734fef3806a27ea26f297  revision-f/source/user/m2_llm_worker/src/main.rs
 09fa50c25d0e0d0e86aa7598d8bc0c03c5476915a601d1aa929a68af68984fc5  revision-f/source/user/noncanonical_pointer/Cargo.toml
 d3167ad455812c6ca901cc939cfd24582e8f57d81030d29c23ab85f3bc2d31fa  revision-f/source/user/noncanonical_pointer/src/main.rs
 1bd63c1ceb241fe3cec58817f892d38800b031009696514dec8741928f7d73b9  revision-f/source/user/nx_execution/Cargo.toml

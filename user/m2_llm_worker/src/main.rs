@@ -99,8 +99,8 @@ struct Loaded<'a> {
     cfg: ModelConfig,
 }
 
-/// The one model-loading seam. A future M2-3 streaming loader reads the disk
-/// GGUF into a quota-bounded SHM region here; callers do not change.
+/// Embedded four-token demo for legacy M2 and desktop par. The opt-in
+/// status path has a separate exact-file loader and can never call this.
 fn load_model(buf: &mut [u8]) -> Result<Loaded<'_>, Error> {
     let bytes = tiny_gguf(buf)?;
     let gguf = Gguf::parse(bytes)?;
@@ -1312,6 +1312,174 @@ fn step_par(
     Ok(())
 }
 
+// BEGIN STATUS CORE
+// Host coverage extracts this complete module. No OS calls, allocator,
+// grant acquisition, actuation or demo fallback are available here.
+mod status {
+    use aios_bus::m2::{
+        prompt_len, with_prompt_len, LlmRequest, LlmResponse, NO_STOP_TOKEN, RESP_STATUS_ERROR,
+    };
+    use aios_gguf::fixture::{status as reference, STATUS_BYTES};
+    use aios_gguf::model::{argmax, build_rope};
+    use aios_gguf::{forward, CpuCaps, Gguf, KvCache, ScratchLayout, Tokenizer};
+
+    const MODEL: &[u8] = b"/data/STATUS.GGUF";
+    const CTX: usize = 16;
+
+    // No partial reads, trailing data, implicit zero fill or unchecked close.
+    // Only the caller's private copy is consumed by the model.
+    fn read_exact(
+        out: &mut [u8],
+        open: impl FnOnce(&[u8]) -> Option<u64>,
+        mut read: impl FnMut(u64, &mut [u8]) -> Option<usize>,
+        close: impl FnOnce(u64) -> bool,
+    ) -> Option<()> {
+        let handle = open(MODEL)?;
+        let count = (|| {
+            let mut at = 0;
+            while at < out.len() {
+                let n = read(handle, &mut out[at..])?;
+                if n == 0 || n > out.len() - at {
+                    return None;
+                }
+                at += n;
+            }
+            read(handle, &mut [0])
+        })();
+        if !close(handle) || count != Some(0) {
+            return None;
+        }
+        let mut known = [0; STATUS_BYTES];
+        (reference(&mut known).ok()? == out).then_some(())
+    }
+
+    fn classify<'a>(bytes: &'a [u8], req: &LlmRequest) -> Option<&'a [u8]> {
+        let len = prompt_len(req.flags);
+        if req.flags != with_prompt_len(0, len)? || req.max_tokens != 1
+            || req.stop_token != NO_STOP_TOKEN || len > req.prompt.len()
+            || req.prompt[len..].iter().any(|&b| b != 0)
+        {
+            return None;
+        }
+        let prompt = core::str::from_utf8(&req.prompt[..len]).ok()?;
+        let gguf = Gguf::parse(bytes).ok()?;
+        let cfg = gguf.config().ok()?;
+        cfg.validate().ok()?;
+        let words = Tokenizer::new(&gguf).ok()?;
+        let mut ids = [0; CTX];
+        ids[0] = words.bos()?;
+        let mut n = 1;
+        for word in prompt.split_ascii_whitespace() {
+            if n >= CTX - 1 {
+                return None;
+            }
+            // Special and output-only tokens are never legal inputs.
+            ids[n] = (8..words.vocab_size()).find(|&id| {
+                words.token(id).is_ok_and(|w| w.eq_ignore_ascii_case(word.as_bytes()))
+            })?;
+            n += 1;
+        }
+        if n == 1 {
+            return None;
+        }
+        ids[n] = 3; // Every query ends at <class>, independent of the prompt.
+        let mut scratch_buf = [0.0; 128];
+        let mut scratch = ScratchLayout::new(&cfg, CTX).ok()?.split(&mut scratch_buf).ok()?;
+        let (mut cos, mut sin) = ([0.0; 64], [0.0; 64]);
+        let rope = build_rope(&cfg, CTX, &mut cos, &mut sin).ok()?;
+        let (mut pk, mut pv, mut dk, mut dv) = ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]);
+        let (mut ek, mut ev) = ([0.0; 4 * CTX], [0.0; 4 * CTX]);
+        let mut kv = KvCache::new(
+            &cfg, &mut pk, &mut pv, &mut dk, &mut dv, &mut ek, &mut ev, 1, 1, CTX,
+        ).ok()?;
+        for (pos, &id) in ids[..=n].iter().enumerate() {
+            forward(&gguf, &cfg, id, pos, &mut kv, &mut scratch, &rope, CpuCaps::BASELINE).ok()?;
+        }
+        let win = argmax(scratch.logits).ok()?;
+        let best = scratch.logits[win];
+        if !(4..8).contains(&win) || best <= 0.0
+            || (4..8).any(|i| i != win && best - scratch.logits[i] < 0.01)
+        {
+            return None;
+        }
+        words.token(win).ok()
+    }
+
+    pub(super) fn reply(
+        req: &LlmRequest,
+        open: impl FnOnce(&[u8]) -> Option<u64>,
+        read: impl FnMut(u64, &mut [u8]) -> Option<usize>,
+        close: impl FnOnce(u64) -> bool,
+    ) -> Option<LlmResponse> {
+        let mut file = [0; STATUS_BYTES];
+        let (text, count): (&[u8], u32) = if read_exact(&mut file, open, read, close).is_none() {
+            (b"model unavailable", 0)
+        } else if let Some(answer) = classify(&file, req) {
+            (answer, 1)
+        } else {
+            (b"no classification", 0)
+        };
+        let mut resp = LlmResponse::final_reply(
+            req.req_id, req.trace_id, req.seq_id, count, 0, 0, 0, text,
+        ).ok()?;
+        if count == 0 {
+            resp.status = RESP_STATUS_ERROR;
+        }
+        Some(resp)
+    }
+}
+// END STATUS CORE
+
+// The trusted supervisor supplies four distinct, correctly sized M2 grants.
+// As in par, the request tail is exclusive, and the response pair is fresh
+// and single writer. There is no desktop switch to supply these to status.
+fn worker_io(
+    [req_data_h, req_tail_h, resp_data_h, resp_tail_h]: [u64; 4],
+) -> Result<(RingSubscriber, RingPublisher), isize> {
+    let req_cfg = topic_config(TOPIC_LLM_REQUEST).ok_or(3isize)?;
+    let requests = unsafe {
+        RingSubscriber::open_sized(
+            req_data_h,
+            req_cfg.required_bytes().map_err(|_| 3isize)?,
+            req_tail_h,
+            Some(SchemaExpectation::new(
+                aios_bus::m2::LLM_REQUEST_SCHEMA_ID,
+                aios_bus::m2::SCHEMA_VERSION,
+            )),
+        )
+    }.map_err(|_| 6isize)?;
+    let resp_cfg = topic_config(TOPIC_LLM_RESPONSE).ok_or(3isize)?;
+    let publisher = RingPublisher::open(
+        resp_data_h,
+        resp_cfg.required_bytes().map_err(|_| 3isize)?,
+        resp_tail_h,
+        resp_cfg,
+    ).map_err(|_| 7isize)?;
+    Ok((requests, publisher))
+}
+
+// Explicit, advisory-only, one prequeued request. No snapshot, delta, output
+// control or metric grants. Invalid model or input publishes zero tokens and
+// exits nonzero. Timings stay zero because this is no throughput benchmark.
+fn status_once(handles: [u64; 4]) -> isize {
+    let (requests, mut publisher) = match worker_io(handles) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+    let Some(req) = read_par_request(&requests, &mut [0; LlmRequest::BYTES]) else {
+        return 8;
+    };
+    let Some(resp) = status::reply(&req, file_open, file_read, handle_close) else {
+        return 9;
+    };
+    let mut raw = [0; LlmResponse::BYTES];
+    let ok = resp.status == RESP_STATUS_DONE;
+    if resp.to_bytes(&mut raw).is_err() || publisher.publish(&raw, clock_ns(), req.trace_id).is_err() {
+        return 10;
+    }
+    if ok { 0 } else { 11 }
+}
+
 /// `par`: one model load, as many sequences as the arena holds, and
 /// each request streamed as it decodes.
 ///
@@ -1357,37 +1525,11 @@ fn par(
         }
     }
 
-    let req_cfg = match topic_config(TOPIC_LLM_REQUEST) {
-        Some(c) => c,
-        None => return 3,
-    };
-    let requests_sub = match unsafe {
-        RingSubscriber::open_sized(
-            req_data_h,
-            req_cfg.required_bytes().unwrap_or(0),
-            req_tail_h,
-            Some(SchemaExpectation::new(
-                aios_bus::m2::LLM_REQUEST_SCHEMA_ID,
-                aios_bus::m2::SCHEMA_VERSION,
-            )),
-        )
-    } {
-        Ok(s) => s,
-        Err(_) => return 6,
-    };
-    let resp_cfg = match topic_config(TOPIC_LLM_RESPONSE) {
-        Some(c) => c,
-        None => return 3,
-    };
-    let mut resp_pub = match RingPublisher::open(
-        resp_data_h,
-        resp_cfg.required_bytes().unwrap_or(0),
-        resp_tail_h,
-        resp_cfg,
-    ) {
-        Ok(p) => p,
-        Err(_) => return 7,
-    };
+    let (requests_sub, mut resp_pub) =
+        match worker_io([req_data_h, req_tail_h, resp_data_h, resp_tail_h]) {
+            Ok(pair) => pair,
+            Err(code) => return code,
+        };
 
     let mut model_buf = [0u8; 4096];
     let loaded = match load_model(&mut model_buf) {
@@ -2419,6 +2561,21 @@ pub extern "C" fn prog_main(argc: isize, argv: *const *const u8) -> isize {
     }
     let mode = unsafe { arg_str(argv, 1) };
     match mode {
+        "status" if argc == 6 => {
+            let mut handles = [0u64; 4];
+            for i in 0..4 {
+                let digits = unsafe { arg_str(argv, i + 2) };
+                if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return 2;
+                }
+                let Ok(h) = digits.parse::<u64>() else { return 2 };
+                if h == u64::MAX || handles[..i].contains(&h) {
+                    return 2;
+                }
+                handles[i] = h;
+            }
+            status_once(handles)
+        }
         "request" if argc >= 4 => issue_request(
             parse_u64(unsafe { arg_str(argv, 2) }, 0),
             parse_u64(unsafe { arg_str(argv, 3) }, 0),

@@ -333,6 +333,115 @@ pub fn tiny_padded(out: &mut [u8], target_len: usize) -> Result<&[u8], Error> {
     out.get(..target_len).ok_or(Error::BufferTooSmall)
 }
 
+
+/// A separate, reproducible local classification fixture. Fit one signed
+/// word/class embedding from 16 labeled synthetic observations. Four prompt
+/// words shared across classes have zero weight. A single uniform attention
+/// layer pools the normalized embeddings at the final <class> token. Only
+/// the four label rows participate in the output projection. This is a small
+/// bag-of-words baseline, with no conversation or movement authority.
+///
+/// Export on a host into a fresh file. The worker accepts *only* these exact
+/// bytes from its reader, and never runs inference against this export buffer.
+pub const STATUS_BYTES: usize = 3360;
+
+pub fn status(out: &mut [u8]) -> Result<&[u8], Error> {
+    const WORDS: [&[u8]; 28] = [
+        b"<pad>", b"<bos>", b"<eos>", b"<class>",
+        b"timing", b"vision", b"energy", b"network",
+        b"battery", b"charge", b"check", b"current",
+        b"frame", b"image", b"jitter", b"latency",
+        b"lens", b"miss", b"packet", b"pixel",
+        b"route", b"sensor", b"show", b"slot",
+        b"socket", b"status", b"volt", b"wake",
+    ];
+    const SAMPLES: [(usize, &str); 16] = [
+        (0, "slot jitter show"),
+        (0, "jitter wake status"),
+        (0, "wake miss check"),
+        (0, "miss slot sensor"),
+        (1, "frame pixel show"),
+        (1, "pixel image status"),
+        (1, "image lens check"),
+        (1, "lens frame sensor"),
+        (2, "battery charge show"),
+        (2, "charge volt status"),
+        (2, "volt current check"),
+        (2, "current battery sensor"),
+        (3, "packet socket show"),
+        (3, "socket latency status"),
+        (3, "latency route check"),
+        (3, "route packet sensor"),
+    ];
+    let mut counts = [[0i32; 4]; WORDS.len()];
+    for (label, sentence) in SAMPLES {
+        for word in sentence.split_ascii_whitespace() {
+            let id = WORDS.iter().position(|&w| w == word.as_bytes()).ok_or(Error::Overflow)?;
+            counts[id][label] += 1;
+        }
+    }
+    const DIMS: [&[u64]; 12] = [
+        &[4, 28], &[4], &[4, 4], &[4, 4], &[4, 4], &[4, 4],
+        &[4], &[4, 8], &[4, 8], &[8, 4], &[4], &[4, 28],
+    ];
+    let mut w = Fixed::new(out.get_mut(..STATUS_BYTES).ok_or(Error::BufferTooSmall)?);
+    w.bytes(b"GGUF")?;
+    w.u32(crate::GGUF_VERSION)?;
+    w.u64(TENSOR_NAMES.len() as u64)?;
+    w.u64(KV_COUNT)?;
+    kv_str(&mut w, b"general.architecture", b"llama")?;
+    kv_str(&mut w, b"general.name", b"status-counts-v1")?;
+    kv_u32(&mut w, b"general.alignment", DEFAULT_ALIGNMENT)?;
+    kv_u32(&mut w, b"llama.dimension", 4)?;
+    kv_u32(&mut w, b"llama.feed_forward_length", 8)?;
+    kv_u32(&mut w, b"llama.block_count", 1)?;
+    kv_u32(&mut w, b"llama.attention.head_count", 2)?;
+    kv_u32(&mut w, b"llama.attention.head_count_kv", 2)?;
+    kv_u32(&mut w, b"llama.vocab_size", WORDS.len() as u32)?;
+    kv_u32(&mut w, b"llama.context_length", 16)?;
+    kv_f32(&mut w, b"llama.rope.freq_base", 10_000.0)?;
+    kv_f32(&mut w, b"llama.attention.layer_norm_rms_epsilon", 1e-5)?;
+    w.string(b"tokenizer.ggml.tokens")?;
+    w.u32(TYPE_ARRAY)?;
+    w.u32(TYPE_STRING)?;
+    w.u64(WORDS.len() as u64)?;
+    for word in WORDS {
+        w.string(word)?;
+    }
+    kv_u32(&mut w, b"tokenizer.ggml.bos_token_id", 1)?;
+    kv_u32(&mut w, b"tokenizer.ggml.eos_token_id", 2)?;
+    let mut offset = 0;
+    for (&name, dims) in TENSOR_NAMES.iter().zip(DIMS) {
+        w.string(name)?;
+        w.u32(dims.len() as u32)?;
+        for &d in dims {
+            w.u64(d)?;
+        }
+        w.u32(crate::gguf::GgmlType::F32 as u32)?;
+        offset = (offset + 31) & !31usize;
+        w.u64(offset as u64)?;
+        offset += tensor_elems(dims) * 4;
+    }
+    for (i, dims) in DIMS.into_iter().enumerate() {
+        w.pad(DEFAULT_ALIGNMENT as usize)?;
+        for j in 0..tensor_elems(dims) {
+            let (row, col) = (j / 4, j % 4);
+            let weight = match i {
+                0 => 4 * counts[row][col] - counts[row].iter().sum::<i32>(),
+                1 | 6 | 10 => 1,
+                4 | 5 => (row == col) as i32,
+                11 => (row == 4 + col) as i32,
+                _ => 0,
+            };
+            w.f32(weight as f32)?;
+        }
+    }
+    if w.len != STATUS_BYTES {
+        return Err(Error::Overflow);
+    }
+    Ok(&out[..STATUS_BYTES])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

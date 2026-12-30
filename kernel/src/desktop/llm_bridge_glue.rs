@@ -883,6 +883,9 @@ fn supervise(g: &mut Glue, header: &BridgeHeader) -> bool {
     match spawned {
         Ok((pid, _)) => {
             g.worker_pid = pid;
+            if g.worker_spawns == 0 {
+                env::kprintln!("[DESKTOP] assistant par model=tiny-m2 mode=demo vocab=4");
+            }
             g.worker_spawns = g.worker_spawns.saturating_add(1);
         }
         Err(e) => {
