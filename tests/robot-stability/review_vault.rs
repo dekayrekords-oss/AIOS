@@ -23,6 +23,7 @@ fn fail(e:Issue)->Problem {
 
 struct Selection {
     owner:Channel, read:Grant, replace:Grant, index:usize, generation:u64,
+    draft:u64,
     file:File, body:String, history:Option<Entry>,
 }
 
@@ -34,6 +35,8 @@ impl Vault {
 
     fn selection(&mut self,read:Grant,replace:Grant)->Result<Selection> {
         let owner=self.identity().map_err(fail)?;
+        let (draft,private)=self.draft().map_err(fail)?;
+        if private.is_some(){return Err(Problem::Stale);}
         let grant=self.broker.request(owner).describe(replace,Right::Replace)
             .map_err(|_|Problem::Stale)?;
         let (file,bytes)=self.read(read).map_err(fail)?;
@@ -48,7 +51,7 @@ impl Vault {
         let (name,text,history)=decode_record(index,self.user,generation,
             d.data.as_deref().ok_or(Problem::Unknown)?).map_err(fail)?;
         if name!=file.name || text.as_deref()!=Some(bytes.as_slice()) {return Err(Problem::Unknown);}
-        Ok(Selection{owner,read,replace,index,generation,file,history,
+        Ok(Selection{owner,read,replace,index,generation,file,history,draft,
             body:String::from_utf8(bytes).map_err(|_|Problem::Invalid)?})
     }
 
@@ -81,6 +84,7 @@ impl Work {
         }
         let s=v.selection(original.read,original.replace)?;
         if s.owner!=original.owner || s.index!=original.index || s.generation!=original.generation ||
+           s.draft!=original.draft ||
            s.file!=original.file || s.body!=original.body || s.history!=original.history {
             return Err(Problem::Stale);
         }

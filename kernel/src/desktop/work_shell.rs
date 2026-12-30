@@ -449,7 +449,16 @@ impl Desk {
                     self.painted=false;
                     let held=core::mem::replace(&mut self.held,Target::Empty);
                     self.down=false;self.canvas.previous=None;
-                    if let Target::Client(App::Files,_)=held{self.deliver(App::Files,h,Event::Pointer(0,0,0))}
+                    if self.text_modal(){
+                        self.note_ready=false;
+                        self.deliver(App::Notes,h,Event::Key(27,0))
+                    }else if self.picker.is_some(){
+                        match self.finish(h,None){
+                            Err(Fault::Service(Issue::Cancelled))=>Ok(Effect::Keep),
+                            Err(e)=>Err(e),
+                            Ok(())=>Err(Fault::Conflict),
+                        }
+                    }else if let Target::Client(App::Files,_)=held{self.deliver(App::Files,h,Event::Pointer(0,0,0))}
                     else{Ok(Effect::Shell)}
                 }
             }
