@@ -4393,11 +4393,11 @@ fn terminate_checked(pid: u16, code: i64, owner: Option<u64>, local_budget: bool
         }
     };
     match outcome {
-        Err(owner) => {
+        Err(cpu_owner) => {
             // A reschedule IPI is a request, not a command: it only shortens the
             // wait. Even without it, the owner's slice expires every SLICE_TICKS,
             // which is where the kill lands.
-            crate::arch::x86_64::smp::reschedule(owner as usize);
+            crate::arch::x86_64::smp::reschedule(cpu_owner as usize);
             if wait_kill_finalized(tid) {
                 return true;
             }
