@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "7d0b5de9d2846cf097267b5c66d08274680239f864c10a0b80aee2b17bd00ebb",
+    "runner.py": "f8e8a71fb294a4bb37b8ccd4c95f6c7db9e0d237efac09201b0f754db031973e",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -1927,6 +1927,48 @@ def serial_controls():
     print("SERIAL_CONTROLS markers=20 refused=120 invalid=3", flush=True)
 
 
+def full_timer(raw,count,slow,rows):
+    fmt=rb"^\[TIMER_FULL\] tail=(\d{1,20}) kept=(\d{1,20}) boundary=(\d{1,20}) selected=(\d{1,20}) last=(\d{1,20}) end=(\d{1,20})\r?\n"
+    matches=re.findall(fmt,raw,re.M)
+    need(len(matches)==raw.count(b"[TIMER_FULL]")==1,"complete timer coverage")
+    tail,kept,boundary,used,last,end=fields=tuple(map(int,matches[0]))
+    stored=min(slow,2048)
+    need(max(fields)<2**64 and len(rows)==min(64,slow) and
+         tail==slow-stored and kept==min(64,tail) and
+         stored<=boundary<=last<=count and tail<=last-boundary and
+         (tail>0 or last==boundary) and (slow==0)==(last==0)==(end==0) and
+         used==sum(row[1]>boundary for row in rows) and used<=kept and
+         all(row[1]<=last and row[5]<=end and (row[1]==last)==(row[5]==end) for row in rows)
+         and (not rows or slow>64 or rows[-1][1]==last),
+         "inconsistent timer coverage")
+    return fields
+
+
+def full_timer_controls():
+    def tag(values):
+        return (b"[TIMER_FULL] tail=%d kept=%d boundary=%d selected=%d last=%d end=%d\r\n"%tuple(values))
+    good=tag([80,64,3000,3,3149,3500])
+    data=[(i,100+i,0,0,0,200+i,0)for i in range(61)]
+    data.extend([(i,i+3000,0,0,0,i+3250,1)for i in range(61,64)])
+    need(full_timer(good,4000,2128,data)==(80,64,3000,3,3149,3500),"timer overflow")
+    full_timer(tag([0,0,0,0,0,0]),1001,0,[])
+    full_timer(tag([0,0,100,0,100,200]),1001,1,data[:1])
+    full_timer(tag([0,0,3000,0,3000,4000]),4000,2048,[(i,i+1,0,0,0,i+8,0)for i in range(64)])
+    bad=[b"",good+good,b"x"+good,good[:-2],good.replace(b"tail=80",b"tail=+80")]
+    for key,value in [(0,81),(1,63),(2,2047),(2,3061),(3,1),(3,65),(4,4001),
+                      (4,3060),(4,3063),(5,3313),(5,0),(5,2**64)]:
+        fields=[80,64,3000,3,3149,3500]
+        fields[key]=value
+        bad.append(tag(fields))
+    for raw in bad:
+        try:
+            full_timer(raw,4000,2128,data)
+        except RuntimeError:
+            continue
+        raise AssertionError("inconsistent full timer coverage accepted")
+    print("FULL_TIMER_CONTROLS accepted=4 refused=%d"%len(bad),flush=True)
+
+
 def timer_samples(raw,hz):
     totals=re.findall(rb"\[TIMER\] count=(\d+) slow=(\d+) invalid=0 off=true\r?\n",raw)
     entries=re.findall(rb"\[TIMER\] (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) ([01])\r?\n",raw)
@@ -3143,6 +3185,7 @@ def retired(run):
     need(len(bank)==raw.count(b"[TIMER_BANK]")==1 and
          tuple(map(int,bank[0]))==(total,min(total,2048),len(intervals)),
          "retired timer coverage")
+    print("IRQ_FULL",*full_timer(raw,count,total,intervals),flush=True)
     print("IRQ_BANK",total,min(total,2048),len(intervals),flush=True)
     print("IRQ_RETURNS",*exit_receipts(raw,intervals),flush=True)
     print("IRQ_TOTAL",count,total,len(intervals))
@@ -3521,7 +3564,7 @@ def operate(run, media, verify, masks):
             log = (run / "serial.log").read_bytes()
             for row in log.splitlines():
                 if row.startswith((b"[DESKTOP] boot screen=", b"[SERVO]", b"[APIC] timer:", b"[ONBOARD]", b"[VISION]", b"[PANIC]",
-                                   b"[FATAL]", b"[SCANOUT]", b"[TEST:FAIL]", b"[TIMER]", b"[TIMER_BANK]", b"[TIMER_EXIT]", b"[SYNC_MARKS]", b"[BOOT] ERROR")):
+                                   b"[FATAL]", b"[SCANOUT]", b"[TEST:FAIL]", b"[TIMER]", b"[TIMER_BANK]", b"[TIMER_FULL]", b"[TIMER_EXIT]", b"[SYNC_MARKS]", b"[BOOT] ERROR")):
                     print("SERIAL", re.sub(rb"[^a-zA-Z0-9 ,_:.=/%()\[\]-]", b" ", row[:230]).decode())
         need(rc == 0 and quit_ack and not txt, "clean QMP retirement")
         log = retired(run)
@@ -4353,6 +4396,7 @@ def simulate(mode, run, media, verify):
     wake_reader_cost()
     wait_channel_controls()
     timer_controls()
+    full_timer_controls()
     exit_controls()
     hint_controls()
     worker_cost_controls()

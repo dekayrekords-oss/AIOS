@@ -4416,7 +4416,7 @@ fn lab_irq_refresh(sg:&mut SchedGuard, tid:u16) {
     }
 }
 
-// In the 10 s audit, CPU 1 is the only writer. Append the first 2048
+// In the simulation, CPU 1 is the only writer. Append the first 2048
 // long intervals. An acquire snapshot never reads an uncommitted row.
 // No shared locks, allocation, output or scheduler policy in this probe.
 const TIMER_LIMIT: usize = 64;
@@ -4444,7 +4444,12 @@ impl<const CAP:usize> TimerBank<CAP> {
         }
     }
     // Local APIC timer gates keep IF cleared through EOI. No nesting.
+    #[cfg(test)]
     fn note(&self, hz:u64, enter:u64, eoi:u64, done:u64, user:bool) {
+        self.note_with_tail(hz,enter,eoi,done,user,None);
+    }
+    fn note_with_tail(&self, hz:u64, enter:u64, eoi:u64, done:u64, user:bool,
+                      tail:Option<&TimerTail>) {
         let last=self.last.load(Ordering::Relaxed);
         let post=self.returned_at.load(Ordering::Relaxed);
         self.returned_at.store(0,Ordering::Relaxed);
@@ -4467,6 +4472,8 @@ impl<const CAP:usize> TimerBank<CAP> {
             for (out,v) in self.rows[index as usize].iter().zip([n,before,enter,eoi,done,u64::from(user)]) {
                 out.store(v,Ordering::Relaxed);
             }
+        } else if let Some(tail)=tail {
+            tail.offer([n,before,enter,eoi,done,u64::from(user),post]);
         }
         self.slow.store(index.saturating_add(1),Ordering::Release);
     }
@@ -4514,7 +4521,123 @@ impl<const CAP:usize> TimerBank<CAP> {
         (ids,n)
     }
 }
+
+// Overflow belongs to the same non-nesting CPU 1 writer as TimerBank.
+// No concurrent readers. Inspect only after disarm and producer retirement.
+// Slots keep an entire event plus its own preceding return stamp, even zero.
+// The min-heap moves indices, never fields of an event. At most six levels.
+struct TimerTail {
+    seen: LabWord,
+    latest: LabWord,
+    last_stamp: LabWord,
+    index: [LabWord; TIMER_LIMIT],
+    events: [[LabWord; 7]; TIMER_LIMIT],
+}
+
+impl TimerTail {
+    const fn new() -> Self {
+        Self {
+            seen: LabWord::new(0),
+            latest: LabWord::new(0),
+            last_stamp: LabWord::new(0),
+            index: [const { LabWord::new(0) }; TIMER_LIMIT],
+            events: [const { [const { LabWord::new(0) }; 7] }; TIMER_LIMIT],
+        }
+    }
+
+    fn slot(&self, i: usize) -> usize {
+        self.index[i].load(Ordering::Relaxed) as usize
+    }
+
+    fn rank(&self, slot: usize) -> (u64,u64) {
+        let row=&self.events[slot];
+        (row[4].load(Ordering::Relaxed)-row[1].load(Ordering::Relaxed),
+         !row[0].load(Ordering::Relaxed))
+    }
+
+    fn offer(&self, event: [u64;7]) {
+        let old=self.seen.load(Ordering::Relaxed);
+        let key=(event[4]-event[1],!event[0]);
+        if old<TIMER_LIMIT as u64 {
+            let slot=old as usize;
+            let mut i=slot;
+            while i>0 {
+                let parent=(i-1)/2;
+                let p=self.slot(parent);
+                if self.rank(p)<=key { break; }
+                self.index[i].store(p as u64,Ordering::Relaxed);
+                i=parent;
+            }
+            self.store(i,slot,event);
+        } else {
+            let weakest=self.slot(0);
+            if key>self.rank(weakest) {
+                let mut i=0;
+                while 2*i+1<TIMER_LIMIT {
+                    let left=2*i+1;
+                    let right=left+1;
+                    let (j,child)=if right<TIMER_LIMIT &&
+                        self.rank(self.slot(right))<self.rank(self.slot(left)) {
+                        (right,self.slot(right))
+                    } else { (left,self.slot(left)) };
+                    if self.rank(child)>=key { break; }
+                    self.index[i].store(child as u64,Ordering::Relaxed);
+                    i=j;
+                }
+                self.store(i,weakest,event);
+            }
+        }
+        self.latest.store(event[0],Ordering::Relaxed);
+        self.last_stamp.store(event[4],Ordering::Relaxed);
+        self.seen.store(old.saturating_add(1),Ordering::Release);
+    }
+
+    fn store(&self, i:usize, slot:usize, event:[u64;7]) {
+        for (word,value) in self.events[slot].iter().zip(event) {
+            word.store(value,Ordering::Relaxed);
+        }
+        self.index[i].store(slot as u64,Ordering::Relaxed);
+    }
+
+    fn event(&self, slot: usize) -> Option<[u64;7]> {
+        if slot as u64>=self.seen.load(Ordering::Acquire) { return None; }
+        let row=self.events.get(slot)?;
+        Some(core::array::from_fn(|i|row[i].load(Ordering::Relaxed)))
+    }
+
+    // The global best 64 must belong to the two local best-64 sets.
+    // Earlier event number wins equal spans. Restore acquisition order last.
+    // The only scan and sort run outside the interrupt after retirement.
+    fn merge<const CAP:usize>(&self, bank:&TimerBank<CAP>,
+        prefix:([usize;TIMER_LIMIT],usize)) -> Option<([usize;TIMER_LIMIT],usize)> {
+        let slow=bank.slow.load(Ordering::Acquire);
+        let tail=self.seen.load(Ordering::Acquire);
+        let (ids,count)=prefix;
+        if slow.saturating_sub(CAP as u64)!=tail ||
+           count!=slow.min(CAP as u64).min(TIMER_LIMIT as u64) as usize { return None; }
+        let mut keep=[(0u64,0u64,0usize);TIMER_LIMIT];
+        let mut n=0;
+        for &idx in &ids[..count] {
+            let x=bank.row(idx)?;
+            keep[n]=(x[4]-x[1],!x[0],idx);
+            n+=1;
+        }
+        for i in 0..tail.min(TIMER_LIMIT as u64) as usize {
+            let (span,sequence)=self.rank(i);
+            let item=(span,sequence,CAP+i);
+            if n<TIMER_LIMIT { keep[n]=item; n+=1; }
+            else {
+                let cut=keep.iter_mut().min()?;
+                if item>*cut { *cut=item; }
+            }
+        }
+        keep[..n].sort_unstable_by_key(|x| !x.1);
+        Some((core::array::from_fn(|i|keep[i].2),n))
+    }
+}
+
 static TIMER_TRACE: TimerBank<2048> = TimerBank::new();
+static TIMER_TAIL: TimerTail = TimerTail::new();
 
 #[inline]
 pub(crate) fn servo_irq_probe() -> bool {
@@ -4523,7 +4646,7 @@ pub(crate) fn servo_irq_probe() -> bool {
 }
 pub(crate) fn servo_irq_note(enter:u64, eoi:u64, done:u64, user:bool) {
     if servo_irq_probe() {
-        TIMER_TRACE.note(WAIT_HZ.load(Ordering::Relaxed),enter,eoi,done,user);
+        TIMER_TRACE.note_with_tail(WAIT_HZ.load(Ordering::Relaxed),enter,eoi,done,user,Some(&TIMER_TAIL));
     }
 }
 pub(crate) fn servo_irq_return(done:u64, stamp:u64) {
@@ -4546,15 +4669,32 @@ pub(crate) fn servo_irq_report() {
     crate::kprintln!("[TIMER] count={} slow={} invalid={} off={}",
         TIMER_TRACE.count.load(Ordering::Acquire),slow,TIMER_TRACE.invalid.load(Ordering::Acquire),
         LAB_IRQ_OWNER.load(Ordering::Acquire)==u32::MAX && WAIT_ACTIVE.load(Ordering::Acquire)==0);
-    let (ids,n)=TIMER_TRACE.longest(slow);
-    crate::kprintln!("[TIMER_BANK] observed={} stored={} selected={}",slow,slow.min(2048),n);
+    let prefix=TIMER_TRACE.longest(slow);
+    let Some((ids,n))=TIMER_TAIL.merge(&TIMER_TRACE,prefix) else { return; };
+    let tail=TIMER_TAIL.seen.load(Ordering::Acquire);
+    let stored=slow.min(2048);
+    let (boundary,stamp)=if stored==0 { (0,0) } else {
+        let Some(row)=TIMER_TRACE.row(stored as usize-1) else { return; };
+        (row[0],row[4])
+    };
+    let (last,last_stamp)=if tail==0 { (boundary,stamp) } else {
+        (TIMER_TAIL.latest.load(Ordering::Relaxed),TIMER_TAIL.last_stamp.load(Ordering::Relaxed))
+    };
+    let used=ids[..n].iter().filter(|&&j|j>=2048).count();
+    crate::kprintln!("[TIMER_BANK] observed={} stored={} selected={}",slow,stored,n);
+    crate::kprintln!("[TIMER_FULL] tail={} kept={} boundary={} selected={} last={} end={}",
+        tail,tail.min(TIMER_LIMIT as u64),boundary,used,last,last_stamp);
     for (i,&j) in ids[..n].iter().enumerate() {
-        if let Some(x)=TIMER_TRACE.row(j) {
-            crate::kprintln!("[TIMER] {} {} {} {} {} {} {}",i,x[0],x[1],x[2],x[3],x[4],x[5]);
-            if let Some(post)=TIMER_TRACE.prior_return(j) {
-                crate::kprintln!("[TIMER_EXIT] {} {} {} {}",i,x[0],x[1],post);
-            }
-        }
+        let (x,post)=if j<2048 {
+            let Some(row)=TIMER_TRACE.row(j) else { return; };
+            let Some(prior)=TIMER_TRACE.prior_return(j) else { return; };
+            (row,prior)
+        } else {
+            let Some(row)=TIMER_TAIL.event(j-2048) else { return; };
+            ([row[0],row[1],row[2],row[3],row[4],row[5]],row[6])
+        };
+        crate::kprintln!("[TIMER] {} {} {} {} {} {} {}",i,x[0],x[1],x[2],x[3],x[4],x[5]);
+        crate::kprintln!("[TIMER_EXIT] {} {} {} {}",i,x[0],x[1],post);
     }
 }
 

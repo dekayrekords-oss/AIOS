@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "1b5c24674c0f2df8dbcf85216a6158574faccc5e809378e508250c98e14b4541  telemetry.rs" | sha256sum --check
+echo "3b55f163f56933a73d91417bec95e49af16e0a2ee2861b7e58e6c2d37531ad80  telemetry.rs" | sha256sum --check
 export LAB_COUNT_CAPTURE="$out/count_latch.rs"
 export LAB_EDGE_WAIT="$out/edge_wait.rs"
 export LAB_FREQ_POLICY="$out/frequency_policy.rs"
@@ -306,6 +306,11 @@ def check_edge(valid,reason):
 ns={"need":check_edge,"re":re}
 exec(compile(section,"checked_clock_receipts","exec"),ns)
 ns["pit_controls"]()
+timer_full=text[text.index('def full_timer(raw,'):text.index('def timer_samples(raw,')]
+assert hashlib.sha256(timer_full.encode()).hexdigest()=="33e9de87977ff2593a1d4a47043d3cd02f768a20b5b427c6f1bd7c7e5bb16822"
+exec(compile(timer_full,"whole_timer","exec"),ns)
+ns["full_timer_controls"]()
+assert text.count('print("IRQ_FULL",*full_timer(raw,count,total,intervals),flush=True)')==1
 failure_probe=text[text.index("def with_cpu_report("):text.index("def operate(")]
 assert hashlib.sha256(failure_probe.encode()).hexdigest()=="89bce37fd934bb28e57e783cc3d8bdd670b9ed9170d4437b4115b5c0d6f0be5d"
 assert text.count("with_cpu_report(run_guest, report_cpu)")==1
@@ -365,6 +370,10 @@ armed=src[src.index("self.limits[0] = start + 20 * MS;"):]
 assert armed.index("self.publish_window();")<armed.index("super::robot_port::servo()")<armed.index("v.feed.announce(")<armed.index("self.masks_seen = true;")
 assert lab.index("preflight(v,&rx,Some(&lease))")<lab.index("has_lead(lease.arm,check,8*MS) && lease.live(check)")<lab.index("rehearse_timing()")<lab.index("let mut due=lease.arm;")
 assert "static TIMER_TRACE: TimerBank<2048>" in proc
+assert proc.count("static TIMER_TAIL: TimerTail = TimerTail::new();")==1
+assert proc.count("TIMER_TRACE.note_with_tail(WAIT_HZ.load(Ordering::Relaxed),enter,eoi,done,user,Some(&TIMER_TAIL));")==1
+assert proc.count("TIMER_TAIL.merge(")==1 and proc.index("TIMER_TRACE.longest(")<proc.index("TIMER_TAIL.merge(")<proc.index("[TIMER_FULL]")
+assert "Vec<" not in phase and "Box<" not in phase and "unsafe" not in phase
 assert proc.count("TIMER_TRACE.longest(")==1 and proc.index("pub(crate) fn servo_irq_report(")<proc.index("TIMER_TRACE.longest(")
 assert "pub const WIDTH: usize = 23;" in wire
 assert "let sight = vision.then(|| Sight::new(fast)).transpose()?;" in src
@@ -471,6 +480,8 @@ grep -Fq "PRIVATE_PT cases=144 pages=512 runs=32 fragmented=1 refusals=" "$out/w
 grep -Fq "MIRROR sparse=126 refused=10 allocation_failures=" "$out/wire.log"
 grep -Fq "SEED comparison=192 short=3 foreign=6 modes=2" "$out/wire.log"
 grep -Fq "IRQ_RETAIN cases=91 capacity=2048 report=64" "$out/wire.log"
+grep -Fq "IRQ_WHOLE full=121 late=40128 stream=300000" "$out/wire.log"
+grep -Fq "IRQ_SMALL banks=3 profiles=8 incomplete=2" "$out/wire.log"
 grep -Fq "IRQ_PHASE rows=64 observed=129 rejected=5" "$out/wire.log"
 grep -Fq "AI_IDLE notifications=4097 revocations=8" "$out/wire.log"
 grep -Fq "REAL_CLOSE gates=1920 limits=3" "$out/wire.log"

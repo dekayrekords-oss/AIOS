@@ -3383,3 +3383,105 @@ fn uninterrupted_and_injected_counts_are_disjoint() {
     }
     println!("PROFILE_BUCKETS slots=120000 outage=1489 steady=1500 bins=60");
 }
+
+// Independent stable whole-stream oracle. Sequence numbers include the fast
+// IRQs, and an abandoned return belongs to its own interval as zero.
+fn verify_timer_capture<const N:usize>(kind:u64, events:usize) -> usize {
+    let bank=TimerBank::<N>::new();
+    let tail=TimerTail::new();
+    let mut prev=1000u64;
+    bank.note_with_tail(1_000_000,prev,prev,prev,true,Some(&tail));
+    let mut all=Vec::<[u64;7]>::new();
+    let mut early=Vec::new();
+    let mut cases=0;
+    for j in 0..events {
+        let q=j as u64;
+        let span=match kind {
+            0=>500,
+            1=>500+q,
+            2=>500+events as u64-q,
+            3=>if j>=events-65 {50000} else {500},
+            4=>if j%3==0 {499} else if j%19<5 {503} else {500},
+            5=>if j%19==3 {500} else if j==events-1 {9000} else {201},
+            _=>500+((q*139+q*q*7+kind*53) % (kind*37)),
+        };
+        let end=prev+span;
+        let post=if j%5==1 || j%23==0 { 0 } else {prev+1+q%3};
+        if post!=0 { bank.returned(prev,post); }
+        bank.note_with_tail(1_000_000,prev+7,prev+12,end,j%2==0,Some(&tail));
+        if span>=500 {
+            let rec=[q+2,prev,prev+7,prev+12,end,u64::from(j%2==0),post];
+            all.push(rec);
+            if early.len()<N { early.push(rec); }
+        }
+        prev=end;
+        if ![1,31,63,64,65,N,N+1,N+63,N+64,N+65,events].contains(&(j+1)) { continue; }
+        let slow=bank.slow.load(Relaxed);
+        assert_eq!(slow,all.len() as u64);
+        assert_eq!(tail.seen.load(Relaxed),slow.saturating_sub(N as u64));
+        let used=all.len().saturating_sub(N).min(64);
+        let last=if all.len()>N { *all.last().unwrap() } else { [0;7] };
+        assert_eq!(tail.latest.load(Relaxed),last[0]);
+        assert_eq!(tail.last_stamp.load(Relaxed),last[4]);
+        let mut perm=Vec::new();
+        for n in 0..used {
+            let slot=tail.slot(n);
+            if n>0 { assert!(tail.rank(tail.slot((n-1)/2))<=tail.rank(slot)); }
+            perm.push(slot);
+        }
+        perm.sort();
+        assert_eq!(perm,(0..used).collect::<Vec<_>>());
+        let prefix=bank.longest(slow);
+        let (ids,len)=tail.merge(&bank,prefix).unwrap();
+        let mut actual=Vec::new();
+        for &id in &ids[..len] {
+            actual.push(if id<N {
+                let a=bank.row(id).unwrap();
+                [a[0],a[1],a[2],a[3],a[4],a[5],bank.prior_return(id).unwrap()]
+            } else { tail.event(id-N).unwrap() });
+        }
+        let mut wanted=all.clone();
+        wanted.sort_by_key(|x|std::cmp::Reverse(x[4]-x[1]));
+        wanted.truncate(64);
+        wanted.sort_by_key(|x|x[0]);
+        assert_eq!(actual,wanted,"profile {kind} at {j}");
+        for (i,old) in early.iter().enumerate() {
+            assert_eq!(bank.row(i).unwrap()[..],old[..6]);
+            assert_eq!(bank.prior_return(i),Some(old[6]));
+        }
+        assert_eq!(bank.invalid.load(Relaxed),0);
+        assert!(tail.event(used).is_none());
+        cases+=1;
+    }
+    cases
+}
+
+#[test]
+fn timer_overflow_retains_late_bursts_and_exact_ties() {
+    let mut cases=0;
+    for profile in 0..11 {
+        cases+=verify_timer_capture::<2048>(profile,if profile==5 {300_000} else {40_128});
+    }
+    assert_eq!(cases,121);
+    println!("IRQ_WHOLE full=121 late=40128 stream=300000");
+}
+
+#[test]
+fn timer_merge_small_banks_and_incomplete_tail_fail_closed() {
+    assert!(core::mem::size_of::<TimerTail>()<=4160);
+    for profile in 0..8 {
+        verify_timer_capture::<0>(profile,200);
+        verify_timer_capture::<3>(profile,200);
+        verify_timer_capture::<64>(profile,200);
+    }
+    let head=TimerBank::<1>::new();
+    let tail=TimerTail::new();
+    assert_eq!(tail.merge(&head,head.longest(0)).unwrap().1,0);
+    head.note(1_000_000,100,120,600,true);
+    head.note(1_000_000,601,630,1100,false);
+    assert!(tail.merge(&head,head.longest(2)).is_none());
+    assert!(tail.merge(&head,head.longest(0)).is_none());
+    assert_eq!(head.row(0).unwrap(),[1,100,100,120,600,1]);
+    assert_eq!(tail.event(0),None);
+    println!("IRQ_SMALL banks=3 profiles=8 incomplete=2");
+}
