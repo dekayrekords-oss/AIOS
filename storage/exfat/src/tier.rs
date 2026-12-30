@@ -10,12 +10,12 @@
 //!   and small config files are hot by nature of being read.
 //! - **Reads** are served from the RAM copy — a warm read issues zero
 //!   backing device reads.
-//! - **Writes** go to the RAM copy only and mark it dirty; nothing touches
-//!   disk while the handle is open. A file created through the tier
-//!   (`CREATE` of an absent path) exists RAM-only until close, and
-//!   `read_dir` merges such entries so the namespace stays coherent.
-//! - **Write-back trigger**: `close` of a dirty handle, eviction of a dirty
-//!   entry, and `remove`/`rename` of a cached entry. Write-back writes the
+//! - **Writes** modify the RAM copy first. Until publication, a dirty
+//!   entry is volatile. Close, cache flush, eviction under pressure and
+//!   some renames may publish it. An eviction error after a write may
+//!   leave the modified bytes and advanced cursor in RAM over budget.
+//!   A successful RAM write alone is never a durability acknowledgement.
+//! - **Write-back** writes the
 //!   whole RAM image to a sibling `.tier-tmp-*` name and then
 //!   `rename`s it over the target — exFAT's STORAGE-4/7 atomic
 //!   rename-replace, so a power cut leaves the target old-or-new on disk
@@ -234,6 +234,22 @@ impl TieredFs {
         self.used
     }
 
+    /// Logical payload threshold, not an allocation or durability guarantee.
+    pub fn cache_budget(&self) -> usize {
+        self.budget
+    }
+
+    /// Pending publications, including zero-length creates and truncations.
+    pub fn dirty_entries(&self) -> usize {
+        self.ram.iter().filter(|(_, f)| f.dirty).count()
+    }
+
+    /// Dirty logical payload is a subset of cached bytes. A value of zero
+    /// still permits a pending empty file. Consult dirty_entries as well.
+    pub fn dirty_bytes(&self) -> usize {
+        self.ram.iter().filter(|(_, f)| f.dirty).map(|(_, f)| f.data.len()).sum()
+    }
+
     /// Number of cached files (test/inspection hook).
     pub fn cached_entries(&self) -> usize {
         self.ram.len()
@@ -317,7 +333,7 @@ impl TieredFs {
         need: usize,
         reserve: &mut impl FnMut(&mut String, usize) -> Result<(), ()>,
     ) -> Result<(), VfsError> {
-        while self.used + need > self.budget && !self.ram.is_empty() {
+        while self.used.checked_add(need).ok_or(VfsError::OutOfRange)? > self.budget && !self.ram.is_empty() {
             // Preserve clean-first LRU and the map's key-order tie break.
             // Keep the ordinal instead of allocating a copy of the victim key.
             let victim = self.ram.iter().enumerate()
@@ -390,38 +406,46 @@ impl TieredFs {
         reserve: &mut impl FnMut(&mut String, usize) -> Result<(), ()>,
     ) -> Result<(), VfsError> {
         let key = key_of(path);
-        let Some(f) = self.ram.get_mut(key) else {
+        if !self.ram.contains_key(key) {
             return Ok(());
-        };
-        let next_counter = self.tmp_counter + 1;
+        }
         let (parent, name) = match key.rfind('/') {
             Some(i) => (&key[..i], &key[i + 1..]),
             None => ("", key),
         };
-        let mut temp_name_buf = [0u8; MAX_TEMP_NAME_UTF8];
-        let temp_name = format_temp_name(next_counter, name, &mut temp_name_buf)?;
-        // Both the joined text and Path normalization reserve fallibly,
-        // before stale-temp removal or any other backing-device mutation.
-        let needed = parent.len().checked_add(usize::from(!parent.is_empty()))
-            .and_then(|n| n.checked_add(temp_name.len()))
-            .ok_or(VfsError::AllocationRefused)?;
-        let mut temp_text = String::new();
-        reserve_key_capacity(&mut temp_text, needed, reserve)?;
-        if !parent.is_empty() {
-            temp_text.push_str(parent);
-            temp_text.push('/');
-        }
-        temp_text.push_str(temp_name);
-        let temp = Path::parse(&temp_text)?;
-        self.tmp_counter = next_counter;
+        // A familiar name proves nothing about who owns the object. Check
+        // both the cache (including dirty RAM-only names) and the volume
+        // using this mount's up-case table. Never adopt or remove a hit.
+        // Bound probing so a folder full of conflicts cannot monopolize I/O.
+        let mut attempts = 32;
+        let (temp, h) = loop {
+            if attempts == 0 { return Err(VfsError::AlreadyExists); }
+            attempts -= 1;
+            let next = self.tmp_counter.checked_add(1).ok_or(VfsError::OutOfRange)?;
+            let mut buf = [0u8; MAX_TEMP_NAME_UTF8];
+            let leaf = format_temp_name(next, name, &mut buf)?;
+            let needed = parent.len().checked_add(usize::from(!parent.is_empty()))
+                .and_then(|n| n.checked_add(leaf.len())).ok_or(VfsError::AllocationRefused)?;
+            let mut text = String::new();
+            reserve_key_capacity(&mut text, needed, reserve)?;
+            if !parent.is_empty() {
+                text.push_str(parent);
+                text.push('/');
+            }
+            text.push_str(leaf);
+            let temp = Path::parse(&text)?;
+            self.tmp_counter = next;
+            if self.ram.keys().any(|k| self.disk.vol.upcase_eq(k, key_of(&temp))) {
+                continue;
+            }
+            match self.disk.create_tier_sibling(&temp) {
+                Ok(h) => break (temp, h),
+                Err(VfsError::AlreadyExists) => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let f = self.ram.get_mut(key).expect("cache held throughout exclusive creation");
         let disk = &mut self.disk;
-        // A stale temp with this name (e.g. from an earlier crashed write
-        // back, since the counter restarts per mount) must not bleed its
-        // old tail into the new image: remove it first.
-        if disk.stat(&temp).is_ok() {
-            disk.remove(&temp)?;
-        }
-        let h = disk.open(&temp, OpenFlags::CREATE)?;
         let data = f.data.as_slice();
         let mut off = 0usize;
         let wr = (|| -> Result<(), VfsError> {

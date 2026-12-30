@@ -383,9 +383,9 @@ ca125a00a61da67eed70894b3087fd661d23a08561b417c4cb2d5385fc40ad30  revision-f/sou
 b11ceaa0f4655447effeed13fd372ad7d578975f945dc6f7fa94491a6e170c05  revision-f/source/storage/exfat/Cargo.toml
 8a972857876e0fca38a60646d111de7124809b8c61fe1429e6316aeec5417f1e  revision-f/source/storage/exfat/src/cluster_buffer.rs
 e53f9c124e711cb3d77dce77e01e905be0300a808ddd4c0cfd8d6a63c2c4310e  revision-f/source/storage/exfat/src/format.rs
-19a34ad3bad458d8c0d1f7b4e35e5acab1b7226da022aed229cd9049edcb6f74  revision-f/source/storage/exfat/src/lib.rs
+c0fab0f482478742d81145358f49123547697b17ea5687b3eb20e66728e98d07  revision-f/source/storage/exfat/src/lib.rs
 616bed0f0a7a446d0462face9fc6f34f103d44f1730d243d37807b67779ca2c9  revision-f/source/storage/exfat/src/ondisk.rs
-4097d82a039c4ba874732b1cec0f66a9aea90aaceb48b98a748f299829cc5495  revision-f/source/storage/exfat/src/tier.rs
+e875aa3eada664821c40ad05eb6df20e07e2503fe793c67abd56dbd8b122b2a2  revision-f/source/storage/exfat/src/tier.rs
 efb4ce118d0ab1710e01d049fff354da92200284d4cec9394d71db0eb93316c8  revision-f/source/storage/exfat/src/vol.rs
 84b8a12afd2bb76a5e80bdc32fa0a48f777a9eb817acc0e660b931d72eb5bc18  revision-f/source/storage/exfat/testdata/newfs-exfat-8m.img
 bc6b676e34b74c732a4bb49a21a00c012049c0849b1365de83fb4ba2393a5cb7  revision-f/source/storage/exfat/tests/crash_consistency.rs

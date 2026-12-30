@@ -572,14 +572,30 @@ impl ExFatFilesystem {
 
     fn open_with_reserves(
         &mut self, path: &Path, flags: OpenFlags,
+        reserve: impl FnMut(&mut String, usize) -> Result<(), ()>,
+        hook: impl FnMut() -> Result<(), ()>,
+    ) -> Result<Handle, VfsError> {
+        self.open_resolved(path, flags, reserve, hook, false)
+    }
+
+    // No stat/open gap. Only the create branch may return a writable handle.
+    fn create_tier_sibling(&mut self, path: &Path) -> Result<Handle, VfsError> {
+        self.open_resolved(path, OpenFlags::CREATE,
+            |name, bytes| name.try_reserve_exact(bytes).map_err(|_| ()), || Ok(()), true)
+    }
+
+    fn open_resolved(
+        &mut self, path: &Path, flags: OpenFlags,
         mut reserve: impl FnMut(&mut String, usize) -> Result<(), ()>,
         mut hook: impl FnMut() -> Result<(), ()>,
+        exclusive: bool,
     ) -> Result<Handle, VfsError> {
         let (parent, name) = self.resolve_parent(path)?;
         match self
             .vol
             .lookup(parent.first, parent.no_chain, parent.len, &name)?
         {
+            Some(_) if exclusive => Err(VfsError::AlreadyExists),
             Some(info) => {
                 if info.is_dir {
                     // A name taken by a directory: historical AlreadyExists
