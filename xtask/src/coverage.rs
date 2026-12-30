@@ -439,6 +439,8 @@ mod tests {
             m2_gate_violations: Vec::new(),
             m3_metrics: Vec::new(),
             m3_gate_violations: Vec::new(),
+            m3_profile: None,
+            m3_envelope_error: None,
         }
     }
 
