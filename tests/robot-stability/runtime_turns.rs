@@ -253,3 +253,49 @@ fn complete_desk_and_idle_stability(){
     assert_eq!(r.desk.frames(),frames);assert_eq!(r.desk.snapshot(),before);
     println!("DESK_APPS windows={windows} charged={bytes} idle=4096 paints=0 session_size={}",core::mem::size_of::<Session>());
 }
+
+#[test]
+fn refresh_requires_same_changing_directory_and_right(){
+    use desktop_apps::{clients::MAX_BYTES,notes_client::Destination};
+    use work_shell::{Desk,Cabinet};
+    let mut a=Vault::seed(7,&[("test",b"old")]).unwrap();
+    let mut b=Vault::seed(7,&[("test",b"old")]).unwrap();
+    let old=a.approve(Right::List,"").unwrap();
+    let other=b.approve(Right::List,"").unwrap();
+    let mut d=Desk::new(&a,old,&HEAP_PIXELS,MAX_BYTES).unwrap();
+    let same=a.approve(Right::List,"").unwrap();
+    assert!(d.renew_directory(&mut a,old,same).is_err());
+    d.watch_directory(&mut a).unwrap();
+    assert!(d.watch_directory(&mut a).is_err());
+    assert!(d.renew_directory(&mut a,old,same).is_err());
+    let w=a.approve(Right::Create,"fresh").unwrap();
+    a.store(w,Destination::Create,"new").unwrap();
+    assert!(a.directory(old).unwrap().service.folder(old).is_err());
+    let new=a.approve(Right::List,"").unwrap();
+    let read=a.approve(Right::Read,"fresh").unwrap();
+    assert!(d.renew_directory(&mut b,old,other).is_err());
+    assert!(d.renew_directory(&mut a,old,other).is_err());
+    assert!(d.renew_directory(&mut a,old,read).is_err());
+    assert!(d.renew_directory(&mut a,same,new).is_err());
+    assert!(d.renew_directory(&mut a,old,old).is_err());
+    d.renew_directory(&mut a,old,new).unwrap();
+    a.release(old).unwrap();
+    assert!(d.renew_directory(&mut a,old,new).is_err());
+    assert!(d.renew_directory(&mut a,new,old).is_err());
+    assert!(a.directory(new).unwrap().service.folder(new).is_ok());
+}
+#[test]
+fn background_listing_is_fresh_without_manual_reload(){
+    let mut r=Run::new();r.open();
+    let before=r.desk.inspect().files().unwrap().selected().unwrap().clone();
+    r.key(30);r.ctrl(31);r.confirm();
+    let after=r.desk.inspect().files().unwrap().selected().unwrap().clone();
+    assert_eq!(before.name,after.name);assert_ne!(before.revision,after.revision);
+    assert!(before.revision.same_object(after.revision));
+    assert_eq!(after.revision.bytes,before.revision.bytes+1);
+    let stable=r.desk.snapshot();
+    r.ctrl(17);assert_eq!(r.desk.focus(),Some(App::Files));
+    assert_eq!(r.key(ENTER),State::Question);r.confirm();assert!(r.edit().starts_with("aFIELD"));
+    assert_eq!(stable,r.desk.snapshot());
+    println!("REOPEN changed=1 stale=0 manual_refresh=0");
+}

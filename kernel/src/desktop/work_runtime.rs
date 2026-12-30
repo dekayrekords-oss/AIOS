@@ -55,6 +55,7 @@ impl Choice {
 }
 
 pub struct Session {
+    list:Grant,
     desk:Desk, volume:Vault, source:Handoff, layer:Vec<u32>,
     ask:Option<Choice>, drawing:Option<Grant>, message:Option<&'static str>,
     last:u64, frames:u64, stop:Option<Stop>, shown:bool, quiet:bool,
@@ -67,12 +68,24 @@ impl Session {
             .map_err(|_|Stop::Memory)?;
         let list=volume.approve(Right::List,"").map_err(|_|Stop::Integrity)?;
         let mut desk=Desk::new(&volume,list,pixels,MAX_BYTES).map_err(|_|Stop::Memory)?;
+        desk.watch_directory(&mut volume).map_err(|_|Stop::Integrity)?;
         desk.enable_drawings(&volume).map_err(|_|Stop::Integrity)?;
         let mut layer=Vec::new();
         layer.try_reserve_exact(W*H).map_err(|_|Stop::Memory)?;
         layer.resize(W*H,0);
-        Ok(Self{source,volume,desk,layer,ask:None,drawing:None,message:None,last:0,frames:0,
+        Ok(Self{list,source,volume,desk,layer,ask:None,drawing:None,message:None,last:0,frames:0,
             stop:None,shown:false,quiet:false,tap:None,held:false,muted:false,pointer:false,status:State::Ready})
+    }
+    fn saved(&mut self)->Result<()>{
+        let next=self.volume.approve(Right::List,"").map_err(|_|Stop::Integrity)?;
+        if self.desk.renew_directory(&mut self.volume,self.list,next).is_err(){
+            let _=self.volume.release(next);
+            return Err(Stop::Integrity);
+        }
+        let old=core::mem::replace(&mut self.list,next);
+        self.volume.release(old).map_err(|_|Stop::Integrity)?;
+        self.message=Some(GREEN);
+        Ok(())
     }
     pub fn focus(&self)->Option<App>{self.desk.focus()}
     pub fn frames(&self)->u64{self.frames}
@@ -139,7 +152,7 @@ impl Session {
                 };
                 match self.desk.finish(&mut self.volume,Some(grant)){
                     Ok(()) if drawing=>{self.drawing=Some(grant);}
-                    Ok(())=>self.message=Some(GREEN),
+                    Ok(())=>self.saved()?,
                     Err(_)=>{
                         self.volume.release(grant).map_err(|_|Stop::Integrity)?;
                         self.message=Some("Save failed. Keep your changes and check the name.");
@@ -184,7 +197,7 @@ impl Session {
             if !self.desk.modal(){
                 self.drawing=None;
                 if matches!(result,Ok(Effect::Shell)) && i==Input::Press(13,CTRL){
-                    self.message=Some(GREEN);
+                    self.saved()?;
                 }else{
                     self.volume.release(grant).map_err(|_|Stop::Integrity)?;
                 }

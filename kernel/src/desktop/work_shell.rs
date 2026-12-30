@@ -127,6 +127,7 @@ impl Sketch {
 
 pub struct Desk {
     server:Server, room:Channel, list:Grant, entries:[Option<Slot>;5], order:Vec<App>,
+    watched:Option<aios_vfs::selected::Folder>,
     drawings:bool,
     panel:Controls, canvas:Sketch, last:Count, down:bool, held:Target,
     picker:Option<Destination>, note_ready:bool, message:Option<Fault>, back:Vec<u32>,
@@ -142,6 +143,7 @@ impl Desk {
         let room=home.identity()?;
         if !(1..=MAX_BYTES).contains(&quota){return Err(Error::Invalid.into());}
         Ok(Self{server:Server::new(ScreenInfo::new(W,H,FORMAT),alloc)?,room,list,
+            watched:None,
             entries:core::array::from_fn(|_|None),order:Vec::with_capacity(5),
             drawings:false,
             panel:Controls::new(),canvas:Sketch::fresh(),last:Count::default(),
@@ -254,6 +256,38 @@ impl Desk {
         if a==App::Canvas {self.canvas=Sketch::fresh();}
         self.entries[a as usize]=Some(Slot{owner,body});
         self.front(a);Ok(Effect::Open(a))
+    }
+    /// Pin a verified directory for opt-in refresh after a trusted save.
+    pub fn watch_directory(&mut self,h:&mut impl Cabinet)->Answer<()>{
+        self.authenticate(h)?;
+        if self.watched.is_some() || self.down || self.modal(){return Err(Fault::Busy);}
+        let mut p=h.directory(self.list)?;
+        if p.list!=self.list{return Err(Fault::Conflict);}
+        self.watched=Some(p.service.folder(self.list).map_err(Issue::from)?);
+        Ok(())
+    }
+    /// Retire the old view only for a new List grant on the same object.
+    /// The trusted caller must revoke the displaced token after success.
+    pub fn renew_directory(&mut self,h:&mut impl Cabinet,old:Grant,next:Grant)->Answer<()>{
+        self.authenticate(h)?;
+        if self.down || self.modal(){return Err(Fault::Busy);}
+        let known=self.watched.as_ref().ok_or(Fault::Conflict)?;
+        if self.list!=old || old==next{return Err(Fault::Conflict);}
+        let mut p=h.directory(next)?;
+        if p.list!=next{return Err(Fault::Conflict);}
+        let current=p.service.folder(next).map_err(Issue::from)?;
+        if current.volume!=known.volume || current.name!=known.name ||
+            current.read_only!=known.read_only || current.version==known.version ||
+            !current.version.same_object(known.version){return Err(Fault::Conflict);}
+        if let Some(Slot{body:Body::Directory(f),..})=&mut self.entries[App::Files as usize]{
+            if f.location().is_some(){
+                f.visit(&mut [p],0,||false).map_err(Issue::from)?;
+            }
+        }
+        self.list=next;
+        self.watched=Some(current);
+        self.painted=false;
+        Ok(())
     }
     /// Clear only the notice associated with this exact selection. Dismissal
     /// never opens an application and never creates a capability.
