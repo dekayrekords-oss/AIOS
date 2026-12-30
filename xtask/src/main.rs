@@ -1097,7 +1097,7 @@ fn kernel_efi_sha256() -> Option<String> {
 /// soak evidence in it.
 ///
 /// The guest tests land after this harness, so a tree with no `m3:` markers
-/// prints `SKIP` and exits 0 — never `PASS`. A present-but-broken record is a
+/// prints `SKIP` and returns an unsuccessful status. A present-but-broken record is a
 /// failure. `--hw` demands the wake/lock/RT evidence a physical capture must
 /// carry and applies the Tier 3A budgets; it is refused without a log path.
 fn cmd_m3_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -1139,12 +1139,11 @@ fn cmd_m3_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let report;
     let mut qemu_verdict: Option<runner::M3Verdict> = None;
     if let Some(path) = path {
-        let p = std::path::Path::new(&path);
-        let mut r = runner::parse_serial_log(p, None)?;
-        if p.exists() {
-            let bytes = std::fs::read(p)?;
-            runner::apply_truncation(&mut r, run::serial_log_is_truncated(&bytes));
-        }
+        // Parse and check the tail of the very same capture.
+        let bytes = std::fs::read(&path)?;
+        let mut r = runner::parse_serial_log_text(&String::from_utf8_lossy(&bytes), None);
+        r.log_path = Some(path.into());
+        runner::apply_truncation(&mut r, run::serial_log_is_truncated(&bytes));
         report = r;
     } else {
         let _slot = guest_slot_for_command(1)?;
@@ -1178,9 +1177,9 @@ fn cmd_m3_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // Evaluate before the soak so a broken gate does not spend the soak
-        // budget. SKIP is not an error: the soak still runs and is reported.
+        // budget. Keep the skip diagnostic without starting another run.
         let verdict = runner::evaluate_m3_gate(&report, false, None)?;
-        if let Some(minutes) = soak_minutes {
+        if let Some(minutes) = soak_minutes.filter(|_| verdict == runner::M3Verdict::Pass) {
             println!();
             println!("=== M3 Soak ({minutes} minute(s)) ===");
             let soak_report = soak::run_soak_for(&config, minutes, keep_artifacts)?;
@@ -1221,8 +1220,7 @@ fn cmd_m3_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         runner::M3Verdict::Skip(reason) => {
             println!("m3-check: SKIP ({reason})");
-            println!("m3-check: the M3 gate is not satisfied; this run does not prove M3");
-            Ok(())
+            Err("m3-check: required M3 evidence is incomplete".into())
         }
     }
 }

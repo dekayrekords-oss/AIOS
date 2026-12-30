@@ -233,7 +233,7 @@ bc8464280c7346c96355fec5dae8507f2dc24a9bb080fae8c8152ea1f2d1cec9  revision-f/sou
 161c56ae626f2f0302db288fa85a252f9846334828b630bf146c8eb456621544  revision-f/source/kernel/src/logger_terminal.rs
 aa0f505ed5afe8aeac0d1646925c7819cef24fff282986bf20ec504d80258c3f  revision-f/source/kernel/src/m1_test.rs
 6c797763daeb26036eece32ed5ce2f7aeb15b801d36973a3ea3f09d9afde0367  revision-f/source/kernel/src/m2_test.rs
-53e8f82e0597b11e38977ca0cd16853dd4353f0c497ba20e077e41668a58f038  revision-f/source/kernel/src/m3_test.rs
+6cff1e7ab66603c682f99b80bc26cf8c9a5a6ee1ba244f5297efc5ab45417fe0  revision-f/source/kernel/src/m3_test.rs
 26ced7039d2dfd49eba1e9e6dd456fd3f2b5588e22605cfdf2bac84f30e16af8  revision-f/source/kernel/src/main.rs
 1a37b26f7a81798bc714af60fc9df46dd788859a5c446674633ececc769549c3  revision-f/source/kernel/src/memory.rs
 3453a1dd07c4d962befdcb003b371bcae18076b3d3902216daac430ac9b7a144  revision-f/source/kernel/src/mm/address_space.rs

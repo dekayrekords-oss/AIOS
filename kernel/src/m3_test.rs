@@ -716,6 +716,12 @@ fn run_real_gguf() -> bool {
 }
 
 pub fn run_all() -> (u32, u32, u32) {
+    // The mandatory host verdict binds this suite to its producer. A hidden
+    // hypervisor is inconclusive, never an implicit hardware qualification.
+    #[cfg(target_arch = "x86_64")]
+    if crate::arch::x86_64::cpu::cpuid(1, 0).ecx & (1 << 31) != 0 {
+        crate::kprintln!("[M3:PROFILE] v=1 target=virtual");
+    }
     let mut passed = 0u32;
     let mut failed = 0u32;
     if run_supervisor() {

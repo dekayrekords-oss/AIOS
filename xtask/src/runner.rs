@@ -89,6 +89,8 @@ pub struct TestReport {
     pub m3_metrics: Vec<protocol::M3GateMetrics>,
     /// M3 threshold/missing-marker violations observed during parsing.
     pub m3_gate_violations: Vec<String>,
+    pub m3_profile: Option<protocol::M3Profile>,
+    pub m3_envelope_error: Option<String>,
 }
 
 /// The battery's first case, as named at its single `[TEST:BEGIN]` site
@@ -939,6 +941,8 @@ pub fn run_tests_from(
             report.m2_gate_violations = parsed.m2_gate_violations;
             report.m3_metrics = parsed.m3_metrics;
             report.m3_gate_violations = parsed.m3_gate_violations;
+            report.m3_profile = parsed.m3_profile;
+            report.m3_envelope_error = parsed.m3_envelope_error;
         }
         Err(problem) => {
             report
@@ -1214,6 +1218,25 @@ pub fn evaluate_m3_gate(
     soak_minutes: Option<u64>,
 ) -> Result<M3Verdict, String> {
     report.validate()?;
+    if let Some(reason) = &report.m3_envelope_error {
+        return Err(format!("M3 capture: {reason}"));
+    }
+    // Recheck the final report, including reports assembled by a caller.
+    // Do not accept a matching name without its one completed test window.
+    let mut owners = HashSet::new();
+    for metrics in &report.m3_metrics {
+        let name = metrics.test_name.as_str();
+        let missing = metrics.missing_required_fields();
+        if !missing.is_empty() || !owners.insert(name) {
+            return Err(format!("{name}: duplicate or incomplete M3 record: {missing:?}"));
+        }
+        let passes = report.results.iter().filter(|case| {
+            matches!(case, TestResult::Pass { name: n, .. } if n == name)
+        }).count();
+        if passes != 1 {
+            return Err(format!("{name}: expected one PASS, got {passes}"));
+        }
+    }
     if report.m3_metrics.is_empty() {
         return Ok(M3Verdict::Skip(
             "no m3: markers in this run — the M3-1..M3-6 guest tests are not on this tree, \
@@ -1332,7 +1355,23 @@ pub fn evaluate_m3_gate(
         )));
     }
 
-    Ok(M3Verdict::Pass)
+    for case in &report.results {
+        if let TestResult::Skipped { name, .. } = case {
+            if protocol::M3_REQUIRED_TESTS.contains(&name.as_str()) {
+                return Err(format!("{name}: required case skipped"));
+            }
+        }
+    }
+    let expected = if hw {
+        protocol::M3Profile::Hardware
+    } else {
+        protocol::M3Profile::Virtual
+    };
+    match report.m3_profile {
+        None => Ok(M3Verdict::Skip("missing [M3:PROFILE] v=1 capture identity".into())),
+        Some(actual) if actual != expected => Err(format!("M3 profile {actual:?}, expected {expected:?}")),
+        Some(_) => Ok(M3Verdict::Pass),
+    }
 }
 
 #[derive(Default)]
@@ -1415,6 +1454,13 @@ pub fn parse_serial_log_text(contents: &str, filter: Option<&str>) -> TestReport
     let mut standalone_m1 = M1StagedStats::default();
     let mut open_m2_test: Option<String> = None;
     let mut window_m2: Option<protocol::M2GateMetrics> = None;
+    match protocol::m3_envelope(contents) {
+        Ok(profile) => report.m3_profile = profile,
+        Err(reason) => report.m3_envelope_error = Some(reason),
+    }
+    if report.m3_profile.is_some() && crate::run::serial_log_is_truncated(contents.as_bytes()) {
+        report.m3_envelope_error = Some("truncated M3 capture".into());
+    }
     let mut open_m3_test: Option<String> = None;
     let mut window_m3: Option<protocol::M3GateMetrics> = None;
 
@@ -2158,7 +2204,8 @@ m3: soak_minutes=10 leaks=0 torn=0 quota_ok=1 fpu_ok=1
             "[TEST:SUITE_COMPLETE] passed={} failed=0\n",
             if bench { 7 } else { 4 }
         ));
-        log
+        let target = if bench { "hardware" } else { "virtual" };
+        log.replacen("Boot shell ready.\n", &format!("Boot shell ready.\n[M3:PROFILE] v=1 target={target}\n"), 1)
     }
 
     #[test]
@@ -2308,6 +2355,157 @@ m3: budget_cap_hits=12 normal_progress=34 rt_misses=0
             M3Verdict::Skip(reason) => assert!(reason.contains("lock_max_ns"), "{reason}"),
             other => panic!("expected SKIP, got {other:?}"),
         }
+    }
+
+    fn m3_refuse(text: &str, hardware: bool) {
+        let report = parse_serial_log_text(text, None);
+        assert_ne!(evaluate_m3_gate(&report, hardware, None), Ok(M3Verdict::Pass), "{text}");
+    }
+
+    #[test]
+    fn m3_capture_rejects_missing_skipped_and_duplicated_cases() {
+        let log = m3_log(false);
+        for name in protocol::M3_REQUIRED_TESTS {
+            let marker = format!("[TEST:BEGIN] {name}\n");
+            let end = format!("[TEST:PASS] {name}\n");
+            let (_, tail) = log.split_once(&marker).unwrap();
+            let (body, _) = tail.split_once(&end).unwrap();
+            let full = format!("{marker}{body}{end}");
+            for (text, totals) in [
+                (String::new(), "passed=3 failed=0"),
+                (format!("{full}{full}"), "passed=5 failed=0"),
+                (format!("{marker}[TEST:SKIP] {name} reason=\"unsupported\"\n"), "passed=3 failed=0 skipped=1"),
+                (format!("{full}[TEST:FAIL] {name} reason=\"contradiction\"\n"), "passed=4 failed=1"),
+                (format!("{marker}{end}"), "passed=4 failed=0"),
+            ] {
+                let changed = log.replace(&full, &text).replace("passed=4 failed=0", totals);
+                assert_ne!(changed, log);
+                m3_refuse(&changed, false);
+            }
+        }
+    }
+
+    #[test]
+    fn m3_capture_binds_profile_footer_and_single_boot() {
+        let log = m3_log(false);
+        let header = "[M3:PROFILE] v=1 target=virtual\n";
+        let footer = "[TEST:SUITE_COMPLETE] passed=4 failed=0\n";
+        assert!(log.contains(header) && log.ends_with(footer));
+        for replacement in [
+            "", "[M3:PROFILE] v=0 target=virtual\n", "[M3:PROFILE] v=1 target=hardware\n",
+            "[M3:PROFILE] v=1 target=virtual extra\n", "noise [M3:PROFILE] v=1 target=virtual\n",
+            "[M3:PROFILE] v=1 target=virtual\n[M3:PROFILE] v=1 target=virtual\n",
+        ] {
+            m3_refuse(&log.replace(header, replacement), false);
+        }
+        for replacement in [
+            "", "[TEST:SUITE_COMPLETE] passed=3 failed=0\n",
+            "[TEST:SUITE_COMPLETE] passed=4 failed=1 failed=0\n",
+            "[TEST:SUITE_COMPLETE] passed=4 passed=4 failed=0\n",
+            "[TEST:SUITE_COMPLETE] passed=4 failed=0 ignored=1\n",
+        ] {
+            m3_refuse(&log.replace(footer, replacement), false);
+        }
+        m3_refuse(&log.replace("Boot shell ready.", "noise BOOT_OK"), false);
+        m3_refuse(&log.replace(footer, &format!("Boot shell ready.\n{footer}")), false);
+        m3_refuse(&format!("{log}{footer}"), false);
+        m3_refuse(&format!("{log}m3: rt_misses=0\n"), false);
+        m3_refuse(&format!("{footer}{}", log.replace(footer, "")), false);
+        m3_refuse(&m3_log(true), false);
+        m3_refuse(&m3_log(true).replace("target=hardware", "target=virtual"), true);
+    }
+
+    #[test]
+    fn m3_capture_rejects_shadowed_stats_and_mismatched_owners() {
+        let log = m3_log(false);
+        for prefix in [
+            "noise m3: ", "m3: test=m3.unknown ", "m3: test= ", "m3: test=other ",
+            "m3: budget_cap_hits=0 ", "m3: rt_misses=99 ", "m3: broken ",
+            "m3: rt_misses=-1\nm3: ", "m3: rt_misses=0\nm3: ",
+            "m3: wake_mean_ns=0 ", "m3: soak_minutes=300 ",
+            "m3: lock_p50_ns=0 lock_max_ns=0 ", "m3: test=x test=x ",
+            "[TEST:BEGIN] other\n[TEST:PASS] other\nm3: ",
+        ] {
+            m3_refuse(&log.replacen("m3: ", prefix, 1), false);
+        }
+        for value in ["", "0", "+12", "12.0", "18446744073709551616"] {
+            m3_refuse(&log.replace("budget_cap_hits=12", &format!("budget_cap_hits={value}")), false);
+        }
+    }
+
+    #[test]
+    fn m3_capture_accepts_labeled_producer_diagnostics_and_crlf() {
+        let mut log = m3_log(false);
+        for name in protocol::M3_REQUIRED_TESTS {
+            let start = format!("[TEST:BEGIN] {name}\nm3: ");
+            let diag = match *name {
+                "m3.real_gguf_stream_and_checksum" => "m3: real diag worker_rc=0\n",
+                "m3.live_context_changes_tokens" => "m3: live diag worker_rc=0 serve2_rc=0 rt_rc=0 ai_rc=0 turns=2 delta_fw=2\n",
+                _ => "",
+            };
+            assert!(log.contains(&start));
+            log = log.replace(&start, &format!("[TEST:BEGIN] {name}\n{diag}m3: test={name} "));
+        }
+        let r = parse_serial_log_text(&log.replace('\n', "\r\n"), None);
+        assert_eq!(r.m3_metrics.len(), 4);
+        assert_eq!(evaluate_m3_gate(&r, false, None), Ok(M3Verdict::Pass));
+        for (old, new) in [
+            ("worker_rc=0", "worker_rc=1"),
+            ("rt_rc=0", "rt_rc=-999"),
+            ("turns=2", "turns=0"),
+            ("delta_fw=2", "delta_fw=1"),
+            ("cycles=10", "cycles=10 mapping_gone=0"),
+            ("cycles=10", "cycles=10 restart_count=9"),
+            ("worker_rc=0", "worker_rc=0 leaks=2"),
+        ] {
+            m3_refuse(&log.replace(old, new), false);
+        }
+        m3_refuse(&log.replace("worker_rc=0", "worker_rc=0\nm3: test="), false);
+    }
+
+    #[test]
+    fn m3_capture_rejects_detached_evidence_even_with_plausible_totals() {
+        let mut r = parse_serial_log_text(&m3_log(false), None);
+        let mut extra = r.m3_metrics[0].clone();
+        r.m3_metrics.push(extra.clone());
+        assert!(evaluate_m3_gate(&r, false, None).is_err());
+        r.m3_metrics.pop();
+        extra.budget_cap_hits = None;
+        r.m3_metrics[0] = extra;
+        assert!(evaluate_m3_gate(&r, false, None).is_err());
+        let mut r = parse_serial_log_text(&m3_log(false), None);
+        r.results.pop();
+        r.reported_passed -= 1;
+        assert!(r.validate().is_ok());
+        assert!(evaluate_m3_gate(&r, false, None).is_err());
+    }
+
+    #[test]
+    fn m3_capture_matches_current_kernel_boundaries() {
+        let producer = include_str!("../../kernel/src/m3_test.rs");
+        let entry = producer.split_once("pub fn run_all()").unwrap().1;
+        let line = "[M3:PROFILE] v=1 target=virtual";
+        assert!(entry.contains("cpu::cpuid(1, 0).ecx & (1 << 31)"));
+        assert!(entry.find(line).unwrap() < entry.find("run_supervisor()").unwrap());
+        assert!(!entry.contains("target=hardware"));
+        let kv = "m3: test=m3.kv_three_zone hot=2 warm=1 cold=3 promotions=1 evictions=1 tokens=7 baseline_tokens=7 equal=1\n";
+        let preamble = format!(
+            "[TEST:BEGIN] m2.gguf_inference_under_rt_load\n{kv}[TEST:PASS] m2.gguf_inference_under_rt_load\n[TEST:BEGIN] m3.kv_three_zone\n[TEST:PASS] m3.kv_three_zone\n"
+        );
+        let log = m3_log(false).replace(line, &format!("{preamble}{line}"));
+        assert_eq!(protocol::m3_envelope(&log).unwrap(), Some(protocol::M3Profile::Virtual));
+        for replacement in [
+            kv.replace("equal=1", "equal=0"),
+            kv.replace("tokens=7", "tokens=0"),
+            kv.replace("tokens=7", "rt_misses=0"),
+            kv.repeat(2),
+        ] {
+            assert!(protocol::m3_envelope(&log.replace(kv, &replacement)).is_err());
+        }
+        assert!(protocol::m3_envelope(&log.replace(&preamble, kv)).is_err());
+        let live = m3_log(false);
+        m3_refuse(live.trim_end(), false);
+        m3_refuse(&live.replace(line, "[M3:PROFILE] v=1 target=unverified"), false);
     }
 
     /// Host test 2/12: a failing test — invalid.

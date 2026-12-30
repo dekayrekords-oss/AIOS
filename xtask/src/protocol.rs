@@ -738,6 +738,205 @@ pub const M3_REQUIRED_TESTS: &[&str] = &[
     "m3.live_context_changes_tokens",
 ];
 
+/// Capture identity is part of the evidence, never inferred from fast timings.
+/// A profile line is a declaration, not authentication of a machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum M3Profile {
+    Virtual,
+    Hardware,
+}
+
+/// Parse the M3 envelope independently of filtering or suite totals. Old logs
+/// remain useful for diagnostics. Only a declared, coherent profile can pass.
+pub fn m3_envelope(text: &str) -> Result<Option<M3Profile>, String> {
+    let mut profile = None;
+    let mut started = false;
+    let mut ready = false;
+    let mut ended = false;
+    let mut owner: Option<String> = None;
+    let mut saw_diagnostic = false;
+    let mut in_m2 = false;
+    let mut saw_kv = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line == "Boot shell ready." || line.ends_with("Type 'help' at the aios> prompt. Boot shell ready.") {
+            if ready || started || ended {
+                return Err("repeated or misordered M3 boot".into());
+            }
+            ready = true;
+        }
+        if line.contains("[M3:PROFILE") {
+            if !ready || started || ended || profile.is_some() {
+                return Err("repeated or misordered M3 profile".into());
+            }
+            profile = Some(match line {
+                "[M3:PROFILE] v=1 target=virtual" => M3Profile::Virtual,
+                "[M3:PROFILE] v=1 target=hardware" => M3Profile::Hardware,
+                _ => return Err("unsupported M3 profile".into()),
+            });
+            continue;
+        }
+        if suite_complete_marker(line) {
+            if owner.is_some() || ended {
+                return Err("M3 suite footer inside an open test or duplicate footer".into());
+            }
+            let totals = line.strip_prefix("[TEST:SUITE_COMPLETE] ")
+                .ok_or("invalid M3 suite footer")?;
+            let mut keys = std::collections::HashSet::new();
+            for field in totals.split_ascii_whitespace() {
+                let (key, value) = field.split_once('=').ok_or("invalid M3 suite field")?;
+                if !matches!(key, "passed" | "failed" | "skipped")
+                    || value.is_empty()
+                    || !value.bytes().all(|b| b.is_ascii_digit())
+                    || value.parse::<usize>().is_err()
+                    || !keys.insert(key)
+                {
+                    return Err("invalid or repeated M3 suite total".into());
+                }
+            }
+            ended = true;
+            continue;
+        }
+        if line == "[TEST:BEGIN] m2.gguf_inference_under_rt_load" {
+            in_m2 = true;
+        } else if line.starts_with("[TEST:") {
+            in_m2 = false;
+        }
+        // The M2 producer prints this auxiliary observation *before* the
+        // m3.kv_three_zone outcome. It never supplies a mandatory metric.
+        if in_m2 && owner.is_none() && !started {
+            if let Some(rest) = line.strip_prefix("m3: test=m3.kv_three_zone ") {
+                let mut tokens = rest.split_ascii_whitespace();
+                let mut values = [0u64; 8];
+                for (i, expected) in ["hot", "warm", "cold", "promotions", "evictions",
+                    "tokens", "baseline_tokens", "equal"].iter().enumerate() {
+                    let (key, word) = tokens.next().and_then(|t| t.split_once('='))
+                        .ok_or("short three-zone diagnostic")?;
+                    if key != *expected || !word.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err("malformed three-zone diagnostic".into());
+                    }
+                    values[i] = word.parse().map_err(|_| "invalid three-zone count")?;
+                }
+                if saw_kv || tokens.next().is_some() || values[3] == 0 || values[4] == 0
+                    || values[5] != values[6] || values[7] != 1
+                {
+                    return Err("duplicate or contradictory three-zone diagnostic".into());
+                }
+                saw_kv = true;
+                continue;
+            }
+        }
+        if let Some(marker) = parse_test_marker(line) {
+            if ended || line.matches("[TEST:").count() != 1 || line.contains("m3:") {
+                return Err("combined or post-footer test marker".into());
+            }
+            match marker {
+                TestMarker::Begin { name } => {
+                    if owner.is_some() {
+                        return Err("nested test inside M3 case".into());
+                    }
+                    if name.starts_with("m3.") || matches!(name.as_str(), "syscall.wake_no_waiter" | "sched_lock_stats") {
+                        if !ready || name.split_whitespace().count() != 1 {
+                            return Err("invalid or unbooted M3 case".into());
+                        }
+                        if name != "m3.kv_three_zone" {
+                            started = true;
+                        }
+                        saw_diagnostic = false;
+                        owner = Some(name);
+                    }
+                }
+                TestMarker::Pass { name, details } => {
+                    if M3_REQUIRED_TESTS.contains(&name.as_str()) && details.is_some() {
+                        return Err(format!("{name}: noncanonical PASS"));
+                    }
+                    if let Some(active) = owner.take() {
+                        if name != active {
+                            return Err(format!("M3 window {active} crossed by {name}"));
+                        }
+                    }
+                }
+                TestMarker::Fail { name, .. } | TestMarker::Skipped { name, .. } => {
+                    if owner.is_some() && owner.as_deref() != Some(name.as_str()) {
+                        return Err(format!("{name}: outcome crossed M3 window"));
+                    }
+                    owner = None;
+                }
+            }
+            continue;
+        }
+        if line.contains("[TEST:") && (line.contains("m3.") || owner.is_some()) {
+            return Err("unrecognized M3 test marker".into());
+        }
+        if !line.contains("m3:") {
+            continue;
+        }
+        let name = owner.as_deref().ok_or("M3 stats outside a test window")?;
+        // Two producer diagnostics have no gate fields. They cannot supply
+        // evidence or obscure a second, malformed summary.
+        let diag = match name {
+            "m3.real_gguf_stream_and_checksum" => line.strip_prefix("m3: real diag "),
+            "m3.live_context_changes_tokens" => line.strip_prefix("m3: live diag "),
+            _ => None,
+        };
+        if let Some(fields) = diag {
+            if saw_diagnostic {
+                return Err("duplicate M3 diagnostic".into());
+            }
+            saw_diagnostic = true;
+            let expected: &[&str] = if name == "m3.real_gguf_stream_and_checksum" {
+                &["worker_rc"]
+            } else {
+                &["worker_rc", "serve2_rc", "rt_rc", "ai_rc", "turns", "delta_fw"]
+            };
+            let mut fields = fields.split_ascii_whitespace();
+            for key in expected {
+                let (k, val) = fields.next().and_then(|s| s.split_once('=')).ok_or("malformed M3 diagnostic")?;
+                let n = val.parse::<u64>().map_err(|_| "invalid M3 diagnostic")?;
+                let clean = match k {
+                    "turns" => n == 2,
+                    "delta_fw" => n >= 2,
+                    _ => n == 0,
+                };
+                if k != *key || !clean {
+                    return Err("contradictory M3 diagnostic".into());
+                }
+            }
+            if fields.next().is_some() {
+                return Err("extra field in M3 diagnostic".into());
+            }
+            continue;
+        }
+        let metrics = parse_m3_summary(line).ok_or_else(|| format!("{name}: malformed M3 marker"))?;
+        if line.split_whitespace().any(|s| s.starts_with("test=")) && metrics.test_name != name {
+            return Err(format!("{name}: M3 test label mismatch"));
+        }
+        if name == "m3.service_restart_revokes_stale_grants" {
+            for field in line.split_ascii_whitespace().skip(1) {
+                let (k, v) = field.split_once('=').ok_or("invalid restart proof")?;
+                let matches = match k {
+                    "mapping_gone" | "no_more_restarts" => v == "1",
+                    "restart_count" | "restart_cap" => v.parse::<u64>().ok() == metrics.cycles,
+                    _ => true,
+                };
+                if !matches {
+                    return Err("contradictory M3 restart proof".into());
+                }
+            }
+        }
+        if (metrics.wake_mean_ns.is_some() && name != "syscall.wake_no_waiter")
+            || ((metrics.lock_max_ns.is_some() || metrics.lock_p50_ns.is_some()) && name != "sched_lock_stats")
+            || (metrics.soak_minutes.is_some() && name != "m3.soak")
+        {
+            return Err(format!("{name}: M3 evidence belongs to another case"));
+        }
+    }
+    if owner.is_some() {
+        return Err("unfinished M3 case".into());
+    }
+    Ok(profile)
+}
+
 /// Structured M3 metrics from one `m3: ...` marker.
 ///
 /// Every field is optional because the marker is shared by several tests: a
@@ -1001,8 +1200,8 @@ impl M3GateMetrics {
 /// marker is never defaulted: the absent field stays `None`.
 pub fn parse_m3_summary(line: &str) -> Option<M3GateMetrics> {
     let line = line.trim();
-    let idx = line.find("m3: ")?;
-    let rest = &line[idx + "m3: ".len()..];
+    let rest = line.strip_prefix("m3: ")?;
+    let mut keys = std::collections::HashSet::new();
 
     let mut metrics = M3GateMetrics {
         test_name: "m3.unknown".to_string(),
@@ -1011,16 +1210,17 @@ pub fn parse_m3_summary(line: &str) -> Option<M3GateMetrics> {
     let mut saw_known = false;
 
     for part in rest.split_whitespace() {
-        let Some((key, val)) = part.split_once('=') else {
-            continue;
-        };
+        let (key, val) = part.split_once('=')?;
+        if key.is_empty() || val.is_empty() || !keys.insert(key)
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return None;
+        }
         if key == "test" {
-            if !val.is_empty() {
-                metrics.test_name = val.to_string();
-            }
+            metrics.test_name = val.to_string();
             continue;
         }
-        let value = || val.parse::<u64>().ok();
+        let value = || val.bytes().all(|b| b.is_ascii_digit()).then(|| val.parse::<u64>().ok()).flatten();
         match key {
             "wake_mean_ns" => metrics.wake_mean_ns = value(),
             "rt_p99_ns" => metrics.rt_p99_ns = value(),
