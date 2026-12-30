@@ -99,6 +99,12 @@ impl Files {
         let l=self.active.as_ref()?;
         l.rows.get(l.selected?)
     }
+    /// A reply applies only to the current pending selection, never a stale row.
+    pub fn accepted(&mut self,item:&Entry) {
+        if self.notice==Some(Notice::Confirmation) && self.selected()==Some(item) {
+            self.notice=None;
+        }
+    }
     pub fn place(&self)->usize { self.place }
     pub fn location(&self)->Option<&Folder> { self.active.as_ref().map(|a| &a.folder) }
 

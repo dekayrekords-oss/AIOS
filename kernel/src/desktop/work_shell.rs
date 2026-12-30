@@ -6,6 +6,8 @@ extern crate alloc;
 #[path="work_controls.rs"]
 mod policy;
 pub use policy::{Health,Permit,Sample,Verdict};
+#[path="work_access.rs"]
+pub mod access;
 use policy::Controls;
 use alloc::{format,vec::Vec};
 use aios_text_render::{PixelFormat,Surface};
@@ -114,7 +116,7 @@ impl Sketch {
             }
         }
         band(s,14+self.x*8,64+self.y*8,4,4,AMBER);
-        text(s,14,348,502,"Drag to draw, or use arrows and Space. Close clears the canvas.",SOFT);
+        text(s,14,348,502,"Drag or use arrows and Space. Closing clears this sketch.",SOFT);
     }
 }
 
@@ -250,7 +252,11 @@ impl Desk {
         if *list!=self.list || self.files().and_then(Files::selected)!=Some(item) {return Err(Fault::Conflict);}
         let (f,_)=h.read(grant)?;
         if f.name!=item.name || f.revision!=item.revision{return Err(Fault::Conflict);}
-        self.launch(App::Notes,h,Some(grant))
+        let result=self.launch(App::Notes,h,Some(grant))?;
+        if let Some(Slot{body:Body::Directory(f),..})=&mut self.entries[App::Files as usize] {
+            f.accepted(item);
+        }
+        Ok(result)
     }
     pub fn finish(&mut self,h:&mut impl Cabinet,grant:Option<Grant>)->Answer<()>{
         self.authenticate(h)?;
@@ -494,6 +500,10 @@ impl Desk {
     /// The transfer closure must copy the complete frame. Failed delivery
     /// always disarms a pending privileged or destructive action.
     pub fn present(&mut self,h:&mut impl Cabinet,now:u64,send:impl FnOnce(&[u32])->usize)->Answer<()>{
+        self.present_view(h,now,|_,pixels|send(pixels))
+    }
+    fn present_view(&mut self,h:&mut impl Cabinet,now:u64,
+                    send:impl FnOnce(Option<&Self>,&[u32])->usize)->Answer<()>{
         self.invalidate();
         let check=self.owner(h).and_then(|()|if self.panel.tick(now){Ok(())}else{Err(Fault::Clock)})
             .and_then(|()|self.paint_clients(h));
@@ -502,7 +512,7 @@ impl Desk {
             self.image.fill(0);
             let mut s=Surface::new(&mut self.image,W,H,W,FORMAT).map_err(|_|Fault::Transfer)?;
             text(&mut s,48,82,900,"Workspace unavailable. Reopen your session to continue.",RED);
-            if send(&self.image)!=self.image.len(){return Err(Fault::Transfer);}
+            if send(None,&self.image)!=self.image.len(){return Err(Fault::Transfer);}
             return Err(e);
         }
         self.server.present(|damage,words,_|{
@@ -515,7 +525,7 @@ impl Desk {
         let modal=self.modal();
         let mut s=Surface::new(&mut self.image,W,H,W,FORMAT).map_err(|_|Fault::Transfer)?;
         bar(&mut s,items,active,self.message,modal,self.picker.is_some(),self.panel.enabled());
-        if send(&self.image)!=self.image.len(){
+        if send(Some(self),&self.image)!=self.image.len(){
             self.cancel_press();self.message=Some(Fault::Transfer);return Err(Fault::Transfer);
         }
         if self.message==Some(Fault::Transfer){self.message=None;}
