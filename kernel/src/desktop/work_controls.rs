@@ -50,6 +50,7 @@ pub(super) struct Controls {
 impl Controls {
     pub fn new()->Self {Self{now:0,seq:0,stamp:0,data:None,reason:Health::Unavailable,
         admitted:None,prompt:None,verdict:None}}
+    pub(super) fn observed_at(&self)->u64{self.now}
     pub fn sample(&self)->Option<Sample>{self.data}
     pub fn health(&self)->Health {self.reason}
     fn invalidate(&mut self,h:Health){

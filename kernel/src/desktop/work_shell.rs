@@ -5,6 +5,8 @@
 extern crate alloc;
 #[path="work_controls.rs"]
 mod policy;
+#[path="work_gauges.rs"]
+pub mod gauges;
 pub use policy::{Health,Permit,Sample,Verdict};
 #[path="work_access.rs"]
 pub mod access;
@@ -129,6 +131,7 @@ pub struct Desk {
     server:Server, room:Channel, list:Grant, entries:[Option<Slot>;5], order:Vec<App>,
     watched:Option<aios_vfs::selected::Folder>,
     drawings:bool,
+    board:Option<gauges::Board>,
     panel:Controls, canvas:Sketch, last:Count, down:bool, held:Target,
     picker:Option<Destination>, note_ready:bool, message:Option<Fault>, back:Vec<u32>,
     image:Vec<u32>, painted:bool, charge:usize,
@@ -146,11 +149,23 @@ impl Desk {
             watched:None,
             entries:core::array::from_fn(|_|None),order:Vec::with_capacity(5),
             drawings:false,
+            board:None,
             panel:Controls::new(),canvas:Sketch::fresh(),last:Count::default(),
             held:Target::Empty,down:false,picker:None,note_ready:false,message:None,back:page()?,
             image:page()?,painted:false,charge:quota})
     }
+    pub fn observe(&mut self,now:u64,reading:Option<gauges::Reading>)->bool {
+        if self.focus()!=Some(App::Monitor) || self.modal() || self.down || self.local() ||
+            self.metrics().is_some() || now<self.panel.observed_at(){return false;}
+        if self.board.is_some_and(|b|now<b.stamp()){return false;}
+        self.board=Some(gauges::Board::new(now,reading));
+        true
+    }
+    pub fn observed(&self)->Option<gauges::View>{
+        self.board.map(|b|b.view(self.panel.observed_at()))
+    }
     pub fn refresh(&mut self,now:u64,data:&[u8])->bool {
+        self.board=None;
         let ok=self.panel.offer(now,data);
         if (!ok || self.panel.health()!=Health::Ready) && matches!(self.held,Target::Button(_)){self.cancel_press();}
         ok
@@ -576,7 +591,9 @@ impl Desk {
                 Body::Text(n)=>n.paint(&mut app)?,
                 Body::Tool(w)=>w.paint(&mut app,|s|match a{
                     App::Canvas=>self.canvas.draw(s,self.drawings),
-                    App::Monitor=>self.panel.monitor(s),
+                    App::Monitor=>if let Some(b)=self.board{
+                        b.draw(s,self.panel.observed_at());
+                    }else{self.panel.monitor(s)},
                     _=>self.panel.settings(s),
                 })?,
             }

@@ -122,6 +122,11 @@ impl Vault {
     }
     pub fn image(&self)->Image {self.disks.iter().map(|d|d.stable().to_vec()).collect()}
     pub fn live(&self)->bool {self.live}
+    /// Aggregate slots only. Private drafts and document contents are excluded.
+    pub fn occupancy(&self)->Option<(usize,usize)>{
+        (self.live && self.names.len()==DRAFT).then(||
+            (self.names.iter().filter(|n|n.is_some()).count(),DRAFT))
+    }
     pub fn read_only(&mut self){self.broker.set_read_only(true);}
     pub fn expire(&mut self){self.broker.advance(900).unwrap();}
     pub fn deny(&mut self,g:Grant){self.broker.revoke(g).unwrap();}

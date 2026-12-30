@@ -59,6 +59,7 @@ pub struct Session {
     desk:Desk, volume:Vault, source:Handoff, layer:Vec<u32>,
     ask:Option<Choice>, drawing:Option<Grant>, message:Option<&'static str>,
     last:u64, frames:u64, stop:Option<Stop>, shown:bool, quiet:bool,
+    sampled:Option<u64>,
     tap:Option<u16>, held:bool, muted:bool, pointer:bool, status:State,
 }
 impl Session {
@@ -74,6 +75,7 @@ impl Session {
         layer.try_reserve_exact(W*H).map_err(|_|Stop::Memory)?;
         layer.resize(W*H,0);
         Ok(Self{list,source,volume,desk,layer,ask:None,drawing:None,message:None,last:0,frames:0,
+            sampled:None,
             stop:None,shown:false,quiet:false,tap:None,held:false,muted:false,pointer:false,status:State::Ready})
     }
     fn saved(&mut self)->Result<()>{
@@ -86,6 +88,23 @@ impl Session {
         self.volume.release(old).map_err(|_|Stop::Integrity)?;
         self.message=Some(GREEN);
         Ok(())
+    }
+    pub fn counter_due(&self)->bool{
+        self.stop.is_none() && self.status==State::Ready && self.frames>0 &&
+            self.focus()==Some(App::Monitor) && !self.decision() && !self.held && !self.muted &&
+            self.sampled.is_none_or(|s|self.last.saturating_sub(s)>=work_shell::gauges::INTERVAL_MS)
+    }
+    pub fn measure(&mut self,raw:Option<work_shell::gauges::Counters>,
+                   send:impl FnOnce(&[u32])->usize)->Result<bool>{
+        if !self.counter_due(){return Ok(false);}
+        let value=raw.and_then(|counters|{
+            let (files,slots)=self.volume.occupancy()?;
+            Some(work_shell::gauges::Reading{counters,files,slots})
+        });
+        if !self.desk.observe(self.last,value){return Ok(false);}
+        if let Err(e)=self.draw(send){return Err(self.fail(e));}
+        self.sampled=Some(self.last);
+        Ok(true)
     }
     pub fn focus(&self)->Option<App>{self.desk.focus()}
     pub fn frames(&self)->u64{self.frames}

@@ -127,6 +127,7 @@ type Answer<T>=Result<T,Reason>;
 pub struct Path{
     session:Session,plane:Plane,start:u64,hz:u64,last:u64,initial:Feed,
     after:InputAudit,stopped:Option<Reason>,
+    idle:bool,
 }
 impl Path{
     pub fn begin(d:Drain,pixels:&'static dyn PixelAllocator,hz:u64,at:u64,
@@ -137,12 +138,26 @@ impl Path{
         let mut session=Session::start(d.audit,pixels).map_err(Reason::Session)?;
         if !plane.clear(o){return Err(Reason::Display);}
         session.turn(0,&[],d.audit,|buf|plane.transfer(o,buf)).map_err(Reason::Session)?;
-        Ok(Self{session,plane,start:at,hz,last:at,initial:d.feed,after:d.audit,stopped:None})
+        Ok(Self{session,plane,start:at,hz,last:at,initial:d.feed,after:d.audit,stopped:None,idle:false})
     }
     pub fn frames(&self)->u64{self.session.frames()}
     pub fn focus(&self)->Option<work_shell::App>{self.session.focus()}
     pub fn state(&self)->State{self.session.state()}
     pub fn stopped(&self)->Option<Reason>{self.stopped}
+    pub fn counter_due(&self)->bool{
+        self.idle && self.stopped.is_none() && self.session.counter_due()
+    }
+    pub fn measure(&mut self,sample:Option<work_shell::gauges::Counters>,o:&mut impl Output)->Answer<bool>{
+        if let Some(e)=self.stopped{return Err(e);}
+        if !self.counter_due(){return Ok(false);}
+        self.idle=false;
+        let plane=self.plane;
+        if o.mode()!=Some(plane.0){return Err(self.stop(Reason::Display));}
+        match self.session.measure(sample,|buf|plane.transfer(o,buf)){
+            Ok(ok)=>Ok(ok),
+            Err(e)=>Err(self.stop(Reason::Session(e))),
+        }
+    }
     fn stop(&mut self,r:Reason)->Reason{
         self.session.interrupt();
         self.stopped=Some(r);
@@ -150,6 +165,7 @@ impl Path{
     }
     pub fn poll(&mut self,at:u64,batch:&[SequencedInput],d:Drain,o:&mut impl Output)->Answer<State>{
         if let Some(r)=self.stopped{return Err(r);}
+        self.idle=false;
         if d.feed!=self.initial{return Err(self.stop(Reason::Loss));}
         if at<self.last{return Err(self.stop(Reason::Clock));}
         self.last=at;
@@ -165,6 +181,7 @@ impl Path{
         match self.session.turn(ms,batch,d.audit,|buf|plane.transfer(o,buf)){
             Ok(s)=>{
                 self.after=d.audit;
+                self.idle=batch.is_empty() && d.neutral && s==State::Ready;
                 if s==State::Exited{
                     self.stopped=Some(Reason::Closed);
                     if !plane.clear(o){return Err(self.stop(Reason::Display));}

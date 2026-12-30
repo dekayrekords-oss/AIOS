@@ -34,6 +34,13 @@ impl Output for Owner{
     }
 }
 impl Device for Owner{
+    fn counters(&mut self)->Option<work_shell::gauges::Counters>{
+        let (total_pages,allocated_pages)=crate::mm::pmm::counters_lockfree();
+        Some(work_shell::gauges::Counters{
+            cpus:crate::percpu::online_count(),total_pages,allocated_pages,
+            used_bytes:crate::mm::heap::used_bytes(),heap_bytes:crate::mm::heap::size_bytes(),
+        })
+    }
     fn acquire(&mut self)->bool{input::work_acquire()}
     fn read(&mut self,b:&mut Batch)->Option<(usize,Drain)>{input::work_read(b)}
     fn tick(&mut self)->u64{apic::rdtsc()}
@@ -59,6 +66,7 @@ pub(crate) fn run()->!{
     let mut dev=Owner{bound:graphics::descriptor().and_then(mode)};
     let hz=apic::tsc_hz();
     let r=work_owner::run(&mut dev,&PMM_PIXELS,hz);
+    crate::kprintln!("[WORKSPACE] REFRESHES {}",r.refreshes);
     crate::kprintln!("[WORKSPACE] END outcome={:?} cleared={} frames={} delivered={} polls={} peak={} fails={}",
         r.outcome,r.cleared,r.frames,r.delivered,r.polls,crate::mm::heap::peak_used_bytes(),
         crate::mm::heap::alloc_failures());

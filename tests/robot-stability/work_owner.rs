@@ -16,6 +16,7 @@ pub trait Device:Output{
     fn read(&mut self,out:&mut Batch)->Option<(usize,Drain)>;
     fn tick(&mut self)->u64;
     fn wait(&mut self);
+    fn counters(&mut self)->Option<work_shell::gauges::Counters>{None}
     fn notify(&mut self,what:Notice);
     /// Also required for a failed acquisition. Never forward residual input.
     fn disarm(&mut self);
@@ -27,6 +28,7 @@ pub struct Report{
     pub frames:u64,
     pub delivered:u64,
     pub polls:u64,
+    pub refreshes:u64,
 }
 
 fn sample(d:&mut impl Device,b:&mut Batch)->Result<(usize,Drain),Reason>{
@@ -68,6 +70,10 @@ fn drive(d:&mut impl Device,px:&'static dyn PixelAllocator,hz:u64,r:&mut Report)
         r.delivered=r.delivered.saturating_add(n as u64);
         let state=path.poll(now,&buf[..n],after,d)?;
         if state==State::Exited{return Ok(());}
+        if path.counter_due(){
+            let measured=d.counters();
+            if path.measure(measured,d)?{r.refreshes=r.refreshes.saturating_add(1);}
+        }
         if path.frames()!=r.frames{
             r.frames=path.frames();
             armed=false;
@@ -83,7 +89,7 @@ fn drive(d:&mut impl Device,px:&'static dyn PixelAllocator,hz:u64,r:&mut Report)
 /// Refuse to clear a replacement display on the way out.
 #[inline(never)]
 pub fn run(d:&mut impl Device,px:&'static dyn PixelAllocator,hz:u64)->Report{
-    let mut r=Report{outcome:Err(Reason::Display),cleared:false,frames:0,delivered:0,polls:0};
+    let mut r=Report{outcome:Err(Reason::Display),cleared:false,frames:0,delivered:0,polls:0,refreshes:0};
     let original=d.mode();
     if let Some(plane)=original.and_then(Plane::bind){
         r.outcome=drive(d,px,hz,&mut r);
