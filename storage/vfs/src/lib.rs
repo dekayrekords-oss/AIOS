@@ -999,6 +999,22 @@ pub mod selected {
         pub bytes: usize,
     }
 
+    impl Revision {
+        /// Use for selection continuity only. Opening and saving always check
+        /// the entire revision, including its edition, at the point of use.
+        pub fn same_object(self, other: Self) -> bool {
+            self.mount == other.mount && self.object == other.object
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Folder {
+        pub volume: u64,
+        pub name: String,
+        pub version: Revision,
+        pub read_only: bool,
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Entry {
         pub name: String,
@@ -1052,6 +1068,8 @@ pub mod selected {
         // grant never exposes this snapshot to its client.
         original: Option<Vec<u8>>,
         directory: Revision,
+        // An optional child selection can never outlive its listing.
+        listed_by: Option<Grant>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1215,6 +1233,19 @@ pub mod selected {
             if self.read_only && matches!(c.right, Right::Replace | Right::Create) {
                 return Err(Fault::ReadOnly);
             }
+            if let Some(list) = p.listed_by {
+                if !matches!(c.right, Right::Read | Right::Replace) {
+                    return Err(Fault::Denied);
+                }
+                // The parent can only be a direct List grant. No recursion.
+                let root = self.grants.get(&list.1).ok_or(Fault::Stale)?;
+                if list.0 != self.mount || root.owner != p.owner || root.listed_by.is_some()
+                    || root.card.right != Right::List || root.card.selected != Some(self.directory)
+                    || p.directory != self.directory || root.card.expires < c.expires
+                    || root.card.mount != self.mount || root.card.read_only != self.read_only {
+                    return Err(Fault::Stale);
+                }
+            }
             if let Some(leaf) = &c.leaf {
                 let found = self.files.get(leaf).copied();
                 if found != c.selected { return Err(Fault::Conflict); }
@@ -1278,10 +1309,40 @@ pub mod selected {
                     ticket: self.ticket()?, mount: self.mount, recipient: to.subject, right, volume: self.volume,
                     folder: self.folder.clone(), leaf, selected, read_only: self.read_only, expires,
                 };
-                self.chooser = Some(Offer { card: card.clone(), owner: to, original, directory: self.directory });
+                self.chooser = Some(Offer {
+                    card: card.clone(), owner: to, original,
+                    directory: self.directory, listed_by: None,
+                });
                 Ok(card)
             })();
             self.audit(Action::Choose, out)
+        }
+
+        /// Trusted chooser entry, distinct from client Request. A displayed
+        /// row must still match its live grant and full object revision.
+        pub fn present_listed(
+            &mut self, source: Source, user: u64, to: Channel, list: Grant, row: &Entry,
+            right: Right, expires: u64,
+        ) -> Result<Card> {
+            if source != Source::DesktopSelection || user != to.subject.user {
+                return self.audit(Action::Choose, Err(Fault::Denied));
+            }
+            self.dismiss();
+            let valid = (|| {
+                let parent = self.authorized(to, list, Right::List)?;
+                if !matches!(right, Right::Read | Right::Replace)
+                    || expires > parent.card.expires || row.read_only != self.read_only {
+                    return Err(Fault::Denied);
+                }
+                if self.files.get(&row.name) != Some(&row.revision) {
+                    return Err(Fault::Conflict);
+                }
+                Ok(())
+            })();
+            if let Err(e) = valid { return self.audit(Action::Choose, Err(e)); }
+            let card = self.present(source, user, to, right, row.name.as_bytes(), row.name.len(), expires)?;
+            self.chooser.as_mut().ok_or(Fault::Stale)?.listed_by = Some(list);
+            Ok(card)
         }
 
         pub fn dismiss(&mut self) { self.chooser = None; }
@@ -1414,6 +1475,14 @@ pub mod selected {
     }
 
     impl Request<'_> {
+        pub fn folder(&mut self, id: Grant) -> Result<Folder> {
+            let out = self.broker.authorized(self.caller, id, Right::List).map(|g| Folder {
+                volume: g.card.volume, name: g.card.folder.clone(), version: g.directory,
+                read_only: g.card.read_only,
+            });
+            self.broker.audit(Action::List, out)
+        }
+
         pub fn list(&mut self, id: Grant, cursor: Option<Cursor>, limit: usize,
                     mut cancel: impl FnMut() -> bool) -> Result<Page> {
             let out = (|| {
