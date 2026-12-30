@@ -216,4 +216,10 @@ impl work_shell::Cabinet for Vault {
         let id=self.identity()?;
         Ok(Place{service:self.broker.request(id),list})
     }
+    fn drawing_target(&mut self,g:Grant)->Answer<String>{
+        let id=self.identity()?;
+        let card=self.broker.request(id).describe(g,Right::Create)?;
+        if card.selected.is_some(){return Err(Issue::Changed);}
+        card.leaf.ok_or(Issue::Changed)
+    }
 }

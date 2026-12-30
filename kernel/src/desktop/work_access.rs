@@ -118,6 +118,19 @@ fn read_tree(d:&Desk,preedit:Option<&str>,clip:bool,selected:usize,
         t.set(Role::Dialog,"Save destination",label.into());
         t.add("Cancel save","Esc",27,0);
         t.alert("Choose in Files");
+    }else if d.canvas.doc.choosing(){
+        let (title,value)=match &d.canvas.doc.choice{
+            DrawingChoice::Waiting=>("Save drawing","Pick a .pbm name".to_string()),
+            DrawingChoice::Create(_,name)=>("Save drawing?",name.clone()),
+            _=>("Discard drawing?","Lose unsaved marks".to_string()),
+        };
+        t.set(Role::Dialog,title,value);
+        t.add("Keep drawing","Esc",27,0);
+        if matches!(d.canvas.doc.choice,DrawingChoice::Waiting){t.alert("Pick new file");}
+        else {
+            t.add("Confirm","Ctrl Enter",enter,CTRL);
+            t.alert("Confirm or cancel");
+        }
     }else if d.text_modal(){
         t.set(Role::Dialog,"Unsaved changes","Discard draft?".into());
         t.add("Keep editing","Esc",27,0);
@@ -186,7 +199,10 @@ fn read_tree(d:&Desk,preedit:Option<&str>,clip:bool,selected:usize,
                 let c=&d.canvas;
                 t.set(Role::Grid,"Canvas",format!("Column {} row {} {}",c.x+1,c.y+1,
                     if c.pixels[c.y]&(1<<c.x)!=0{"marked"}else{"empty"}));
-                t.status="Temporary".into();
+                if d.drawings{
+                    t.status=if d.tile(App::Canvas).dirty{"Unsaved"}else{"Portable PBM"}.into();
+                    t.add("Save new PBM","Ctrl S",115,CTRL);
+                }else{t.status="Temporary".into();}
                 for (n,k) in [("Left",LEFT),("Right",RIGHT),("Up",UP),("Down",DOWN)]{t.add(n,n,k,0);}
                 t.add("Toggle pixel","Space",32,0);
             }

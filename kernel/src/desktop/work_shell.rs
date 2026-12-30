@@ -8,6 +8,9 @@ mod policy;
 pub use policy::{Health,Permit,Sample,Verdict};
 #[path="work_access.rs"]
 pub mod access;
+#[path="sketch_document.rs"]
+mod drawing;
+use drawing::{Document,Choice as DrawingChoice};
 use policy::Controls;
 use alloc::{format,vec::Vec};
 use aios_text_render::{PixelFormat,Surface};
@@ -29,6 +32,7 @@ const INSET:usize=6;
 
 pub trait Cabinet:Home {
     fn directory(&mut self,list:Grant)->Result<Place<'_>,Issue>;
+    fn drawing_target(&mut self,_grant:Grant)->Result<alloc::string::String,Issue>{Err(Issue::Owner)}
 }
 #[derive(Debug,Clone,Copy,Eq,PartialEq)]
 #[repr(usize)]
@@ -74,9 +78,9 @@ enum Body {Directory(Files),Text(Notes),Tool(Window)}
 impl Body {fn receipt(&self)->Receipt { match self{
     Self::Directory(f)=>f.receipt(),Self::Text(n)=>n.receipt(),Self::Tool(w)=>w.receipt()}}}
 struct Slot {body:Body, owner:Principal}
-struct Sketch {x:usize,y:usize,pixels:[u64;32],previous:Option<(usize,usize)>}
+struct Sketch {x:usize,y:usize,pixels:[u64;32],previous:Option<(usize,usize)>,doc:Document}
 impl Sketch {
-    fn fresh()->Self {Self{x:16,y:12,pixels:[0;32],previous:None}}
+    fn fresh()->Self {Self{x:16,y:12,pixels:[0;32],previous:None,doc:Document::empty()}}
     fn segment(&mut self,x:usize,y:usize){
         let (a,b)=self.previous.unwrap_or((x,y));
         let n=x.abs_diff(a).max(y.abs_diff(b)).max(1);
@@ -103,9 +107,9 @@ impl Sketch {
             _=>self.previous=None,
         }
     }
-    fn draw(&self,s:&mut Surface<'_>){
+    fn draw(&self,s:&mut Surface<'_>,portable:bool){
         s.clear(NIGHT.to_pixel(s.format()));
-        text(s,14,24,492,"SCRATCH CANVAS   /   Temporary marks",INK);
+        if !portable{text(s,14,24,492,"SCRATCH CANVAS   /   Temporary marks",INK);}
         band(s,12,62,512,256,PANEL);
         for (i,&row) in self.pixels.iter().enumerate(){
             let mut active=row;
@@ -116,12 +120,14 @@ impl Sketch {
             }
         }
         band(s,14+self.x*8,64+self.y*8,4,4,AMBER);
-        text(s,14,348,502,"Drag or use arrows and Space. Closing clears this sketch.",SOFT);
+        if portable {self.doc.draw(s,&self.pixels);}
+        else {text(s,14,348,502,"Drag or use arrows and Space. Closing clears this sketch.",SOFT);}
     }
 }
 
 pub struct Desk {
     server:Server, room:Channel, list:Grant, entries:[Option<Slot>;5], order:Vec<App>,
+    drawings:bool,
     panel:Controls, canvas:Sketch, last:Count, down:bool, held:Target,
     picker:Option<Destination>, note_ready:bool, message:Option<Fault>, back:Vec<u32>,
     image:Vec<u32>, painted:bool, charge:usize,
@@ -137,6 +143,7 @@ impl Desk {
         if !(1..=MAX_BYTES).contains(&quota){return Err(Error::Invalid.into());}
         Ok(Self{server:Server::new(ScreenInfo::new(W,H,FORMAT),alloc)?,room,list,
             entries:core::array::from_fn(|_|None),order:Vec::with_capacity(5),
+            drawings:false,
             panel:Controls::new(),canvas:Sketch::fresh(),last:Count::default(),
             held:Target::Empty,down:false,picker:None,note_ready:false,message:None,back:page()?,
             image:page()?,painted:false,charge:quota})
@@ -171,7 +178,11 @@ impl Desk {
         Item{app:a,state:if self.entry(a).is_err(){LaunchState::Closed}
             else if self.focus()==Some(a){LaunchState::Active}
             else if self.order.contains(&a){LaunchState::Open}else{LaunchState::Hidden},
-            dirty:a==App::Notes && self.editor().is_some_and(|e|e.dirty())}
+            dirty: match a{
+                App::Notes=>self.editor().is_some_and(|e|e.dirty()),
+                App::Canvas=>self.drawings && self.canvas.doc.dirty(&self.canvas.pixels),
+                _=>false,
+            }}
     }
     pub fn resources(&self)->Answer<(usize,usize)>{
         let mut used=0;let mut count=0;
@@ -201,6 +212,7 @@ impl Desk {
     }
     fn owner(&mut self,h:&impl Cabinet)->Answer<()>{
         if let Err(e)=self.authenticate(h){
+            self.canvas.doc.cancel();
             self.panel.stop();self.note_ready=false;self.painted=false;
             self.down=false;self.cancel_press();self.message=Some(e);return Err(e);
         }
@@ -209,7 +221,7 @@ impl Desk {
     fn text_modal(&self)->bool{
         matches!(self.entry(App::Notes),Ok(Slot{body:Body::Text(n),..}) if n.confirming())
     }
-    pub fn modal(&self)->bool{self.panel.modal() || self.picker.is_some() || self.text_modal()}
+    pub fn modal(&self)->bool{self.panel.modal() || self.picker.is_some() || self.text_modal() || self.canvas.doc.choosing()}
     fn cancel_press(&mut self){self.held=Target::Empty;self.canvas.previous=None;}
     fn front(&mut self,a:App){
         self.order.retain(|v|*v!=a);self.order.push(a);self.cancel_press();self.painted=false;
@@ -250,16 +262,28 @@ impl Desk {
         if self.modal() || self.focus()!=Some(App::Files) {return Err(Fault::Busy);}
         let Pick::Choose{list,item,right:Right::Read,place:0}=p else{return Err(Fault::Conflict);};
         if *list!=self.list || self.files().and_then(Files::selected)!=Some(item) {return Err(Fault::Conflict);}
-        let (f,_)=h.read(grant)?;
+        let (f,bytes)=h.read(grant)?;
         if f.name!=item.name || f.revision!=item.revision{return Err(Fault::Conflict);}
-        let result=self.launch(App::Notes,h,Some(grant))?;
+        let result=if self.drawings && f.name.ends_with(".pbm"){
+            if self.down || self.entry(App::Canvas).is_ok(){return Err(Fault::Busy);}
+            if f.revision.bytes!=bytes.len(){return Err(Issue::Changed.into());}
+            let pad=drawing::decode(&f.name,&bytes)?;
+            let opened=self.launch(App::Canvas,h,Some(grant))?;
+            self.canvas=pad;
+            opened
+        }else{self.launch(App::Notes,h,Some(grant))?};
         if let Some(Slot{body:Body::Directory(f),..})=&mut self.entries[App::Files as usize] {
             f.accepted(item);
         }
         Ok(result)
     }
     pub fn finish(&mut self,h:&mut impl Cabinet,grant:Option<Grant>)->Answer<()>{
-        self.authenticate(h)?;
+        self.owner(h)?;
+        if self.canvas.doc.choosing(){
+            let result=self.drawing_pick(h,grant);
+            self.message=result.err();
+            return result;
+        }
         if self.focus()!=Some(App::Notes)||self.picker.take().is_none(){return Err(Fault::Conflict);}
         let Some(Slot{body:Body::Text(n),..})=&mut self.entries[App::Notes as usize] else{return Err(Fault::Missing);};
         self.painted=false;
@@ -289,6 +313,12 @@ impl Desk {
     }
     fn close(&mut self,h:&mut impl Cabinet)->Answer<Effect>{
         let a=self.focus().ok_or(Fault::Missing)?;
+        if a==App::Canvas && self.drawings && self.canvas.doc.dirty(&self.canvas.pixels) {
+            self.canvas.doc.choice=DrawingChoice::Discard;
+            self.cancel_press();
+            self.painted=false;
+            return Ok(Effect::Keep);
+        }
         if a==App::Notes {self.deliver(a,h,Event::Key(b'w'.into(),CTRL))}
         else {self.retire(a)}
     }
@@ -339,6 +369,7 @@ impl Desk {
     }
     fn key(&mut self,h:&mut impl Cabinet,code:u16,mods:u8)->Answer<Effect>{
         if self.down {return Err(Fault::Busy);}
+        if self.canvas.doc.choosing(){return self.drawing_confirm(h,code,mods);}
         if self.panel.modal() {
             if self.focus()!=Some(App::Settings){self.panel.cancel();return Err(Fault::Conflict);}
             self.painted=false;
@@ -363,11 +394,17 @@ impl Desk {
         }
         if mods==CTRL && code==u16::from(b'w'){return self.close(h);}
         let Some(a)=self.focus()else{return Ok(Effect::Unhandled);};
+        if self.drawings && a==App::Canvas && (code,mods)==(115,CTRL) {
+            self.cancel_press();
+            self.canvas.doc.choice=DrawingChoice::Waiting;
+            self.painted=false;
+            return Ok(Effect::Destination(Destination::Create));
+        }
         self.deliver(a,h,Event::Key(code,mods))
     }
     fn target(&self,x:i32,y:i32)->Target{
         if !(0..W as i32).contains(&x)||!(0..H as i32).contains(&y){return Target::Empty;}
-        if self.text_modal()||self.picker.is_some(){return Target::Empty;}
+        if self.text_modal()||self.picker.is_some()||self.canvas.doc.choosing(){return Target::Empty;}
         let u=x as usize;
         if !self.panel.modal(){
             if (9..57).contains(&y) && (LAUNCH..LAUNCH+TILE*5).contains(&u)
@@ -443,6 +480,7 @@ impl Desk {
         let was=self.panel.modal();
         let before=self.last.delivered;
         let res=if let Err(e)=self.owner(h){Err(e)} else if !self.panel.tick(now){
+            self.canvas.doc.cancel();self.painted=false;
             self.cancel_press();Err(Fault::Clock)
         } else if was && !self.panel.modal(){
             self.cancel_press();self.down=false;self.painted=false;Err(Fault::Busy)
@@ -451,6 +489,7 @@ impl Desk {
                 Input::Press(c,m)=>self.key(h,c,m),
                 Input::Pointer(x,y,b)=>self.dispatch_pointer(h,x,y,b),
                 Input::Disconnect=>{
+                    self.canvas.doc.cancel();
                     if self.panel.modal(){self.panel.cancel();}
                     self.painted=false;
                     let held=core::mem::replace(&mut self.held,Target::Empty);
@@ -489,7 +528,7 @@ impl Desk {
                 Body::Directory(f)=>f.paint(&mut app,&mut[h.directory(self.list)?])?,
                 Body::Text(n)=>n.paint(&mut app)?,
                 Body::Tool(w)=>w.paint(&mut app,|s|match a{
-                    App::Canvas=>self.canvas.draw(s),
+                    App::Canvas=>self.canvas.draw(s,self.drawings),
                     App::Monitor=>self.panel.monitor(s),
                     _=>self.panel.settings(s),
                 })?,
