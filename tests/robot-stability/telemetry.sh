@@ -305,12 +305,38 @@ text=Path("nv_monitor.py").read_text()
 start=text.index("def pit_record(raw, long_clock=False):")
 stop=text.index("    pit_bound_controls(make)\n",start)+len("    pit_bound_controls(make)\n")
 section=text[start:stop]
-assert hashlib.sha256(section.encode()).hexdigest()=="6a8b9cf7b6450e0d54db58cc5c86908fc984dee6f6c40aceeb334859b4d511b6"
+assert hashlib.sha256(section.encode()).hexdigest()=="d13b86c687651aa0f97292d966260cd6f35839586c0d326d932d310ad6ca41c0"
 def check_edge(valid,reason):
     if not valid: raise RuntimeError(reason)
+import ast
+def check_module(source):
+    ns={}
+    for node in ast.parse(source).body:
+        if isinstance(node,(ast.ClassDef,ast.FunctionDef,ast.AsyncFunctionDef)):
+            if node.name in ns:
+                raise ValueError(node.name)
+            ns[node.name]=node
+    return ns
+definitions=check_module(text)
+assert text.count("def long_clock_controls(make):")==1
+try:
+    check_module(text.replace("def long_clock_controls(make):","def long_controls(make):"))
+except ValueError as err:
+    assert err.args==("long_controls",)
+else:
+    raise AssertionError("duplicate monitor helper accepted")
+assert text.count("    long_controls()\n")==1 and text.count("    long_clock_controls(make)\n")==1
+helpers=["placement","long_survey","long_controls","servo_placement","balanced_services"]
+cpu="\n\n".join(ast.get_source_segment(text,definitions[k]) for k in helpers)+"\n"
+assert hashlib.sha256(cpu.encode()).hexdigest()=="910031fdbd2ca6574f85aab45e2c71dd4cda6ad8bd04092d2b8cbf8a08a7d866"
 ns={"need":check_edge,"re":re}
+exec(compile(cpu,"survey_fixtures","exec"),ns)
+survey=ns["long_controls"]
 exec(compile(section,"checked_clock_receipts","exec"),ns)
+assert ns["long_controls"] is survey and ns["long_clock_controls"] is not survey
 ns["pit_controls"]()
+ns["long_controls"]()
+print("CLOCK_NAMESPACE cpu=1 clock=1 duplicate_refused=1")
 timer_full=text[text.index('def full_timer(raw,'):text.index('def timer_samples(raw,')]
 assert hashlib.sha256(timer_full.encode()).hexdigest()=="33e9de87977ff2593a1d4a47043d3cd02f768a20b5b427c6f1bd7c7e5bb16822"
 exec(compile(timer_full,"whole_timer","exec"),ns)

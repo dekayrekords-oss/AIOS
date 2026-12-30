@@ -2387,7 +2387,7 @@ def long_receipt(raw, prior):
     return result
 
 
-def long_controls(make):
+def long_clock_controls(make):
     old=make([(40000000,80000000)]*3)
     h=pit_record(old)[2]
     exact=2000000000
@@ -2619,7 +2619,7 @@ def pit_controls():
         raise RuntimeError("false clock receipt")
     print("PIT_CONTROLS valid=2 refused=%d"%len(invalid),flush=True)
     phase_controls(make)
-    long_controls(make)
+    long_clock_controls(make)
     pit_bound_controls(make)
 
 
