@@ -939,3 +939,637 @@ mod tests {
         assert_ne!(h1.0, 0);
     }
 }
+
+/// A sealed, single-root VFS service. This adapter owns its case-sensitive
+/// MemFs outright. It never tries another mount on a lookup failure.
+/// The supervisor owns Broker, the authenticated IPC adapter owns Channel,
+/// and the application protocol gets only a Request and its exact grant IDs.
+/// No client-supplied field establishes the calling identity or time.
+pub mod selected {
+    use super::{CloseRoute, FileSystem, MemFs, OpenFlags, Path};
+    use alloc::{collections::BTreeMap, string::{String, ToString}, vec::Vec};
+
+    pub const MAX_FILE: usize = 65_536;
+    pub const MAX_ENTRIES: usize = 128;
+    pub const MAX_PAGE: usize = 16;
+    const MAX_CLIENTS: usize = 32;
+    const MAX_GRANTS: usize = 128;
+    const HISTORY: usize = 32;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Fault {
+        Invalid, Denied, ReadOnly, Missing, Conflict, Expired, Stale,
+        Capacity, Cancelled, Exhausted, Io, NotDurable,
+    }
+    type Result<T> = core::result::Result<T, Fault>;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Right { List, Read, Replace, Create }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Source { DesktopSelection, ProcessText, Assistant, Forwarded }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Subject {
+        pub user: u64,
+        /// A kernel process identity that includes its generation.
+        pub process: u64,
+        pub service: u32,
+        pub epoch: u16,
+    }
+
+    /// Created only by a trusted bind. Never deserialize this from IPC.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct Channel {
+        mount: u64,
+        ticket: u64,
+        subject: Subject,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Grant(u64, u64);
+
+    /// Monotonic, non-reusable object and content identities under exclusive
+    /// ownership. Byte equality is also checked on independent readback.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Revision {
+        mount: u64,
+        object: u64,
+        edition: u64,
+        pub bytes: usize,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Entry {
+        pub name: String,
+        pub revision: Revision,
+        pub read_only: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Cursor {
+        token: Grant,
+        directory: Revision,
+        index: usize,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Page {
+        pub entries: Vec<Entry>,
+        pub more: Option<Cursor>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Document {
+        pub revision: Revision,
+        pub read_only: bool,
+        pub bytes: Vec<u8>,
+    }
+
+    /// Trusted UI must render this exact card before approval. An edit or
+    /// replay of the display record never changes what the broker authorizes.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Card {
+        ticket: u64,
+        mount: u64,
+        pub recipient: Subject,
+        pub right: Right,
+        pub volume: u64,
+        pub folder: String,
+        /// None denotes the folder itself, never a caller-selected wildcard.
+        pub leaf: Option<String>,
+        pub selected: Option<Revision>,
+        pub read_only: bool,
+        pub expires: u64,
+    }
+
+    #[derive(Clone)]
+    struct Offer {
+        card: Card,
+        owner: Channel,
+        // A bounded, service-private byte witness. This is stronger than
+        // relying on a modification time, size or short digest. A Replace
+        // grant never exposes this snapshot to its client.
+        original: Option<Vec<u8>>,
+        directory: Revision,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Action { Choose, Approve, List, Read, Save, Revoke, Detach }
+
+    /// No paths, names, contents, handles, user IDs or raw backend errors.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Audit {
+        pub action: Action,
+        pub error: Option<Fault>,
+    }
+
+    pub struct Broker {
+        fs: MemFs,
+        folder: String,
+        volume: u64,
+        mount: u64,
+        now: u64,
+        serial: u64,
+        directory: Revision,
+        read_only: bool,
+        retired: bool,
+        clients: Vec<Channel>,
+        files: BTreeMap<String, Revision>,
+        chooser: Option<Offer>,
+        grants: BTreeMap<u64, Offer>,
+        trail: [Option<Audit>; HISTORY],
+        next: usize,
+    }
+
+    pub struct Request<'a> {
+        broker: &'a mut Broker,
+        caller: Channel,
+    }
+
+    fn name(raw: &[u8], prefix: usize) -> Result<&str> {
+        if raw.is_empty() || raw.len() > 255usize.saturating_sub(prefix) {
+            return Err(Fault::Invalid);
+        }
+        let s = core::str::from_utf8(raw).map_err(|_| Fault::Invalid)?;
+        // MemFs is byte-exact. No FAT aliases, links or normalization.
+        if matches!(s, "." | "..") || s.trim() != s || s.ends_with('.')
+            || s.chars().any(|c| c.is_control() || matches!(
+                c, '/' | '\\' | ':' | '\u{061c}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            ))
+        {
+            return Err(Fault::Invalid);
+        }
+        Ok(s)
+    }
+
+    impl Broker {
+        /// Every construction, including a reconnect to the same named
+        /// volume, gets an independently allocated non-wrapping namespace.
+        pub fn new(volume: u64, folder: &[u8]) -> Result<Self> {
+            if volume == 0 { return Err(Fault::Invalid); }
+            let folder = name(folder, 2)?.to_string();
+            let mount = CloseRoute::try_new().map_err(|_| Fault::Exhausted)?.0;
+            Ok(Self {
+                fs: MemFs::new(), folder, volume, mount, now: 0, serial: 1,
+                directory: Revision { mount, object: 1, edition: 1, bytes: 0 },
+                read_only: false, retired: false, clients: Vec::new(),
+                files: BTreeMap::new(), chooser: None, grants: BTreeMap::new(),
+                trail: [None; HISTORY], next: 0,
+            })
+        }
+
+        fn ticket(&mut self) -> Result<u64> {
+            self.serial = self.serial.checked_add(1).ok_or(Fault::Exhausted)?;
+            Ok(self.serial)
+        }
+
+        fn audit<T>(&mut self, action: Action, out: Result<T>) -> Result<T> {
+            self.trail[self.next] = Some(Audit { action, error: out.as_ref().err().copied() });
+            self.next = (self.next + 1) % HISTORY;
+            out
+        }
+
+        pub fn recent(&self) -> impl Iterator<Item = Audit> + '_ {
+            (0..HISTORY).filter_map(move |i| self.trail[(self.next + HISTORY - i - 1) % HISTORY])
+        }
+
+        fn validate(&self, caller: Channel) -> Result<()> {
+            if self.retired || caller.mount != self.mount || !self.clients.contains(&caller) {
+                return Err(Fault::Denied);
+            }
+            Ok(())
+        }
+
+        /// Called by the trusted supervisor only after checking live kernel
+        /// identity and service registration. Reuse requires an explicit exit.
+        pub fn bind(&mut self, id: Subject) -> Result<Channel> {
+            if self.retired || id.user == 0 || id.process == 0 || id.service == 0 || id.epoch == 0
+                || self.clients.iter().any(|x| x.subject.process == id.process)
+            {
+                return Err(Fault::Denied);
+            }
+            if self.clients.len() >= MAX_CLIENTS { return Err(Fault::Capacity); }
+            let c = Channel { mount: self.mount, ticket: self.ticket()?, subject: id };
+            self.clients.push(c);
+            Ok(c)
+        }
+
+        pub fn request(&mut self, caller: Channel) -> Request<'_> {
+            Request { broker: self, caller }
+        }
+
+        pub fn exit(&mut self, caller: Channel) {
+            self.clients.retain(|x| *x != caller);
+            self.grants.retain(|_, g| g.owner != caller);
+            if self.chooser.as_ref().is_some_and(|p| p.owner == caller) {
+                self.chooser = None;
+            }
+        }
+
+        pub fn revoke_service(&mut self, service: u32, epoch: u16) {
+            while let Some(c) = self.clients.iter().copied().find(|c|
+                c.subject.service == service && c.subject.epoch == epoch
+            ) {
+                self.exit(c);
+            }
+        }
+
+        /// Required before a route change, media swap or namespace reuse.
+        /// A retired instance can never be reactivated.
+        pub fn detach(&mut self) {
+            self.retired = true;
+            self.clients.clear();
+            self.grants.clear();
+            self.chooser = None;
+            let _ = self.audit(Action::Detach, Ok(()));
+        }
+
+        pub fn set_read_only(&mut self, read_only: bool) {
+            if self.read_only != read_only {
+                self.read_only = read_only;
+                self.grants.clear();
+                self.chooser = None;
+            }
+        }
+
+        pub fn advance(&mut self, tick: u64) -> Result<()> {
+            if tick < self.now { return Err(Fault::Invalid); }
+            self.now = tick;
+            self.grants.retain(|_, g| tick < g.card.expires);
+            if self.chooser.as_ref().is_some_and(|p| tick >= p.card.expires) {
+                self.chooser = None;
+            }
+            Ok(())
+        }
+
+        fn check_offer(&self, p: &Offer) -> Result<()> {
+            self.validate(p.owner)?;
+            let c = &p.card;
+            if c.recipient != p.owner.subject { return Err(Fault::Denied); }
+            if self.now >= c.expires { return Err(Fault::Expired); }
+            if c.mount != self.mount || c.volume != self.volume || c.folder != self.folder || c.read_only != self.read_only {
+                return Err(Fault::Stale);
+            }
+            if self.read_only && matches!(c.right, Right::Replace | Right::Create) {
+                return Err(Fault::ReadOnly);
+            }
+            if let Some(leaf) = &c.leaf {
+                let found = self.files.get(leaf).copied();
+                if found != c.selected { return Err(Fault::Conflict); }
+                if c.right == Right::Create && p.directory != self.directory {
+                    return Err(Fault::Conflict);
+                }
+            } else if c.right != Right::List || c.selected != Some(self.directory) {
+                return Err(Fault::Stale);
+            }
+            Ok(())
+        }
+
+        /// Trusted chooser input is a leaf AND a separate explicit length.
+        /// A listing row, command, model suggestion or helper is never a
+        /// confirmation. The live desktop owner is independent of the client.
+        pub fn present(
+            &mut self, source: Source, desktop_user: u64, to: Channel, right: Right,
+            leaf: &[u8], len: usize, expires: u64,
+        ) -> Result<Card> {
+            if source == Source::DesktopSelection {
+                self.dismiss();
+            }
+            let out = (|| {
+                self.validate(to)?;
+                if source != Source::DesktopSelection || to.subject.user != desktop_user {
+                    return Err(Fault::Denied);
+                }
+                if len != leaf.len() { return Err(Fault::Invalid); }
+                if expires <= self.now { return Err(Fault::Expired); }
+                if self.read_only && matches!(right, Right::Replace | Right::Create) {
+                    return Err(Fault::ReadOnly);
+                }
+                let (leaf, selected) = if right == Right::List {
+                    if len != 0 { return Err(Fault::Invalid); }
+                    (None, Some(self.directory))
+                } else {
+                    let s = name(leaf, self.folder.len() + 2)?;
+                    let selected = self.files.get(s).copied();
+                    match (right, selected) {
+                        (Right::Create, Some(_)) => return Err(Fault::Conflict),
+                        (Right::Create, None) => {}
+                        (_, None) => return Err(Fault::Missing),
+                        _ => {}
+                    }
+                    (Some(s.to_string()), selected)
+                };
+                let original = match (&leaf, selected) {
+                    (Some(key), Some(rev)) => {
+                        let source = self.fs.files.get(key).ok_or(Fault::Io)?;
+                        if source.len() != rev.bytes || source.len() > MAX_FILE {
+                            return Err(Fault::Conflict);
+                        }
+                        let mut witness = Vec::new();
+                        witness.try_reserve_exact(source.len()).map_err(|_| Fault::Capacity)?;
+                        witness.extend_from_slice(source);
+                        Some(witness)
+                    }
+                    _ => None,
+                };
+                let card = Card {
+                    ticket: self.ticket()?, mount: self.mount, recipient: to.subject, right, volume: self.volume,
+                    folder: self.folder.clone(), leaf, selected, read_only: self.read_only, expires,
+                };
+                self.chooser = Some(Offer { card: card.clone(), owner: to, original, directory: self.directory });
+                Ok(card)
+            })();
+            self.audit(Action::Choose, out)
+        }
+
+        pub fn dismiss(&mut self) { self.chooser = None; }
+
+        pub fn approve(&mut self, source: Source, desktop_user: u64, displayed: &Card) -> Result<Grant> {
+            let out = (|| {
+                if source != Source::DesktopSelection { return Err(Fault::Denied); }
+                let offer = self.chooser.take().ok_or(Fault::Stale)?;
+                if displayed != &offer.card || offer.owner.subject.user != desktop_user {
+                    return Err(Fault::Denied);
+                }
+                self.check_offer(&offer)?;
+                if self.grants.len() >= MAX_GRANTS { return Err(Fault::Capacity); }
+                let ticket = self.ticket()?;
+                self.grants.insert(ticket, offer);
+                Ok(Grant(self.mount, ticket))
+            })();
+            self.audit(Action::Approve, out)
+        }
+
+        pub fn revoke(&mut self, id: Grant) -> Result<()> {
+            let out = if id.0 == self.mount && self.grants.remove(&id.1).is_some() {
+                Ok(())
+            } else {
+                Err(Fault::Stale)
+            };
+            self.audit(Action::Revoke, out)
+        }
+
+        fn authorized(&self, who: Channel, id: Grant, right: Right) -> Result<&Offer> {
+            self.validate(who)?;
+            if id.0 != self.mount { return Err(Fault::Denied); }
+            let p = self.grants.get(&id.1).ok_or(Fault::Stale)?;
+            if p.owner != who || p.card.right != right { return Err(Fault::Denied); }
+            self.check_offer(p)?;
+            Ok(p)
+        }
+
+        /// Supervisor-only rename for this exclusive memory adapter. No
+        /// replace-on-collision, alias, parent traversal or user rename API.
+        pub fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<Revision> {
+            if self.retired { return Err(Fault::Stale); }
+            if self.read_only { return Err(Fault::ReadOnly); }
+            let old = name(from, self.folder.len() + 2)?;
+            let new = name(to, self.folder.len() + 2)?;
+            let original = self.files.get(old).copied().ok_or(Fault::Missing)?;
+            if self.files.contains_key(new) { return Err(Fault::Conflict); }
+            let edition = self.ticket()?;
+            let revision = Revision { edition, ..original };
+            let bytes = self.fs.files.remove(old).ok_or(Fault::Io)?;
+            self.fs.files.insert(new.to_string(), bytes);
+            self.files.remove(old);
+            self.files.insert(new.to_string(), revision);
+            self.directory.edition = edition;
+            Ok(revision)
+        }
+
+        fn read_exact(&mut self, leaf: &str, expected: Revision, step: usize,
+                      cancel: &mut impl FnMut() -> bool) -> Result<Vec<u8>> {
+            if step == 0 || step > MAX_FILE || expected.bytes > MAX_FILE {
+                return Err(Fault::Invalid);
+            }
+            if cancel() { return Err(Fault::Cancelled); }
+            let path = Path::parse(leaf).map_err(|_| Fault::Invalid)?;
+            if path.as_display() != leaf { return Err(Fault::Invalid); }
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(expected.bytes).map_err(|_| Fault::Capacity)?;
+            bytes.resize(expected.bytes, 0);
+            if self.fs.next_handle == u64::MAX { return Err(Fault::Exhausted); }
+            let handle = self.fs.open(&path, OpenFlags::READ).map_err(|_| Fault::Io)?;
+            let result = (|| {
+                let mut pos = 0;
+                while pos < bytes.len() {
+                    if cancel() { return Err(Fault::Cancelled); }
+                    let end = bytes.len().min(pos + step);
+                    let count = self.fs.read(handle, &mut bytes[pos..end]).map_err(|_| Fault::Io)?;
+                    if count == 0 || count > end - pos { return Err(Fault::Io); }
+                    pos += count;
+                }
+                if cancel() { return Err(Fault::Cancelled); }
+                if self.fs.read(handle, &mut [0; 1]).map_err(|_| Fault::Io)? != 0 {
+                    return Err(Fault::Conflict);
+                }
+                Ok(())
+            })();
+            // Even cancelled and failed reads close the exact descriptor.
+            self.fs.close(handle).map_err(|_| Fault::Io)?;
+            result?;
+            if self.files.get(leaf) != Some(&expected)
+                || self.fs.files.get(leaf) != Some(&bytes) {
+                return Err(Fault::Conflict);
+            }
+            Ok(bytes)
+        }
+
+        fn store(&mut self, who: Channel, id: Grant, expected: Option<Revision>,
+                 data: &[u8], length: usize, durable: bool,
+                 mut cancel: impl FnMut() -> bool) -> Result<Revision> {
+            let right = if expected.is_some() { Right::Replace } else { Right::Create };
+            let selected = self.authorized(who, id, right)?;
+            if durable { return Err(Fault::NotDurable); }
+            if selected.card.selected != expected { return Err(Fault::Conflict); }
+            if length != data.len() { return Err(Fault::Invalid); }
+            if length > MAX_FILE || (right == Right::Create && self.files.len() >= MAX_ENTRIES) {
+                return Err(Fault::Capacity);
+            }
+            if cancel() { return Err(Fault::Cancelled); }
+            let mut frozen = Vec::new();
+            frozen.try_reserve_exact(length).map_err(|_| Fault::Capacity)?;
+            frozen.extend_from_slice(data);
+            if cancel() { return Err(Fault::Cancelled); }
+            let selected = self.authorized(who, id, right)?;
+            let leaf = selected.card.leaf.clone().ok_or(Fault::Denied)?;
+            if selected.original.as_ref() != self.fs.files.get(&leaf) {
+                return Err(Fault::Conflict);
+            }
+            let edition = self.ticket()?;
+            let revision = Revision {
+                mount: self.mount, object: expected.map_or(edition, |r| r.object),
+                edition, bytes: length,
+            };
+            // No fallible backend calls, callbacks, re-resolution or descriptor
+            // reuse between revalidation and publication on the exclusive root.
+            self.fs.files.insert(leaf.clone(), frozen);
+            self.files.insert(leaf, revision);
+            self.directory.edition = edition;
+            self.grants.remove(&id.1);
+            Ok(revision)
+        }
+    }
+
+    impl Request<'_> {
+        pub fn list(&mut self, id: Grant, cursor: Option<Cursor>, limit: usize,
+                    mut cancel: impl FnMut() -> bool) -> Result<Page> {
+            let out = (|| {
+                let p = self.broker.authorized(self.caller, id, Right::List)?;
+                if !(1..=MAX_PAGE).contains(&limit) { return Err(Fault::Invalid); }
+                let index = match cursor {
+                    None => 0,
+                    Some(c) if c.token == id && c.directory == p.directory
+                        && c.index < self.broker.files.len() => c.index,
+                    _ => return Err(Fault::Stale),
+                };
+                let mut entries = Vec::new();
+                entries.try_reserve_exact(limit).map_err(|_| Fault::Capacity)?;
+                for (leaf, rev) in self.broker.files.iter().skip(index).take(limit) {
+                    if cancel() { return Err(Fault::Cancelled); }
+                    entries.push(Entry { name: leaf.clone(), revision: *rev,
+                                         read_only: self.broker.read_only });
+                }
+                if cancel() { return Err(Fault::Cancelled); }
+                let next = index + entries.len();
+                let more = (next < self.broker.files.len()).then_some(Cursor {
+                    token: id, directory: p.directory, index: next,
+                });
+                Ok(Page { entries, more })
+            })();
+            self.broker.audit(Action::List, out)
+        }
+
+        pub fn read(&mut self, id: Grant, expected: Revision, step: usize,
+                    mut cancel: impl FnMut() -> bool) -> Result<Document> {
+            let out = (|| {
+                let p = self.broker.authorized(self.caller, id, Right::Read)?;
+                if p.card.selected != Some(expected) { return Err(Fault::Conflict); }
+                let leaf = p.card.leaf.clone().ok_or(Fault::Denied)?;
+                let bytes = self.broker.read_exact(&leaf, expected, step, &mut cancel)?;
+                let checked = self.broker.authorized(self.caller, id, Right::Read)?;
+                if checked.original.as_ref() != Some(&bytes) { return Err(Fault::Conflict); }
+                Ok(Document { bytes, revision: expected, read_only: self.broker.read_only })
+            })();
+            self.broker.audit(Action::Read, out)
+        }
+
+        /// A successful receipt applies to this memory instance only.
+        pub fn save(&mut self, id: Grant, expected: Option<Revision>, bytes: &[u8],
+                    length: usize, durable: bool, cancel: impl FnMut() -> bool) -> Result<Revision> {
+            let out = self.broker.store(self.caller, id, expected, bytes, length, durable, cancel);
+            self.broker.audit(Action::Save, out)
+        }
+
+        pub fn relinquish(&mut self, id: Grant) -> Result<()> {
+            self.broker.validate(self.caller)?;
+            if id.0 != self.broker.mount ||
+                !self.broker.grants.get(&id.1).is_some_and(|p| p.owner == self.caller) {
+                return Err(Fault::Denied);
+            }
+            self.broker.revoke(id)
+        }
+    }
+
+    #[cfg(test)]
+    mod checks {
+        use super::*;
+        const CLICK: Source = Source::DesktopSelection;
+        fn setup() -> (Broker, Channel, Grant, Revision) {
+            let mut b = Broker::new(305, b"scratch").unwrap();
+            let c = b.bind(Subject { user: 5, process: 13, service: 12, epoch: 8 }).unwrap();
+            let card = b.present(CLICK, 5, c, Right::Create, b"test", 4, 1_000).unwrap();
+            let g = b.approve(CLICK, 5, &card).unwrap();
+            let r = b.request(c).save(g, None, b"data", 4, false, || false).unwrap();
+            let card = b.present(CLICK, 5, c, Right::Read, b"test", 4, 1_000).unwrap();
+            let g = b.approve(CLICK, 5, &card).unwrap();
+            (b, c, g, r)
+        }
+
+        #[test]
+        fn forged_serial_subject_volume_and_generation_fail() {
+            let (mut b, c, g, r) = setup();
+            for id in [Grant(g.0 + 1, g.1), Grant(g.0, 0), Grant(g.0, g.1 - 1),
+                       Grant(g.0, u64::MAX)] {
+                assert!(b.request(c).read(id, r, 2, || false).is_err());
+            }
+            let mut fake = c;
+            fake.subject.process += 1;
+            assert_eq!(b.request(fake).read(g, r, 2, || false), Err(Fault::Denied));
+            fake = c;
+            fake.ticket += 1;
+            assert_eq!(b.request(fake).read(g, r, 2, || false), Err(Fault::Denied));
+            let mut claimed = r;
+            claimed.bytes = 3;
+            assert_eq!(b.request(c).read(g, claimed, 2, || false), Err(Fault::Conflict));
+            assert_eq!(b.fs.next_handle, 0);
+        }
+
+        #[test]
+        fn truncated_extra_cancelled_and_successful_reads_retire_one_handle() {
+            let (mut b, c, g, r) = setup();
+            for (bytes, err) in [(&b"few"[..], Fault::Io), (&b"extra"[..], Fault::Conflict)] {
+                b.fs.files.insert("test".into(), bytes.to_vec());
+                let start = b.fs.next_handle;
+                assert_eq!(b.request(c).read(g, r, 1, || false), Err(err));
+                assert_eq!(b.fs.next_handle, start + 1);
+                assert!(b.fs.handles.is_empty());
+            }
+            b.fs.files.insert("test".into(), b"data".to_vec());
+            let mut left = 3;
+            assert_eq!(b.request(c).read(g, r, 1, || { left -= 1; left == 0 }), Err(Fault::Cancelled));
+            assert_eq!(b.fs.next_handle, 3);
+            assert!(b.fs.handles.is_empty());
+            assert_eq!(b.request(c).read(g, r, 4, || false).unwrap().bytes, b"data");
+            assert_eq!(b.fs.next_handle, 4);
+            assert!(b.fs.handles.is_empty());
+        }
+
+        #[test]
+        fn corrupted_same_length_never_matches_a_frozen_version() {
+            let (mut b, c, g, r) = setup();
+            let card = b.present(CLICK, 5, c, Right::Replace, b"test", 4, 8).unwrap();
+            let w = b.approve(CLICK, 5, &card).unwrap();
+            b.fs.files.get_mut("test").unwrap()[0] = b'X';
+            assert_eq!(b.request(c).read(g, r, 1, || false), Err(Fault::Conflict));
+            assert!(b.fs.handles.is_empty());
+            assert_eq!(b.request(c).save(w, Some(r), b"", 0, false, || false), Err(Fault::Conflict));
+            assert_eq!(b.fs.files["test"], b"Xata");
+        }
+
+        #[test]
+        fn exhaustion_does_not_wrap_into_existing_grants_or_descriptors() {
+            let (mut b, c, g, r) = setup();
+            b.serial = u64::MAX - 1;
+            let display = b.present(CLICK, 5, c, Right::Replace, b"test", 4, 8).unwrap();
+            assert_eq!(b.approve(CLICK, 5, &display), Err(Fault::Exhausted));
+            assert_eq!(b.serial, u64::MAX);
+            b.fs.next_handle = u64::MAX - 1;
+            assert_eq!(b.request(c).read(g, r, 1, || false).unwrap().bytes, b"data");
+            assert_eq!(b.request(c).read(g, r, 1, || false), Err(Fault::Exhausted));
+            assert!(b.fs.handles.is_empty());
+            assert_eq!(b.fs.next_handle, u64::MAX);
+        }
+
+        #[test]
+        fn full_grant_pool_neither_steals_another_grant_nor_reuses_the_old_one() {
+            let (mut b, c, g, r) = setup();
+            for _ in 1..MAX_GRANTS {
+                let card = b.present(CLICK, 5, c, Right::Read, b"test", 4, 9).unwrap();
+                b.approve(CLICK, 5, &card).unwrap();
+            }
+            let card = b.present(CLICK, 5, c, Right::Read, b"test", 4, 9).unwrap();
+            assert_eq!(b.approve(CLICK, 5, &card), Err(Fault::Capacity));
+            assert_eq!(b.request(c).read(g, r, 1, || false).unwrap().bytes, b"data");
+            b.revoke(g).unwrap();
+            let card = b.present(CLICK, 5, c, Right::Read, b"test", 4, 9).unwrap();
+            let fresh = b.approve(CLICK, 5, &card).unwrap();
+            assert_ne!(fresh, g);
+            assert!(b.request(c).read(g, r, 1, || false).is_err());
+            b.advance(9).unwrap();
+            assert_eq!(b.grants.len(), 0);
+        }
+    }
+}
