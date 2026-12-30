@@ -33,7 +33,8 @@ MODS = [["aios_vfs","storage/vfs/src/lib.rs",[]],
         ["work_store","kernel/src/desktop/work_store.rs",[]],
         ["work_runtime","kernel/src/desktop/work_runtime.rs",[]],
         ["work_path","kernel/src/desktop/work_path.rs",[]],
-        ["work_owner","tests/robot-stability/work_owner.rs",[]]]
+        ["work_owner","tests/robot-stability/work_owner.rs",[]],
+        ["work_station","tests/robot-stability/work_station.rs",[]]]
 EDITS = {
   "kernel/src/main.rs": [
     [
@@ -41,8 +42,12 @@ EDITS = {
       "mod bootcfg;\nmod work_entry;"
     ],
     [
-      "    arch::x86_64::smp::report_latched_ap_halts();",
-      "    arch::x86_64::smp::report_latched_ap_halts();\n    if boot_mode == bootcfg::BootMode::Desktop\n        && !desktop::local_assistant::enabled() && work_entry::requested() {\n        work_entry::run();\n    }"
+      "    // Block storage bring-up. Diagnostics only: the block probe prints\n    // `[BLK]` lines and the filesystem gate prints `[FS]` lines, and neither\n    // emits the [TEST:*] markers the runner tallies, so a machine without a\n    // virtio-blk device is still a clean run.\n    let fixture_devices = storage::probe::run();\n    storage::fsprobe::run(fixture_devices);",
+      "    // Separate workspace image. An invalid request parks before storage.\n    let pending_workspace = work_entry::inspect();"
+    ],
+    [
+      "    if boot_mode.runs_the_battery() \u007b",
+      "    let ticket = work_entry::confirm(pending_workspace, boot_mode);\n    if boot_mode == bootcfg::BootMode::Desktop \u007b\n        arch::x86_64::smp::report_latched_ap_halts();\n        work_entry::run(ticket);\n    \u007d\n    // Legacy selftest path is unavailable in the dedicated image.\n    if boot_mode.runs_the_battery() \u007b\n        let fixture_devices = storage::probe::run();\n        storage::fsprobe::run(fixture_devices);"
     ]
   ],
   "kernel/src/mm/heap.rs": [
@@ -60,7 +65,7 @@ EDITS = {
   "kernel/src/graphics/surface.rs": [
     [
       "$END",
-      "\nimpl FramebufferSurface<'_> {\n    pub(crate) fn work_descriptor(&self) -> FramebufferDescriptor { *self.desc }\n}\n"
+      "\nimpl FramebufferSurface<'_> \u007b\n    pub(crate) fn work_descriptor(&self) -> FramebufferDescriptor \u007b *self.desc \u007d\n\u007d\n"
     ]
   ],
   "kernel/src/input/i8042.rs": [
@@ -72,25 +77,25 @@ EDITS = {
   "kernel/src/input/mod.rs": [
     [
       "$END",
-      "\npub(crate) use i8042::{work_acquire,work_read,work_reset};\n"
+      "\npub(crate) use i8042::\u007bwork_acquire,work_read,work_reset\u007d;\n"
     ]
   ],
   "drivers/ps2kbd/src/mouse.rs": [
     [
       "$END",
-      "\nimpl MouseDecoder { pub fn work_aligned(&self)->bool { self.len==0 } }\n"
+      "\nimpl MouseDecoder \u007b pub fn work_aligned(&self)->bool \u007b self.len==0 \u007d \u007d\n"
     ]
   ],
   "drivers/ps2kbd/src/decode.rs": [
     [
       "$END",
-      "\nimpl Decoder { pub fn work_released(&self)->bool { !self.pending_prefix() && !self.down.iter().any(|p|*p) } }\n"
+      "\nimpl Decoder \u007b pub fn work_released(&self)->bool \u007b !self.pending_prefix() && !self.down.iter().any(|p|*p) \u007d \u007d\n"
     ]
   ],
   "drivers/ps2kbd/src/events.rs": [
     [
       "$END",
-      "\nimpl ButtonLatch { pub fn work_released(&self)->bool { self.0==0 } }\n"
+      "\nimpl ButtonLatch \u007b pub fn work_released(&self)->bool \u007b self.0==0 \u007d \u007d\n"
     ]
   ],
   "kernel/src/work_entry.rs": [
@@ -162,12 +167,18 @@ EDITS = {
       "        self.namespace = NAMESPACE.fetch_update(Ordering::Relaxed, Ordering::Relaxed,\n            |v| v.checked_add(1)).map_err(|_| Failure::Exhausted)?;",
       "        self.namespace = NAMESPACE.try_update(Ordering::Relaxed, Ordering::Relaxed,\n            |v| v.checked_add(1)).map_err(|_| Failure::Exhausted)?;"
     ]
+  ],
+  "kernel/src/storage/virtio_pci.rs": [
+    [
+      "$END",
+      "@work_exact.rs"
+    ]
   ]
 }
 PAIRS = {
   "kernel/src/main.rs": [
     "26ced7039d2dfd49eba1e9e6dd456fd3f2b5588e22605cfdf2bac84f30e16af8",
-    "27a9a6a31cc88b960e1f2c8eb4b391e4c4491fe9e27902dfeda8f496cdc6a6ad"
+    "da21790f2abc20afd058080e390ca521c13f08c8ae8f6c0b0db0e8e8012692ac"
   ],
   "kernel/src/mm/heap.rs": [
     "5a3055d172e88735b3d313c1bf1d0716033fee430dab0a066f3402caf01111d6",
@@ -203,7 +214,7 @@ PAIRS = {
   ],
   "kernel/src/work_entry.rs": [
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "ddf803144325e7bd819ba28dfe9e558290c43f0e386fee68182df8644e5e5c9c"
+    "29e40dbfd93ae0df7e45658e0291edcc063d7195cdb9558c971f78f51b8a748a"
   ],
   "storage/vfs/src/lib.rs": [
     "5556f584453e73e3f10fd274e22d765f20854224775b1b30fceaf738cede4c89",
@@ -244,6 +255,10 @@ PAIRS = {
   "tests/robot-stability/atomic_publication.rs": [
     "cda2ea6094bebce96f8b4bfee5f4adba255569af159762e5764ec8a6d4297f16",
     "c1640f55e5ecd84813b7056fd7814278c83f20c70c4df8b378948cfa4625840e"
+  ],
+  "kernel/src/storage/virtio_pci.rs": [
+    "56e5ad31f31355b571edc4ad1538721160e64dcb56dc802763afa74354517064",
+    "cc9ba6f4d064fc402a4f4a4aafb937e4b5d3dae3a731f749777bdd20fb7ca576"
   ]
 }
 CARGO = {"aios_text_render":"aios-text-render","aios_ps2kbd":"aios-ps2kbd",
@@ -351,7 +366,7 @@ def main():
     shutil.copytree(original,src,symlinks=True)
     need(old==tree(src), "source copy")
     # These supplementary host and bridge modules live outside the stock Cargo tree.
-    support=["tests/robot-stability/atomic_publication.rs","tests/robot-stability/files_window.rs","tests/robot-stability/notes_service.rs","tests/robot-stability/archive_reader.rs","tests/robot-stability/work_owner.rs","tests/robot-stability/review_vault.rs"]
+    support=["tests/robot-stability/atomic_publication.rs","tests/robot-stability/files_window.rs","tests/robot-stability/notes_service.rs","tests/robot-stability/archive_reader.rs","tests/robot-stability/work_owner.rs","tests/robot-stability/review_vault.rs","tests/robot-stability/work_station.rs"]
     (src/"tests/robot-stability").mkdir(parents=True,mode=0o700)
     for rel in support:
         record(src/rel,read(ROOT/rel))
@@ -472,8 +487,9 @@ def main():
     # exactly the same transitive search roots in the final compiler.
     for folder in sorted({p.parent for p in artifacts.values()}):
         direct+=deps(folder)
-    for name in ("work_shell","desktop_apps","work_owner","work_path"):
+    for name in ("work_shell","desktop_apps","work_owner","work_path","work_runtime","work_station"):
         direct+=ext(name,ulibs/("lib"+name+".rlib"))
+    need(len(MODS)==18 and len(PAIRS)==21,"library and overlay count")
     kernel_log=run("kernel",["cargo","+1.100.0","rustc",*cargo_flags,"-p","aios-kernel","--bin","aios-kernel",
           "--","--cfg","aios_nvdriver","--check-cfg=cfg(aios_nvdriver)",*direct,*mapped()])
     efi=target/TARGET/"release/aios-kernel.efi"
@@ -506,7 +522,7 @@ def main():
     need(verify()==source_receipt and old==tree(original) and bound==tree(src) and retained==tree(STOCK), "source or baseline drift")
     sp.run(["sha256sum","--check","--quiet","inputs.sha256"],cwd=base,check=True)
     statement=dict(schema=1,source=env["SOURCE_SHA"],ref=env["GITHUB_REF_NAME"],run=int(env["GITHUB_RUN_ID"]),
-        attempt=int(env["GITHUB_RUN_ATTEMPT"]),catalog=PIN,boot=False,hardware=False,mode="workspace-v1",
+        attempt=int(env["GITHUB_RUN_ATTEMPT"]),catalog=PIN,boot=False,hardware=False,mode="workspace-v1+project-v1",
         heap_mib=48,bsp_pages=256,profiles=2,tests=10,embedded=ledger["embedded"],stock=retained,
         patches=PAIRS,steps=logs,disk=pin(disk),efi=sha(fw),size=len(fw),kernel=sha(kernel_log),
         evidence="host-only",notices={p.name:pin(p) for p in licenses},
