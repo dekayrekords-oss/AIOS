@@ -16,6 +16,9 @@ pub mod app_surface;
 #[cfg(not(test))]
 #[path = "../../kernel/src/desktop/files_client.rs"]
 pub mod files_client;
+#[cfg(not(test))]
+#[path = "../../kernel/src/desktop/notes_client.rs"]
+pub mod notes_client;
 
 #[cfg(test)]
 mod checks {

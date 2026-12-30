@@ -580,6 +580,18 @@ impl Endpoint<'_> {
         Ok(e.inbox.page(e.view.is_none()))
     }
 
+    /// Accept a close prompt for this endpoint. Buttons/keys that arrived
+    /// before the prompt was visible cannot authorize loss of edits.
+    pub fn confirmation_barrier(&mut self, input:u64) -> Result<(),Error> {
+        let q=&mut self.entry(input)?.inbox;
+        q.first=q.first.checked_add(q.count as u64).ok_or(Error::Exhausted)?;
+        q.data.fill([0;8]);
+        q.count=0;
+        q.closing=false;
+        q.changed();
+        Ok(())
+    }
+
     pub fn acknowledge(&mut self, input: u64, first: u64, count: usize) -> Result<()> {
         let q = &mut self.entry(input)?.inbox;
         if first != q.first { return Err(Error::Stale); }

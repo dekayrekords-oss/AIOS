@@ -1138,6 +1138,24 @@ pub mod selected {
             })
         }
 
+        /// Supervisory mount path. Construct a fresh authority namespace
+        /// from validated stable objects. Do not restore a client, stamp or grant.
+        pub fn from_records(volume:u64, folder:&[u8],
+                            items:impl IntoIterator<Item=(String,Vec<u8>)>) -> Result<Self> {
+            let mut root=Self::new(volume,folder)?;
+            for (leaf,bytes) in items {
+                name(leaf.as_bytes(),root.folder.len()+2)?;
+                if bytes.len()>MAX_FILE || root.files.len()>=MAX_ENTRIES {return Err(Fault::Capacity);}
+                if root.files.contains_key(&leaf) {return Err(Fault::Conflict);}
+                let edition=root.ticket()?;
+                let item=Revision{mount:root.mount,object:edition,edition,bytes:bytes.len()};
+                root.fs.files.insert(leaf.clone(),bytes);
+                root.files.insert(leaf,item);
+                root.directory.edition=edition;
+            }
+            Ok(root)
+        }
+
         fn ticket(&mut self) -> Result<u64> {
             self.serial = self.serial.checked_add(1).ok_or(Fault::Exhausted)?;
             Ok(self.serial)
@@ -1475,6 +1493,12 @@ pub mod selected {
     }
 
     impl Request<'_> {
+        /// Return only this caller's selected card after live authorization.
+        /// A copy of the display cannot be used as a grant.
+        pub fn describe(&self, id: Grant, right: Right) -> Result<Card> {
+            Ok(self.broker.authorized(self.caller,id,right)?.card.clone())
+        }
+
         pub fn folder(&mut self, id: Grant) -> Result<Folder> {
             let out = self.broker.authorized(self.caller, id, Right::List).map(|g| Folder {
                 volume: g.card.volume, name: g.card.folder.clone(), version: g.directory,
