@@ -256,7 +256,17 @@ fn rendered_header_keeps_three_disjoint_labels(){
         let p=s.grant(77,true,MAX_BYTES).unwrap();
         let mut v=documents(&project());
         let g=v.approve(Right::Read,NAME).unwrap();
-        let rect=Rect::new(0,0,width as u32,height as u32);
+        let mut rect=Rect::new(0,0,width as u32,height as u32);
+        if width==1280{
+            let max=desktop_apps::wm::MAX_WINDOW_PIXELS;
+            assert_eq!(max,1024*768);
+            assert!((width-2)*(height-22)>max);
+            assert!(matches!(Viewer::open(&mut s.endpoint(p).unwrap(),&mut v,g,rect,MODE),Err(Fault::Surface)));
+            assert_eq!(s.used(p),Ok(0));
+            rect.h=637;
+            assert!((width-2)*(rect.h as usize-22)<=max);
+            println!("ZIP_ALLOCATION oversized_refused=1 height=615");
+        }
         let mut r=Viewer::open(&mut s.endpoint(p).unwrap(),&mut v,g,rect,MODE).unwrap();
         assert!(r.step(&mut s.endpoint(p).unwrap(),&mut v).unwrap().is_some());
         let w=width-2;
