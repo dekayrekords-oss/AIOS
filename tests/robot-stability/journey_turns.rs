@@ -1,5 +1,5 @@
-//! A synthetic rehearsal. Reopen the same sector vector with a fresh Session.
-//! The runner checks the full set of earlier volume tests from the include.
+// A synthetic rehearsal. Reopen the same sector vector with a fresh Session.
+// The runner checks the full set of earlier volume tests from the include.
 include!("volume_turns.rs");
 
 struct Trail {
