@@ -79,7 +79,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
         }
     }
     let mut inference=crate::servo_infer::Inference::new();
-    let mut counts=[0u64;16];
+    let mut counts=[0u64;crate::slide_page::NETWORK_WORDS];
     let extra=if fast {
         // ModelStats occupies only the first 256 bytes. Region and grant
         // remain unchanged. This task is the only writer of the suffix.

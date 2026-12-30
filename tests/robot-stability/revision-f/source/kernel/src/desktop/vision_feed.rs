@@ -7,11 +7,11 @@ use alloc::vec::Vec;
 
 // One-way telemetry in the explicit QEMU profile. No receiver, instruction,
 // host-buffer mapping or physical device. Never used by an AP or IRQ.
-// The continuous lab records 1801 sets of C/R/P packets at most
-// for a full successful run (518,688 bytes). Allocate and touch a fixed backlog before
-// launch. Never wait on the display or a consumer to make space.
-const TRACE_CAP: usize = 512 * 1024;
-const _: () = assert!(1801 * (2 * 48 + 8 * (1 + WIDTH)) <= TRACE_CAP);
+// Preallocate one C/R/P set per camera frame plus the terminal capture.
+// A single measured epoch drains only after the measured work has ended.
+const MINUTES: usize = super::slide_page::SERVO_COUNT / 60_000;
+const TRACE_CAP: usize = MINUTES * 512 * 1024;
+const _: () = assert!((MINUTES * 1800 + 1) * (2 * 48 + 8 * (1 + WIDTH)) <= TRACE_CAP);
 
 fn encode_trace(kind: u8, values: &[u64], dst: &mut [u8]) -> Option<usize> {
     if values.len() > WIDTH { return None; }

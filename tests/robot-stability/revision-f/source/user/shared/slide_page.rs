@@ -30,22 +30,35 @@ pub const READY: u64 = 0x5245_4144_5931;
 pub const REPORT_WORDS: usize = 127;
 
 // Separate bounded QEMU experiment. A 1 ms slot at every point in
-// [arm,arm+60s), counted even if the process did not get CPU time.
-pub const SERVO_COUNT: usize = 60_000;
+// [arm,arm+duration), counted even if the process did not get CPU time.
+// One lease, one log, no rollover or rearming at a minute boundary.
+pub const FIVE_MINUTES: bool = match option_env!("MEOW_OS_M1_LAB_PROFILE") {
+    Some(name) => matches!(name.as_bytes(), b"uninterrupted-300-v1"),
+    None => false,
+};
+pub const SERVO_COUNT: usize = if FIVE_MINUTES { 300_000 } else { 60_000 };
 pub const SERVO_NS: u64 = SERVO_COUNT as u64 * MS;
-const _: () = assert!(SERVO_COUNT <= u16::MAX as usize && SERVO_COUNT % 1000 == 0
-    && SERVO_COUNT / 1000 <= 60);
-pub type NetworkCounts = Page<16>;
+const CLOCK_BITS: u32 = if FIVE_MINUTES { 44 } else { 48 };
+const _: () = assert!(SERVO_COUNT < (1usize << (64 - CLOCK_BITS))
+    && SERVO_COUNT % 1000 == 0 && SERVO_COUNT / 1000 <= 300);
+pub const NETWORK_WORDS: usize = if FIVE_MINUTES { 46 } else { 16 };
+pub type NetworkCounts = Page<NETWORK_WORDS>;
 
 // One byte per second in each of the ten existing words. Seconds
 // 0, 10 and 20 occupy the three low bytes of word 2. The next three bytes hold
 // seconds 30, 40 and 50. The top two bytes stay zero.
 // Keep full-width totals and tail metadata in their original words.
+// The longer profile appends 30 contiguous little-endian words at 16..46.
+// These contain seconds 60..300 in order, eight independent bins per word.
 #[cfg(not(target_os = "uefi"))]
-pub fn record_second(counts: &mut [u64;16], second: u64) -> Option<()> {
+pub fn record_second(counts: &mut [u64;NETWORK_WORDS], second: u64) -> Option<()> {
     if second >= SERVO_NS / (1000 * MS) { return None; }
-    let entry = &mut counts[2 + (second % 10) as usize];
-    let shift = (second / 10) * 8;
+    let (word, shift) = if second < 60 {
+        (2 + second % 10, (second / 10) * 8)
+    } else {
+        (16 + (second - 60) / 8, ((second - 60) % 8) * 8)
+    };
+    let entry = counts.get_mut(word as usize)?;
     if (*entry >> shift) & 255 == 255 { return None; }
     *entry += 1u64 << shift;
     Some(())
@@ -59,7 +72,7 @@ pub fn stimulus(seq: u64, servo: bool) -> u64 {
 const _: () = assert!(core::mem::size_of::<ModelStats>() <= 512
     && 512 + core::mem::size_of::<NetworkCounts>() <= 4096);
 
-// The long-run lab uses 60,000 rows in 937.5 pages. Record the slow reads
+// Both lengths leave half a page at the tail. Record the slow reads
 // in the otherwise unused final 2048 bytes, at the same base and
 // inside this bounded grant. Only this simulated profile maps ServoLog.
 pub const READ_PEAKS: usize = 16;
@@ -68,9 +81,9 @@ pub const READ_PEAKS: usize = 16;
 pub struct ServoLog([Page<7>; SERVO_COUNT], [Page<7>; READ_PEAKS], Page<7>);
 const _: () = assert!(core::mem::size_of::<Page<15>>() == 128
     && core::mem::size_of::<Page<7>>() == 64
-    && core::mem::offset_of!(ServoLog, 1) == 3_840_000
-    && core::mem::size_of::<ServoLog>() == 3_841_088
-    && SERVO_PAGES == 939);
+    && core::mem::offset_of!(ServoLog, 1) == 64 * SERVO_COUNT
+    && core::mem::size_of::<ServoLog>() == 64 * SERVO_COUNT + 1088
+    && SERVO_PAGES == if FIVE_MINUTES { 4689 } else { 939 });
 
 #[cfg(not(target_os = "uefi"))]
 #[derive(Default)]
@@ -290,12 +303,12 @@ pub fn rehearse_timing() -> Option<()> {
 }
 
 pub const SERVO_PAGES:u64 = 1 + (core::mem::size_of::<ServoLog>() as u64).div_ceil(4096);
-const _: () = assert!(SERVO_PAGES <= 1024);
+const _: () = assert!(SERVO_PAGES <= if FIVE_MINUTES { 4689 } else { 1024 });
 impl ServoLog {
     // After mapping, before READY, the single controller still owns every
     // revision. A zero read() alone would also accept a busy writer. Test
     // revision words directly so even an odd or already sealed row refuses
-    // readiness. This covers all 938 recording pages without writing them.
+    // readiness. This covers all recording pages without writing them.
     #[cfg(not(target_os = "uefi"))]
     pub fn virgin(&self, polls:&PollLog) -> bool {
         self.0.iter().all(|p|p.revision.load(Acquire)==0)
@@ -342,21 +355,23 @@ impl ServoLog {
     }
 
     // Only for this bounded simulated run. Keep the timestamps absolute
-    // and exact in nanoseconds. The first six words pair a 48-bit clock
-    // with a 16-bit value. Reject any value that would lose even one bit.
-    // A clock that cannot fit (e.g. uptime beyond 78 hours) fails closed.
+    // and exact in nanoseconds. For five minutes use 44 clock bits and
+    // 20 identity bits in the first three words (over four hours from boot).
+    // Other clocks keep 48 bits. Refuse any field that would truncate.
     #[cfg(not(target_os = "uefi"))]
     fn encode(data: &[u64; 15]) -> Option<[u64; 7]> {
         let [tick, wake, now, sent, end, pos, speed, flags, src, sensed, finished,
              advice, frame, policy, crc] = *data;
         let signed = i16::try_from(speed as i64).ok()?;
-        if (wake | now | sent | end | sensed | finished) >> 48 != 0
-            || (tick | src | advice | frame | crc) >> 16 != 0
+        if (wake | now | sent) >> CLOCK_BITS != 0
+            || (end | sensed | finished) >> 48 != 0
+            || (tick | src | advice) >> (64 - CLOCK_BITS) != 0
+            || (frame | crc) >> 16 != 0
             || pos >> 32 != 0 || flags >> 8 != 0 || policy >> 24 != 0 {
             return None;
         }
         Some([
-            wake | (tick << 48), now | (src << 48), sent | (advice << 48),
+            wake | (tick << CLOCK_BITS), now | (src << CLOCK_BITS), sent | (advice << CLOCK_BITS),
             end | (frame << 48), sensed | (u64::from(signed as u16) << 48),
             finished | (crc << 48), pos | (flags << 32) | (policy << 40),
         ])
@@ -366,12 +381,13 @@ impl ServoLog {
     // still emits all fifteen original words in their original order.
     pub fn decode(row: &Page<7>) -> Option<[u64; 15]> {
         let [a, b, c, d, e, f, g] = row.read()?;
+        let early = (1u64 << CLOCK_BITS) - 1;
         let mask = (1u64 << 48) - 1;
         let velocity = (e >> 48) as i16;
         Some([
-            a >> 48, a & mask, b & mask, c & mask, d & mask, g & 0xffff_ffff,
-            i64::from(velocity) as u64, (g >> 32) & 0xff, b >> 48, e & mask, f & mask,
-            c >> 48, d >> 48, g >> 40, f >> 48,
+            a >> CLOCK_BITS, a & early, b & early, c & early, d & mask, g & 0xffff_ffff,
+            i64::from(velocity) as u64, (g >> 32) & 0xff, b >> CLOCK_BITS, e & mask, f & mask,
+            c >> CLOCK_BITS, d >> 48, g >> 40, f >> 48,
         ])
     }
 

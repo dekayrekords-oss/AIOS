@@ -25,7 +25,9 @@ impl Window {
         let mut window = Self::new(lab, arm);
         match profile {
             None => {}
-            Some("uninterrupted-60-v1") => window.inject = !(lab && servo),
+            Some("uninterrupted-60-v1" | "uninterrupted-300-v1") => {
+                window.inject = !(lab && servo);
+            }
             Some(_) => return None,
         }
         Some(window)

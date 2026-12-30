@@ -329,6 +329,7 @@ assert "const WINDOW: u16 = 47_727;" in pit and "for (i, pair) in samples.iter_m
 assert pit.index("lab_pit_wait(WINDOW, prior.1,")<pit.index("if remaining == 0")<pit.index('lab_choose_clock(samples).ok_or_else(|| lab_reject("phase-agreement", 3, 384, bad))?')<pit.index("pit_wait(CAL_WINDOW_TICKS)")<pit.index('option_env!("AIOS_B146_SIM_PIT")')<pit.index('Some("paced-40ms-v2") if remaining != 0')<pit.index("BUS_HZ.store(bus_hz,")
 assert "None => (bus_hz, tsc_hz)," in pit and "}, 200_000);" in app
 package=Path("package.sh").read_text()
+assert package.index('if [[ "$1" = package ]]; then') < package.index('export MEOW_OS_M1_LAB_PROFILE=uninterrupted-300-v1') < package.index('export MEOW_OS_M1_LAB_PROFILE=uninterrupted-60-v1')
 assert package.index('test -z "${MEOW_OS_M1_LAB_PROFILE+x}"') < package.index("export MEOW_OS_M1_LAB_PROFILE=uninterrupted-60-v1") < package.index("source <(sed") < package.index("unset AIOS_B146_SIM_PIT MEOW_OS_M1_LAB_PROFILE")
 assert package.index('test -z "${AIOS_B146_SIM_PIT+x}"')<package.index("export AIOS_B146_SIM_PIT=paced-40ms-v2")<package.index("source <(sed")<package.index("unset AIOS_B146_SIM_PIT")
 dispatch=app[app.index("pub extern \"C\" fn apic_irq_dispatch("):]
@@ -518,5 +519,151 @@ grep -Fq 'WIRE_LEGACY interrupted=13 invalid=13 unsafe_releases=0' "$out/wire.lo
 grep -Fq 'WIRE_BANK interruptions=26 premature_reads=0 expiry_holds=26 blind_holds=26' "$out/wire.log"
 grep -Fq 'WIRE_BAD refused_mappings=4 corrupt_hold=1 unreadable=1 exhaustion=1' "$out/wire.log"
 grep -Fq 'WIRE_SHARED writers=1 readers=3 updates=60000 probes=180000 torn=0' "$out/wire.log"
+
+# Separate compilation, preserving all minute and fault-injection checks above.
+# The source paths below refer to the verified overlay in this private job.
+(set -C; cat > five.rs <<'FIVE'
+#[path = "revision-f/source/user/shared/slide_page.rs"]
+pub mod slide_page;
+#[path = "revision-f/source/user/shared/slide_control.rs"]
+pub mod slide_control;
+#[path = "revision-f/source/user/m1_rt_ctrl/src/timing.rs"]
+pub mod timing;
+#[path = "revision-f/source/user/m1_ai_worker/src/observation_window.rs"]
+mod observation_window;
+use slide_page::{MS, NetworkCounts, PollLog, ServoLog, SERVO_COUNT, SERVO_NS, SERVO_PAGES};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
+
+fn sample(t: u64) -> [u64; 15] {
+    let ns = (1u64 << 43) + MS * t;
+    [t, ns, ns+1, ns+2, ns+3, 480_000, (-160i64) as u64, 255, t-1,
+     ns-2, ns-1, t, 9001, (1<<24)-1, 65535]
+}
+
+fn log_checks() {
+    assert!(slide_page::FIVE_MINUTES);
+    assert_eq!((SERVO_COUNT, SERVO_NS, SERVO_PAGES), (300_000, 300_000_000_000, 4689));
+    let size = SERVO_PAGES as usize * 4096;
+    let layout = Layout::from_size_align(size + 4096, 4096).unwrap();
+    // Private aligned zero mapping plus an independent tail guard.
+    let ptr = unsafe { alloc_zeroed(layout) };
+    assert!(!ptr.is_null());
+    let addr = ptr as usize;
+    unsafe {
+        ptr.write_bytes(0x41, 4096);
+        ptr.add(size).write_bytes(0xb2, 4096);
+        for (p, n) in [(addr+1,size),(addr,size-4096),(addr,size+4096),(addr,939*4096)] {
+            assert!(ServoLog::mapped(p,n).is_none());
+            assert!(PollLog::mapped(p,n).is_none());
+        }
+        let log = ServoLog::mapped(addr,size).unwrap();
+        let polls = PollLog::mapped(addr,size).unwrap();
+        assert!(log.virgin(polls));
+        assert!(log.output(0).is_none() && log.output(300_001).is_none());
+        for (field, bits) in [(1,44),(2,44),(3,44),(4,48),(5,32),(6,15),(7,8),(8,20),
+                              (9,48),(10,48),(11,20),(12,16),(13,24),(14,16)] {
+            let mut row = sample(1);
+            row[field] = 1 << bits;
+            assert!(ServoLog::put(log.output(1).unwrap(),1,&row).is_none());
+            assert!(log.row(0).is_none());
+        }
+        for t in 1..=300_000 {
+            let row = log.output(t).unwrap();
+            let data = sample(t);
+            ServoLog::put(row,t,&data).unwrap();
+            assert!(ServoLog::put(row,t,&data).is_none());
+        }
+        assert!(!log.virgin(polls));
+        for i in 0..300_000 {
+            assert_eq!(log.row(i),Some(sample(i as u64+1)));
+        }
+        assert!(log.row(300_000).is_none());
+        assert!(std::slice::from_raw_parts(ptr,4096).iter().all(|&b| b==0x41));
+        assert!(std::slice::from_raw_parts(ptr.add(size),4096).iter().all(|&b| b==0xb2));
+        dealloc(ptr,layout);
+    }
+}
+
+fn inference_checks() {
+    use observation_window::Window;
+    assert!(Window::configured(true,true,MS,Some("uninterrupted-300-v1 ")).is_none());
+    for fast in [false,true] {
+        let gate = Window::configured(true,fast,MS,option_env!("MEOW_OS_M1_LAB_PROFILE")).unwrap();
+        assert_eq!(gate.permits(6100*MS,6200*MS),fast);
+        assert!(!gate.permits(0,6100*MS) && !gate.permits(6200*MS,6199*MS));
+    }
+    let mut a = [0u64; 46];
+    let gate = Window::configured(true,true,MS,option_env!("MEOW_OS_M1_LAB_PROFILE")).unwrap();
+    for i in 0..7500 {
+        let t = MS + i * 40 * MS;
+        assert!(gate.permits(t,t+2*MS));
+        slide_page::record_second(&mut a,i/25).unwrap();
+    }
+    assert_eq!(&a[2..12],&[0x191919191919;10]);
+    assert_eq!(&a[16..],&[0x1919191919191919;30]);
+    assert_eq!((&a[..2],&a[12..16]),(&[0u64;2][..],&[0u64;4][..]));
+    assert!(std::mem::size_of::<NetworkCounts>() <= 4096-512);
+    for s in 0..300u64 {
+        let mut one = [0u64;46];
+        let ix = if s < 60 { 16 + 8*(s%10) + s/10 } else { 128 + s-60 };
+        for _ in 0..255 { slide_page::record_second(&mut one,s).unwrap(); }
+        let before=one;
+        assert!(slide_page::record_second(&mut one,s).is_none());
+        assert_eq!(one,before);
+        for (j, b) in one.iter().flat_map(|x| x.to_le_bytes()).enumerate() {
+            assert_eq!(b,if j==ix as usize { 255 } else { 0 });
+        }
+    }
+    let before = a;
+    assert!(slide_page::record_second(&mut a,300).is_none());
+    assert!(slide_page::record_second(&mut a,u64::MAX).is_none());
+    assert_eq!(a,before);
+}
+
+fn replay() {
+    // Recorded wake offsets and elapsed wake-to-finish ns from run 52649624679.
+    // Verify original expiry and post-loss hold independently of the retry host.
+    use slide_control::{Advice, Rail, HOLD};
+    use timing::Release;
+    let mut holes = Vec::new();
+    for (first,delay,work,resume) in [
+        (2176,1421245,17198,2177), (3376,2922844,37600,3378),
+        (17401,1646185,51748,17402), (39536,1299522,31890,39537),
+        (57119,1412741,16058,57120),
+    ] {
+        let due = first * MS;
+        let wake = due + delay;
+        let edge = Release::at(due,wake).unwrap();
+        assert_eq!(edge.next_ns,(resume+1)*MS);
+        assert_eq!(edge.skipped,resume-first);
+        assert!(wake+work < edge.next_ns);
+        assert_eq!(Release::at(due,wake+work).unwrap().skipped,edge.skipped);
+        assert!(Release::at(edge.next_ns,wake+work).is_none());
+        holes.extend(first..resume);
+        // A fresh observation can never cancel the missed-window interlock.
+        for (missed,stopped) in [(0,false),(edge.skipped,true)] {
+            let mut rail = Rail::new();
+            let t = wake - MS;
+            rail.step_servo(t,0,160);
+            assert!(rail.accept_servo(Advice {seq:1,tick:1,sensed:t,finished:t+1000,offset:0},wake));
+            rail.step_servo(wake,missed,160);
+            assert_eq!(rail.speed == 0,stopped);
+            assert_eq!(rail.data[5]&HOLD!=0,stopped);
+        }
+    }
+    assert_eq!(holes,[2176,3376,3377,17401,39536,57119]);
+}
+fn main() {
+    log_checks();
+    inference_checks();
+    replay();
+    println!("FIVE_MINUTE_HOST rows=300000 bins=300 replies=7500 pages=4689 recovered=5 missed_reference=6");
+}
+FIVE
+)
+MEOW_OS_M1_LAB_PROFILE=uninterrupted-300-v1 rustc --edition=2021 -Dwarnings "${flags[@]}" \
+    --extern "aios_bus=$out/libaios_bus.rlib" five.rs -o "$out/five"
+"$out/five" | tee "$out/five.log"
+grep -Fxq "FIVE_MINUTE_HOST rows=300000 bins=300 replies=7500 pages=4689 recovered=5 missed_reference=6" "$out/five.log"
 check_inputs
 echo "752 inputs verified after $1"

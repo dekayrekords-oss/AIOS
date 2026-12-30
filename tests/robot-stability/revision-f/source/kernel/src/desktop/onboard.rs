@@ -1122,7 +1122,17 @@ impl Lab {
                          NetworkCounts::mapped(pair.model_report+512,4096-512))
                     } {
                         trace(b'B',&[pair.limits[0],pair.limits[1],MS,SERVO_COUNT as u64]);
-                        if let Some(values)=counts.read() { trace(b'N',&values); }
+                        if let Some(values)=counts.read() {
+                            trace(b'N',&values[..16]);
+                            // Include the block index so reordering or losing a packet
+                            // fails even if every second has exactly the same count.
+                            for (index, bins) in values[16..].chunks_exact(10).enumerate() {
+                                let mut extension = [0u64; 11];
+                                extension[0] = index as u64;
+                                extension[1..].copy_from_slice(bins);
+                                trace(b'Y',&extension);
+                            }
+                        }
                         let mut dumped=0;
                         for i in 0..SERVO_COUNT {
                             if let Some(values)=log.row(i) { trace(b'K',&values); dumped+=1; }
