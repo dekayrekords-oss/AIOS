@@ -1,5 +1,5 @@
 name: AIOS public host checks
-run-name: B141G · Recheck the camera age fix and cross build the controller
+run-name: B147 - MEOW OS verify Files and Notes recovery with the endpoint result alias
 'on':
   workflow_dispatch:
 permissions:
@@ -10,26 +10,26 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/robot-b141g-clock-20261227'
-    name: B141G host / ${{ matrix.check }}
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/servo-147-notesafe'
+    name: B147 host / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        check: [host-tests, bridge-worker-kernel, physical-ranges, reservations]
+        check: [notes-recovery]
     env:
       CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '3'
+      CARGO_BUILD_JOBS: '1'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
-      REVISION: desktop-boot
+      SOURCE_SHA: '7dbd6e32ac1baad9a738d384ede0c35dec648aad'
+      RUST_BACKTRACE: "0"
     steps:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
+          ref: '7dbd6e32ac1baad9a738d384ede0c35dec648aad'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -41,36 +41,215 @@ jobs:
           rustup show active-toolchain
           rustc -Vv
           test "$(rustc -V | cut -d' ' -f2)" = 1.98.0
-          echo "B141G portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Exercise 3024 timing traces and all 97 controller, vision and desktop tests
-        if: matrix.check == 'host-tests'
+          echo "B147 portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Verify and run the selected isolated check
         shell: bash
         run: |
           set -euo pipefail
-          for part in receipt-age host-tests; do
-            bash tests/robot-stability/run.sh "$part"
+          umask 077
+          test "$(id -u)" != 0
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          for var in RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS RUSTDOCFLAGS; do
+            test -z "${!var:-}"
           done
-      - name: Compile 33 programs, link UEFI and verify all 34 embeddings
-        if: matrix.check == 'bridge-worker-kernel'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in bridge-worker-kernel; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Train on procedural images and test 3480 obstruction sequences
-        if: matrix.check == 'physical-ranges'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in physical-ranges; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Exercise concurrent inference and ROS plus two simulated hours
-        if: matrix.check == 'reservations'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in concurrent endurance; do
-            bash tests/robot-stability/run.sh "$part"
-          done
+          proof="$(mktemp -d "$RUNNER_TEMP/check-XXXXXXXX")"
+          test "$(stat -c %a "$proof")" = 700
+          export CARGO_TARGET_DIR="$proof/target"
+          export CARGO_INCREMENTAL=0
+          export PROOF="$proof"
+          mkdir -m 700 "$CARGO_TARGET_DIR"
+          cat > "$proof/before.sha256" <<'BINDING'
+          43fe72589a197b86faab8b9c0c09435f57b5d18ceeb2443d37d6abfc1ed79599  .cargo/config.toml
+          ed2f6d8750996fbb3830b4228fd41f61489ccdbf15ddf5161dfbab405cf97afc  Cargo.lock
+          017f4e9fda4477cd3ce6d63bd7ed0b1b465647eb2f63239c527e3c58b1115488  Cargo.toml
+          73d7ac2249d7253c5d7464bfce71729c4f5c2175662ecca09153ab0633961727  desktop/text/src/lib.rs
+          4764c244745cc8174a9fea1e2a7fdd9ab2e76bf08f778f6b78b731cddfdd4099  desktop/text/src/surface.rs
+          8c299cb5afc4bfca979fa43cbfe54001bacf10fa4dcb7da61c0d5cbe05fc0213  drivers/ps2kbd/src/events.rs
+          ed9f5ad0f019a3662af11c7bf83f39081007aca1f6499d979ef4a46b3185982f  drivers/ps2kbd/src/lib.rs
+          6758c249b4f3ac43b56f9305f8e9cee996de34843ea02e219ecdeb2a27fca65e  kernel/src/desktop/app_surface.rs
+          6933aad52e35d4b61354a91f469d01828b52e89cd383d88c585859378b1479dd  kernel/src/desktop/client_windows.rs
+          18ea44894f25fcc23beb232bd42df721d2e9eb15144eba3e638cea3c3002028e  kernel/src/desktop/files_client.rs
+          33c8ffca2256c97f58cebca95de250789e8f3875766d48ac1ed574c2f986b544  kernel/src/desktop/look.rs
+          5eb83aafcc0266cb7cb7fdff90fbb0219fe46935ebab30d42e2b30dc82ea445d  kernel/src/desktop/notes_client.rs
+          fe116412fd9007f76e961f5c6c8d8d473653d9deff12bd706819474894d74049  kernel/src/desktop/wm.rs
+          c8837fb16f58af19532a73f82c3fc03db507fca316888261ead63e5307c2f616  kernel/src/graphics/framebuffer.rs
+          74c07bf9db56c07595c131ff43a1a15a91e15cd79caf4951e3eacfdb23a14eb6  kernel/src/graphics/surface.rs
+          c49ad4dd6d7912683b9fd04f9955972bd7db1e89f9171296f06653fd7e7f00d6  rust-toolchain.toml
+          aae4eaa8dd5a26a36d2fa7d65c648b638572895d5a33a6bf3190cc254ae0a19c  storage/block/src/lib.rs
+          cd70f3ea165923136adc78ce73682bf9876ba7863201042d6623b87f2c5a367e  storage/vfs/src/lib.rs
+          b433b637723203cbdad218f6f23cc3eed368a5045dec0e27afa6ddda6524d5be  tests/robot-stability/atomic_publication.rs
+          d301eaaf0fb29314e2c3017b530385764066c99389b8f6fd64bc5da8b5ab87c2  tests/robot-stability/desktop_host.py
+          1ef6f521b410aa50378b8a4cd696d87deabdf9059552b95e5d5d602f8048d2c8  tests/robot-stability/desktop_receipt.py
+          2cb2cf3d2e370b1d6e689828e6366cb88e5d3a6cc2a224204483af7b107a5d5a  tests/robot-stability/file_rights.rs
+          a3570b45074050f203fbb65e52016142cacc559e286f0053820972709147ce5e  tests/robot-stability/files_window.rs
+          775080825191308acaa7270ab8698f5c8c39f878a98e50b433017a12120ca68d  tests/robot-stability/inputs.sha256
+          629af4b4201a0469aa2bcb6992bc4acbd3c60c2467390c3696bc8b5203eb6095  tests/robot-stability/notes_service.rs
+          3e469a092b9474655ada63cb0e5966e8f702a64f14957276dcd2bb80b5351f26  tests/robot-stability/notes_window.rs
+          BINDING
+          sha256sum --check "$proof/before.sha256"
+          git ls-files --stage -z | sha256sum | tee "$proof/index"
+          git ls-files -z | xargs -0 sha256sum > "$proof/source"
+          python3 -I -B - <<'PY'
+          import ast, hashlib, json, os, re, shutil, stat, subprocess as sp, sys
+          from pathlib import Path
+
+          root = Path.cwd()
+          proof = Path(os.environ["PROOF"])
+          target = Path(os.environ["CARGO_TARGET_DIR"])
+          source = root / "tests/robot-stability/desktop_host.py"
+          contents = source.read_bytes()
+          if hashlib.sha256(contents).hexdigest() != "d301eaaf0fb29314e2c3017b530385764066c99389b8f6fd64bc5da8b5ab87c2":
+              raise RuntimeError("wrong guard")
+          program = ast.parse(contents)
+          allow = {"need", "conflict", "census", "identity", "read", "sha", "git", "selection", "policy"}
+          functions = [d for d in program.body if isinstance(d, ast.FunctionDef) and d.name in allow]
+          if {d.name for d in functions} != allow or len(functions) != len(allow):
+              raise RuntimeError("missing guard")
+          exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"))
+          policy("host")
+          ids = identity(proof), identity(target)
+          need(not any(target.iterdir()) and target == proof / "target", "occupied target")
+          source_list = read(proof / "source")
+
+          def bound():
+              policy("host")
+              need(ids == (identity(proof), identity(target)), "target changed")
+              need(git("rev-parse", "HEAD").strip().decode() == os.environ["SOURCE_SHA"], "revision drift")
+              need(not git("status", "--porcelain", "--untracked-files=all"), "dirty source")
+              need(len(source_list.splitlines()) == 1044 and source_list == read(proof / "source"), "inventory")
+              sp.run(["sha256sum", "--check", "--quiet", "-"], input=source_list, check=True)
+
+          def run(label, argv, binary=None, invalid=None):
+              bound()
+              census(label, proof, 4096)
+              log = proof / (label + ".log")
+              if binary:
+                  need(binary == sha(read(Path(argv[0]))), "binary drift")
+              with log.open("xb") as stream:
+                  need(stat.S_IMODE(os.fstat(stream.fileno()).st_mode) == 0o600, "log mode")
+                  child = sp.run(argv, cwd=root, stdin=sp.DEVNULL if not invalid else None,
+                                 input=invalid[0].encode() if invalid else None, stdout=stream, stderr=sp.STDOUT)
+              bound()
+              if binary:
+                  need(binary == sha(read(Path(argv[0]))), "binary drift")
+              data = read(log)
+              print("PROOF_STEP", label, child.returncode, sha(data), flush=True)
+              if invalid:
+                  need(child.returncode == 1 and not Path(argv[-1]).exists(), "unexpected compiler outcome")
+                  errors = [json.loads(l) for l in data.splitlines()]
+                  reasons = [(z["code"]["code"],z["message"]) for z in errors if z.get("level")=="error" and z.get("code")]
+                  need(len(reasons)==1 and reasons[0][0]==invalid[1] and invalid[2] in reasons[0][1], "wrong rejection " + repr(reasons))
+                  print("REFUSAL", label, invalid[1], flush=True)
+                  return
+              if data:
+                  print(data.decode(), flush=True)
+              need(child.returncode == 0, "failed " + label)
+              return data.decode()
+
+          def names(text, prefix, count):
+              cases = re.findall(r"#\[test\]\s+fn (\w+)\(", text)
+              need(text.count("#[test]")==count and "#[ignore" not in text,"suite attributes")
+              selection(cases, count)
+              return [prefix + k for k in cases]
+
+          def tests(label, src, flags, expected):
+              count = len(expected)
+              selection(expected, count)
+              out = target / label
+              need(not out.exists(), "test target exists")
+              run("compile-"+label, ["rustc", "--edition=2021", "--test", *flags, str(src), "-o", str(out)])
+              pin = sha(read(out))
+              data = run("test-"+label, [str(out), "--test-threads=1"], pin)
+              cases = re.findall(r"^test (\S+) \.\.\. ok$", data, re.M)
+              need(sorted(cases)==sorted(expected), "test mismatch")
+              need(data.count(f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;")==1, "test verdict")
+              print("SUITE_OK", label, count, pin, flush=True)
+
+          modes = [("checked", ["-Copt-level=0", "-Coverflow-checks=yes"]), ("optimized", ["-Copt-level=3", "-Coverflow-checks=no"])]
+          import base64, zlib
+          suite=root/"tests/robot-stability/files_window.rs"
+          vfs=root/"storage/vfs/src/lib.rs"
+          external=root/"tests/robot-stability/file_rights.rs"
+          def logged(group, src, flags, expected, ignore=()):
+              out = target / group
+              need(not out.exists(), "occupied test")
+              selection(expected,len(expected))
+              run("compile-"+group, ["rustc","--edition=2021","--test",*flags,str(src),"-o",str(out)])
+              pin = sha(read(out))
+              log = run("test-"+group,[str(out),"--test-threads=1","--show-output"],pin)
+              cases = re.findall(r"^test (\S+) \.\.\. ok$", log, re.M)
+              ignored = re.findall(r"^test (\S+) \.\.\. ignored.*$", log, re.M)
+              need(sorted(cases)==sorted(expected) and sorted(ignored)==sorted(ignore),"case selection")
+              result = f"test result: ok. {len(expected)} passed; 0 failed; {len(ignore)} ignored; 0 measured; 0 filtered out;"
+              need(log.count(result)==1,"verdict "+group)
+              print("SUITE_OK",group,len(expected),pin)
+              return log
+
+
+
+          v1,v2=read(vfs).decode().split("pub mod selected {")
+          prior=names(v1,"tests::",9)+names(v2,"selected::checks::",5)
+          client=names(read(external).decode(),"",13)
+          cases=names(read(suite).decode(),"checks::",8)
+          notes=root/"tests/robot-stability/notes_window.rs"
+          note_cases=names(read(notes).decode(),"",12)
+          for mode,flags in modes:
+              flags = flags + ["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              deps=["-L","dependency="+str(target)]
+              pins={}
+              logged("vfs-"+mode,vfs,flags,prior)
+              for name,src in [("aios_vfs",vfs),("aios_text_render",root/"desktop/text/src/lib.rs"),
+                               ("aios_ps2kbd",root/"drivers/ps2kbd/src/lib.rs"),("aios_storage_block",root/"storage/block/src/lib.rs"),
+                               ("publication",root/"tests/robot-stability/atomic_publication.rs"),("desktop_apps",suite)]:
+                  lib=target/("lib"+name+"_"+mode+".rlib")
+                  need(not lib.exists() and all(sha(read(f))==h for f,h in pins.items()),"library dependency")
+                  run(mode+"-"+name,["rustc","--edition=2021","--crate-type=rlib","--crate-name",name,*flags,*deps,str(src),"-o",str(lib)])
+                  pins[lib]=sha(read(lib))
+                  deps+=["--extern",name+"="+str(lib)]
+                  if name=="aios_vfs":
+                      logged("external-"+mode,external,flags+deps,client)
+              logs=logged("files-"+mode,suite,flags+deps+["-Dwarnings"],cases)
+              need(logs.splitlines().count("FILES_LIST places=2 entries=128 page_limit=16 preserved=rename")==1,"missing view")
+              need(all(sha(read(f))==h for f,h in pins.items()),"library drift")
+              report=logged("notes-"+mode,notes,flags+deps+["-Dwarnings"],note_cases)
+              need(all(sha(read(f))==h for f,h in pins.items()),"library drift")
+              for marker in ["NOTES_REOPEN bytes=11 original_object=preserved new_mount=1 draft=cleared neighbor=unchanged","NOTES_SCALAR cases=12000"]:
+                  need(report.splitlines().count(marker)==1,"missing notes proof")
+              cut=re.findall(r"^NOTES_CUTS cases=(\d+) draft=(\d+) file=(\d+) clear=(\d+) old=(\d+) new=(\d+)$",report,re.M)
+              need(len(cut)==1,"missing fault count")
+              total,draft,file,clear,old,new=map(int,cut[0])
+              need(total==5*(draft+file+clear)==old+new and total>=280 and min(old,new)>0,"incomplete probes")
+              if mode=="checked":
+                  receipt=cut
+              else:
+                  need(cut==receipt,"mismatched cold recovery")
+              before=read(target/("notes-"+mode+"-unrelated-before"))
+              after=read(target/("notes-"+mode+"-unrelated-after"))
+              need(len(before)==9728 and before==after,"unrelated file clobbered")
+              print("UNAFFECTED",mode,sha(before),sha(after),len(before))
+          for tag in ["edit","confirm"]:
+              raw=read(target/("notes-checked-"+tag+".bgrx"))
+              need(len(raw)==920*542*4 and raw==read(target/("notes-optimized-"+tag+".bgrx")),"screen differs")
+              content=base64.b64encode(zlib.compress(raw,9)).decode("ascii")
+              need(len(content)<120000,"screen over bound")
+              print("SCENE",tag,sha(raw),len(content))
+              for off in range(0,len(content),2048):
+                  print("SCREEN_DATA",tag,off,content[off:off+2048])
+          for tag,other in [("listing","listopt"),("preview","viewopt")]:
+              raw=read(target/("files-"+tag+".bgrx"))
+              need(len(raw)==920*542*4 and raw==read(target/("files-"+other+".bgrx")),"screen differs")
+              content=base64.b64encode(zlib.compress(raw,9)).decode("ascii")
+              need(len(content)<120000,"screen over bound")
+              print("SCENE",tag,sha(raw),len(content))
+              for off in range(0,len(content),2048):
+                  print("SCREEN_DATA",tag,off,content[off:off+2048])
+          print("NOTES_PASS vfs=14 rights=13 files=8 notes=12 modes=2 captures=4 executions=94 guest=0 hardware=0")
+          print("FILES_PASS vfs=14 rights=13 files=8 modes=2 captures=2 executions=70 guest=0 hardware=0")
+          PY
+          sha256sum --check --quiet "$proof/source"
+          git ls-files --stage -z | sha256sum | cmp - "$proof/index"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          echo "HOST_ONLY_COMPLETE base=$SOURCE_SHA sources=$(wc -l < "$proof/source") virtual=0 hardware=0"
