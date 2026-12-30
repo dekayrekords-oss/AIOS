@@ -13,10 +13,25 @@ echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/ro
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
 # This independent host calibration has no guest or control outputs.
-# Sample only our own single-threaded child. No affinity or scheduler changes.
+# Sample only a live sibling in this process. No affinity or scheduler changes.
 if [[ "$1" == clock-sampler ]]; then
-python3 -I -B - <<'METER'
-import bisect, json, os, select, struct, tempfile, threading, time
+# A short, bounded native loop keeps the GIL out of the measurement.
+rustc --edition 2021 --crate-type=cdylib --crate-name=window_load -O -o "$out/window_load.so" - <<'BUSY'
+#[no_mangle]
+pub extern "C" fn busy_ns(ns: u64) {
+    let span = std::time::Duration::from_nanos(ns.min(3_000_000));
+    let start = std::time::Instant::now();
+    while start.elapsed() < span {
+        std::hint::spin_loop();
+    }
+}
+BUSY
+python3 -I -B - "$out/window_load.so" <<'METER'
+import bisect, ctypes, json, os, sys, threading, time
+lib=ctypes.CDLL(sys.argv[1])
+burn=lib.busy_ns
+burn.argtypes=[ctypes.c_uint64]
+burn.restype=None
 
 # Waking delays from run 52649624679, used only to select probe durations.
 # The 3376 delay crossed two deadlines. Never count it as two observations.
@@ -52,18 +67,15 @@ for left,right in [(a,a),(b,a),(a,(91,101,1,9,5)),(a,(91,93,0,9,5)),
     raise RuntimeError("invalid sample accepted")
 print("CLOCK_BOUNDS known=3 rejected=6",flush=True)
 
-def worker(start_fd, finish_fd, output):
-    # The worker itself supplies its own thread clock on the private pipe.
+def worker(ready,run,results):
     tid=threading.get_native_id()
-    assert tid==os.getpid()
     cid=time.pthread_getcpuclockid(threading.get_ident())
     before=cpu()
     probe=time.clock_gettime_ns(cid)
     assert before<=probe<=cpu()
-    assert os.write(finish_fd,struct.pack("=ii",tid,cid))==8
-    assert select.select([start_fd],[],[],5)[0] and os.read(start_fd,1)==b'1'
+    ready.put((tid,cid))
+    assert run.wait(5)
     begun=wall()
-    results=[]
     for repetition in range(N):
         for i,duration in enumerate(LAGS):
             order=(0,1) if (repetition+i)%2 else (1,0)
@@ -72,8 +84,8 @@ def worker(start_fd, finish_fd, output):
                 before=cpu()
                 t=wall()
                 if busy:
-                    while wall()-t<duration:
-                        pass
+                    assert 0<duration<=3_000_000
+                    burn(duration)
                 else:
                     time.sleep(duration/10**9)
                 u=wall()
@@ -82,68 +94,63 @@ def worker(start_fd, finish_fd, output):
                 assert start<=t and t+duration<=u<=end and 0<=elapsed
                 results.append([i,busy,start,t,u,end,elapsed])
                 assert end-begun<20*10**9
-    output.write(json.dumps(results).encode())
-    output.flush()
-    assert os.write(finish_fd,b'1')==1
-    # Keep the clock valid even if the final sample straddles the done byte.
-    assert select.select([start_fd],[],[],5)[0] and os.read(start_fd,1)==b'2'
 
 def observe():
-    with tempfile.TemporaryFile() as output:
-        go,start=os.pipe()
-        finish,complete=os.pipe()
-        pid=os.fork()
-        if pid==0:
-            os.close(start)
-            os.close(finish)
-            try:
-                worker(go,complete,output)
-            except BaseException:
-                os._exit(2)
-            os._exit(0)
-        os.close(go)
-        os.close(complete)
+    import queue
+    ready=queue.Queue(1)
+    errors=queue.Queue(1)
+    events=[]
+    run=threading.Event()
+    done=threading.Event()
+    ack=threading.Event()
+    def entry():
         try:
-            assert select.select([finish],[],[],5)[0]
-            tid,cid=struct.unpack("=ii",os.read(finish,8))
-            # Only accept the forked child's Linux per-thread scheduler clock.
-            assert tid==pid and cid<0 and (~(cid>>3))==pid and (cid&7)==6
-            assert time.clock_gettime_ns(cid)>=0
-            fd=os.open(f"/proc/{pid}/task/{pid}/schedstat",os.O_RDONLY|os.O_CLOEXEC)
-            try:
-                assert os.write(start,b'1')==1
-                start_ns=wall()
-                c0=cpu()
-                rows=[]
-                read_cost=0
-                while not select.select([finish],[],[],0)[0]:
-                    a=wall()
-                    # Alternate ordering. Both counters use the same outer bracket.
-                    if len(rows)%2==0:
-                        direct=time.clock_gettime_ns(cid)
-                        raw=os.pread(fd,128,0)
-                    else:
-                        raw=os.pread(fd,128,0)
-                        direct=time.clock_gettime_ns(cid)
-                    b=wall()
-                    assert len(raw)<128 and len(raw.split())==3 and direct>=0
-                    rows.append((a,b,*map(int,raw.split()),direct))
-                    read_cost+=b-a
-                    assert b-start_ns<22*10**9 and len(rows)<=110000
-                    time.sleep(INTERVAL/10**9)
-                cost=cpu()-c0
-                span=wall()-start_ns
-                assert os.read(finish,1)==b'1'
-                assert os.write(start,b'2')==1
-            finally:
-                os.close(fd)
+            worker(ready,run,events)
+        except BaseException as err:
+            errors.put(err)
         finally:
-            os.close(start)
-            os.close(finish)
-            got,status=os.waitpid(pid,0)
-        assert pid==got and os.WIFEXITED(status) and os.WEXITSTATUS(status)==0
-        output.seek(0)
-        events=json.load(output)
+            done.set()
+            ack.wait(5)
+    task=threading.Thread(target=entry,name="clock-reference")
+    task.start()
+    try:
+        tid,cid=ready.get(timeout=5)
+        assert tid==task.native_id and tid!=threading.get_native_id() and task.is_alive()
+        assert cid<0 and (~(cid>>3))==tid and (cid&7)==6
+        assert time.clock_gettime_ns(cid)>=0
+        fd=os.open(f"/proc/self/task/{tid}/schedstat",os.O_RDONLY|os.O_CLOEXEC)
+        try:
+            start_ns=wall()
+            c0=cpu()
+            rows=[]
+            read_cost=0
+            run.set()
+            while not done.is_set():
+                # Alternate ordering. Both counters use the same outer bracket.
+                if len(rows)%2==0:
+                    a=wall()
+                    direct=time.clock_gettime_ns(cid)
+                    raw=os.pread(fd,128,0)
+                else:
+                    a=wall()
+                    raw=os.pread(fd,128,0)
+                    direct=time.clock_gettime_ns(cid)
+                b=wall()
+                assert len(raw)<128 and len(raw.split())==3 and direct>=0
+                rows.append((a,b,*map(int,raw.split()),direct))
+                read_cost+=b-a
+                assert b-start_ns<22*10**9 and len(rows)<=110000
+                time.sleep(INTERVAL/10**9)
+            cost=cpu()-c0
+            span=wall()-start_ns
+        finally:
+            os.close(fd)
+    finally:
+        ack.set()
+        task.join(timeout=26)
+        assert not task.is_alive()
+    if not errors.empty():
+        raise errors.get()
     assert len(events)==N*len(LAGS)*2 and len(rows)>100
     assert all(a[1]<=b[0] and a[2]<=b[2] and a[3]<=b[3] and a[4]<=b[4] and a[5]<=b[5]
                for a,b in zip(rows,rows[1:]))
@@ -214,7 +221,7 @@ for kind in (0,1):
             cpu_p50_ns=q(used,50),cpu_p99_ns=q(used,99),charged_p50_ns=q(samples,50),zero=zero,
             silent_busy=stale,under_by_250us=low_delta,over_by_250us=high_delta,wait_updates=waited),
             sort_keys=True))
-print("PROBE_COMPLETE own_thread_clock=1 paired=1000 conditions=10 cadence_target_ns=200000 original_cause=unknown")
+print("PROBE_COMPLETE live_sibling=1 own_thread_clock=1 paired=1000 conditions=10 cadence_target_ns=200000 original_cause=unknown")
 METER
 check_inputs
 echo "752 inputs verified after $1"
