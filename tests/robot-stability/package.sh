@@ -6,13 +6,16 @@ test "$1" = "package" -o "$1" = "simulation"
 test "$PWD" = "$GITHUB_WORKSPACE"
 src=tests/robot-stability
 echo "6b1f237fcc7424a3fb9c09b54966a823b670f2ff7d050420e1c9adb891989582  $src/turns.sh" | sha256sum --check
-echo "4a7db4edbf32a2285454087db682f55eadf519805a7a49284cabde6dfb83c563  $src/inputs.sha256" | sha256sum --check
+echo "f7152482d07bea4ad93d8981c8b919003b411807a1adc08c99a392b189ce5e07  $src/inputs.sha256" | sha256sum --check
 # Use exactly the verified compiler and program inventory steps from the
 # prior branch. Stop before the other matrix arms and keep their workdir.
 test -z "${AIOS_B146_SIM_PIT+x}"
 export AIOS_B146_SIM_PIT=paced-40ms-v2
+test -z "${MEOW_OS_M1_LAB_PROFILE+x}"
+export MEOW_OS_M1_LAB_PROFILE=uninterrupted-60-v1
 source <(sed -n '8,17p;20,57p' "$src/turns.sh")
-unset AIOS_B146_SIM_PIT
+unset AIOS_B146_SIM_PIT MEOW_OS_M1_LAB_PROFILE
+echo "M1_BUILD profile=uninterrupted-60-v1 windows=60000 replies=1500"
 # Check the exact ELF just rebuilt and verified in the kernel inventory.
 # Charge *all* file growth relative to the scalar build against the weight
 # budget too, so a second full bank cannot pass a struct-only size check.

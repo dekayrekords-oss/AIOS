@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "71a1fe311e40459bd97ae28663a26a07d7a7c301c4ed63c1f809fd3cf8a7e029  telemetry.rs" | sha256sum --check
+echo "6cf3c136c2e7bf758043106b7ba7398c95364da62a6026cba405de3431a823bd  telemetry.rs" | sha256sum --check
 export LAB_COUNT_CAPTURE="$out/count_latch.rs"
 export LAB_EDGE_WAIT="$out/edge_wait.rs"
 export LAB_FREQ_POLICY="$out/frequency_policy.rs"
@@ -237,6 +237,8 @@ code+="""
 """
 model=Path("revision-f/source/user/m1_ai_worker/src/live.rs").read_text()
 assert model.count("fn model_wait_ticks(")==1
+assert model.count('option_env!("MEOW_OS_M1_LAB_PROFILE")') == 1
+assert model.count("let window = Window::configured(") == 1
 assert ctrl.index("if !book.virgin(polls)")<ctrl.index("preflight(input.as_ref()")<ctrl.index("bus::Lease::open(")
 warm=model[model.index("let fast=lease.servo();"):model.index("let mut inference=")]
 assert warm.index("if fast {")<warm.index("before>=lease.arm")<warm.index("scratch.propose(")<warm.index("after>=lease.arm")
@@ -442,6 +444,9 @@ grep -Fq 'READ_PEAK_REFUSALS rejected=9 sealed=1' "$out/wire.log"
 grep -Fq 'VISION_SPLIT frames=1801 pauses=13 continuous=0 boundaries=10' "$out/wire.log"
 grep -Fq 'MINUTE_ROUNDTRIP rows=60000 bytes=64 fields=15' "$out/wire.log"
 grep -Fq 'MINUTE_REFUSALS empty_then_published=true invalid=19' "$out/wire.log"
+grep -Fq 'PROFILE_SELECT cases=48 invalid=20' "$out/wire.log"
+grep -Fq 'PROFILE_CLOCK cases=42' "$out/wire.log"
+grep -Fq 'PROFILE_BUCKETS slots=120000 outage=1489 steady=1500 bins=60' "$out/wire.log"
 grep -Fq 'CONTINUOUS_DESK slots=60000 frames=1800 buckets=60 inferences=1489 overflow=60' "$out/wire.log"
 grep -Fq 'WIRE_BATCH rows=2703 bytes=259488 marker=120' "$out/wire.log"
 grep -Fq 'WIRE_BATCH_REFUSAL shapes=6 short=192 full=1 oversized=1' "$out/wire.log"

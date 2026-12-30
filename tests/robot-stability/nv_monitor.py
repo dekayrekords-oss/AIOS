@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "a61ff11265fc0ab41a84be6b5730fa1a667fb29338d6d87e87bb59c3e1fde26a",
+    "runner.py": "7d0b5de9d2846cf097267b5c66d08274680239f864c10a0b80aee2b17bd00ebb",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -3686,6 +3686,26 @@ def unpack_seconds(record):
     return tuple((record[2+s%10]>>(8*(s//10)))&255 for s in range(60))
 
 
+def full_rate(bins, issued, timely):
+    return bins == (25,)*60 and issued == timely == 1500
+
+
+def full_rate_controls():
+    good = (25,)*60
+    need(full_rate(good, 1500, 1500), "complete continuous inference")
+    paused = (25,)*6 + (14,) + (25,)*53
+    choices = [(good[:-1],1500,1500), (good+(25,),1500,1500),
+               (good,1500,1499), (good,1499,1499), (good,1501,1501),
+               (paused,1489,1489), (paused,1500,1500)]
+    for i in range(60):
+        altered = list(good)
+        altered[i] -= 1
+        altered[(i+1)%60] += 1
+        choices.append((tuple(altered),1500,1500))
+    need(len(choices)==67 and all(not full_rate(*v) for v in choices), "profile mismatch accepted")
+    print("FULL_RATE accepted=1 refused=67 pause=off expected=1500", flush=True)
+
+
 def check_seconds():
     stamp=[0,0]+[sum((i+10*k)<<(8*k) for k in range(6)) for i in range(10)]+[0]*4
     need(unpack_seconds(stamp)==tuple(range(60)), "neural bin order")
@@ -3700,6 +3720,7 @@ def check_seconds():
 
 def audit_controls():
     check_seconds()
+    full_rate_controls()
     def row(i, ns, end):
         return (i, ns, ns, ns+1, end)
     base = [row(i+1, 10+i*1_000_000, 99+i*1_000_000) for i in range(60000)]
@@ -4085,7 +4106,7 @@ def check_servo(run, log):
     # pause spans 450 ms in second seven. No gap or catch-up credit.
     covered = (list(shots)==list(range(1,1802)) and confirmed==set(range(1,1801))
                and len(r["R"])==1801 and tuple(r["Z"][0])==(1801,1801,0,1801,0,1800,0,0))
-    neural = per_sec==(25,)*6+(14,)+(25,)*53 and m[0]==m[13]==1489
+    neural = full_rate(per_sec, m[0], m[13])
     print("FULL_WORKLOAD exposures_and_labels",covered,"neural_cadence",neural,flush=True)
     return not missed and not late and covered and neural
 

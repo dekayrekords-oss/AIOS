@@ -88,7 +88,12 @@ pub(super) fn run(argc: isize, argv: *const *const u8) -> Result<(), isize> {
         Some(unsafe { crate::slide_page::NetworkCounts::mapped(base,len) }.ok_or(47isize)?)
     } else { None };
     let mut due=lease.arm;
-    let window = Window::new(lease.lab, lease.arm);
+    let window = Window::configured(
+        lease.lab,
+        fast,
+        lease.arm,
+        option_env!("MEOW_OS_M1_LAB_PROFILE"),
+    ).ok_or(49isize)?;
     let mut schedule = PollCadence::new(lease.arm);
     let mut seen = 0;
     let mut first_empty = None;

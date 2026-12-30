@@ -3289,3 +3289,79 @@ fn minute_rows_reject_before_publication() {
     assert_eq!(ServoLog::decode(slot), Some(row));
     println!("MINUTE_REFUSALS empty_then_published=true invalid=19");
 }
+
+#[path = "revision-f/source/user/m1_ai_worker/src/observation_window.rs"]
+mod observation_window;
+
+#[test]
+fn inference_profile_selector_is_explicit_and_limited_to_lab_servo() {
+    use observation_window::Window;
+    let arm = 99 * MS;
+    for lab in [false, true] {
+        for fast in [false, true] {
+            let normal = Window::configured(lab, fast, arm, None).unwrap();
+            let steady = Window::configured(lab, fast, arm, Some("uninterrupted-60-v1")).unwrap();
+            for key in ["", "true", "uninterrupted", "uninterrupted-60-v1 ", "steady"] {
+                assert!(Window::configured(lab, fast, arm, Some(key)).is_none());
+            }
+            for ms in [0, 5999, 6000, 6449, 6450, 59999] {
+                let when = arm + ms * MS;
+                let paused = (6000..6450).contains(&ms);
+                assert_eq!(normal.permits(when, when), !(lab && paused));
+                assert_eq!(steady.permits(when, when), !(lab && !fast && paused));
+            }
+        }
+    }
+    println!("PROFILE_SELECT cases=48 invalid=20");
+}
+
+#[test]
+fn lab_clock_order_is_required_in_both_profiles() {
+    use observation_window::Window;
+    for arm in [1, 1_000_000_001, u64::MAX - 60_000 * MS] {
+        for mode in [None, Some("uninterrupted-60-v1")] {
+            let w = Window::configured(true, true, arm, mode).unwrap();
+            let left = arm + 6000 * MS;
+            let right = arm + 6450 * MS;
+            assert!(!w.permits(arm - 1, arm));
+            assert!(!w.permits(right, right - 1));
+            assert!(w.permits(arm, left - 1));
+            assert!(w.permits(right, right));
+            assert_eq!(w.permits(left - 1, left), mode.is_some());
+            assert_eq!(w.permits(right - 1, right), mode.is_some());
+            assert_eq!(w.permits(left - 1, right), mode.is_some());
+        }
+    }
+    println!("PROFILE_CLOCK cases=42");
+}
+
+#[test]
+fn uninterrupted_and_injected_counts_are_disjoint() {
+    use observation_window::Window;
+    let arm = 735 * MS;
+    for mode in [None, Some("uninterrupted-60-v1")] {
+        let w = Window::configured(true, true, arm, mode).unwrap();
+        let mut by_second = [0u64; 60];
+        let mut words = [0u64; 16];
+        let mut eligible = 0;
+        for slot in 0..60_000u64 {
+            let now = arm + slot * MS;
+            let allowed = w.permits(now, now + 100);
+            assert_eq!(allowed, mode.is_some() || !(6000..6450).contains(&slot));
+            eligible += allowed as usize;
+            if allowed && slot % 40 == 0 {
+                by_second[(slot / 1000) as usize] += 1;
+                slide_page::record_second(&mut words, slot / 1000).unwrap();
+            }
+        }
+        let mut expected = [25; 60];
+        if mode.is_none() { expected[6] = 14; }
+        assert_eq!(eligible, if mode.is_none() { 59_550 } else { 60_000 });
+        assert_eq!(by_second, expected);
+        assert_eq!(by_second.iter().sum::<u64>(), if mode.is_none() { 1489 } else { 1500 });
+        for (index, value) in expected.iter().enumerate() {
+            assert_eq!((words[2 + index % 10] >> (8 * (index / 10))) & 255, *value);
+        }
+    }
+    println!("PROFILE_BUCKETS slots=120000 outage=1489 steady=1500 bins=60");
+}
