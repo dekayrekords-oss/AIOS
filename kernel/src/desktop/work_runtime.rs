@@ -287,6 +287,9 @@ impl Session {
         let mounted=self.project.is_some();
         let layer=&mut self.layer;
         let c=self.ask.as_ref();
+        let leaving=if mounted && c.is_some_and(|q|matches!(q.request,Request::Leave)){
+            Some(ExitSummary::read(&self.desk))
+        }else{None};
         let message=self.message;
         let count=self.frames.checked_add(1).ok_or(Stop::Integrity)?;
         let r=self.desk.present(&mut self.volume,self.last,|frame|{
@@ -294,7 +297,7 @@ impl Session {
             let Ok(mut s)=Surface::new(layer,W,H,W,PixelFormat::GOP_BGR)else{return 0};
             if empty {welcome(&mut s,mounted);}
             if let Some(q)=c{
-                card(&mut s,q,mounted);
+                card(&mut s,q,mounted,leaving);
                 band(&mut s,0,H-46,W,46,SIDE);
                 let hint=match &q.request{
                     Request::Save(Destination::Replace(_),_)=>"Review the file name. Esc keeps the current revision.",
@@ -420,17 +423,40 @@ fn welcome(s:&mut Surface<'_>,mounted:bool){
     }
     text(s,x,547,800,"Ctrl Q   Leave workspace      /      Alt 4   Monitor      /      Alt 5   Settings",SOFT);
 }
-fn card(s:&mut Surface<'_>,q:&Choice,mounted:bool){
+#[derive(Clone,Copy)]
+struct ExitSummary {
+    notes:&'static str, drawing:&'static str, at_risk:bool,
+}
+impl ExitSummary {
+    fn read(desk:&Desk)->Self{
+        let (notes,exposed)=match desk.editor(){
+            Some(e) if e.dirty() && e.saved_draft()=>
+                ("Saved files stay. Reopen Notes to recover your draft.",false),
+            Some(e) if e.dirty()=>
+                ("Your latest Notes edits may be lost. Cancel to save.",true),
+            _=>("Saved files stay on this project volume.",false),
+        };
+        // The active window may obscure a different client's unsaved drawing.
+        let dirty=desk.tile(App::Canvas).dirty;
+        let drawing=if dirty{"Unsaved Canvas changes will be lost."}
+            else{"No Canvas changes to discard."};
+        Self{notes,drawing,at_risk:exposed || dirty}
+    }
+}
+
+fn card(s:&mut Surface<'_>,q:&Choice,mounted:bool,leaving:Option<ExitSummary>){
     let (title,detail,confirm)=match &q.request{
         Request::Read(_)=>("Open selected file?","Only this file will be opened.","Open"),
         Request::Save(Destination::Replace(_),_) if mounted=>("Replace this note?","Replace the selected revision on your project volume.","Replace"),
         Request::Save(Destination::Replace(_),_)=>("Replace this note?","The previous text in this session will be replaced.","Replace"),
         Request::Save(_,true)=>("Name your drawing","Enter a new name, then review it in Canvas.","Review"),
         Request::Save(_,false)=>("Name your note","Enter a new name. Existing files are protected.","Create"),
-        Request::Leave if mounted=>("Leave workspace?","Your saved projects and Notes draft will stay on the volume.","End session"),
+        Request::Leave if mounted=>("Leave workspace?",leaving.map_or(
+            "Check unsaved changes before leaving.",|x|x.notes),"End session"),
         Request::Leave=>("Leave workspace?","All files and drawings in session memory will be lost.","End session"),
     };
-    let danger=matches!(q.request,Request::Leave|Request::Save(Destination::Replace(_),_));
+    let danger=matches!(q.request,Request::Save(Destination::Replace(_),_))
+        || (matches!(q.request,Request::Leave) && leaving.is_none_or(|x|x.at_risk));
     let accent=if danger{AMBER}else{MINT};
     band(s,255,212,630,288,NIGHT);
     band(s,246,202,628,286,PANEL);
@@ -439,11 +465,12 @@ fn card(s:&mut Surface<'_>,q:&Choice,mounted:bool){
     draw_text(s,282,263,title,INK,2);
     text(s,282,303,553,detail,SOFT);
     band(s,282,330,556,48,NIGHT);
-    let line=if matches!(q.request,Request::Leave) && mounted{String::from("Unsaved Canvas marks will be lost.")}
+    let line=if let Some(summary)=leaving{String::from(summary.drawing)}
         else if matches!(q.request,Request::Leave){String::from("This action clears the entire temporary workspace.")}
         else if q.editing() && q.name.is_empty(){String::from("Type a name here")}
         else {format!("Projects  /  {}",q.target())};
-    text(s,298,350,521,&line,INK);
+    let tone=if leaving.is_some_and(|x|x.at_risk){AMBER}else{INK};
+    text(s,298,350,521,&line,tone);
     if q.refused{
         text(s,282,393,553,"Invalid or too long. Backspace clears this warning.",AMBER);
     }else if q.editing(){
