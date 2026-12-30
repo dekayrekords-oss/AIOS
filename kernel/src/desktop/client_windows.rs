@@ -582,7 +582,7 @@ impl Endpoint<'_> {
 
     /// Accept a close prompt for this endpoint. Buttons/keys that arrived
     /// before the prompt was visible cannot authorize loss of edits.
-    pub fn confirmation_barrier(&mut self, input:u64) -> Result<(),Error> {
+    pub fn confirmation_barrier(&mut self, input:u64) -> Result<()> {
         let q=&mut self.entry(input)?.inbox;
         q.first=q.first.checked_add(q.count as u64).ok_or(Error::Exhausted)?;
         q.data.fill([0;8]);

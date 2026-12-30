@@ -11,7 +11,7 @@ import sys
 ROOT = Path.cwd()
 TEMP = Path(os.environ["RUNNER_TEMP"])
 CATALOG = "775080825191308acaa7270ab8698f5c8c39f878a98e50b433017a12120ca68d"
-CHECKED = "b378ed769ebf7698ec0601039a5dd37a742f9d2a34c9e242c8b6e886cb457b35"
+CHECKED = "d64888f955957b67d12409468daac828a9fdfd7b8f6e5c5e249f3c07d43ce464"
 SELF = "tests/robot-stability/desktop_receipt.py"
 NV = "84225abe7d4097cf51fb43c7fbe33441f9d38603"
 
