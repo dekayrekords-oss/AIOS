@@ -20,6 +20,13 @@ pub mod files_client;
 #[path = "../../kernel/src/desktop/notes_client.rs"]
 pub mod notes_client;
 
+/// Preserve the kernel's exact occlusion check when the compositor is linked
+/// as a library. This reports false on unavailable, hidden or busy surfaces.
+#[cfg(all(not(test),target_os="uefi"))]
+pub fn client_region_visible(window:wm::WinId,local:wm::Rect)->bool{
+    wm::client_region_visible(window,local)
+}
+
 #[cfg(test)]
 mod checks {
     use aios_text_render::PixelFormat;
