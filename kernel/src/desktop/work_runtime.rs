@@ -15,6 +15,9 @@ use vault::Vault;
 use work_input::Handoff;
 use work_shell::{App,Desk,Effect,Fault,Input,W,H};
 
+#[cfg(read_card)]
+#[path="work_answers.rs"]
+pub mod answers;
 const USER:u64=7;
 const FIELD:&[u8]=b"FIELD NOTES\n\nKeep changes in this session only.\n";
 const GUIDE:&[u8]=b"KEYBOARD GUIDE\n\nAlt 1 through 5   Open an app\nAlt Tab   Switch apps\nCtrl S   Save in memory\nCtrl W   Close an app\nCtrl Q   Leave the session\n\nFiles   J / K to move, Enter to open, R to refresh\nCanvas   Arrow keys and Space to draw\n";
@@ -65,6 +68,8 @@ pub struct Session {
     sampled:Option<u64>,
     project:Option<Project>,
     tap:Option<u16>, held:bool, muted:bool, pointer:bool, status:State,
+    #[cfg(read_card)]
+    lookup:Option<answers::Lookup>,
 }
 impl Session {
     pub fn start(neutral:InputAudit,pixels:&'static dyn PixelAllocator)->Result<Self>{
@@ -92,6 +97,8 @@ impl Session {
         layer.try_reserve_exact(W*H).map_err(|_|Stop::Memory)?;
         layer.resize(W*H,0);
         Ok(Self{list,source,volume,desk,layer,ask:None,drawing:None,message:None,last:0,frames:0,
+            #[cfg(read_card)]
+            lookup:None,
             sampled:None,project,
             stop:None,shown:false,quiet:false,tap:None,held:false,muted:false,pointer:false,status:State::Ready})
     }
@@ -152,11 +159,17 @@ impl Session {
     pub fn inspect(&self)->&Desk{&self.desk}
     #[cfg(runtime_test)]
     pub fn snapshot(&self)->vault::Image{self.volume.image()}
-    fn decision(&self)->bool{self.ask.is_some() || self.desk.modal()}
+    fn decision(&self)->bool{
+        #[cfg(read_card)]
+        if self.lookup.is_some(){return true;}
+        self.ask.is_some() || self.desk.modal()
+    }
     fn invalidate(&mut self){self.shown=false;self.quiet=false;}
     fn fail(&mut self,why:Stop)->Stop{
         if let Some(old)=self.stop{return old;}
         self.stop=Some(why);self.source.interrupt();
+        #[cfg(read_card)]
+        {self.lookup=None;}
         self.ask=None;self.invalidate();
         let _=self.desk.input(&mut self.volume,self.last,Input::Disconnect);
         if let Some(g)=self.drawing.take(){let _=self.volume.release(g);}
@@ -240,6 +253,14 @@ impl Session {
         let modal=self.decision();
         if let Input::Press(k,m)=i {
             if self.held{return Ok(false);}
+            #[cfg(read_card)]
+            {
+                if self.lookup.is_some(){return self.lookup_key(k,m);}
+                if !modal && (k,m)==(105,CTRL) && self.focus()==Some(App::Notes){
+                    self.start_lookup();
+                    return Ok(true);
+                }
+            }
             if self.ask.is_some(){return self.choose(k,m);}
             if modal && (k,m)!=(27,0) && !(self.shown && self.quiet){return Ok(false);}
             if !modal && (k,m)==(113,CTRL) {
@@ -300,6 +321,10 @@ impl Session {
             Some(ExitSummary::read(&self.desk))
         }else{None};
         let message=self.message;
+        #[cfg(read_card)]
+        let lookup=self.lookup.as_ref();
+        #[cfg(read_card)]
+        let show_lookup_hint=self.desk.focus()==Some(App::Notes) && !self.desk.modal() && self.desk.notice().is_none();
         let count=self.frames.checked_add(1).ok_or(Stop::Integrity)?;
         let r=self.desk.present(&mut self.volume,self.last,|frame|{
             layer.copy_from_slice(frame);
@@ -319,6 +344,11 @@ impl Session {
             else if let Some(m)=message{
                 band(&mut s,0,H-44,805,42,SIDE);
                 text(&mut s,20,H-27,776,m,if m==GREEN || m==SAVED{MINT}else{AMBER});
+            }
+            #[cfg(read_card)]
+            if let Some(panel)=lookup {panel.paint(&mut s);}
+            else if c.is_none() && message.is_none() && show_lookup_hint{
+                text(&mut s,614,H-27,188,"Ctrl I   Ask note",MINT);
             }
             if pointer{cursor(&mut s,x as usize,y as usize);}
             send(layer)
@@ -340,12 +370,18 @@ impl Session {
         if (self.frames==0 && !input.is_empty()) || !self.source.accept(input,audit){
             return Err(self.fail(Stop::Input));
         }
+        let before=self.decision();
+        #[cfg(read_card)]
+        let update=self.lookup_tick();
+        #[cfg(not(read_card))]
+        let update=false;
         if input.is_empty() && self.frames>0{
             if self.shown && !self.held {self.quiet=true;}
+            if update{self.draw(send).map_err(|e|self.fail(e))?;}
             return Ok(self.status);
         }
-        let mut tail=false;
-        let mut dirty=self.frames==0;
+        let mut tail=update && before;
+        let mut dirty=update || self.frames==0;
         let mut changed=false;
         while let Some(t)=self.source.next(){
             let Some(mut i)=t.input else{continue};
