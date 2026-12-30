@@ -385,7 +385,11 @@ assert feed.count("timed_trace(b'A',")==1 and "timed_trace(b'A'," in decl and "b
 assert feed.count("timed_trace(b'L',")==1 and "Some(&mut batch.image_stamp)" in feed
 assert feed.index("let Some(batch)=self.backlog.take()") < feed.index("timed_emit_trace(batch.bytes());") < feed.index("trace(b'D',") < feed.index("[SYNC_MARKS]")
 assert feed.count("[SYNC_MARKS]")==1 and "stamp_first(bytes, crate::syscall::clock_ns_now, emit_trace)" in feed
-code+="\nuse vision_wire::WIDTH;\n"+feed[feed.index("const TRACE_CAP:"):feed.index("pub(super) fn trace(")]
+# The host copy lives at the crate root. Include the same duration constant
+# as the kernel and relocate only its parent-module path.
+capture=feed[feed.index("const MINUTES:"):feed.index("pub(super) fn trace(")]
+assert capture.count("super::slide_page::SERVO_COUNT")==1
+code+="\nuse vision_wire::WIDTH;\n"+capture.replace("super::slide_page::SERVO_COUNT","crate::slide_page::SERVO_COUNT")
 i=src.index("fn load_parts(")
 code+="\n"+src[i:src.index("\n}",i)+2]+"\n"
 elf=Path("revision-f/source/kernel/src/elf.rs").read_text()
