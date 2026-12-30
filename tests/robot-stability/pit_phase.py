@@ -136,12 +136,19 @@ class PhaseTests(unittest.TestCase):
         cls.data = Path(__file__).with_name("pit_relative.tsv").read_bytes()
         need(sha256(cls.data).hexdigest() == PIN)
         cls.runs = cases(cls.data)
+        cls.details = []
+
+    @classmethod
+    def tearDownClass(cls):
+        # Merged stdout/stderr must keep each verbose unittest record intact.
+        for line in cls.details:
+            print(line, flush=True)
 
     def test_all_pairs(self):
         for (h, rows), expected in zip(self.runs, EXPECTED):
             actual = audit(h, rows)
             self.assertEqual(list(actual), expected)
-            print("PIT_CASE", *actual, flush=True)
+            self.details.append("PIT_CASE " + " ".join(map(str, actual)))
 
     def test_origin_is_irrelevant_to_elapsed_counts(self):
         for h, rows in self.runs:
@@ -179,7 +186,7 @@ class PhaseTests(unittest.TestCase):
                 self.assertLessEqual(l,h[5])
                 self.assertGreaterEqual(u,h[5])
                 self.assertEqual(r, 0)
-        print("PIT_LIMIT phase_ns=334484 padded_ns=334480 denied=1 regrade=0")
+        self.details.append("PIT_LIMIT phase_ns=334484 padded_ns=334480 denied=1 regrade=0")
 
     def test_sign_of_frequency_error(self):
         # An overestimated CPU frequency makes the programmed period LONGER.
@@ -222,7 +229,7 @@ class PhaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 observed(h[:8]+(h[7],)+h[9:])
         self.assertEqual(n,2313)
-        print("PIT_REFUSE ordinal_count_latch=2313 skipped=3 changed=3 host=3 wraps=24")
+        self.details.append("PIT_REFUSE ordinal_count_latch=2313 skipped=3 changed=3 host=3 wraps=24")
 
     def test_data_contract(self):
         for b in (self.data[:-1],self.data+b"\n",self.data.replace(b"300\t",b"0300\t",1),
