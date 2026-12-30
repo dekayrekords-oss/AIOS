@@ -468,3 +468,7 @@ impl<E: Endpoint> Group<E> {
         Ok(b)
     }
 }
+
+#[cfg(thread_words)]
+#[path = "thread_entry.rs"]
+pub mod entry;
