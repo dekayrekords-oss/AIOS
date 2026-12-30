@@ -104,6 +104,10 @@ const _: () = assert!(
 // this build leaves it out until a build script sets that cfg.
 #[allow(dead_code)]
 mod thread_adapter;
+// Kernel glue for syscalls 43-46 over `proc` and `mm`. Gated like the adapter;
+// `kernel/build.rs` sets the cfg. Nothing calls it: dispatch is unchanged.
+#[allow(dead_code)]
+mod thread_kernel;
 // Lock diagnostics (Gate 5C). No `crate::` dependencies and no allocator, so
 // `xtask/src/sync_diag_tests.rs` compiles the same file on the host and tests
 // the diagnostics the kernel will run. The kernel `LockSource` lives in

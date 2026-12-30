@@ -1273,6 +1273,28 @@ fn current_pid_locked(sg: &mut SchedGuard) -> u16 {
     }
 }
 
+/// The calling thread as `(pid, pid generation, tid, tid generation)`, or
+/// `None` when this CPU is idle, runs a kernel thread or holds a stale id.
+///
+/// Caller holds `sched.runq`. The thread-syscall glue (`thread_kernel`) takes
+/// the caller's identity only from here, never from a register.
+pub(crate) fn current_identity_locked(sg: &mut SchedGuard) -> Option<(u16, u32, u16, u32)> {
+    let packed = percpu::current().current_thread?;
+    let tid = resolve_thread_locked(sg, packed).ok()?;
+    let (pid, tid_generation) = {
+        let t = &threads(sg)[tid as usize];
+        (t.pid, t.generation)
+    };
+    if pid == 0 || pid as usize >= MAX_PROCS {
+        return None;
+    }
+    let p = &table(sg)[pid as usize];
+    if !p.present {
+        return None;
+    }
+    Some((pid, p.generation, tid, tid_generation))
+}
+
 /// Returns 0 (the kernel) when this CPU is idle or holds a stale id.
 fn current_pid_checked() -> u16 {
     let mut sg = lock_sched();
