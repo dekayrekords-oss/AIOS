@@ -370,7 +370,7 @@ impl Session {
     /// owns decoder loss detection and must supply a complete ordered batch.
     pub fn turn(&mut self,now_ms:u64,input:&[SequencedInput],audit:InputAudit,
                 send:impl FnOnce(&[u32])->usize)->Result<State>{
-        self.advance(now_ms,input,audit,true,None,send)
+        self.advance(now_ms,input,audit,None,send)
     }
 
     /// The trusted owner can report a sampled health packet together with
@@ -378,11 +378,11 @@ impl Session {
     #[cfg(owner_link)]
     pub fn supervised(&mut self,now_ms:u64,input:&[SequencedInput],audit:InputAudit,
         neutral:bool,packet:Option<&[u8;48]>,send:impl FnOnce(&[u32])->usize)->Result<State>{
-        self.advance(now_ms,input,audit,neutral,packet,send)
+        self.advance(now_ms,input,audit,Some((neutral,packet)),send)
     }
 
     fn advance(&mut self,now_ms:u64,input:&[SequencedInput],audit:InputAudit,
-        _neutral:bool,_packet:Option<&[u8;48]>,send:impl FnOnce(&[u32])->usize)->Result<State>{
+        _supervision:Option<(bool,Option<&[u8;48]>)>,send:impl FnOnce(&[u32])->usize)->Result<State>{
         if let Some(stop)=self.stop{return Err(stop);}
         if now_ms<self.last{return Err(self.fail(Stop::Time));}
         self.last=now_ms;
@@ -395,14 +395,15 @@ impl Session {
         #[cfg(not(read_card))]
         let update=false;
         #[cfg(owner_link)]
-        let (update,paint)=match self.reader_status(update,_packet) {
-            Ok(v)=>v,
-            Err(e)=>return Err(self.fail(e)),
+        let (update,paint)=match _supervision {
+            // An unsupervised caller still owns its explicit health transition.
+            None=>(update,false),
+            Some((_,packet))=>self.reader_status(update,packet).map_err(|e|self.fail(e))?,
         };
         #[cfg(not(owner_link))]
         let paint=false;
         #[cfg(owner_link)]
-        if !_neutral && input.is_empty() {
+        if matches!(_supervision,Some((false,_))) && input.is_empty() {
             // Never create a quiet boundary from a partial input. Preserve a
             // previous genuine boundary across a held Ctrl modifier.
             if update { self.quiet=false; }
