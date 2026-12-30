@@ -1,0 +1,374 @@
+//! Single-owner desktop for a disposable, explicitly selected memory profile.
+//! No hardware access, filesystem paths, sockets, wall clock or ambient grants.
+#![no_std]
+#![forbid(unsafe_code)]
+extern crate alloc;
+use alloc::{format,string::String,vec::Vec};
+use aios_ps2kbd::{InputAudit,SequencedInput};
+use aios_text_render::{PixelFormat,Surface};
+use aios_vfs::selected::{Grant,Right};
+use desktop_apps::{
+    clients::MAX_BYTES,files_client::Intent as Pick,notes_client::{CTRL,SHIFT,Destination,Issue},
+    wm::PixelAllocator,look::draw_text,app_surface::{band,brand,text,NIGHT,SIDE,INK,MINT,PANEL,SELECT,SOFT,AMBER}
+};
+use vault::Vault;
+use work_input::Handoff;
+use work_shell::{App,Desk,Effect,Fault,Input,W,H};
+
+const USER:u64=7;
+const FIELD:&[u8]=b"FIELD NOTES\n\nKeep changes in this session only.\n";
+const GUIDE:&[u8]=b"KEYBOARD GUIDE\n\nAlt 1 through 5   Open an app\nAlt Tab   Switch apps\nCtrl S   Save in memory\nCtrl W   Close an app\nCtrl Q   Leave the session\n\nFiles   J / K to move, Enter to open, R to refresh\nCanvas   Arrow keys and Space to draw\n";
+const GREEN:&str="Saved in session memory.";
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Stop { Input, Time, Transfer, Memory, Integrity, Ended }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum State { Ready, Question, Exited }
+type Result<T>=core::result::Result<T,Stop>;
+enum Request { Read(Pick), Save(Destination,bool), Leave }
+struct Choice { request:Request, name:String, refused:bool }
+impl Choice {
+    fn new(request:Request,name:String)->Self {Self{request,name,refused:false}}
+    fn editing(&self)->bool{matches!(self.request,Request::Save(Destination::Create,_))}
+    fn target(&self)->String{
+        match &self.request{
+            Request::Save(Destination::Create,drawing)=>format!("{}.{}",self.name,if *drawing{"pbm"}else{"txt"}),
+            _=>self.name.clone()
+        }
+    }
+    fn key(&mut self,k:u16,m:u8)->bool{
+        if !self.editing(){return false;}
+        if (k,m)==(8,0){
+            if self.refused{self.refused=false;return true;}
+            return self.name.pop().is_some();
+        }
+        if !matches!(m,0|SHIFT) || !(32..=126).contains(&k) || self.refused{return false;}
+        let c=k as u8;
+        if self.name.len()>=24 || (!c.is_ascii_alphanumeric() &&
+            (self.name.is_empty() || !matches!(c,b'_'|b'-'))){
+            self.refused=true;
+            return true;
+        }
+        self.name.push(c as char);
+        true
+    }
+}
+
+pub struct Session {
+    desk:Desk, volume:Vault, source:Handoff, layer:Vec<u32>,
+    ask:Option<Choice>, drawing:Option<Grant>, message:Option<&'static str>,
+    last:u64, frames:u64, stop:Option<Stop>, shown:bool, quiet:bool,
+    tap:Option<u16>, held:bool, muted:bool, pointer:bool, status:State,
+}
+impl Session {
+    pub fn start(neutral:InputAudit,pixels:&'static dyn PixelAllocator)->Result<Self>{
+        let source=Handoff::attach(neutral).ok_or(Stop::Input)?;
+        let mut volume=Vault::seed(USER,&[("Field-notes.txt",FIELD),("Guide.txt",GUIDE)])
+            .map_err(|_|Stop::Memory)?;
+        let list=volume.approve(Right::List,"").map_err(|_|Stop::Integrity)?;
+        let mut desk=Desk::new(&volume,list,pixels,MAX_BYTES).map_err(|_|Stop::Memory)?;
+        desk.enable_drawings(&volume).map_err(|_|Stop::Integrity)?;
+        let mut layer=Vec::new();
+        layer.try_reserve_exact(W*H).map_err(|_|Stop::Memory)?;
+        layer.resize(W*H,0);
+        Ok(Self{source,volume,desk,layer,ask:None,drawing:None,message:None,last:0,frames:0,
+            stop:None,shown:false,quiet:false,tap:None,held:false,muted:false,pointer:false,status:State::Ready})
+    }
+    pub fn focus(&self)->Option<App>{self.desk.focus()}
+    pub fn frames(&self)->u64{self.frames}
+    pub fn stopped(&self)->Option<Stop>{self.stop}
+    pub fn state(&self)->State{self.status}
+    pub fn occupied(&self)->Result<(usize,usize)>{self.desk.resources().map_err(|_|Stop::Integrity)}
+    #[cfg(runtime_test)]
+    pub fn inspect(&self)->&Desk{&self.desk}
+    #[cfg(runtime_test)]
+    pub fn snapshot(&self)->vault::Image{self.volume.image()}
+    fn decision(&self)->bool{self.ask.is_some() || self.desk.modal()}
+    fn invalidate(&mut self){self.shown=false;self.quiet=false;}
+    fn fail(&mut self,why:Stop)->Stop{
+        if let Some(old)=self.stop{return old;}
+        self.stop=Some(why);self.source.interrupt();
+        self.ask=None;self.invalidate();
+        let _=self.desk.input(&mut self.volume,self.last,Input::Disconnect);
+        if let Some(g)=self.drawing.take(){let _=self.volume.release(g);}
+        why
+    }
+    pub fn interrupt(&mut self){self.fail(Stop::Input);}
+    fn cancel(&mut self,request:&Request)->Result<()>{
+        match request{
+            Request::Read(p)=>self.desk.dismiss_choice(&self.volume,p).map_err(|_|Stop::Integrity)?,
+            Request::Save(..)=>{
+                if self.desk.finish(&mut self.volume,None)!=Err(Fault::Service(Issue::Cancelled)){
+                    return Err(Stop::Integrity);
+                }
+            }
+            Request::Leave=>{}
+        }
+        self.message=Some("Cancelled. Nothing was written.");
+        Ok(())
+    }
+    fn decide(&mut self,choice:Choice)->Result<()>{
+        let name=choice.target();
+        match choice.request {
+            Request::Leave=>{self.status=State::Exited;self.stop=Some(Stop::Ended);}
+            Request::Read(p)=>{
+                let grant=match self.volume.selected(p.clone()){
+                    Ok(g)=>g,
+                    Err(_)=>{
+                        self.cancel(&Request::Read(p))?;
+                        self.message=Some("Selection changed. Refresh Files and try again.");
+                        return Ok(());
+                    }
+                };
+                let r=self.desk.open_choice(&mut self.volume,&p,grant);
+                self.volume.release(grant).map_err(|_|Stop::Integrity)?;
+                if r.is_err(){
+                    self.cancel(&Request::Read(p))?;
+                    self.message=Some("Could not open this file. Close the target app first.");
+                }
+            }
+            Request::Save(dest,drawing)=>{
+                let right=if dest==Destination::Create{Right::Create}else{Right::Replace};
+                let grant=match self.volume.approve(right,&name){
+                    Ok(g)=>g,
+                    Err(_)=>{
+                        self.cancel(&Request::Save(dest,drawing))?;
+                        self.message=Some("Name unavailable. Try another name or reopen the file.");
+                        return Ok(());
+                    }
+                };
+                match self.desk.finish(&mut self.volume,Some(grant)){
+                    Ok(()) if drawing=>{self.drawing=Some(grant);}
+                    Ok(())=>self.message=Some(GREEN),
+                    Err(_)=>{
+                        self.volume.release(grant).map_err(|_|Stop::Integrity)?;
+                        self.message=Some("Save failed. Keep your changes and check the name.");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn choose(&mut self,k:u16,m:u8)->Result<bool>{
+        let mut c=self.ask.take().ok_or(Stop::Integrity)?;
+        if (k,m)==(27,0){
+            self.invalidate();
+            self.cancel(&c.request)?;
+            return Ok(true);
+        }
+        if (k,m)==(13,CTRL) && self.shown && self.quiet && !c.refused && (!c.editing() || !c.name.is_empty()){
+            self.invalidate();
+            self.decide(c)?;
+            return Ok(true);
+        }
+        if c.key(k,m){self.invalidate();}
+        self.ask=Some(c);
+        Ok(false)
+    }
+    // Returns true when the rest of this snapshot belongs to an old context.
+    fn dispatch(&mut self,i:Input)->Result<bool>{
+        self.message=None;
+        let modal=self.decision();
+        if let Input::Press(k,m)=i {
+            if self.held{return Ok(false);}
+            if self.ask.is_some(){return self.choose(k,m);}
+            if modal && (k,m)!=(27,0) && !(self.shown && self.quiet){return Ok(false);}
+            if !modal && (k,m)==(113,CTRL) {
+                self.ask=Some(Choice::new(Request::Leave,String::new()));
+                self.invalidate();return Ok(true);
+            }
+        }
+        let result=self.desk.input(&mut self.volume,self.last,i);
+        if !self.volume.live(){return Err(Stop::Integrity);}
+        if let Some(grant)=self.drawing{
+            if !self.desk.modal(){
+                self.drawing=None;
+                if matches!(result,Ok(Effect::Shell)) && i==Input::Press(13,CTRL){
+                    self.message=Some(GREEN);
+                }else{
+                    self.volume.release(grant).map_err(|_|Stop::Integrity)?;
+                }
+            }
+        }
+        match result {
+            Ok(Effect::Access(p))=>{
+                let Pick::Choose{item,right,..}=&p else{return Err(Stop::Integrity)};
+                if *right==Right::Read {
+                    let name=item.name.clone();
+                    self.ask=Some(Choice::new(Request::Read(p),name));
+                }else{
+                    self.desk.dismiss_choice(&self.volume,&p).map_err(|_|Stop::Integrity)?;
+                    self.message=Some("Use Enter to open a file. Save changes from Notes.");
+                }
+            }
+            Ok(Effect::Destination(dest))=>{
+                let canvas=self.focus()==Some(App::Canvas);
+                let name=match dest {
+                    Destination::Create=>String::new(),
+                    Destination::Replace(r)=>{
+                        let file=self.desk.editor().and_then(|e|e.file()).ok_or(Stop::Integrity)?;
+                        if file.revision!=r || canvas{return Err(Stop::Integrity);}
+                        file.name.clone()
+                    }
+                };
+                self.ask=Some(Choice::new(Request::Save(dest,canvas),name));
+            }
+            Ok(_)|Err(Fault::Busy|Fault::Missing|Fault::Service(_))=>{}
+            Err(_)=>return Err(Stop::Integrity),
+        }
+        let transition=modal!=self.decision() || self.ask.is_some();
+        if transition || modal {self.invalidate();}
+        Ok(transition)
+    }
+    fn draw(&mut self,send:impl FnOnce(&[u32])->usize)->Result<()>{
+        let (x,y)=self.source.position();
+        let pointer=self.pointer && !self.decision();
+        let empty=self.focus().is_none();
+        let layer=&mut self.layer;
+        let c=self.ask.as_ref();
+        let message=self.message;
+        let count=self.frames.checked_add(1).ok_or(Stop::Integrity)?;
+        let r=self.desk.present(&mut self.volume,self.last,|frame|{
+            layer.copy_from_slice(frame);
+            let Ok(mut s)=Surface::new(layer,W,H,W,PixelFormat::GOP_BGR)else{return 0};
+            if empty {welcome(&mut s);}
+            if let Some(q)=c{card(&mut s,q);}
+            else if let Some(m)=message{
+                band(&mut s,0,H-44,805,42,SIDE);
+                text(&mut s,20,H-27,776,m,if m==GREEN{MINT}else{AMBER});
+            }
+            if pointer{cursor(&mut s,x as usize,y as usize);}
+            send(layer)
+        });
+        r.map_err(|e|if e==Fault::Transfer{Stop::Transfer}else{Stop::Integrity})?;
+        self.frames=count;
+        self.shown=self.decision();
+        self.status=if self.shown{State::Question}else{State::Ready};
+        Ok(())
+    }
+    /// Call with an empty initial snapshot. After a visible choice, a subsequent
+    /// empty drain must separate the paint from confirmation. The producer
+    /// owns decoder loss detection and must supply a complete ordered batch.
+    pub fn turn(&mut self,now_ms:u64,input:&[SequencedInput],audit:InputAudit,
+                send:impl FnOnce(&[u32])->usize)->Result<State>{
+        if let Some(stop)=self.stop{return Err(stop);}
+        if now_ms<self.last{return Err(self.fail(Stop::Time));}
+        self.last=now_ms;
+        if (self.frames==0 && !input.is_empty()) || !self.source.accept(input,audit){
+            return Err(self.fail(Stop::Input));
+        }
+        if input.is_empty() && self.frames>0{
+            if self.shown && !self.held {self.quiet=true;}
+            return Ok(self.status);
+        }
+        let mut tail=false;
+        let mut dirty=self.frames==0;
+        while let Some(t)=self.source.next(){
+            let Some(mut i)=t.input else{continue};
+            if i==Input::Disconnect{return Err(self.fail(Stop::Input));}
+            if let Input::Pointer(x,y,down)=i {
+                let rising=down && !self.held;
+                self.held=down;
+                self.pointer=true;
+                if tail || self.muted || self.decision(){
+                    self.muted=down;
+                    self.tap=None;
+                    continue;
+                }
+                if self.focus().is_none() && rising {self.tap=shortcut(x,y);}
+                if let Some(code)=self.tap{
+                    dirty=true;
+                    if down{continue;}
+                    self.tap=None;
+                    if shortcut(x,y)!=Some(code){continue;}
+                    i=Input::Press(code,work_shell::ALT);
+                }
+            }else{self.pointer=false;}
+            if tail{continue;}
+            dirty=true;
+            match self.dispatch(i){
+                Ok(changed)=>tail=changed,
+                Err(e)=>return Err(self.fail(e)),
+            }
+            if self.status==State::Exited{return Ok(self.status);}
+            if self.volume.complete_turn().is_err(){return Err(self.fail(Stop::Integrity));}
+        }
+        if dirty{
+            if let Err(e)=self.draw(send){return Err(self.fail(e));}
+        }
+        Ok(self.status)
+    }
+}
+
+fn cursor(s:&mut Surface<'_>,x:usize,y:usize){
+    for r in 0..16 {
+        let wide=1+r/2;
+        band(s,x,y+r,wide+2,1,NIGHT);
+        if r>1{band(s,x+1,y+r,wide,1,INK);}
+    }
+    for r in 0..5 {band(s,x+4+r/2,y+14+r,3,1,INK);}
+}
+fn shortcut(x:i32,y:i32)->Option<u16>{
+    if !(318..442).contains(&y){return None;}
+    (0..3).find(|i| (152+i*276..410+i*276).contains(&x)).map(|i|49+i as u16)
+}
+fn welcome(s:&mut Surface<'_>){
+    band(s,0,66,W,H-112,NIGHT);
+    let x=152;
+    brand(s,x,174);
+    text(s,x+107,178,300,"/   WORKSPACE",SOFT);
+    draw_text(s,x,222,"Your workspace",INK,3);
+    text(s,x,274,807,"Choose an app or hold Alt and press its number.",SOFT);
+    for (i,(key,title,hint)) in [
+        ("ALT 1","Files","Open the sample notes"),
+        ("ALT 2","Notes","Write and edit text"),
+        ("ALT 3","Canvas","Draw a small bitmap"),
+    ].into_iter().enumerate(){
+        let pos=x+i*276;
+        band(s,pos,318,258,124,PANEL);
+        band(s,pos,318,258,3,if i==0{MINT}else{SELECT});
+        text(s,pos+20,342,210,key,MINT);
+        draw_text(s,pos+20,371,title,INK,2);
+        text(s,pos+20,411,222,hint,SOFT);
+    }
+    band(s,x,494,810,1,SELECT);
+    text(s,x,518,809,"Session memory only. Files and drawings disappear when you leave.",AMBER);
+    text(s,x,547,800,"Ctrl Q   Leave workspace      /      Alt 4   Monitor      /      Alt 5   Settings",SOFT);
+}
+fn card(s:&mut Surface<'_>,q:&Choice){
+    let (title,detail,confirm)=match &q.request{
+        Request::Read(_)=>("Open selected file?","Only this file will be opened.","Open"),
+        Request::Save(Destination::Replace(_),_)=>("Replace this note?","The previous text in this session will be replaced.","Replace"),
+        Request::Save(_,true)=>("Name your drawing","Enter a new name, then review it in Canvas.","Review"),
+        Request::Save(_,false)=>("Name your note","Enter a new name. Existing files are protected.","Create"),
+        Request::Leave=>("Leave workspace?","All files and drawings in session memory will be lost.","End session"),
+    };
+    let danger=matches!(q.request,Request::Leave|Request::Save(Destination::Replace(_),_));
+    let accent=if danger{AMBER}else{MINT};
+    band(s,255,212,630,288,NIGHT);
+    band(s,246,202,628,286,PANEL);
+    band(s,246,202,628,4,accent);
+    text(s,282,232,533,"MEOW OS     /     SESSION MEMORY",accent);
+    draw_text(s,282,263,title,INK,2);
+    text(s,282,303,553,detail,SOFT);
+    band(s,282,330,556,48,NIGHT);
+    let line=if matches!(q.request,Request::Leave){String::from("This action clears the entire temporary workspace.")}
+        else if q.editing() && q.name.is_empty(){String::from("Type a name here")}
+        else {format!("Projects  /  {}",q.target())};
+    text(s,298,350,521,&line,INK);
+    if q.refused{
+        text(s,282,393,553,"Invalid or too long. Backspace clears this warning.",AMBER);
+    }else if q.editing(){
+        text(s,282,393,553,"Start with a letter or digit. Up to 24 characters, - or _.",SOFT);
+    }
+    text(s,282,439,231,"Esc   Cancel",INK);
+    let c=if q.editing() && q.name.is_empty(){SOFT}else{accent};
+    band(s,571,421,267,42,SIDE);
+    if q.refused{
+        text(s,592,439,235,"Check the name",AMBER);
+    }else if q.editing() && q.name.is_empty(){
+        text(s,592,439,235,"Waiting for a name",c);
+    }else{
+        text(s,592,439,235,&format!("Ctrl Enter   {confirm}"),c);
+    }
+}

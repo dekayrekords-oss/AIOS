@@ -255,6 +255,19 @@ impl Desk {
         self.entries[a as usize]=Some(Slot{owner,body});
         self.front(a);Ok(Effect::Open(a))
     }
+    /// Clear only the notice associated with this exact selection. Dismissal
+    /// never opens an application and never creates a capability.
+    pub fn dismiss_choice(&mut self,h:&impl Cabinet,p:&Pick)->Answer<()>{
+        self.authenticate(h)?;
+        if self.modal() || self.focus()!=Some(App::Files){return Err(Fault::Busy);}
+        let Pick::Choose{list,item,place:0,..}=p else{return Err(Fault::Conflict);};
+        if *list!=self.list{return Err(Fault::Conflict);}
+        let Some(Slot{body:Body::Directory(f),..})=&mut self.entries[App::Files as usize]
+            else{return Err(Fault::Missing);};
+        if f.selected()!=Some(item){return Err(Fault::Conflict);}
+        f.accepted(item);
+        Ok(())
+    }
     /// The trusted file chooser returns only a new, independently approved
     /// read grant. Recheck the exact row, not just the file name.
     pub fn open_choice(&mut self,h:&mut impl Cabinet,p:&Pick,grant:Grant)->Answer<Effect>{

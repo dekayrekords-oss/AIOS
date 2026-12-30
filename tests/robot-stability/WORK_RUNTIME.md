@@ -1,0 +1,9 @@
+# Work desk service
+
+This is a single-user, disposable desktop service. The entry point takes an empty, fully accounted input snapshot and the caller's pixel allocator. The volume contains two example notes. Files, drafts and drawings are kept in RAM for this session. Every save prompts before the service grants access. The monitor and AI settings report no connected service. This profile has no external storage, model, network, boot hook or device access.
+
+Call turn once without input to transfer the first screen, then supply complete ordered batches from the same trusted decoder. Pass continuous monotonic milliseconds and the final input audit. Mark source or decoder loss with interrupt. Report the true number of framebuffer words transferred. Wait for an empty poll after a complete prompt before supplying a fresh confirmation. The caller must drain through the presentation boundary, including stale bytes at the controller. Neither counter continuity nor a transfer count authenticates a device or proves the screen was seen.
+
+Choose a shortcut or press Alt and a number from 1 through 5. In Files press Enter to list, J or K to move, R to refresh and Enter to request the selected file. In Notes type to edit, Ctrl S to save and Ctrl Shift S for a new name. In Canvas use the pointer or arrows and Space, then Ctrl S. Enter a short base name, with letters, digits, hyphen or underscore, beginning with a letter or digit. The service adds .txt or .pbm. Ctrl Enter confirms the displayed choice and Esc cancels. Canvas separately confirms the new drawing. Ctrl W closes an app. Ctrl Q requests exit and a separate Ctrl Enter confirms the loss of all session data.
+
+On any stop discard the instance. A short transfer after an authorized operation leaves that operation committed in this in-memory session. Never replay the operation on transfer failure. No physical or guest behavior is established by the hosted tests.
