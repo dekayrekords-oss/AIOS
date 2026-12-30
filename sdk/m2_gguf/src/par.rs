@@ -227,7 +227,7 @@ impl Batch {
             tokens: 0,
         };
         self.active += 1;
-        self.max_active_seen = self.max_active_seen.max(self.active);
+        self.admitted = self.admitted.saturating_add(1);
         self.admitted += 1;
         Some(slot)
     }
@@ -253,7 +253,7 @@ impl Batch {
 
     /// Record one sampled token for `slot`.
     pub fn note_decoded(&mut self, slot: usize) {
-        if let Some(s) = self.slots.get_mut(slot) {
+        if let Some(s) = self.slots.get_mut(slot).filter(|s| s.busy) {
             s.tokens = s.tokens.saturating_add(1);
         }
     }
@@ -274,7 +274,7 @@ impl Batch {
     pub fn complete(&mut self, slot: usize) {
         if let Some(s) = self.slots.get_mut(slot) {
             if s.busy {
-                s.busy = false;
+                *s = Slot::default();
                 self.active -= 1;
             }
         }
@@ -285,7 +285,7 @@ impl Batch {
     /// stay busy after the transport has gone.
     pub fn cancel_all(&mut self) {
         for slot in self.slots.iter_mut() {
-            slot.busy = false;
+            *slot = Slot::default();
         }
         self.active = 0;
         self.cursor = 0;

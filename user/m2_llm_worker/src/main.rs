@@ -75,6 +75,8 @@ const PAR_ROPE_FLOATS: usize = 64;
 /// long before the worker is declared broken; the helper drains continuously,
 /// so reaching it means the transport died.
 const PAR_PUBLISH_NS: u64 = 5_000_000_000;
+const PAR_RETRY_LIMIT: usize = 256;
+const PAR_ADMISSIONS: usize = 4;
 const REQ_ID: u64 = 0x4D32_4D32;
 const EXPECTED_BYTE: u8 = b'A';
 /// Metric-region layout for `run`/`disk_run`: words 0..8 are the per-request
@@ -772,6 +774,7 @@ fn run(
 /// One sequence's private KV and request state. The weights, RoPE tables and
 /// forward scratch are shared by the batch; only K/V and the sampler state are
 /// per sequence.
+// BEGIN PAR ENGINE
 struct ParSeq<'a> {
     kv: KvCache<'a>,
     active: bool,
@@ -830,17 +833,42 @@ impl<'a> ParSeq<'a> {
         }
     }
 
-    /// Drop this sequence and its KV, as when the panel closes or the glue
-    /// stops the worker. The arena is static, so releasing means marking the
-    /// slot idle and resetting every zone; nothing is left owning a sequence.
+    /// Retire even a refused, partially initialized or already idle slot.
+    /// The next sequence must never inherit the previous caller's values.
     fn cancel(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.kv.zone_reset(Zone::Pinned);
-        self.kv.zone_reset(Zone::Delta);
-        self.kv.zone_reset(Zone::Ephemeral);
+        self.kv.retire_request();
+        self.prompt_ids.fill(0);
+        self.ids.fill(0);
+        self.req_id = 0;
+        self.trace_id = 0;
+        self.seq_id = 0;
+        self.flags = 0;
+        self.prompt_len = 0;
+        self.prompt_next = 0;
+        self.pos = 0;
+        self.available = 0;
+        self.max_tokens = 0;
+        self.generated = 0;
+        self.chunks.reset();
+        self.prefill_start = 0;
+        self.prefill_ns = 0;
+        self.decode_start = 0;
+        self.admitted_ns = 0;
+        self.first_ns = 0;
+        self.pending = 0;
         self.active = false;
+        core::hint::black_box(&*self);
+    }
+}
+
+
+fn clear_par_scratch(s: &mut aios_gguf::Scratch<'_>) {
+    for buf in [
+        &mut *s.x, &mut *s.xb, &mut *s.xb2, &mut *s.hb, &mut *s.hb2,
+        &mut *s.q, &mut *s.k, &mut *s.v, &mut *s.norm, &mut *s.att, &mut *s.logits,
+    ] {
+        buf.fill(0.0);
+        core::hint::black_box(&*buf);
     }
 }
 
@@ -880,15 +908,18 @@ fn carve_kv<'a>(
 /// deadline is treated as dead.
 fn publish_par(resp_pub: &mut RingPublisher, raw: &[u8], req_id: u64) -> Result<(), isize> {
     let deadline = clock_ns().saturating_add(PAR_PUBLISH_NS);
-    loop {
-        if resp_pub.publish(raw, clock_ns(), req_id).is_ok() {
-            return Ok(());
+    // Apply both bounds. A frozen clock must not trap a control thread,
+    // and a closed/corrupt mapping cannot recover by busy retry.
+    for _ in 0..PAR_RETRY_LIMIT {
+        match resp_pub.publish(raw, clock_ns(), req_id) {
+            Ok(_) => return Ok(()),
+            Err(aios_bus::Error::Full) => {}
+            Err(_) => return Err(10),
         }
-        if clock_ns() >= deadline {
-            return Err(10);
-        }
+        if clock_ns() >= deadline { return Err(10); }
         yield_();
     }
+    Err(10)
 }
 
 /// A per-request failure (bad prompt) settles that one request without taking
@@ -979,9 +1010,13 @@ fn admit_par(
 ) -> Result<bool, isize> {
     let cfg = &loaded.cfg;
     let context_tokens = 1 + delta_tokens.min(2);
-    seq.kv.zone_reset(Zone::Pinned);
-    seq.kv.zone_reset(Zone::Delta);
-    seq.kv.zone_reset(Zone::Ephemeral);
+    let units = aios_bus::m2::prompt_len(req.flags);
+    let bytes_per_unit = if req.flags & REQ_FLAG_PROMPT_TOKENS != 0 { 4 } else { 1 };
+    if units > req.prompt.len() / bytes_per_unit {
+        reply_par_error(resp_pub, req, b"invalid prompt length")?;
+        return Ok(false);
+    }
+    seq.cancel();
     let dim = cfg.kv_dim().min(8);
     for index in 0..context_tokens {
         let zone = if index == 0 {
@@ -1145,7 +1180,7 @@ fn finish_par(
     out_dec(now.saturating_sub(seq.admitted_ns) / 1_000_000);
     out("\n");
 
-    seq.active = false;
+    seq.cancel();
     batch.complete(slot);
     Ok(())
 }
@@ -1312,6 +1347,7 @@ fn step_par(
     Ok(())
 }
 
+// END PAR ENGINE
 // BEGIN STATUS CORE
 // Host coverage extracts this complete module. No OS calls, allocator,
 // grant acquisition, actuation or demo fallback are available here.
@@ -1519,7 +1555,9 @@ fn par(
     };
     let mut delta_raw = [0u8; ContextDelta::BYTES];
     let mut delta_tokens = 0usize;
-    while let Ok(aios_bus::ring::Read::Sample(info)) = deltas.read(&mut delta_raw) {
+    // Drain at most the ring capacity even with a continuously writing peer.
+    for _ in 0..aios_bus::m2::RING_SLOTS {
+        let Ok(aios_bus::ring::Read::Sample(info)) = deltas.read(&mut delta_raw) else { break };
         if info.len == ContextDelta::BYTES && ContextDelta::from_bytes(&delta_raw).is_ok() {
             delta_tokens += 1;
         }
@@ -1567,7 +1605,12 @@ fn par(
     let mut arena = [0f32; PAR_ARENA_FLOATS];
     let per_seq_bytes =
         aios_gguf::par::per_seq_kv_bytes(cfg.layers as usize, cfg.kv_dim(), seq_len);
+    if per_seq_bytes == 0 || per_seq_bytes > core::mem::size_of_val(&arena) {
+        return 8;
+    }
+    // BEGIN PAR CAPACITY
     let mut batch = Batch::for_arena(core::mem::size_of_val(&arena), per_seq_bytes);
+    // END PAR CAPACITY
     let max_active = batch.capacity();
     let chunk = PAR_ARENA_FLOATS / max_active;
     let mut seqs: [Option<ParSeq<'_>>; MAX_SLOTS] = core::array::from_fn(|_| None);
@@ -1594,6 +1637,7 @@ fn par(
         None
     };
 
+    // BEGIN PAR SERVICE LOOP
     let mut served = 0u64;
     let mut done = 0u64;
     let mut refused = 0u64;
@@ -1605,14 +1649,22 @@ fn par(
     let mut last_activity = clock_ns();
     let mut exit_code = 0isize;
     'batch: loop {
+        if resp_pub.is_closed() {
+            exit_code = 10;
+            break;
+        }
         // Admission between steps: a request that arrived while the batch was
         // decoding joins as soon as a slot is free. A request that does not
         // fit stays in the ring, in FIFO order; it is never refused for being
         // busy.
         // Charge every attempt to this round, including refusals. Otherwise
         // a stream of invalid prompts can indefinitely starve active slots.
-        for _ in 0..batch.free_slots() {
+        for _ in 0..batch.free_slots().min(PAR_ADMISSIONS) {
             // Leave later requests in the ring for their intended consumer.
+            if resp_pub.is_closed() {
+                exit_code = 10;
+                break 'batch;
+            }
             if requests != 0 && served >= requests {
                 break;
             }
@@ -1644,6 +1696,7 @@ fn par(
                     last_activity = clock_ns();
                 }
                 Ok(false) => {
+                    seq.cancel();
                     refused += 1;
                     last_activity = clock_ns();
                 }
@@ -1654,12 +1707,13 @@ fn par(
             }
         }
 
-        // One unit per active slot, round-robin. A long prefill yields after
-        // its chunk, so an already-decoding sequence keeps making progress.
+        // Yield to the control plane and admit fresh work between every
+        // bounded chunk, even when only one long sequence is runnable.
         let mut stepped = false;
-        for _ in 0..batch.capacity() {
+        if batch.active() != 0 {
             let Some((slot, step)) = batch.step() else {
-                break;
+                exit_code = 12;
+                break 'batch;
             };
             stepped = true;
             let Some(seq) = seqs[slot].as_mut() else {
@@ -1680,6 +1734,7 @@ fn par(
                 exit_code = code;
                 break 'batch;
             }
+            clear_par_scratch(&mut scratch);
             if !seq.active {
                 done += 1;
             }
@@ -1691,9 +1746,7 @@ fn par(
         if !stepped && clock_ns().saturating_sub(last_activity) >= idle_ns {
             break;
         }
-        if !stepped {
-            yield_();
-        }
+        yield_();
     }
 
     // Cancellation path: every exit — idle, request count, or a transport
@@ -1702,7 +1755,9 @@ fn par(
         seq.cancel();
     }
     batch.cancel_all();
+    clear_par_scratch(&mut scratch);
 
+    // END PAR SERVICE LOOP
     // Publish the counters before any exit path returns: a failed run is the
     // one whose numbers matter most, and returning early used to leave the
     // metric region reading all zeroes.

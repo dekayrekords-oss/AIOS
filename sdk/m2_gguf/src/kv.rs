@@ -85,6 +85,18 @@ impl<'a> ZoneBuf<'a> {
         self.start = 0;
     }
 
+    /// Clear all caller-provided rows, including evicted rows and any spare
+    /// capacity, before a scratch slot is transferred to a new request.
+    fn retire(&mut self) {
+        self.k.fill(0.0);
+        self.v.fill(0.0);
+        core::hint::black_box(&*self.k);
+        core::hint::black_box(&*self.v);
+        self.reset();
+        self.evictions = 0;
+    }
+
+
     fn physical(&self, logical: usize) -> usize {
         (self.start + logical) % self.cap
     }
@@ -255,6 +267,15 @@ impl<'a> KvCache<'a> {
 
     pub fn zone_reset(&mut self, zone: Zone) {
         self.zone_mut(zone).reset();
+    }
+
+    /// Revoke logical membership and clear every backing row. This is a
+    /// request boundary, not an ordinary positional reset.
+    pub fn retire_request(&mut self) {
+        self.pinned.retire();
+        self.delta.retire();
+        self.ephemeral.retire();
+        self.promotions = 0;
     }
 
     pub fn seq_rm(&mut self, zone: Zone, first: usize, count: usize) -> Result<(), Error> {
