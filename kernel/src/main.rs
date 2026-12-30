@@ -99,6 +99,11 @@ const _: () = assert!(
         && thread_model::USER_MIN == mm::audit::USER_MIN
         && thread_model::USER_TOP == mm::audit::USER_TOP
 );
+// Pure adapter from the scheduler's current thread to its `thread_group`
+// member. The file gates itself on the cfg of the group's syscall entry, so
+// this build leaves it out until a build script sets that cfg.
+#[allow(dead_code)]
+mod thread_adapter;
 // Lock diagnostics (Gate 5C). No `crate::` dependencies and no allocator, so
 // `xtask/src/sync_diag_tests.rs` compiles the same file on the host and tests
 // the diagnostics the kernel will run. The kernel `LockSource` lives in
