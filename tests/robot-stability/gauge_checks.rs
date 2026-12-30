@@ -3,7 +3,7 @@ use desktop_apps::{app_surface::{PANEL,MINT,AMBER,SOFT},wm::HEAP_PIXELS};
 use aios_ps2kbd::{Decoder,InputConsumer,InputEvent as E,InputQueue};
 use aios_text_render::PixelFormat;
 use work_path::{Output,Mode,Format,Drain,Feed,Path,Reason};
-use work_runtime::{Session,State,Stop};
+use work_runtime::{Session,State};
 use work_owner::{Batch,Device,Notice};
 use std::io::Write;
 
