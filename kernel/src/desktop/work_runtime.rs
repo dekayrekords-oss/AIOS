@@ -293,7 +293,17 @@ impl Session {
             layer.copy_from_slice(frame);
             let Ok(mut s)=Surface::new(layer,W,H,W,PixelFormat::GOP_BGR)else{return 0};
             if empty {welcome(&mut s,mounted);}
-            if let Some(q)=c{card(&mut s,q,mounted);}
+            if let Some(q)=c{
+                card(&mut s,q,mounted);
+                band(&mut s,0,H-46,W,46,SIDE);
+                let hint=match &q.request{
+                    Request::Save(Destination::Replace(_),_)=>"Review the file name. Esc keeps the current revision.",
+                    Request::Save(..)=>"Choose a new name. Esc cancels without saving.",
+                    Request::Read(_)=>"Review the selected file. Esc keeps it closed.",
+                    Request::Leave=>"Review your changes. Esc returns to your workspace.",
+                };
+                text(&mut s,20,H-27,W-40,hint,AMBER);
+            }
             else if let Some(m)=message{
                 band(&mut s,0,H-44,805,42,SIDE);
                 text(&mut s,20,H-27,776,m,if m==GREEN || m==SAVED{MINT}else{AMBER});
@@ -404,7 +414,7 @@ fn welcome(s:&mut Surface<'_>,mounted:bool){
     }
     band(s,x,494,810,1,SELECT);
     if mounted{
-        text(s,x,518,809,"Project volume   /   Saves and Notes drafts survive a restart.",MINT);
+        text(s,x,518,809,"Project volume   /   Save files and recover a Notes draft.",MINT);
     }else{
         text(s,x,518,809,"Session memory only. Files and drawings disappear when you leave.",AMBER);
     }

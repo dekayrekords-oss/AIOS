@@ -1,0 +1,9 @@
+# Single-controller boot profile
+
+This is the admission library for a separate workspace image. Its memory mode accepts the previous exact desktop and workspace-v1 pair. Its project mode accepts desktop and project-v1- followed by 32 lower-case hex digits as the workspace value. Zero labels, extra opt/ entries, unsupported sizes, ambiguous directories, a non-desktop boot, an active assistant and disagreements between the two scans are refused. The label is an identity guard for a trusted host, not a secret.
+
+A move-only ticket authorizes one open attempt within that startup. A memory request never touches the storage adapter. The project inventory reads identification words on bus zero, accepts only a modern virtual block function at 00:05.0 and refuses another modern or legacy virtual block function on this bus. All other buses must be empty by construction of a future isolated guest. The caller must recheck the selected function before configuring its BARs. Only the private project file may be exposed as that device. No removable media, passthrough, snapshot overlay, sharing, hotplug, network or automatic formatting.
+
+The exclusive, bounded device must provide writes, flush and 346 sectors of 512 bytes. The store reads its identity, account and contents before returning a handle. The guest can own only one such handle in a boot. An attached controller stays allocated until the private VM is destroyed even after refusal. This prevents this consumer from recycling the device's storage on an ambiguous transport result. The transport itself still owns its queue, reset and allocation guarantees. An attach failure cannot yield a handle.
+
+This step runs the reader and state machine against simulated firmware and a simulated bus on a hosted runner. It does not configure a real device. The kernel link and a live virtual mount require separate evidence. The ordinary image is unchanged.

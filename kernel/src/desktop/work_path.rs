@@ -17,11 +17,24 @@ fn word<const N:usize>(port:&mut impl Firmware)->[u8;N]{
 /// Only the standard 64-byte file directory is accepted by this opt-in path.
 /// Existing desktop and self-test parsers remain independent.
 pub fn requested(port:&mut impl Firmware)->bool{
+    matches!(profile(port),Some(Profile::Memory))
+}
+
+#[derive(Debug,Clone,Copy,Eq,PartialEq)]
+pub enum Profile {Memory,Project([u8;16])}
+fn nibble(b:u8)->Option<u8>{
+    match b{
+        b'0'..=b'9'=>Some(b-b'0'),
+        b'a'..=b'f'=>Some(b-b'a'+10),
+        _=>None,
+    }
+}
+pub fn profile(port:&mut impl Firmware)->Option<Profile>{
     port.select(0);
-    if word::<4>(port)!=*b"QEMU"{return false;}
+    if word::<4>(port)!=*b"QEMU"{return None;}
     port.select(0x19);
     let n=u32::from_be_bytes(word(port)) as usize;
-    if !(2..=256).contains(&n){return false;}
+    if !(2..=256).contains(&n){return None;}
     let mut used=[0u16;256];
     let mut desktop=None;
     let mut workspace=None;
@@ -29,25 +42,33 @@ pub fn requested(port:&mut impl Firmware)->bool{
         let size=u32::from_be_bytes(word(port));
         let key=u16::from_be_bytes(word(port));
         if !(0x20..0x4000).contains(&key) || used[..i].contains(&key) ||
-            word::<2>(port)!=[0,0]{return false;}
+            word::<2>(port)!=[0,0]{return None;}
         used[i]=key;
         let field=word::<56>(port);
-        let Some(at)=field.iter().position(|c|*c==0) else{return false};
+        let Some(at)=field.iter().position(|c|*c==0) else{return None};
         let name=&field[..at];
         if name.is_empty() || !name.iter().all(u8::is_ascii_graphic) ||
-            field[at..].iter().any(|b|*b!=0){return false;}
+            field[at..].iter().any(|b|*b!=0){return None;}
         match name{
-            b"opt/aios.boot"=>if size!=7 || desktop.replace(key).is_some(){return false;},
-            b"opt/meow.workspace"=>if size!=12 || workspace.replace(key).is_some(){return false;},
-            _ if name.starts_with(b"opt/")=>return false,
+            b"opt/aios.boot"=>if size!=7 || desktop.replace(key).is_some(){return None;},
+            b"opt/meow.workspace"=>if !matches!(size,12|43) || workspace.replace((key,size)).is_some(){return None;},
+            _ if name.starts_with(b"opt/")=>return None,
             _=>{}
         }
     }
-    let (Some(d),Some(w))=(desktop,workspace)else{return false};
+    let (Some(d),Some((w,size)))=(desktop,workspace)else{return None};
     port.select(d);
-    if word::<7>(port)!=*b"desktop"{return false;}
+    if word::<7>(port)!=*b"desktop"{return None;}
     port.select(w);
-    word::<12>(port)==*b"workspace-v1"
+    if size==12{return (word::<12>(port)==*b"workspace-v1").then_some(Profile::Memory);}
+    if word::<11>(port)!=*b"project-v1-"{return None;}
+    let mut id=[0u8;16];
+    for v in &mut id{
+        let hi=nibble(port.byte())?;
+        let lo=nibble(port.byte())?;
+        *v=(hi<<4)|lo;
+    }
+    (id!=[0;16]).then_some(Profile::Project(id))
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
