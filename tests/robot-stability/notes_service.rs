@@ -122,6 +122,7 @@ impl Vault {
     }
     pub fn image(&self)->Image {self.disks.iter().map(|d|d.stable().to_vec()).collect()}
     pub fn live(&self)->bool {self.live}
+    #[cfg(volatile_turn)]
     /// Aggregate slots only. Private drafts and document contents are excluded.
     pub fn occupancy(&self)->Option<(usize,usize)>{
         (self.live && self.names.len()==DRAFT).then(||

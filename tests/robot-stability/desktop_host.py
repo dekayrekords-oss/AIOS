@@ -10,7 +10,7 @@ import subprocess as sp
 import sys
 from unittest.mock import patch
 
-BASE = "2eea11364a2ad841ee38f52be4b8e51e6d3068b49f45cc0dc27fe455ea028634"
+BASE = "c521bac00a1522646c908303bf4b336dbd2b93de6b120c4bc86fc96112ae6ac7"
 SCRIPT = "tests/robot-stability/desktop_host.py"
 HOST = "x86_64-unknown-linux-gnu"
 ROOT = Path.cwd()
