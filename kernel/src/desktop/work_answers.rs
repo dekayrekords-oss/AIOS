@@ -7,6 +7,10 @@ use desktop_apps::notes_client::File;
 use project_reader::{Assist,Evidence,Inspector,Method,Topic};
 use work_shell::Permit;
 
+#[cfg(local_link)]
+#[path="work_link.rs"]
+pub mod link;
+
 const LIMIT:usize=56;
 const WAIT:u64=750;
 static NEXT:AtomicU64=AtomicU64::new(1);
@@ -28,6 +32,8 @@ enum Step {
 }
 pub(super) struct Lookup {
     file:File, prompt:String, refused:bool, permit:Option<Permit>, step:Step,
+    #[cfg(local_link)]
+    pending: Option<link::Pending>,
 }
 fn eligible(desk:&Desk)->Option<&File>{
     if desk.focus()!=Some(App::Notes) || desk.modal(){return None;}
@@ -56,6 +62,8 @@ fn projection(topic:Option<Topic>)->Assist{
 }
 impl Lookup {
     fn refuse(&mut self,message:&'static str){
+        #[cfg(local_link)]
+        { self.pending=None; }
         self.permit=None;
         self.prompt=String::new();
         self.step=Step::Notice(message);
@@ -165,6 +173,8 @@ impl Session {
             return;
         };
         self.lookup=Some(Lookup{file,prompt:String::new(),refused:false,
+            #[cfg(local_link)]
+            pending:None,
             permit:self.desk.issue(&self.volume,self.last),step:Step::Write});
     }
     pub(super) fn lookup_key(&mut self,k:u16,m:u8)->Result<bool>{
@@ -241,9 +251,13 @@ impl Session {
                 redraw=true;
             }
             Event::Take=>{
+                #[cfg(local_link)]
+                let unbound=self.reader_link.is_none();
+                #[cfg(not(local_link))]
+                let unbound=true;
                 if let Some(panel)=&mut self.lookup{
                     if let Step::Waiting{tag,taken,..}=&mut panel.step{
-                        if !*taken && self.shown && !redraw && panel.permit.is_some(){
+                        if unbound && !*taken && self.shown && !redraw && panel.permit.is_some(){
                             *taken=true;
                             result=Outcome::Issued(Question{tag:*tag,prompt:panel.prompt.clone()});
                         }

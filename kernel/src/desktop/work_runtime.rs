@@ -70,6 +70,8 @@ pub struct Session {
     tap:Option<u16>, held:bool, muted:bool, pointer:bool, status:State,
     #[cfg(read_card)]
     lookup:Option<answers::Lookup>,
+    #[cfg(all(read_card, local_link))]
+    reader_link:Option<answers::link::Controller>,
 }
 impl Session {
     pub fn start(neutral:InputAudit,pixels:&'static dyn PixelAllocator)->Result<Self>{
@@ -99,6 +101,8 @@ impl Session {
         Ok(Self{list,source,volume,desk,layer,ask:None,drawing:None,message:None,last:0,frames:0,
             #[cfg(read_card)]
             lookup:None,
+            #[cfg(all(read_card, local_link))]
+            reader_link:None,
             sampled:None,project,
             stop:None,shown:false,quiet:false,tap:None,held:false,muted:false,pointer:false,status:State::Ready})
     }
@@ -170,6 +174,8 @@ impl Session {
         self.stop=Some(why);self.source.interrupt();
         #[cfg(read_card)]
         {self.lookup=None;}
+        #[cfg(all(read_card, local_link))]
+        {self.reader_link=None;}
         self.ask=None;self.invalidate();
         let _=self.desk.input(&mut self.volume,self.last,Input::Disconnect);
         if let Some(g)=self.drawing.take(){let _=self.volume.release(g);}
@@ -376,6 +382,10 @@ impl Session {
         #[cfg(not(read_card))]
         let update=false;
         if input.is_empty() && self.frames>0{
+            #[cfg(all(read_card, local_link))]
+            let update=if !update && self.shown {
+                self.pump_reader().map_err(|e|self.fail(e))?
+            }else{update};
             if self.shown && !self.held {self.quiet=true;}
             if update{self.draw(send).map_err(|e|self.fail(e))?;}
             return Ok(self.status);
