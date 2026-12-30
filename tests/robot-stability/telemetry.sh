@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "35494953683eec3511d2f190b1173cc2c7f271f4e413e202a7307bccb33874bf  telemetry.rs" | sha256sum --check
+echo "5489d2542cfa575bea7751e2c8a01fc54dc338dc4c98dd980d23a7c73d7a0eb3  telemetry.rs" | sha256sum --check
 export LAB_COUNT_CAPTURE="$out/count_latch.rs"
 export LAB_EDGE_WAIT="$out/edge_wait.rs"
 export LAB_FREQ_POLICY="$out/frequency_policy.rs"
@@ -360,7 +360,7 @@ assert "const WINDOW: u16 = 47_727;" in pit and "for (i, pair) in samples.iter_m
 assert pit.index("lab_pit_wait(WINDOW, prior.1,")<pit.index("if remaining == 0")<pit.index('lab_choose_clock(samples).ok_or_else(|| lab_reject("phase-agreement", 3, 384, bad))?')<pit.index("pit_wait(CAL_WINDOW_TICKS)")<pit.index('option_env!("AIOS_B146_SIM_PIT")')<pit.index('Some("paced-40ms-v2") if remaining != 0')<pit.index("BUS_HZ.store(bus_hz,")
 assert "None => (bus_hz, tsc_hz)," in pit and "}, 200_000);" in app
 package=Path("package.sh").read_text()
-assert package.index('if [[ "$1" = package ]]; then') < package.index('export MEOW_OS_M1_LAB_PROFILE=uninterrupted-600-v1') < package.index('export MEOW_OS_M1_LAB_PROFILE=uninterrupted-60-v1')
+assert package.index('if [[ "$1" = package ]]; then') < package.index('export MEOW_OS_M1_LAB_PROFILE=uninterrupted-1800-v1') < package.index('export MEOW_OS_M1_LAB_PROFILE=uninterrupted-60-v1')
 assert package.index('test -z "${MEOW_OS_M1_LAB_PROFILE+x}"') < package.index("export MEOW_OS_M1_LAB_PROFILE=uninterrupted-60-v1") < package.index("source <(sed") < package.index("unset AIOS_B146_SIM_PIT MEOW_OS_M1_LAB_PROFILE")
 assert package.index('test -z "${AIOS_B146_SIM_PIT+x}"')<package.index("export AIOS_B146_SIM_PIT=paced-40ms-v2")<package.index("source <(sed")<package.index("unset AIOS_B146_SIM_PIT")
 dispatch=app[app.index("pub extern \"C\" fn apic_irq_dispatch("):]
@@ -420,6 +420,20 @@ assert feed.count("[SYNC_MARKS]")==1 and "stamp_first(bytes, crate::syscall::clo
 # as the kernel and relocate only its parent-module path.
 capture=feed[feed.index("const MINUTES:"):feed.index("pub(super) fn trace(")]
 assert capture.count("super::slide_page::SERVO_COUNT")==1
+# Compile the actual frame-backed branch against an in-process allocator
+# double. No guest, device, syscall, or kernel-grant authority on the host.
+assert 'fn continuation(' in inputs and 'fn seal_startup(' in inputs
+assert 'shm::create_with_flags(PAGES, 0)' in capture and 'grant(' not in capture
+assert 'trace_region.iter()' in src and src.index('v.feed.trace_region()') < src.index('v.finish();',src.index('v.feed.trace_region()'))
+assert ctrl.index('maps.continuation(') < ctrl.index('book.layout_ok(continuation)') < ctrl.index('rail.data[31] = READY;')
+assert 'log.output_at(continuation,rail.tick+1)' in ctrl and 'log.row_at(continuation, i)' in src
+assert src.count("v.journal.grant(true)")==1
+with Path(os.environ["ARM_LEASE_SOURCE"]+".trace").open("x") as stream:
+    stream.write(capture[:capture.index("// Sample around the first byte")]
+        .replace('#[cfg(target_os = "uefi")]','')
+        .replace('cfg!(target_os = "uefi")','true'))
+    stream.write("impl Maps {\n"+inputs[inputs.index("    pub fn continuation("):inputs.index("    pub fn seal_startup(")]+"}\n")
+
 code+="\nuse vision_wire::WIDTH;\n"+capture.replace("super::slide_page::SERVO_COUNT","crate::slide_page::SERVO_COUNT")
 i=src.index("fn load_parts(")
 code+="\n"+src[i:src.index("\n}",i)+2]+"\n"
@@ -476,6 +490,7 @@ grep -Fq 'PHASE_ORACLE ratios=3744 observations=479232 flags=bounded' "$out/wire
 grep -Fq 'PHASE_REFUSAL early=true overflow=true reversal=true incomplete=true' "$out/wire.log"
 grep -Fq 'LONG_PATH success=1 refused=2 real_io=0' "$out/wire.log"
 grep -Fq 'TEN_CLOCK success=1 refused=1 real_io=0' "$out/wire.log"
+grep -Fq 'HALF_CLOCK success=1 refused=1 real_io=0' "$out/wire.log"
 grep -Fq 'LONG_BOUNDS timelines=52 refused=15 real_io=0' "$out/wire.log"
 grep -Fq 'CALIBRATION_PATH cuts=15 ordinary=2 success=1 real_io=0' "$out/wire.log"
 grep -Fq 'PHASE_IO exact=5 real_io=0' "$out/wire.log"
@@ -573,13 +588,193 @@ use slide_page::{MS, NetworkCounts, PollLog, ServoLog, SERVO_COUNT, SERVO_NS, SE
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 
 const TEN:bool=matches!(env!("MEOW_OS_M1_LAB_PROFILE").as_bytes(),b"uninterrupted-600-v1");
-const N:usize=if TEN {600_000} else {300_000};
-const WORDS:usize=if TEN {86} else {46};
+const HALF:bool=matches!(env!("MEOW_OS_M1_LAB_PROFILE").as_bytes(),b"uninterrupted-1800-v1");
+const N:usize=if HALF {1_800_000} else if TEN {600_000} else {300_000};
+const WORDS:usize=if HALF {236} else if TEN {86} else {46};
 
 fn sample(t: u64) -> [u64; 15] {
-    let ns = (1u64 << 43) + MS * t;
+    let ns = (1u64 << if HALF {42} else {43}) + MS * t;
     [t, ns, ns+1, ns+2, ns+3, 480_000, (-160i64) as u64, 255, t-1,
-     ns-2, ns-1, t, 9001, (1<<24)-1, 65535]
+     ns-2, ns-1, t, if HALF { t * 3 / 100 + 1 } else { 9001 }, (1<<24)-1, 65535]
+}
+
+
+#[path = "revision-f/source/kernel/src/desktop/robot_packet.rs"]
+pub mod robot_packet;
+#[path = "revision-f/source/user/shared/vision_wire.rs"]
+pub mod vision_wire;
+
+// Owned simulated pages. The only allocation is in the test harness.
+// The kernel-facing API below exposes no handles to a real process.
+mod mm {
+    pub mod shared_channel {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        pub static ADDRESS: AtomicUsize = AtomicUsize::new(0);
+        pub static MODE: AtomicUsize = AtomicUsize::new(0);
+        pub static FREES: AtomicUsize = AtomicUsize::new(0);
+        pub fn create_with_flags(n: u64, f: u64) -> Result<u64, &'static str> {
+            assert_eq!((n,f),(3840,0));
+            if MODE.load(SeqCst)==1 { return Err("no capacity"); }
+            Ok(42)
+        }
+        pub fn phys_base(id: u64) -> Option<u64> {
+            assert_eq!(id,42);
+            let p = ADDRESS.load(SeqCst) as u64;
+            match MODE.load(SeqCst) {
+                2=>None, 3=>Some(0), 4=>Some(p+1), 5=>Some(u64::MAX-4095), _=>Some(p)
+            }
+        }
+        pub fn page_count(id:u64) -> Option<u64> {
+            assert_eq!(id,42);
+            Some(if MODE.load(SeqCst)==6 {3839} else {3840})
+        }
+        pub fn release_handle_ref(id:u64) -> Result<(),()> {
+            assert_eq!(id,42);
+            FREES.fetch_add(1,SeqCst);
+            Ok(())
+        }
+    }
+}
+mod halves {
+    use super::{robot_packet,vision_wire::WIDTH,mm::shared_channel::*,sample,ServoLog,PollLog,
+                SERVO_COUNT,SERVO_PAGES,SERVO_NS,Layout,alloc_zeroed,dealloc,MS};
+    use std::sync::atomic::Ordering::SeqCst;
+    struct TestMapping(usize,usize);
+    impl TestMapping {
+        fn base(&self) -> *mut u8 { self.0 as *mut u8 }
+        fn mapped_len(&self) -> usize { self.1 }
+    }
+    struct Maps { report: TestMapping }
+    include!(concat!(env!("ARM_LEASE_SOURCE"),".trace"));
+
+    fn trace_test() {
+        assert_eq!(TRACE_CAP,15*1024*1024);
+        let layout = Layout::from_size_align(TRACE_CAP+4096,4096).unwrap();
+        let p = unsafe { alloc_zeroed(layout) };
+        assert!(!p.is_null());
+        unsafe { p.add(TRACE_CAP).write_bytes(0xdb,4096); }
+        ADDRESS.store(p as usize,SeqCst);
+        for fault in 1..=6 {
+            MODE.store(fault,SeqCst);
+            assert!(TraceBatch::reserve().is_err());
+            assert_eq!(FREES.load(SeqCst),fault-1);
+        }
+        MODE.store(0,SeqCst);
+        let mut b=TraceBatch::reserve().unwrap();
+        assert_eq!(b.storage.capacity(),0);
+        assert_eq!((b.arm_stamp,b.image_stamp),([0;2],[0;2]));
+        let mut marks=0;
+        for x in 1..=54_001u64 {
+            for (kind,n) in [(b'C',5),(b'R',23),(b'P',5)] {
+                if let Some(mark)=b.push(kind,&[x;23][..n]) {
+                    assert_eq!((kind,mark),(b'C',[120,120]));
+                    marks+=1;
+                }
+            }
+        }
+        assert_eq!(marks,1);
+        assert_eq!(b.bytes().as_ptr(),p.cast_const());
+        assert_eq!(&b.summary()[..4],&[162003,15552288,0,120]);
+        let mut rest=b.bytes();
+        for x in 1..=54_001u64 {
+            for (kind,n) in [(b'C',5),(b'R',23),(b'P',5)] {
+                let (r,next)=rest.split_at(8+8*n);
+                assert_eq!(&r[..4],b"EYE1");
+                assert_eq!((r[4],r[5]),(kind,n as u8));
+                assert!(r[6..6+8*n].chunks_exact(8).all(|t| t==x.to_le_bytes()));
+                assert_eq!(&r[6+8*n..],&robot_packet::crc(&r[..6+8*n]).to_le_bytes());
+                rest=next;
+            }
+        }
+        assert!(rest.is_empty());
+        while b.used + 48 <= TRACE_CAP { b.push(b'C',&[1;5]); }
+        let before=b.summary();
+        b.push(b'C',&[1;5]);
+        let after=b.summary();
+        assert_eq!((after[0],after[1],after[2],after[4]),(before[0],before[1],1,before[4]));
+        assert_eq!(FREES.load(SeqCst),5);
+        drop(b);
+        assert_eq!(FREES.load(SeqCst),6);
+        ADDRESS.store(0,SeqCst);
+        unsafe {
+            assert!(std::slice::from_raw_parts(p.add(TRACE_CAP),4096).iter().all(|&v|v==0xdb));
+            dealloc(p,layout);
+        }
+        println!("HALF_TRACE packets=162003 bytes=15552288 bad_allocations=6 releases=6 overflow=refused");
+    }
+
+    pub fn exercise() {
+        trace_test();
+        assert_eq!((SERVO_COUNT,SERVO_NS,SERVO_PAGES),(1_800_000,1_800_000*MS,14064));
+        assert_eq!(super::slide_page::BANK_ROWS,900_000);
+        let size=14064*4096;
+        let layout=Layout::from_size_align(size+4096,4096).unwrap();
+        let a=unsafe{alloc_zeroed(layout)};
+        let b=unsafe{alloc_zeroed(layout)};
+        assert!(!a.is_null() && !b.is_null());
+        // SAFETY: two independent live aligned allocations. The four
+        // guards are disjoint from every mapped page and trailer.
+        unsafe {
+            for (p,c) in [(a,0x41),(b,0x42)] {
+                p.write_bytes(c,4096);
+                p.add(size).write_bytes(0xdf,4096);
+                for n in [4096,4689*4096,9377*4096,size-4096,size+4096] {
+                    assert!(ServoLog::mapped(p as usize,n).is_none());
+                    assert!(PollLog::mapped(p as usize,n).is_none());
+                    let maps=Maps { report: TestMapping(p as usize,n) };
+                    assert!(maps.continuation(true).is_err());
+                }
+            }
+            let left=ServoLog::mapped(a as usize,size).unwrap();
+            let journal=Maps { report: TestMapping(b as usize,size) };
+            assert!(journal.continuation(false).is_err());
+            let ext=journal.continuation(true).unwrap();
+            let right=ext.unwrap();
+            let lp=PollLog::mapped(a as usize,size).unwrap();
+            let rp=PollLog::mapped(b as usize,size).unwrap();
+            assert!(left.virgin(lp) && right.virgin(rp));
+            assert!(!left.layout_ok(None) && !left.layout_ok(Some(left)) && left.layout_ok(ext));
+            assert!(left.output_at(None,1).is_none() && left.output_at(Some(left),1).is_none());
+            assert!(left.output_at(ext,0).is_none() && left.output_at(ext,u64::MAX).is_none());
+            assert!(left.output_at(ext,1_800_001).is_none());
+            assert!(left.row_at(ext,usize::MAX).is_none());
+            for (k,bits) in [(1,43),(2,43),(3,43),(4,48),(5,32),(6,15),(7,8),(8,21),
+                             (9,48),(10,48),(11,21),(12,16),(13,24),(14,16)] {
+                let mut data=sample(900_001);
+                data[k]=1<<bits;
+                assert!(ServoLog::put(left.output_at(ext,900_001).unwrap(),900_001,&data).is_none());
+            }
+            assert!(right.virgin(rp));
+            // Independent indexing and packed-bit oracle. Bit 63 must
+            // be set at exactly tick 2^20 and stay set until the end.
+            for t in 1..=1_800_000u64 {
+                let row=left.output_at(ext,t).unwrap();
+                let bank=if t<=900_000 {left} else {right};
+                assert!(std::ptr::eq(row,bank.output((t-1)%900_000+1).unwrap()));
+                let data=sample(t);
+                ServoLog::put(row,t,&data).unwrap();
+                assert!(ServoLog::put(row,t,&data).is_none());
+                let raw=row.read().unwrap();
+                for (k,stamp,id) in [(0,1,0),(1,2,8),(2,3,11)] {
+                    assert_eq!((raw[k]>>43,raw[k]&((1<<43)-1)),(data[id],data[stamp]));
+                }
+                assert_eq!(raw[0]>>63,u64::from(t>=1<<20));
+            }
+            assert!(journal.continuation(true).is_err());
+            assert!(!left.virgin(lp) && !right.virgin(rp));
+            for i in 0..1_800_000 {
+                assert_eq!(left.row_at(ext,i),Some(sample(i as u64+1)));
+            }
+            assert!(right.row_at(Some(left),0).is_none());
+            assert!(left.row_at(ext,1_800_000).is_none());
+            for (p,c) in [(a,0x41),(b,0x42)] {
+                assert!(std::slice::from_raw_parts(p,4096).iter().all(|&x|x==c));
+                assert!(std::slice::from_raw_parts(p.add(size-2048),2048).iter().all(|&x|x==0));
+                assert!(std::slice::from_raw_parts(p.add(size),4096).iter().all(|&x|x==0xdf));
+                dealloc(p,layout);
+            }
+        }
+    }
 }
 
 fn log_checks() {
@@ -634,6 +829,7 @@ fn log_checks() {
 
 fn inference_checks() {
     use observation_window::Window;
+    assert!(Window::configured(true,true,MS,Some("uninterrupted-1800-v1 ")).is_none());
     assert!(Window::configured(true,true,MS,Some("uninterrupted-600-v1 ")).is_none());
     assert!(Window::configured(true,true,MS,Some("uninterrupted-300-v1 ")).is_none());
     for fast in [false,true] {
@@ -651,7 +847,7 @@ fn inference_checks() {
     assert_eq!(&a[2..12],&[0x191919191919;10]);
     let extra:Vec<u8>=a[16..].iter().flat_map(|n| n.to_le_bytes()).collect();
     let used=N/1000-60;
-    assert_eq!(extra.len()-used,if TEN {20} else {0});
+    assert_eq!(extra.len()-used,if TEN || HALF {20} else {0});
     assert!(extra[..used].iter().all(|&b| b==25));
     assert!(extra[used..].iter().all(|&b| b==0));
     assert_eq!((&a[..2],&a[12..16]),(&[0u64;2][..],&[0u64;4][..]));
@@ -749,11 +945,11 @@ fn continuous() {
         let first=(due-lease.arm)/MS;
         let delay=match first%60_000 {
             2176=>1421245,3376=>2922844,17401=>1646185,39536=>1299522,57119=>1412741,
-            _ if first==599999 => MS, _=>0,
+            _ if first==N as u64-1 => MS, _=>0,
         };
         let wake=due+delay;
         if !lease.live(wake) {
-            assert_eq!((first,wake),(599999,lease.end));
+            assert_eq!((first,wake),(N as u64-1,lease.end));
             assert!(lease.live(wake-1) && !lease.live(wake+1));
             holes.push(first);
             break;
@@ -783,15 +979,23 @@ fn continuous() {
         due=e.next_ns;
     }
     let mut expected=Vec::new();
-    for m in 0..10 {
+    for m in 0..N as u64 / 60_000 {
         expected.extend([2176,3376,3377,17401,39536,57119].map(|n| m*60_000+n));
     }
-    expected.push(599999);
+    expected.push(N as u64-1);
     assert_eq!(holes,expected);
-    assert_eq!((rail.tick,held,resumed),(599939,50,50));
+    if HALF {
+        assert_eq!((rail.tick,held,resumed),(1_799_819,150,150));
+    } else {
+        assert_eq!((rail.tick,held,resumed),(599939,50,50));
+    }
     assert_eq!(rail.tick+holes.len() as u64,SERVO_COUNT as u64);
     assert!(Release::at(u64::MAX-MS,u64::MAX).is_none());
-    println!("SLOT_REPLAY scheduled=600000 issued=599939 gaps=60 held=50 resumed=50 expired=1");
+    if HALF {
+        println!("SLOT_REPLAY scheduled=1800000 issued=1799819 gaps=180 held=150 resumed=150 expired=1");
+    } else {
+        println!("SLOT_REPLAY scheduled=600000 issued=599939 gaps=60 held=50 resumed=50 expired=1");
+    }
 }
 
 // Absolute read brackets from the five waking iterations of run 52649624679.
@@ -862,11 +1066,53 @@ fn counter_controls() {
     println!("SCHED_REPLAY delayed=1 partial=2 zero=1 invalid=3 causal_credit=0");
 }
 
+
+// A slot expires at equality. Attribute only a fully bracketed crossing
+// to a phase. This says nothing about the physical cause of a stall.
+fn phase_boundaries() {
+    fn partition(due:u64, marks:[u64;4])->Option<(u64,u8)> {
+        let [wake, _, _, done]=marks;
+        if wake<due || marks.windows(2).any(|p| p[0]>p[1]) { return None; }
+        let wake_lost=(wake-due)/MS;
+        let expiry=due.checked_add(wake_lost.checked_add(1)?.checked_mul(MS)?)?;
+        let phase=if done<expiry {0} else {marks.iter().position(|&m|m>=expiry)? as u8};
+        Some((wake_lost,phase))
+    }
+    let start=5_574_931_706u64;
+    for (k,j,t) in [(2176,1421245,17198),(3376,2922844,37600),(17401,1646185,51748),
+                     (39536,1299522,31890),(57119,1412741,16058)] {
+        let due=start+k*MS;
+        let w=due+j;
+        // Inner marks are unavailable here. Only the two endpoints
+        // are needed to exclude an additional post-wake deadline.
+        assert_eq!(partition(due,[w,w,w+t,w+t]),Some((if k==3376 {2} else {1},0)));
+    }
+    // The 10-minute max-gap outlier still finished in its own slot.
+    assert_eq!(partition(0,[571,4027,321244,322727]),Some((0,0)));
+    assert_eq!(partition(0,[1,2,3,MS-1]),Some((0,0)));
+    assert_eq!(partition(0,[MS,MS,MS,MS]),Some((1,0)));
+    assert_eq!(partition(0,[1,MS,MS,MS]),Some((0,1)));
+    assert_eq!(partition(0,[1,2,MS,MS]),Some((0,2)));
+    assert_eq!(partition(0,[1,2,3,MS]),Some((0,3)));
+    assert_eq!(partition(0,[2*MS,2*MS,3*MS,3*MS]),Some((2,2)));
+    assert_eq!(partition(0,[1,3,2,4]),None);
+    assert_eq!(partition(2,[1,2,3,4]),None);
+    assert_eq!(partition(u64::MAX,[u64::MAX;4]),None);
+    println!("PHASE_REPLAY wakes=5 skipped=6 postwake=0 equalities=4 malformed=3 ten_minute_outlier=ontime");
+}
+
 fn main() {
-    log_checks();
+    assert_eq!(slide_page::HALF_HOUR,HALF);
+    if HALF { halves::exercise(); } else { log_checks(); }
     inference_checks();
     replay();
-    if TEN {
+    if HALF {
+        phase_boundaries();
+        continuous();
+        poll_boundaries();
+        counter_controls();
+        println!("HALF_HOUR_HOST rows=1800000 bins=1800 replies=45000 banks=2 pages_each=14064");
+    } else if TEN {
         continuous();
         poll_boundaries();
         counter_controls();
@@ -888,5 +1134,14 @@ grep -Fxq "TEN_MINUTE_HOST rows=600000 bins=600 replies=15000 pages=9377" "$out/
 grep -Fxq "SLOT_REPLAY scheduled=600000 issued=599939 gaps=60 held=50 resumed=50 expired=1" "$out/ten.log"
 grep -Fxq "POLL_REPLAY wakes=5 between_reads=4 inside_read=2 attribution=unresolved" "$out/ten.log"
 grep -Fxq "SCHED_REPLAY delayed=1 partial=2 zero=1 invalid=3 causal_credit=0" "$out/ten.log"
+MEOW_OS_M1_LAB_PROFILE=uninterrupted-1800-v1 rustc --edition=2021 -Dwarnings "${flags[@]}" \
+    --extern "aios_bus=$out/libaios_bus.rlib" five.rs -o "$out/half"
+"$out/half" | tee "$out/half.log"
+grep -Fxq "HALF_TRACE packets=162003 bytes=15552288 bad_allocations=6 releases=6 overflow=refused" "$out/half.log"
+grep -Fxq "SLOT_REPLAY scheduled=1800000 issued=1799819 gaps=180 held=150 resumed=150 expired=1" "$out/half.log"
+grep -Fxq "POLL_REPLAY wakes=5 between_reads=4 inside_read=2 attribution=unresolved" "$out/half.log"
+grep -Fxq "SCHED_REPLAY delayed=1 partial=2 zero=1 invalid=3 causal_credit=0" "$out/half.log"
+grep -Fxq "PHASE_REPLAY wakes=5 skipped=6 postwake=0 equalities=4 malformed=3 ten_minute_outlier=ontime" "$out/half.log"
+grep -Fxq "HALF_HOUR_HOST rows=1800000 bins=1800 replies=45000 banks=2 pages_each=14064" "$out/half.log"
 check_inputs
 echo "752 inputs verified after $1"

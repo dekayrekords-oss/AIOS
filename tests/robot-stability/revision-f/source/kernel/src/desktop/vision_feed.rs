@@ -28,8 +28,51 @@ fn encode_trace(kind: u8, values: &[u64], dst: &mut [u8]) -> Option<usize> {
     Some(n+2)
 }
 
+// The half-hour trace exceeds the normal kernel heap. Reserve ordinary
+// zero-filled frames through the existing headroom check. This kernel
+// owner is never made into a user grant, mapped for DMA or cloned.
+#[cfg(target_os = "uefi")]
+struct TracePages {
+    id: u64,
+    base: usize,
+}
+#[cfg(target_os = "uefi")]
+impl Drop for TracePages {
+    fn drop(&mut self) {
+        let _ = crate::mm::shared_channel::release_handle_ref(self.id);
+    }
+}
+#[cfg(target_os = "uefi")]
+impl TracePages {
+    fn reserve() -> Result<Self, &'static str> {
+        use crate::mm::shared_channel as shm;
+        const PAGES: u64 = TRACE_CAP as u64 / 4096;
+        const _: () = assert!(TRACE_CAP % 4096 == 0 && PAGES <= 16384);
+        let mut owner = Self { id: shm::create_with_flags(PAGES, 0)?, base: 0 };
+        let addr = shm::phys_base(owner.id).ok_or("camera trace backing")?;
+        owner.base = usize::try_from(addr).map_err(|_| "camera trace address")?;
+        if shm::page_count(owner.id) != Some(PAGES) || owner.base == 0
+            || owner.base % 4096 != 0 || owner.base.checked_add(TRACE_CAP).is_none()
+        {
+            return Err("camera trace extent");
+        }
+        Ok(owner)
+    }
+    fn view(&self) -> &[u8] {
+        // SAFETY: a single retained contiguous identity-mapped region,
+        // never granted. The slice cannot outlive the owning batch.
+        unsafe { core::slice::from_raw_parts(self.base as *const u8, TRACE_CAP) }
+    }
+    fn view_mut(&mut self) -> &mut [u8] {
+        // SAFETY: same extent. The BSP owns the only writable reference.
+        unsafe { core::slice::from_raw_parts_mut(self.base as *mut u8, TRACE_CAP) }
+    }
+}
+
 struct TraceBatch {
     storage: Vec<u8>,
+    #[cfg(target_os = "uefi")]
+    pages: Option<TracePages>,
     used: usize,
     records: u64,
     rejected: u64,
@@ -40,9 +83,24 @@ struct TraceBatch {
 impl TraceBatch {
     fn reserve() -> Result<Self, &'static str> {
         let mut storage = Vec::new();
-        storage.try_reserve_exact(TRACE_CAP).map_err(|_| "camera trace RAM")?;
-        storage.resize(TRACE_CAP, 0);
-        Ok(Self { storage, used:0, records:0, rejected:0, marker:0, arm_stamp:[0;2], image_stamp:[0;2] })
+        let paged = cfg!(target_os = "uefi") && MINUTES == 30;
+        #[cfg(target_os = "uefi")]
+        let pages = if paged { Some(TracePages::reserve()?) } else { None };
+        if !paged {
+            storage.try_reserve_exact(TRACE_CAP).map_err(|_| "camera trace RAM")?;
+            storage.resize(TRACE_CAP, 0);
+        }
+        Ok(Self { storage,
+            #[cfg(target_os = "uefi")]
+            pages,
+            used:0, records:0, rejected:0, marker:0, arm_stamp:[0;2], image_stamp:[0;2] })
+    }
+    fn remaining(&mut self) -> &mut [u8] {
+        #[cfg(target_os = "uefi")]
+        if let Some(owner) = self.pages.as_mut() {
+            return &mut owner.view_mut()[self.used..];
+        }
+        &mut self.storage[self.used..]
     }
     fn push(&mut self, kind:u8, values:&[u64]) -> Option<[u64;2]> {
         let valid = match kind {
@@ -53,7 +111,7 @@ impl TraceBatch {
         // Preserve the complete prefix on any error. A missing marker or
         // a nonzero rejection count invalidates the whole measurement.
         if self.rejected==0 && valid {
-            if let Some(n)=encode_trace(kind,values,&mut self.storage[self.used..]) {
+            if let Some(n)=encode_trace(kind,values,self.remaining()) {
                 self.used+=n;
                 self.records+=1;
                 if kind==b'C' && self.marker==0 && values[0]>=120 {
@@ -66,7 +124,13 @@ impl TraceBatch {
         self.rejected=self.rejected.saturating_add(1);
         None
     }
-    fn bytes(&self) -> &[u8] { &self.storage[..self.used] }
+    fn bytes(&self) -> &[u8] {
+        #[cfg(target_os = "uefi")]
+        if let Some(owner) = self.pages.as_ref() {
+            return &owner.view()[..self.used];
+        }
+        &self.storage[..self.used]
+    }
     fn summary(&self) -> [u64;5] {
         // Order-sensitive transport checksum, computed only after capture.
         let sum=self.bytes().iter().fold(0u64, |v,&b|
@@ -185,6 +249,10 @@ impl Feed {
             retained: 0,
             visible: 0,
         })
+    }
+    #[cfg(target_os = "uefi")]
+    pub(super) fn trace_region(&self) -> Option<u64> {
+        self.backlog.as_ref()?.pages.as_ref().map(|p| p.id)
     }
     pub fn for_servo() -> Result<Self, &'static str> {
         let mut feed=Self::new()?;

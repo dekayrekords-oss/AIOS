@@ -422,6 +422,10 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
     // Dedicated writable report. This process is the only publisher and
     // the mapping stays live for the full loop.
     let page = unsafe { Report::mapped(map.base() as usize, map.mapped_len()) }.ok_or(37isize)?;
+    let continuation = match extra.as_ref() {
+        Some(maps) => maps.continuation(map.mapped_len() == 4096 * crate::slide_page::SERVO_PAGES as usize)?,
+        None => None,
+    };
     // The history occupies only the disjoint tail of the report mapping.
     let history =
         unsafe { History::mapped(map.base() as usize, map.mapped_len()) }.ok_or(37isize)?;
@@ -433,6 +437,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
         let book=unsafe {crate::slide_page::ServoLog::mapped(base,len)}.ok_or(47isize)?;
         let polls=unsafe {crate::slide_page::PollLog::mapped(base,len)}.ok_or(47isize)?;
         if !book.virgin(polls) { return Err(66); }
+        if !book.layout_ok(continuation) { return Err(66); }
         preflight(input.as_ref().ok_or(62isize)?, &rx,None)?;
         frame_preflight()?;
         crate::slide_page::rehearse_timing().ok_or(65isize)?;
@@ -500,7 +505,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
         let mut skipped=0;
         let mut overrun=false;
         let mut peaks=crate::slide_page::ReadPeaks::default();
-        // SAFETY: same unique 314-page grant as log. PollLog covers only
+        // SAFETY: same primary grant as log. PollLog covers only
         // the final 960 bytes, disjoint from the report, K and read peaks.
         let polls_log=unsafe {
             crate::slide_page::PollLog::mapped(map.base() as usize,map.mapped_len())
@@ -581,7 +586,7 @@ pub(super) fn run(argc: isize, argv: *const *const u8, vision: bool) -> Result<(
                 if i.trace_id!=a.tick || i.stamp_ns!=a.sensed || i.seq!=a.seq { return Err(38); }
                 rail.accept_servo(a,now);
             }
-            let row=log.output(rail.tick+1).ok_or(52isize)?;
+            let row=log.output_at(continuation,rail.tick+1).ok_or(52isize)?;
             let (end,sent,stages)=publish_step(v,&mut rail,&mut tx.socket,page,history,row,
                 sample,wake,now,skipped,polls,edge.skipped+u64::from(overrun),reserve)?;
             let after=read_stamp();
