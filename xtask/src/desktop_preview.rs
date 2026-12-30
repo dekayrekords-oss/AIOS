@@ -852,6 +852,50 @@ mod launcher_tests {
         }
     }
 
+
+    #[test]
+    fn all_launcher_label_pixels_match_the_font_at_both_scales() {
+        use aios_text_render::font::GLYPH_ART;
+        let look = Look::DEFAULT;
+        for scale in [1usize, 2] {
+            let (w, h) = (228 * scale, 68 * scale);
+            assert_eq!(launcher::scale_for(w, h), scale);
+            for open in [[false; 4], [true, true, false, false]] {
+                let stride = w + 7;
+                let guard = 0xdeadbeef;
+                let mut pixels = vec![guard; stride * h + 11];
+                let mut s = aios_text_render::Surface::new(&mut pixels, w, h, stride, FMT).unwrap();
+                launcher::paint(&mut s, &open, &look);
+                for (i, label) in ["Terminal", "Assistant", "Files", "Monitor"].iter().enumerate() {
+                    for (j, ch) in label.bytes().enumerate() {
+                        let glyph = GLYPH_ART[usize::from(ch - b' ')];
+                        for dy in 0..8 * scale {
+                            let row = glyph[dy / scale].as_bytes();
+                            for dx in 0..8 * scale {
+                                let x = (26 + j * 8) * scale + dx;
+                                let y = (12 + 12 * i) * scale + dy;
+                                let expected = if row.get(dx / scale) == Some(&b'#') {
+                                    look.bar_fg
+                                } else {
+                                    look.bar_bg
+                                };
+                                assert_eq!(
+                                    pixels[y * stride + x],
+                                    expected.to_pixel(FMT),
+                                    "label={label} x={x} y={y} scale={scale}"
+                                );
+                            }
+                        }
+                    }
+                }
+                for line in pixels[..stride * h].chunks_exact(stride) {
+                    assert!(line[w..].iter().all(|p| *p == guard));
+                }
+                assert!(pixels[stride * h..].iter().all(|p| *p == guard));
+            }
+        }
+    }
+
     #[test]
     fn the_entries_are_the_ones_the_card_names() {
         assert_eq!(launcher::ENTRIES.len(), 4);
