@@ -462,6 +462,64 @@ def quick_controls():
     print("QUICK_CONTROLS valid=3 denied=6",flush=True)
 
 
+def sibling_trial(mask, layout, service, lanes, winner):
+    # Isolated comparison only. The two non-service siblings exchange roles
+    # before the VM starts. No running thread changes its permitted CPUs.
+    need(mask == set(range(4)) and set(layout) == mask and len(service) == 2
+         and 0 in service and service < mask and type(winner) is int
+         and len(lanes) == 4 and all(type(v) is set and len(v) == 1
+         and all(type(n) is int for n in v) for v in lanes)
+         and set.union(*lanes) == mask, "incomplete role map")
+    desktop, original, model, other = lanes
+    need(desktop | model == service and original == {winner}
+         and other == mask - service - original
+         and {layout[n] for n in service} == {layout[0]}
+         and len({layout[n] for n in mask}) == 2
+         and all(layout[n] != layout[0] for n in mask - service),
+         "sibling test requires two complete cores and surveyed winner")
+    return set(desktop), set(other), set(model), set(original)
+
+
+def sibling_controls():
+    from itertools import permutations
+    mask = set(range(4))
+    accepted = refused = 0
+    for peer in (1, 2, 3):
+        service = {0, peer}
+        layout = {n: (0, int(n not in service)) for n in mask}
+        for desk, ai in permutations(service):
+            for ctrl, cam in permutations(mask - service):
+                lanes = ({desk}, {ctrl}, {ai}, {cam})
+                start = tuple(set(v) for v in lanes)
+                expected = ({desk}, {cam}, {ai}, {ctrl})
+                flipped = sibling_trial(mask, layout, service, lanes, ctrl)
+                need(flipped == expected and lanes == start
+                     and not any(v is w for v in flipped for w in lanes)
+                     and sibling_trial(mask, layout, service, flipped, cam) == start,
+                     "sibling assignment")
+                accepted += 1
+                for args in ((mask - {cam}, layout, service, lanes, ctrl),
+                             (mask, dict(layout, extra=0), service, lanes, ctrl),
+                             (mask, {**layout, cam: layout[0]}, service, lanes, ctrl),
+                             (mask, {**layout, cam: (1, 1)}, service, lanes, ctrl),
+                             (mask, layout, mask - service, lanes, ctrl),
+                             (mask, layout, {0, cam}, lanes, ctrl),
+                             (mask, layout, service, lanes[:-1], ctrl),
+                             (mask, layout, service, lanes[:3] + ({ctrl},), ctrl),
+                             (mask, layout, service, lanes[:3] + ({ctrl, cam},), ctrl),
+                             (mask, layout, service, ({desk}, {ai}, {ctrl}, {cam}), ai),
+                             (mask, layout, service, lanes, cam),
+                             (mask, layout, service, lanes, True)):
+                    try:
+                        sibling_trial(*args)
+                    except RuntimeError:
+                        refused += 1
+                    else:
+                        raise AssertionError("accepted unsafe sibling map")
+    need((accepted, refused) == (12, 144), "sibling coverage")
+    print("SIBLING_CONTROLS valid=12 refused=144", flush=True)
+
+
 def servo_placement(allowed, layout, scores):
     # Do not put I/O, the observer or the AI worker beside the servo on a
     # dual-core SMT runner. The camera spends most of the time asleep.
@@ -1098,6 +1156,7 @@ def workers():
     sole_controls()
     retained_controls()
     observer_controls()
+    sibling_controls()
     cohort_controls()
     paired_controls()
     counter_controls()
@@ -1138,6 +1197,9 @@ def workers():
     shared, lanes = balanced_services(before, layout, service)
     need(lanes[1]=={min((n for n in before if n not in shared),key=lambda n:(service[n],-n))},
          "live probe selection")
+    lanes = sibling_trial(before, layout, shared, lanes, choice[6])
+    print("SIBLING_TRIAL survey", choice[6], "servo", next(iter(lanes[1])),
+          "vision", next(iter(lanes[3])), flush=True)
     print("SERVICE_CPU",sorted(shared),"prealloc_mib",1024,"available_kib",free[0],flush=True)
     need(0 not in lanes[1], "boot CPU isolation")
     ctrl, = lanes[1]
@@ -1146,7 +1208,7 @@ def workers():
     lanes,io=controller_core(before,layout,shared,lanes)
     paired_plan(lanes,shared,io,lanes,ctrl)
     lanes=sole_start(lanes,shared,io)
-    need(lanes[1]=={ctrl},"surveyed home")
+    need(lanes[1]=={ctrl} and lanes[3]=={choice[6]},"trial home")
     need(io==lanes[2] and io.isdisjoint(lanes[0]|lanes[1]) and
          io|lanes[0]==shared, "unexpected service pairing")
     print("SERVICE_PAIR desktop",next(iter(lanes[0])),"model_io",next(iter(io)),flush=True)
@@ -1541,7 +1603,7 @@ class Placement:
             need(os.path.samestat(anchor,self.owned(tid)),"changed vCPU at arm")
         need(set(masks)==set(range(4)),"worker count at arm")
         plan=keep_camera(self.lanes,self.shared,self.io,tuple(masks[i] for i in range(4)))
-        need(plan[1]=={self.primary}, "surveyed home at arm")
+        need(plan[1]=={self.primary}, "trial home at arm")
         observer=desktop_observer(plan,self.shared,self.io,os.sched_getaffinity(0))
         pending()
         os.sched_setaffinity(0,observer)

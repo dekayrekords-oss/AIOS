@@ -310,6 +310,12 @@ timer_full=text[text.index('def full_timer(raw,'):text.index('def timer_samples(
 assert hashlib.sha256(timer_full.encode()).hexdigest()=="33e9de87977ff2593a1d4a47043d3cd02f768a20b5b427c6f1bd7c7e5bb16822"
 exec(compile(timer_full,"whole_timer","exec"),ns)
 ns["full_timer_controls"]()
+sibling=text[text.index("def sibling_trial("):text.index("def servo_placement(")]
+assert hashlib.sha256(sibling.encode()).hexdigest()=="cdf8bbc68768a3b6612c8b934f9781f00faaab610e723712abb2f46d962b1c80"
+exec(compile(sibling,"sibling_trial","exec"),ns)
+ns["sibling_controls"]()
+assert text.count("    lanes = sibling_trial(before, layout, shared, lanes, choice[6])") == 1
+assert text.index('"live probe selection")') < text.index("    lanes = sibling_trial(") < text.index("    lanes,io=controller_core(before,layout,shared,lanes)")
 assert text.count('print("IRQ_FULL",*full_timer(raw,count,total,intervals),flush=True)')==1
 failure_probe=text[text.index("def with_cpu_report("):text.index("def operate(")]
 assert hashlib.sha256(failure_probe.encode()).hexdigest()=="89bce37fd934bb28e57e783cc3d8bdd670b9ed9170d4437b4115b5c0d6f0be5d"
