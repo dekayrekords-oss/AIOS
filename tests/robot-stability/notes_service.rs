@@ -121,6 +121,13 @@ impl Vault {
         Ok(Self{user,broker,caller,live:true,disks,generations,names,private,space:MAX,draft_space:MAX})
     }
     pub fn image(&self)->Image {self.disks.iter().map(|d|d.stable().to_vec()).collect()}
+    /// Terminal operation. Drop the selected-object broker and in-memory view. Choices, grants
+    /// and pending cards are detached before drop. No writes to storage.
+    #[cfg(volatile_turn)]
+    pub fn retire(mut self) {
+        self.live=false;
+        self.broker.detach();
+    }
     pub fn live(&self)->bool {self.live}
     #[cfg(volatile_turn)]
     /// Aggregate slots only. Private drafts and document contents are excluded.

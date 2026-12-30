@@ -168,6 +168,12 @@ impl Path{
         session.turn(0,&[],d.audit,|buf|plane.transfer(o,buf)).map_err(Reason::Session)?;
         Ok(Self{session,plane,start:at,hz,last:at,initial:d.feed,after:d.audit,stopped:None,idle:false})
     }
+    /// Cut off the desktop before clearing the exact output originally bound.
+    /// The caller must isolate the output if a transfer fails.
+    pub fn retire(self, o:&mut impl Output)->bool {
+        self.session.retire();
+        self.plane.clear(o)
+    }
     pub fn frames(&self)->u64{self.session.frames()}
     pub fn focus(&self)->Option<work_shell::App>{self.session.focus()}
     pub fn state(&self)->State{self.session.state()}

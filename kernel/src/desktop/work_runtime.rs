@@ -95,6 +95,15 @@ impl Session {
             sampled:None,project,
             stop:None,shown:false,quiet:false,tap:None,held:false,muted:false,pointer:false,status:State::Ready})
     }
+    /// Account of the current demonstration volume. This is not authentication.
+    pub fn workspace_user() -> u64 { USER }
+    /// Exclusive ownership linearizes this after the final synchronous turn.
+    pub fn retire(mut self) {
+        self.interrupt();
+        self.volume.retire();
+        self.layer.fill(0);
+        // Dropping the UI releases memory. No promise of secure heap erasure.
+    }
     pub fn project_version(&self)->Option<u64>{
         if matches!(self.stop,Some(Stop::Volume)){return None;}
         self.project.as_ref().map(Project::version)
