@@ -99,7 +99,7 @@ b871fd3b1c51961be2601d3be7c2041b181473f13a9c9ebb1e694b23e34e1182  revision-f/sou
 24779fba1a0f7ac31e886b7ebefc53dbb7655fa548c689e194305bb83429595d  revision-f/source/kernel/src/arch.rs
 526fd83860db75be1d98b806c10f2732133bc60e92a495a41f2944fe6c2dabfc  revision-f/source/kernel/src/arch/aarch64.rs
 386bfd3c95e936dca27a765d9d3c92a06c881bed2508978cf4b1a32326c4cf9c  revision-f/source/kernel/src/arch/x86_64/ap_trampoline.rs
-f23b9e638c8b262835e6fa224bfa42ceb2ddc0f47d6ad9b3896aeb8cae5aa15b  revision-f/source/kernel/src/arch/x86_64/apic.rs
+02391feec12c445a34e5baefb273eda485fa626e8cc1f85d20eb349e73cce4e1  revision-f/source/kernel/src/arch/x86_64/apic.rs
 e5a33c47d7af7a65204aad82adcf8fed4200027d27eeee97dd8d6fc4dffa7a4b  revision-f/source/kernel/src/arch/x86_64/apic_handoff.rs
 acd316e8dd06769196b1fbea4a448e569495ba77a29ad1bc2740f0bbb3deff41  revision-f/source/kernel/src/arch/x86_64/boot_policy.rs
 812ee9d6b0cebabe1c00e8279be3522eaca6a83ea212c458fcee6e7f39289b08  revision-f/source/kernel/src/arch/x86_64/cpu.rs
@@ -694,7 +694,7 @@ c8950f8439c142fa7576e3d81a97fcde57477019d69b1c4e4cfdf666cf47f27e  revision-f/sou
 22d2902cf360da6e9d879d5351b0a272fcf3b1d9ffb6ca3861612fb405a631f0  revision-f/source/user/m1_ai_worker/build.rs
 60068374414759fc32948bc7b1d608b616b4a273539c4d0d008c32164c7d87a7  revision-f/source/user/m1_ai_worker/src/live.rs
 5820960b6821c79ea9a7e6256776ed1310ef3279c6259b9cc174a471070b2aba  revision-f/source/user/m1_ai_worker/src/main.rs
-1fd78b406abcbb349e49c4bc8890e1190f610568ffa0c9172133175ea7622b6a  revision-f/source/user/m1_ai_worker/src/observation_window.rs
+752807eec000b98e00b9a3df335baf8979dfcafec558d5979ff189822896c18b  revision-f/source/user/m1_ai_worker/src/observation_window.rs
 b7a8f1cc2831ad3282fbb98def34789f79724eb7237c20de1a2f2f7ce0fc2376  revision-f/source/user/m1_ai_worker/src/vision.rs
 4c2a6de56f794c0a730da7d6ed27c8fc3da4e6bcd546e891b36ad8c83aa3d12c  revision-f/source/user/m1_rt_ctrl/Cargo.toml
 22d2902cf360da6e9d879d5351b0a272fcf3b1d9ffb6ca3861612fb405a631f0  revision-f/source/user/m1_rt_ctrl/build.rs
@@ -725,7 +725,7 @@ da437f0d6de41c54875caa0628eae554c9bda42986afa0f885dfe8c87a66866b  revision-f/sou
 4b740fbbcacac57efa233ffb99216001eb74057566d61c4e52c6243a1490af3b  revision-f/source/user/shared/slide_bus.rs
 1df0d6ec4c98e703113dafd404c0216482fcbd4b273341147db23fec6640a6c0  revision-f/source/user/shared/slide_cdr.rs
 f1a3f934d0aca318c246bbfc5af2d9ff09502d678d30003e38834cde6a2e9fd0  revision-f/source/user/shared/slide_control.rs
-6b78dfb307e4394a2ed9bd5f7e3540fd0137ecfbc1a640b420fe4be338b5b2fb  revision-f/source/user/shared/slide_page.rs
+a438acaf7a3f5c35ad4a1725e97c39a84a66a358acfa7ba4a3429ee52f0a6743  revision-f/source/user/shared/slide_page.rs
 91bc968889d1a7e178ba3118acef130c9fff3b89cdfb710f1a6c2d705999e6a9  revision-f/source/user/shared/user.ld
 a2222b60cb48acc22ad91e2cfc6feb479715965f017b7cd7bf87f278fd1ef24d  revision-f/source/user/shared/vision_pixels.rs
 df81b64837530a24e97e5f0b91e2f6fc2fbab6fc17aa0e1e18a78adf9ceb90ee  revision-f/source/user/shared/vision_policy.rs

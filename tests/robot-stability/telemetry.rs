@@ -3105,7 +3105,8 @@ mod calibration_stages {
 
         macro_rules! option_env {
             ("MEOW_OS_M1_LAB_PROFILE") => {{
-                if cut("long-ok") || cut("long-counter") { Some("uninterrupted-300-v1") }
+                if cut("ten-ok") || cut("ten-counter") { Some("uninterrupted-600-v1") }
+                else if cut("long-ok") || cut("long-counter") { Some("uninterrupted-300-v1") }
                 else if cut("long-profile") { Some("unknown-profile") }
                 else { Some("uninterrupted-60-v1") }
             }};
@@ -3139,14 +3140,14 @@ mod calibration_stages {
             if cut("reference-io") { Err(Refusal::PitTimeout) } else { Ok(()) }
         }
         fn lab_stamp() -> u64 {
-            assert!(cut("long-ok") || cut("long-counter"));
+            assert!(cut("long-ok") || cut("long-counter") || cut("ten-ok") || cut("ten-counter"));
             CLOCK.fetch_add(1_000_000, Ordering::SeqCst)
         }
         fn lab_count_latch() -> (u64, u64, u16) {
-            assert!(cut("long-ok") || cut("long-counter"));
+            assert!(cut("long-ok") || cut("long-counter") || cut("ten-ok") || cut("ten-counter"));
             let t = CLOCK.fetch_add(800, Ordering::SeqCst);
             let count = (t * PIT_HZ / 2_000_000_000) as u16;
-            (t - 25, t + 25, if cut("long-counter") { 14 } else { 0u16.wrapping_sub(count) })
+            (t - 25, t + 25, if cut("long-counter") || cut("ten-counter") { 14 } else { 0u16.wrapping_sub(count) })
         }
         pub(super) fn bounds() {
             use std::cell::Cell;
@@ -3252,8 +3253,8 @@ mod calibration_stages {
             let outcome = timer_calibrate();
             let published = (BUS_HZ.load(SeqCst), TSC_HZ.load(SeqCst));
             let log = super::LOG.with(|log| log.borrow().clone());
-            if stage == "ok" || stage == "ordinary" || stage == "long-ok" {
-                if stage == "long-ok" {
+            if stage == "ok" || stage == "ordinary" || matches!(stage, "long-ok" | "ten-ok") {
+                if matches!(stage, "long-ok" | "ten-ok") {
                     assert!(published.1.abs_diff(2_000_000_000) <= 500);
                     assert_ne!(published.1, 80_000_000 * PIT_HZ / 47_727);
                 }
@@ -3268,7 +3269,7 @@ mod calibration_stages {
                 assert!(!CALIBRATED.load(SeqCst));
             }
             if let Some((i, captured)) = expected {
-                assert_eq!(log, [format!("[SERVO] calibration_failure stage={stage} i={i} captured={captured}")]);
+                assert_eq!(log, [format!("[SERVO] calibration_failure stage={} i={i} captured={captured}", if stage == "ten-counter" { "long-counter" } else { stage })]);
             } else {
                 assert!(log.is_empty(), "{stage}");
             }
@@ -3292,6 +3293,9 @@ mod calibration_stages {
         verify("long-ok", None);
         for stage in ["long-counter", "long-profile"] { verify(stage, Some((3,384))); }
         println!("LONG_PATH success=1 refused=2 real_io=0");
+        verify("ten-ok", None);
+        verify("ten-counter", Some((3,384)));
+        println!("TEN_CLOCK success=1 refused=1 real_io=0");
     }
     #[test]
     fn long_reference_encloses_known_rates_and_rejects_inconsistent_reads() {

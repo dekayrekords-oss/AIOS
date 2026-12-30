@@ -6,21 +6,21 @@ test "$1" = "package" -o "$1" = "simulation"
 test "$PWD" = "$GITHUB_WORKSPACE"
 src=tests/robot-stability
 echo "6b1f237fcc7424a3fb9c09b54966a823b670f2ff7d050420e1c9adb891989582  $src/turns.sh" | sha256sum --check
-echo "c0b4e529e8c86114101119e2157d3471b6ccd6169b41ff77f81ff98fa8bca2cd  $src/inputs.sha256" | sha256sum --check
+echo "48af1966c3563f050145d3e6d2e878be93ae4c0b508e0abd34339b46fa27081a  $src/inputs.sha256" | sha256sum --check
 # Use exactly the verified compiler and program inventory steps from the
 # prior branch. Stop before the other matrix arms and keep their workdir.
 test -z "${AIOS_B146_SIM_PIT+x}"
 export AIOS_B146_SIM_PIT=paced-40ms-v2
 test -z "${MEOW_OS_M1_LAB_PROFILE+x}"
 if [[ "$1" = package ]]; then
-    export MEOW_OS_M1_LAB_PROFILE=uninterrupted-300-v1
+    export MEOW_OS_M1_LAB_PROFILE=uninterrupted-600-v1
 else
     export MEOW_OS_M1_LAB_PROFILE=uninterrupted-60-v1
 fi
 source <(sed -n '8,17p;20,57p' "$src/turns.sh")
 unset AIOS_B146_SIM_PIT MEOW_OS_M1_LAB_PROFILE
 if [[ "$1" = package ]]; then
-    echo "M1_BUILD profile=uninterrupted-300-v1 windows=300000 replies=7500"
+    echo "M1_BUILD profile=uninterrupted-600-v1 windows=600000 replies=15000"
 else
     echo "M1_BUILD profile=uninterrupted-60-v1 windows=60000 replies=1500"
 fi

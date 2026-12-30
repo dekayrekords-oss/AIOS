@@ -36,20 +36,27 @@ pub const FIVE_MINUTES: bool = match option_env!("MEOW_OS_M1_LAB_PROFILE") {
     Some(name) => matches!(name.as_bytes(), b"uninterrupted-300-v1"),
     None => false,
 };
-pub const SERVO_COUNT: usize = if FIVE_MINUTES { 300_000 } else { 60_000 };
+pub const TEN_MINUTES: bool = match option_env!("MEOW_OS_M1_LAB_PROFILE") {
+    Some(name) => matches!(name.as_bytes(), b"uninterrupted-600-v1"),
+    None => false,
+};
+pub const SERVO_COUNT: usize = if TEN_MINUTES { 600_000 } else if FIVE_MINUTES { 300_000 } else { 60_000 };
 pub const SERVO_NS: u64 = SERVO_COUNT as u64 * MS;
-const CLOCK_BITS: u32 = if FIVE_MINUTES { 44 } else { 48 };
+const CLOCK_BITS: u32 = if FIVE_MINUTES || TEN_MINUTES { 44 } else { 48 };
 const _: () = assert!(SERVO_COUNT < (1usize << (64 - CLOCK_BITS))
-    && SERVO_COUNT % 1000 == 0 && SERVO_COUNT / 1000 <= 300);
-pub const NETWORK_WORDS: usize = if FIVE_MINUTES { 46 } else { 16 };
+    && SERVO_COUNT % 1000 == 0 && SERVO_COUNT / 1000 <= 600);
+pub const NETWORK_WORDS: usize = if TEN_MINUTES { 86 } else if FIVE_MINUTES { 46 } else { 16 };
+const _: () = assert!((NETWORK_WORDS - 16) % 10 == 0
+    && (NETWORK_WORDS - 16) * 8 + 60 >= SERVO_COUNT / 1000);
 pub type NetworkCounts = Page<NETWORK_WORDS>;
 
 // One byte per second in each of the ten existing words. Seconds
 // 0, 10 and 20 occupy the three low bytes of word 2. The next three bytes hold
 // seconds 30, 40 and 50. The top two bytes stay zero.
 // Keep full-width totals and tail metadata in their original words.
-// The longer profile appends 30 contiguous little-endian words at 16..46.
-// These contain seconds 60..300 in order, eight independent bins per word.
+// Extra seconds start at word 16, packed eight per little-endian word.
+// The ten-minute profile appends seven whole ten-word packets. Only the
+// first 540 bytes are bins. The remaining 20 bytes must stay zero.
 #[cfg(not(target_os = "uefi"))]
 pub fn record_second(counts: &mut [u64;NETWORK_WORDS], second: u64) -> Option<()> {
     if second >= SERVO_NS / (1000 * MS) { return None; }
@@ -72,9 +79,9 @@ pub fn stimulus(seq: u64, servo: bool) -> u64 {
 const _: () = assert!(core::mem::size_of::<ModelStats>() <= 512
     && 512 + core::mem::size_of::<NetworkCounts>() <= 4096);
 
-// Both lengths leave half a page at the tail. Record the slow reads
-// in the otherwise unused final 2048 bytes, at the same base and
-// inside this bounded grant. Only this simulated profile maps ServoLog.
+// The 600,000 rows end exactly on a page boundary. Allocate a final
+// page for the read and poll records and leave its last 2048 bytes unused.
+// The two shorter profiles fit both records in the last half-page.
 pub const READ_PEAKS: usize = 16;
 #[repr(C)]
 // Keep the original count at word zero and use the six spare seal words.
@@ -83,7 +90,7 @@ const _: () = assert!(core::mem::size_of::<Page<15>>() == 128
     && core::mem::size_of::<Page<7>>() == 64
     && core::mem::offset_of!(ServoLog, 1) == 64 * SERVO_COUNT
     && core::mem::size_of::<ServoLog>() == 64 * SERVO_COUNT + 1088
-    && SERVO_PAGES == if FIVE_MINUTES { 4689 } else { 939 });
+    && SERVO_PAGES == if TEN_MINUTES { 9377 } else if FIVE_MINUTES { 4689 } else { 939 });
 
 #[cfg(not(target_os = "uefi"))]
 #[derive(Default)]
@@ -162,7 +169,7 @@ pub struct PollLog([Page<15>; POLL_PEAKS], Page<7>);
 const POLL_OFFSET: usize = 4096 + core::mem::size_of::<ServoLog>();
 const _: () = assert!(POLL_OFFSET % core::mem::align_of::<PollLog>() == 0
     && core::mem::size_of::<PollLog>() == 960
-    && POLL_OFFSET + 960 == SERVO_PAGES as usize * 4096);
+    && POLL_OFFSET + 960 + if TEN_MINUTES { 2048 } else { 0 } == SERVO_PAGES as usize * 4096);
 
 impl PollLog {
     /// # Safety
@@ -303,7 +310,7 @@ pub fn rehearse_timing() -> Option<()> {
 }
 
 pub const SERVO_PAGES:u64 = 1 + (core::mem::size_of::<ServoLog>() as u64).div_ceil(4096);
-const _: () = assert!(SERVO_PAGES <= if FIVE_MINUTES { 4689 } else { 1024 });
+const _: () = assert!(SERVO_PAGES <= if TEN_MINUTES { 9377 } else if FIVE_MINUTES { 4689 } else { 1024 });
 impl ServoLog {
     // After mapping, before READY, the single controller still owns every
     // revision. A zero read() alone would also accept a busy writer. Test
@@ -355,7 +362,7 @@ impl ServoLog {
     }
 
     // Only for this bounded simulated run. Keep the timestamps absolute
-    // and exact in nanoseconds. For five minutes use 44 clock bits and
+    // and exact in nanoseconds. For longer profiles use 44 clock bits and
     // 20 identity bits in the first three words (over four hours from boot).
     // Other clocks keep 48 bits. Refuse any field that would truncate.
     #[cfg(not(target_os = "uefi"))]

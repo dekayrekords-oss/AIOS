@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "f35449c9dec3d980f3762ac0a527046fd588be3e2b31387097c4c97ec4b0dd7f  telemetry.rs" | sha256sum --check
+echo "35494953683eec3511d2f190b1173cc2c7f271f4e413e202a7307bccb33874bf  telemetry.rs" | sha256sum --check
 export LAB_COUNT_CAPTURE="$out/count_latch.rs"
 export LAB_EDGE_WAIT="$out/edge_wait.rs"
 export LAB_FREQ_POLICY="$out/frequency_policy.rs"
@@ -360,7 +360,7 @@ assert "const WINDOW: u16 = 47_727;" in pit and "for (i, pair) in samples.iter_m
 assert pit.index("lab_pit_wait(WINDOW, prior.1,")<pit.index("if remaining == 0")<pit.index('lab_choose_clock(samples).ok_or_else(|| lab_reject("phase-agreement", 3, 384, bad))?')<pit.index("pit_wait(CAL_WINDOW_TICKS)")<pit.index('option_env!("AIOS_B146_SIM_PIT")')<pit.index('Some("paced-40ms-v2") if remaining != 0')<pit.index("BUS_HZ.store(bus_hz,")
 assert "None => (bus_hz, tsc_hz)," in pit and "}, 200_000);" in app
 package=Path("package.sh").read_text()
-assert package.index('if [[ "$1" = package ]]; then') < package.index('export MEOW_OS_M1_LAB_PROFILE=uninterrupted-300-v1') < package.index('export MEOW_OS_M1_LAB_PROFILE=uninterrupted-60-v1')
+assert package.index('if [[ "$1" = package ]]; then') < package.index('export MEOW_OS_M1_LAB_PROFILE=uninterrupted-600-v1') < package.index('export MEOW_OS_M1_LAB_PROFILE=uninterrupted-60-v1')
 assert package.index('test -z "${MEOW_OS_M1_LAB_PROFILE+x}"') < package.index("export MEOW_OS_M1_LAB_PROFILE=uninterrupted-60-v1") < package.index("source <(sed") < package.index("unset AIOS_B146_SIM_PIT MEOW_OS_M1_LAB_PROFILE")
 assert package.index('test -z "${AIOS_B146_SIM_PIT+x}"')<package.index("export AIOS_B146_SIM_PIT=paced-40ms-v2")<package.index("source <(sed")<package.index("unset AIOS_B146_SIM_PIT")
 dispatch=app[app.index("pub extern \"C\" fn apic_irq_dispatch("):]
@@ -475,6 +475,7 @@ grep -Fq 'CLOCK_PORT cap=200000 valid=1 rejected=5 real_io=0' "$out/wire.log"
 grep -Fq 'PHASE_ORACLE ratios=3744 observations=479232 flags=bounded' "$out/wire.log"
 grep -Fq 'PHASE_REFUSAL early=true overflow=true reversal=true incomplete=true' "$out/wire.log"
 grep -Fq 'LONG_PATH success=1 refused=2 real_io=0' "$out/wire.log"
+grep -Fq 'TEN_CLOCK success=1 refused=1 real_io=0' "$out/wire.log"
 grep -Fq 'LONG_BOUNDS timelines=52 refused=15 real_io=0' "$out/wire.log"
 grep -Fq 'CALIBRATION_PATH cuts=15 ordinary=2 success=1 real_io=0' "$out/wire.log"
 grep -Fq 'PHASE_IO exact=5 real_io=0' "$out/wire.log"
@@ -571,6 +572,10 @@ mod observation_window;
 use slide_page::{MS, NetworkCounts, PollLog, ServoLog, SERVO_COUNT, SERVO_NS, SERVO_PAGES};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 
+const TEN:bool=matches!(env!("MEOW_OS_M1_LAB_PROFILE").as_bytes(),b"uninterrupted-600-v1");
+const N:usize=if TEN {600_000} else {300_000};
+const WORDS:usize=if TEN {86} else {46};
+
 fn sample(t: u64) -> [u64; 15] {
     let ns = (1u64 << 43) + MS * t;
     [t, ns, ns+1, ns+2, ns+3, 480_000, (-160i64) as u64, 255, t-1,
@@ -578,8 +583,9 @@ fn sample(t: u64) -> [u64; 15] {
 }
 
 fn log_checks() {
-    assert!(slide_page::FIVE_MINUTES);
-    assert_eq!((SERVO_COUNT, SERVO_NS, SERVO_PAGES), (300_000, 300_000_000_000, 4689));
+    assert_eq!(slide_page::FIVE_MINUTES,!TEN);
+    assert_eq!(slide_page::TEN_MINUTES,TEN);
+    assert_eq!((SERVO_COUNT,SERVO_NS,SERVO_PAGES), (N,N as u64*MS,if TEN {9377} else {4689}));
     let size = SERVO_PAGES as usize * 4096;
     let layout = Layout::from_size_align(size + 4096, 4096).unwrap();
     // Private aligned zero mapping plus an independent tail guard.
@@ -589,6 +595,10 @@ fn log_checks() {
     unsafe {
         ptr.write_bytes(0x41, 4096);
         ptr.add(size).write_bytes(0xb2, 4096);
+        let wrong=if TEN {4689} else {9377};
+        assert!(ServoLog::mapped(addr,wrong*4096).is_none());
+        assert!(PollLog::mapped(addr,wrong*4096).is_none());
+        if TEN { ptr.add(size-2048).write_bytes(0x33,2048); }
         for (p, n) in [(addr+1,size),(addr,size-4096),(addr,size+4096),(addr,939*4096)] {
             assert!(ServoLog::mapped(p,n).is_none());
             assert!(PollLog::mapped(p,n).is_none());
@@ -596,7 +606,7 @@ fn log_checks() {
         let log = ServoLog::mapped(addr,size).unwrap();
         let polls = PollLog::mapped(addr,size).unwrap();
         assert!(log.virgin(polls));
-        assert!(log.output(0).is_none() && log.output(300_001).is_none());
+        assert!(log.output(0).is_none() && log.output(N as u64+1).is_none());
         for (field, bits) in [(1,44),(2,44),(3,44),(4,48),(5,32),(6,15),(7,8),(8,20),
                               (9,48),(10,48),(11,20),(12,16),(13,24),(14,16)] {
             let mut row = sample(1);
@@ -604,17 +614,18 @@ fn log_checks() {
             assert!(ServoLog::put(log.output(1).unwrap(),1,&row).is_none());
             assert!(log.row(0).is_none());
         }
-        for t in 1..=300_000 {
+        for t in 1..=N as u64 {
             let row = log.output(t).unwrap();
             let data = sample(t);
             ServoLog::put(row,t,&data).unwrap();
             assert!(ServoLog::put(row,t,&data).is_none());
         }
         assert!(!log.virgin(polls));
-        for i in 0..300_000 {
+        for i in 0..N {
             assert_eq!(log.row(i),Some(sample(i as u64+1)));
         }
-        assert!(log.row(300_000).is_none());
+        assert!(log.row(N).is_none());
+        if TEN { assert!(std::slice::from_raw_parts(ptr.add(size-2048),2048).iter().all(|&b| b==0x33)); }
         assert!(std::slice::from_raw_parts(ptr,4096).iter().all(|&b| b==0x41));
         assert!(std::slice::from_raw_parts(ptr.add(size),4096).iter().all(|&b| b==0xb2));
         dealloc(ptr,layout);
@@ -623,25 +634,30 @@ fn log_checks() {
 
 fn inference_checks() {
     use observation_window::Window;
+    assert!(Window::configured(true,true,MS,Some("uninterrupted-600-v1 ")).is_none());
     assert!(Window::configured(true,true,MS,Some("uninterrupted-300-v1 ")).is_none());
     for fast in [false,true] {
         let gate = Window::configured(true,fast,MS,option_env!("MEOW_OS_M1_LAB_PROFILE")).unwrap();
         assert_eq!(gate.permits(6100*MS,6200*MS),fast);
         assert!(!gate.permits(0,6100*MS) && !gate.permits(6200*MS,6199*MS));
     }
-    let mut a = [0u64; 46];
+    let mut a = [0u64; WORDS];
     let gate = Window::configured(true,true,MS,option_env!("MEOW_OS_M1_LAB_PROFILE")).unwrap();
-    for i in 0..7500 {
+    for i in 0..N as u64/40 {
         let t = MS + i * 40 * MS;
         assert!(gate.permits(t,t+2*MS));
         slide_page::record_second(&mut a,i/25).unwrap();
     }
     assert_eq!(&a[2..12],&[0x191919191919;10]);
-    assert_eq!(&a[16..],&[0x1919191919191919;30]);
+    let extra:Vec<u8>=a[16..].iter().flat_map(|n| n.to_le_bytes()).collect();
+    let used=N/1000-60;
+    assert_eq!(extra.len()-used,if TEN {20} else {0});
+    assert!(extra[..used].iter().all(|&b| b==25));
+    assert!(extra[used..].iter().all(|&b| b==0));
     assert_eq!((&a[..2],&a[12..16]),(&[0u64;2][..],&[0u64;4][..]));
     assert!(std::mem::size_of::<NetworkCounts>() <= 4096-512);
-    for s in 0..300u64 {
-        let mut one = [0u64;46];
+    for s in 0..N as u64/1000 {
+        let mut one = [0u64;WORDS];
         let ix = if s < 60 { 16 + 8*(s%10) + s/10 } else { 128 + s-60 };
         for _ in 0..255 { slide_page::record_second(&mut one,s).unwrap(); }
         let before=one;
@@ -652,7 +668,7 @@ fn inference_checks() {
         }
     }
     let before = a;
-    assert!(slide_page::record_second(&mut a,300).is_none());
+    assert!(slide_page::record_second(&mut a,N as u64/1000).is_none());
     assert!(slide_page::record_second(&mut a,u64::MAX).is_none());
     assert_eq!(a,before);
 }
@@ -690,11 +706,174 @@ fn replay() {
     }
     assert_eq!(holes,[2176,3376,3377,17401,39536,57119]);
 }
+// All control and timing logic below comes from the same verified image inputs.
+// The test substitutes ordinary memory for the read-only lease and synthetic
+// timestamps for a scheduler. It does not measure the running host's jitter.
+mod armed {
+    use crate::slide_page::{Window, MS, SERVO_NS};
+    use std::sync::atomic::AtomicU64;
+    const SHM_PROT_READ: u64 = 1;
+    #[repr(align(4096))]
+    struct Mapping([AtomicU64;512]);
+    impl Mapping {
+        fn map(id:u64, mode:u64) -> Result<Self,()> {
+            assert_eq!((id,mode),(7,SHM_PROT_READ));
+            let m=Self(std::array::from_fn(|_| AtomicU64::new(0)));
+            window(&m).unwrap().publish(&[MS,MS+SERVO_NS,1,0]);
+            Ok(m)
+        }
+        fn base(&self) -> usize { self.0.as_ptr() as usize }
+        fn mapped_len(&self) -> usize { 4096 }
+    }
+    mod sys { pub fn clock_ns() -> u64 { 1 } }
+    mod userlib { pub fn sleep_ticks(_:u64) { panic!("unexpected sleep") } }
+    include!(env!("ARM_LEASE_SOURCE"));
+}
+
+// Repeat the five measured delays once per minute on ONE release grid.
+// Track both holes of the long wake but issue one command with a hold.
+// Inject a separate final-slot loss with no remaining legal command.
+fn continuous() {
+    use slide_control::{Advice, Rail, HOLD};
+    use timing::Release;
+    let lease = armed::Lease::open(7,||{}).unwrap();
+    assert!(lease.servo());
+    let mut rail=Rail::new();
+    let mut due=lease.arm;
+    let mut holes=Vec::new();
+    let mut last=0;
+    let mut resumed=0;
+    let mut held=0;
+    let mut after_hold=false;
+    while due < lease.end {
+        let first=(due-lease.arm)/MS;
+        let delay=match first%60_000 {
+            2176=>1421245,3376=>2922844,17401=>1646185,39536=>1299522,57119=>1412741,
+            _ if first==599999 => MS, _=>0,
+        };
+        let wake=due+delay;
+        if !lease.live(wake) {
+            assert_eq!((first,wake),(599999,lease.end));
+            assert!(lease.live(wake-1) && !lease.live(wake+1));
+            holes.push(first);
+            break;
+        }
+        let e=Release::at(due,wake).unwrap();
+        let issued=(wake-lease.arm)/MS;
+        assert_eq!(e.skipped,issued-first);
+        assert_eq!(e.next_ns,lease.arm+(issued+1)*MS);
+        assert!(Release::at(e.next_ns,wake).is_none());
+        holes.extend(first..issued);
+        if last!=0 {
+            let a=Advice{seq:rail.tick,tick:rail.tick,sensed:last,finished:last+1,offset:0};
+            assert_eq!(rail.accept_servo(a,wake),wake-last<=2*MS);
+        }
+        rail.step_servo(wake,e.skipped,160);
+        if e.skipped!=0 {
+            assert_eq!(rail.speed,0);
+            assert_ne!(rail.data[5]&HOLD,0);
+            held+=1;
+        }
+        if after_hold {
+            assert_eq!(rail.data[5]&HOLD,0);
+            resumed+=1;
+        }
+        after_hold=e.skipped!=0;
+        last=wake;
+        due=e.next_ns;
+    }
+    let mut expected=Vec::new();
+    for m in 0..10 {
+        expected.extend([2176,3376,3377,17401,39536,57119].map(|n| m*60_000+n));
+    }
+    expected.push(599999);
+    assert_eq!(holes,expected);
+    assert_eq!((rail.tick,held,resumed),(599939,50,50));
+    assert_eq!(rail.tick+holes.len() as u64,SERVO_COUNT as u64);
+    assert!(Release::at(u64::MAX-MS,u64::MAX).is_none());
+    println!("SLOT_REPLAY scheduled=600000 issued=599939 gaps=60 held=50 resumed=50 expired=1");
+}
+
+// Absolute read brackets from the five waking iterations of run 52649624679.
+// Each lost release has its OWN end deadline. Attribute only when the enclosing
+// calls bracket both samples and the deadline is strictly inside a phase.
+fn poll_boundaries() {
+    const HZ:u128=2_300_031_243;
+    const ARM:u64=5_574_931_706;
+    fn ns(t:u64)->u64 { (t as u128*1_000_000_000/HZ) as u64 }
+    fn at(n:u64)->u64 { (n as u128*HZ).div_ceil(1_000_000_000).try_into().unwrap() }
+    fn phase([due,wake,b,prior,c,enter,exit]:[u64;7],deadline:u64) -> Option<u8> {
+        if !(b<=c && c<enter && enter<=exit && ns(b)<=prior && prior<=ns(c)
+            && ns(c)<due && due<deadline && deadline<=wake && ns(enter)<=wake && wake<=ns(exit)) {
+            return None;
+        }
+        let t=at(deadline);
+        if c<t && t<enter { Some(1) } else if enter<t && t<exit { Some(2) } else { None }
+    }
+    let mut crossed=Vec::new();
+    for row in [
+        [7750931706,7752352951,17825764464,7750227262,17825765632,17830651124,17830657150],
+        [8950931706,8953854550,20586499216,8950530824,20586503060,20590699394,20594182540],
+        [22975931706,22977577891,52844862298,22975715562,52844865012,52845157016,52849193832],
+        [45110931706,45112231228,103755431328,45110444953,103755435328,103759536708,103759546134],
+        [62693931706,62695344447,144197728112,62693813467,144197732412,144201248298,144201256338],
+    ] {
+        let [due,wake,_,_,_,_,_]=row;
+        assert_eq!((due-ARM)%MS,0);
+        let e=timing::Release::at(due,wake).unwrap();
+        for j in 0..e.skipped {
+            let deadline=due+(j+1)*MS;
+            assert!(ns(at(deadline)-1)<deadline && ns(at(deadline))==deadline);
+            let kind=phase(row,deadline).unwrap();
+            for d in [deadline-1000,deadline+1000] { assert_eq!(phase(row,d),Some(kind)); }
+            crossed.push(((due-ARM)/MS+j,kind));
+            for (i,bad) in [(3,ns(row[2])-1),(3,ns(row[4])+1),(6,row[4]),(5,at(deadline)),(1,ns(row[6])+1)] {
+                let mut corrupt=row;
+                corrupt[i]=bad;
+                assert_eq!(phase(corrupt,deadline),None);
+            }
+        }
+    }
+    assert_eq!(crossed,[(2176,1),(3376,1),(3377,2),(17401,2),(39536,1),(57119,1)]);
+    println!("POLL_REPLAY wakes=5 between_reads=4 inside_read=2 attribution=unresolved");
+}
+
+// Counter deltas describe whole sample intervals, never the exact delay
+// inside an enclosed control slot. Preserve zeros, partial overlap and resets.
+fn counter_controls() {
+    #[derive(PartialEq,Debug)]
+    enum Evidence { Invalid, Partial, NoUpdate, EnclosedDelta(u64) }
+    use Evidence::*;
+    fn evidence(a:(u64,u64),b:(u64,u64),slot:u64)->Evidence {
+        if a.0>=b.0 || a.1>b.1 || slot.checked_add(MS).is_none() { return Invalid; }
+        if a.0>slot || b.0<slot+MS { return Partial; }
+        if a.1==b.1 { NoUpdate } else { EnclosedDelta(b.1-a.1) }
+    }
+    let a=(MS-1,13);
+    let b=(2*MS,13);
+    let c=(3*MS,13+1_734_000);
+    assert_eq!(evidence(a,b,MS),NoUpdate);
+    assert_eq!(evidence(b,c,MS),Partial);
+    assert_eq!(evidence(a,c,MS),EnclosedDelta(1_734_000));
+    assert_eq!(evidence((MS,13),(2*MS-1,99),MS),Partial);
+    assert_eq!(evidence(b,(3*MS,2),2*MS),Invalid);
+    assert_eq!(evidence(a,b,u64::MAX),Invalid);
+    assert_eq!(evidence(b,a,MS),Invalid);
+    println!("SCHED_REPLAY delayed=1 partial=2 zero=1 invalid=3 causal_credit=0");
+}
+
 fn main() {
     log_checks();
     inference_checks();
     replay();
-    println!("FIVE_MINUTE_HOST rows=300000 bins=300 replies=7500 pages=4689 recovered=5 missed_reference=6");
+    if TEN {
+        continuous();
+        poll_boundaries();
+        counter_controls();
+        println!("TEN_MINUTE_HOST rows=600000 bins=600 replies=15000 pages=9377");
+    } else {
+        println!("FIVE_MINUTE_HOST rows=300000 bins=300 replies=7500 pages=4689 recovered=5 missed_reference=6");
+    }
 }
 FIVE
 )
@@ -702,5 +881,12 @@ MEOW_OS_M1_LAB_PROFILE=uninterrupted-300-v1 rustc --edition=2021 -Dwarnings "${f
     --extern "aios_bus=$out/libaios_bus.rlib" five.rs -o "$out/five"
 "$out/five" | tee "$out/five.log"
 grep -Fxq "FIVE_MINUTE_HOST rows=300000 bins=300 replies=7500 pages=4689 recovered=5 missed_reference=6" "$out/five.log"
+MEOW_OS_M1_LAB_PROFILE=uninterrupted-600-v1 rustc --edition=2021 -Dwarnings "${flags[@]}" \
+    --extern "aios_bus=$out/libaios_bus.rlib" five.rs -o "$out/ten"
+"$out/ten" | tee "$out/ten.log"
+grep -Fxq "TEN_MINUTE_HOST rows=600000 bins=600 replies=15000 pages=9377" "$out/ten.log"
+grep -Fxq "SLOT_REPLAY scheduled=600000 issued=599939 gaps=60 held=50 resumed=50 expired=1" "$out/ten.log"
+grep -Fxq "POLL_REPLAY wakes=5 between_reads=4 inside_read=2 attribution=unresolved" "$out/ten.log"
+grep -Fxq "SCHED_REPLAY delayed=1 partial=2 zero=1 invalid=3 causal_credit=0" "$out/ten.log"
 check_inputs
 echo "752 inputs verified after $1"
