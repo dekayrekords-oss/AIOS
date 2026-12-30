@@ -1105,6 +1105,25 @@ pub mod selected {
         caller: Channel,
     }
 
+    /// Minimal application endpoint for a document viewer or local indexer.
+    /// It has no chooser, write right, directory enumeration or raw broker.
+    pub struct Reader<'a>(Request<'a>);
+
+    impl<'a> Request<'a> {
+        pub fn into_reader(self) -> Reader<'a> { Reader(self) }
+    }
+
+    impl Reader<'_> {
+        pub fn selected(&self, id: Grant) -> Result<Card> {
+            self.0.describe(id, Right::Read)
+        }
+
+        pub fn read(&mut self, id: Grant, expected: Revision,
+                    cancel: impl FnMut() -> bool) -> Result<Document> {
+            self.0.read(id, expected, 128, cancel)
+        }
+    }
+
     fn name(raw: &[u8], prefix: usize) -> Result<&str> {
         if raw.is_empty() || raw.len() > 255usize.saturating_sub(prefix) {
             return Err(Fault::Invalid);
