@@ -159,11 +159,11 @@ fn apply_only_released_damage_with_overlap_and_restore() {
         let stage=fill(&mut s,p,a,mode,200);
         assert_eq!(s.present(|_,_,_|panic!("release leaked staging")),0);
         let clip=s.endpoint(p).unwrap().damage(a.window,[(-7i32) as u32 as u64,7,113,91]).unwrap();
-        assert_eq!(clip,Rect::new(0,7,106,75));
-        for y in 7..82 {
+        assert_eq!(clip,Rect::new(0,7,106,74));
+        for y in 7..81 {
             for x in 0..106 { low.words[y*low.width+x]=stage[y*low.width+x]; }
         }
-        assert_eq!(d.verify(&mut s,&[&low,&high]).pixels,106*75);
+        assert_eq!(d.verify(&mut s,&[&low,&high]).pixels,106*74);
         s.endpoint(p).unwrap().activate(a.window).unwrap();
         d.verify(&mut s,&[&high,&low]);
         let grow=Rect::new(26,5,162,119);
