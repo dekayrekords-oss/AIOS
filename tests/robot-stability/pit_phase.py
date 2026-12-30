@@ -126,7 +126,8 @@ def audit(h, rows):
             ceil(upper), excluded, wraps, *left, *right)
 
 
-EXPECTED = [[300,9774667,4491529254,4491529460,4491526051,4491533840,0,149,22,227,3,228],[600,9774724,4491526854,4491527215,4491525235,4491533649,0,149,84,187,81,256],[1800,9774655,4491531177,4491531386,4491532123,4491533103,334484,149,45,199,27,218]]
+# The normalized down-counter starts at 0. The first decrement wraps.
+EXPECTED = [[300,9774667,4491529254,4491529460,4491526051,4491533840,0,150,22,227,3,228],[600,9774724,4491526854,4491527215,4491525235,4491533649,0,150,84,187,81,256],[1800,9774655,4491531177,4491531386,4491532123,4491533103,334484,150,45,199,27,218]]
 
 
 class PhaseTests(unittest.TestCase):
@@ -141,6 +142,19 @@ class PhaseTests(unittest.TestCase):
             actual = audit(h, rows)
             self.assertEqual(list(actual), expected)
             print("PIT_CASE", *actual, flush=True)
+
+    def test_origin_is_irrelevant_to_elapsed_counts(self):
+        for h, rows in self.runs:
+            base, wraps = unwrap(h[1], rows)
+            self.assertEqual(wraps, (h[2]+65535)//65536)
+            seen = set()
+            for start in range(0,65535,255):
+                shifted = [(i,a,b,(d+start)%65536) for i,a,b,d in rows]
+                result, transitions = unwrap(h[1], shifted)
+                self.assertEqual(result, base)
+                self.assertEqual(transitions, (h[2]+65535-start)//65536)
+                seen.add(transitions)
+            self.assertEqual(seen, {149,150})
 
     def test_independent_phase_construction(self):
         for h, rows in self.runs:
