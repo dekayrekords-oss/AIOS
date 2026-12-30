@@ -128,14 +128,18 @@ pub(super) fn paint(buf:&mut [u32],size:Size,t:&mut Tree,page:usize)->bool{
         ok&=s.line(2*g,switch+3*g,a.shortcut,BASE);
     }else{
         let hint=match t.role{
-            Role::Dialog=>"Esc keeps current",
+            Role::Dialog=>"Decision required",
             Role::Composition=>"Enter inserts",
             Role::Editor=>"Shift + arrows",
             Role::Grid=>"Space toggles",
             _=>"Tab for actions",
         };
         ok&=s.line(g,switch+g,hint,INK);
-        if t.modal{ok&=s.line(g,switch+3*g,"Esc to return",SOFT);}
+        if t.modal{
+            let hint=if t.actions.iter().any(|a|a.requires_chord){"Ctrl Enter confirms"}
+                else if t.role==Role::Composition{"Esc cancels text"}else{"Tab to cancel save"};
+            ok&=s.line(g,switch+3*g,hint,SOFT);
+        }
     }
     s.fill(0,bottom,w,4*g,PANEL);
     let nav=if wide{"Tab   Next action     Shift Tab   Back"}else{"Tab / Shift Tab"};

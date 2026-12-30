@@ -66,6 +66,7 @@ pub enum Request<'a>{Key(u16,u8),Preedit(&'a str),Commit,Cancel}
 
 pub struct Reader<'a>{
     desk:&'a mut Desk,selected:usize,page:usize,clip:String,preedit:Option<String>,
+    geometry:Option<Size>,
     shown:Option<(usize,Vec<Action>,usize)>,feedback:Option<(&'static str,Live)>,
 }
 impl Desk {
@@ -75,7 +76,7 @@ impl Desk {
         if self.down{return Err(Fault::Busy);}
         self.invalidate();
         Ok(Reader{desk:self,selected:0,page:usize::MAX,clip:String::new(),preedit:None,
-            shown:None,feedback:None})
+            shown:None,geometry:None,feedback:None})
     }
 }
 impl Drop for Reader<'_>{
@@ -231,7 +232,7 @@ fn read_tree(d:&Desk,preedit:Option<&str>,clip:bool,selected:usize,
 impl Reader<'_>{
     fn reset(&mut self){
         self.desk.invalidate();self.shown=None;self.preedit=None;self.clip.clear();
-        self.feedback=None;self.selected=0;self.page=usize::MAX;
+        self.feedback=None;self.selected=0;self.page=usize::MAX;self.geometry=None;
     }
     pub fn disconnect(&mut self,h:&mut impl Cabinet,now:u64)->Result<Effect,Fault>{
         self.reset();
@@ -250,7 +251,9 @@ impl Reader<'_>{
         let result=self.desk.present_view(h,now,|owner,original|{
             if let Some(d)=owner{
                 let mut tree=read_tree(d,self.preedit.as_deref(),!self.clip.is_empty(),self.selected,self.feedback);
-                if !view::paint(&mut image,size,&mut tree,self.page){return 0;}
+                // A page number belongs to a layout, never to a document.
+                let page=if self.geometry==Some(size){self.page}else{usize::MAX};
+                if !view::paint(&mut image,size,&mut tree,page){return 0;}
                 finished=Some(tree);
             }
             // On owner loss the output is a fully blank page, never the last frame.
@@ -258,7 +261,7 @@ impl Reader<'_>{
         });
         if let Err(e)=result{self.reset();return Err(e);}
         let tree=finished.ok_or(Fault::Transfer)?;
-        self.selected=tree.focus;self.page=tree.page;
+        self.selected=tree.focus;self.page=tree.page;self.geometry=Some(size);
         self.shown=Some((serial,tree.actions.clone(),tree.pages));
         Ok(Presentation{tree,ticket:Ticket(serial)})
     }

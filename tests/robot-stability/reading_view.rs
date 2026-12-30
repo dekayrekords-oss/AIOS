@@ -334,13 +334,28 @@ fn composition_byte_limit_copy_limit_and_pagination(){
         send(&mut r,&mut v,Request::Preedit(&chunk)).unwrap();
         press(&mut r,&mut v,13,0);
     }
-    let tail=show(&mut r,&mut v).tree;
-    assert_eq!(tail.value,chunk.repeat(14));
+    let normal=show(&mut r,&mut v).tree;
+    assert_eq!((normal.page,normal.pages),(74,75));
+    assert_eq!(normal.value,chunk.repeat(14));
+    let small=Size::new(360,320,Scale::Double).unwrap();
+    let first=r.show(&mut v,10,small,|p|p.len()).unwrap();
+    let tail=first.tree;
+    assert_eq!(tail.value,normal.value);assert_eq!(tail.pages,225);
     assert!(tail.pages>80);assert_eq!(tail.page+1,tail.pages);
+    assert_eq!(r.input(&mut v,10,&first.ticket,Request::Key(91,ALT)),Ok(Effect::Shell));
+    let back=r.show(&mut v,10,small,|p|p.len()).unwrap();
+    assert_eq!(back.tree.page+2,tail.pages);
+    for _ in 0..2{
+        let ticket=r.show(&mut v,10,small,|p|p.len()).unwrap().ticket;
+        assert_eq!(r.input(&mut v,10,&ticket,Request::Key(93,ALT)),Ok(Effect::Shell));
+    }
+    assert_eq!(r.show(&mut v,10,small,|p|p.len()).unwrap().tree.page+1,tail.pages);
+    assert_eq!(show(&mut r,&mut v).tree,normal);
     press(&mut r,&mut v,91,ALT);
-    assert_eq!(show(&mut r,&mut v).tree.page+2,tail.pages);
+    assert_eq!(show(&mut r,&mut v).tree.page+2,normal.pages);
     for _ in 0..2{press(&mut r,&mut v,93,ALT);}
-    assert_eq!(show(&mut r,&mut v).tree.page+1,tail.pages);
+    assert_eq!(show(&mut r,&mut v).tree.page+1,normal.pages);
+    println!("READ_REFLOW width640=75 width360=225 caret=896 boundary=3584");
     let snapshot=v.image();
     send(&mut r,&mut v,Request::Preedit("x")).unwrap();
     assert_eq!(send(&mut r,&mut v,Request::Commit),Err(Fault::Service(Issue::Full)));
