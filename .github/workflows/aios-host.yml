@@ -1,5 +1,5 @@
 name: AIOS public host checks
-run-name: B141G · Recheck the camera age fix and cross build the controller
+run-name: B147 - MEOW OS client surfaces and software framebuffer proof
 'on':
   workflow_dispatch:
 permissions:
@@ -10,26 +10,26 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/robot-b141g-clock-20261227'
-    name: B141G host / ${{ matrix.check }}
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/servo-147-canvasrows'
+    name: B147 host / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        check: [host-tests, bridge-worker-kernel, physical-ranges, reservations]
+        check: [client-canvas]
     env:
       CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '3'
+      CARGO_BUILD_JOBS: '1'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
-      REVISION: desktop-boot
+      SOURCE_SHA: '23a9574140342e8c6bb55d0ff5747a9ecf4536b8'
+      RUST_BACKTRACE: "0"
     steps:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
+          ref: '23a9574140342e8c6bb55d0ff5747a9ecf4536b8'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -41,36 +41,182 @@ jobs:
           rustup show active-toolchain
           rustc -Vv
           test "$(rustc -V | cut -d' ' -f2)" = 1.98.0
-          echo "B141G portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Exercise 3024 timing traces and all 97 controller, vision and desktop tests
-        if: matrix.check == 'host-tests'
+          echo "B147 portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Verify and run the selected isolated check
         shell: bash
         run: |
           set -euo pipefail
-          for part in receipt-age host-tests; do
-            bash tests/robot-stability/run.sh "$part"
+          umask 077
+          test "$(id -u)" != 0
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          for var in RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS RUSTDOCFLAGS; do
+            test -z "${!var:-}"
           done
-      - name: Compile 33 programs, link UEFI and verify all 34 embeddings
-        if: matrix.check == 'bridge-worker-kernel'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in bridge-worker-kernel; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Train on procedural images and test 3480 obstruction sequences
-        if: matrix.check == 'physical-ranges'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in physical-ranges; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Exercise concurrent inference and ROS plus two simulated hours
-        if: matrix.check == 'reservations'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in concurrent endurance; do
-            bash tests/robot-stability/run.sh "$part"
-          done
+          proof="$(mktemp -d "$RUNNER_TEMP/check-XXXXXXXX")"
+          test "$(stat -c %a "$proof")" = 700
+          export CARGO_TARGET_DIR="$proof/target"
+          export CARGO_INCREMENTAL=0
+          export PROOF="$proof"
+          mkdir -m 700 "$CARGO_TARGET_DIR"
+          cat > "$proof/before.sha256" <<'BINDING'
+          43fe72589a197b86faab8b9c0c09435f57b5d18ceeb2443d37d6abfc1ed79599  .cargo/config.toml
+          ed2f6d8750996fbb3830b4228fd41f61489ccdbf15ddf5161dfbab405cf97afc  Cargo.lock
+          017f4e9fda4477cd3ce6d63bd7ed0b1b465647eb2f63239c527e3c58b1115488  Cargo.toml
+          73d7ac2249d7253c5d7464bfce71729c4f5c2175662ecca09153ab0633961727  desktop/text/src/lib.rs
+          4764c244745cc8174a9fea1e2a7fdd9ab2e76bf08f778f6b78b731cddfdd4099  desktop/text/src/surface.rs
+          8c299cb5afc4bfca979fa43cbfe54001bacf10fa4dcb7da61c0d5cbe05fc0213  drivers/ps2kbd/src/events.rs
+          ed9f5ad0f019a3662af11c7bf83f39081007aca1f6499d979ef4a46b3185982f  drivers/ps2kbd/src/lib.rs
+          99663967e47b883af78c625e4e62428e356cffa9e25b3881e21e63a403e3f36d  kernel/src/desktop/client_windows.rs
+          fe116412fd9007f76e961f5c6c8d8d473653d9deff12bd706819474894d74049  kernel/src/desktop/wm.rs
+          c8837fb16f58af19532a73f82c3fc03db507fca316888261ead63e5307c2f616  kernel/src/graphics/framebuffer.rs
+          74c07bf9db56c07595c131ff43a1a15a91e15cd79caf4951e3eacfdb23a14eb6  kernel/src/graphics/surface.rs
+          c49ad4dd6d7912683b9fd04f9955972bd7db1e89f9171296f06653fd7e7f00d6  rust-toolchain.toml
+          ffc8e76fd8ea1db4a88e3934c4f850e3f4f72b5b526deff301ebd39be5eb26ae  tests/robot-stability/desktop_host.py
+          d8b9a488dada0a8309d0d03f6244d17e2d844e6214c0348ae239c9fd04b3dcfb  tests/robot-stability/desktop_receipt.py
+          df90260d7452483609fb1b1540e5092a13cac62f6ef2862002903cac72ca8f91  tests/robot-stability/inputs.sha256
+          4880fd9417c2de4b27ccb6fccf2e2cbeeb668ae1b5e1aad906078c1142b09c10  tests/robot-stability/window_contract.rs
+          2f65ccb619b2a422cc2b1d49bd46ebb986090f5189cbde4500d117b54ab82c1f  tests/robot-stability/window_pixels.rs
+          BINDING
+          sha256sum --check "$proof/before.sha256"
+          git ls-files --stage -z | sha256sum | tee "$proof/index"
+          git ls-files -z | xargs -0 sha256sum > "$proof/source"
+          python3 -I -B - <<'PY'
+          import ast, hashlib, json, os, re, shutil, stat, subprocess as sp, sys
+          from pathlib import Path
+
+          root = Path.cwd()
+          proof = Path(os.environ["PROOF"])
+          target = Path(os.environ["CARGO_TARGET_DIR"])
+          source = root / "tests/robot-stability/desktop_host.py"
+          contents = source.read_bytes()
+          if hashlib.sha256(contents).hexdigest() != "ffc8e76fd8ea1db4a88e3934c4f850e3f4f72b5b526deff301ebd39be5eb26ae":
+              raise RuntimeError("wrong guard")
+          program = ast.parse(contents)
+          allow = {"need", "conflict", "census", "identity", "read", "sha", "git", "selection", "policy"}
+          functions = [d for d in program.body if isinstance(d, ast.FunctionDef) and d.name in allow]
+          if {d.name for d in functions} != allow or len(functions) != len(allow):
+              raise RuntimeError("missing guard")
+          exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"))
+          policy("host")
+          ids = identity(proof), identity(target)
+          need(not any(target.iterdir()) and target == proof / "target", "occupied target")
+          source_list = read(proof / "source")
+
+          def bound():
+              policy("host")
+              need(ids == (identity(proof), identity(target)), "target changed")
+              need(git("rev-parse", "HEAD").strip().decode() == os.environ["SOURCE_SHA"], "revision drift")
+              need(not git("status", "--porcelain", "--untracked-files=all"), "dirty source")
+              need(len(source_list.splitlines()) == 1032 and source_list == read(proof / "source"), "inventory")
+              sp.run(["sha256sum", "--check", "--quiet", "-"], input=source_list, check=True)
+
+          def run(label, argv, binary=None, invalid=None):
+              bound()
+              census(label, proof, 4096)
+              log = proof / (label + ".log")
+              if binary:
+                  need(binary == sha(read(Path(argv[0]))), "binary drift")
+              with log.open("xb") as stream:
+                  need(stat.S_IMODE(os.fstat(stream.fileno()).st_mode) == 0o600, "log mode")
+                  child = sp.run(argv, cwd=root, stdin=sp.DEVNULL if not invalid else None,
+                                 input=invalid[0].encode() if invalid else None, stdout=stream, stderr=sp.STDOUT)
+              bound()
+              if binary:
+                  need(binary == sha(read(Path(argv[0]))), "binary drift")
+              data = read(log)
+              print("PROOF_STEP", label, child.returncode, sha(data), flush=True)
+              if invalid:
+                  need(child.returncode == 1 and not Path(argv[-1]).exists(), "unexpected compiler outcome")
+                  errors = [json.loads(l) for l in data.splitlines()]
+                  reasons = [(z["code"]["code"],z["message"]) for z in errors if z.get("level")=="error" and z.get("code")]
+                  need(len(reasons)==1 and reasons[0][0]==invalid[1] and invalid[2] in reasons[0][1], "wrong rejection " + repr(reasons))
+                  print("REFUSAL", label, invalid[1], flush=True)
+                  return
+              if data:
+                  print(data.decode(), flush=True)
+              need(child.returncode == 0, "failed " + label)
+              return data.decode()
+
+          def names(text, prefix, count):
+              cases = re.findall(r"#\[test\]\s+fn (\w+)\(", text)
+              need(text.count("#[test]")==count and "#[ignore" not in text,"suite attributes")
+              selection(cases, count)
+              return [prefix + k for k in cases]
+
+          def tests(label, src, flags, expected):
+              count = len(expected)
+              selection(expected, count)
+              out = target / label
+              need(not out.exists(), "test target exists")
+              run("compile-"+label, ["rustc", "--edition=2021", "--test", *flags, str(src), "-o", str(out)])
+              pin = sha(read(out))
+              data = run("test-"+label, [str(out), "--test-threads=1"], pin)
+              cases = re.findall(r"^test (\S+) \.\.\. ok$", data, re.M)
+              need(sorted(cases)==sorted(expected), "test mismatch")
+              need(data.count(f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;")==1, "test verdict")
+              print("SUITE_OK", label, count, pin, flush=True)
+
+          modes = [("checked", ["-Copt-level=0", "-Coverflow-checks=yes"]), ("optimized", ["-Copt-level=3", "-Coverflow-checks=no"])]
+          suite=root/"tests/robot-stability/window_contract.rs"
+          pixels=root/"tests/robot-stability/window_pixels.rs"
+          wm_src=root/"kernel/src/desktop/wm.rs"
+          client_src=root/"kernel/src/desktop/client_windows.rs"
+          need("unsafe" not in read(client_src).decode(),"client module must remain safe Rust")
+          def logged(group, src, flags, expected, ignore=()):
+              out = target / group
+              need(not out.exists(), "occupied test")
+              selection(expected,len(expected))
+              run("compile-"+group, ["rustc","--edition=2021","--test",*flags,str(src),"-o",str(out)])
+              pin = sha(read(out))
+              log = run("test-"+group,[str(out),"--test-threads=1","--show-output"],pin)
+              cases = re.findall(r"^test (\S+) \.\.\. ok$", log, re.M)
+              ignored = re.findall(r"^test (\S+) \.\.\. ignored.*$", log, re.M)
+              need(sorted(cases)==sorted(expected) and sorted(ignored)==sorted(ignore),"case selection")
+              result = f"test result: ok. {len(expected)} passed; 0 failed; {len(ignore)} ignored; 0 measured; 0 filtered out;"
+              need(log.count(result)==1,"verdict "+group)
+              print("SUITE_OK",group,len(expected),pin)
+              return log
+
+
+          cases=names(read(suite).decode(),"contract::",8)+names(read(pixels).decode(),"window_pixels::",3)
+          cases+=names(read(wm_src).decode(),"wm::opaque_checks::",2)
+          for mode,flags in modes:
+              deps=["-L","dependency="+str(target)]
+              pins={}
+              for name,src in [("aios_text_render",root/"desktop/text/src/lib.rs"),
+                               ("aios_ps2kbd",root/"drivers/ps2kbd/src/lib.rs"),("desktop_clients",suite)]:
+                  lib=target/("lib"+name+"_"+mode+".rlib")
+                  need(not lib.exists() and all(sha(read(f))==h for f,h in pins.items()),"library dependency")
+                  run(mode+"-"+name,["rustc","--edition=2021","--crate-type=rlib","--crate-name",name,*flags,*deps,str(src),"-o",str(lib)])
+                  pins[lib]=sha(read(lib))
+                  if name=="desktop_clients":
+                      tests_flags=deps.copy()
+                  deps+=["--extern",name+"="+str(lib)]
+              logs=logged("canvas-"+mode,suite,flags+tests_flags,cases)
+              for marker in ("INPUT_ORDER cases=10 lost=0 duplicate=0","CLIENT_CLIP independent=960 high_bits=4",
+                             "CANVAS_REFERENCE formats=3 frames=33 stride=206 tail=19"):
+                  need(logs.splitlines().count(marker)==1,marker)
+              if mode=="checked":
+                  for label,statement,code,subject in [
+                      ("raw","let _ = c.server;","E0616","server"),
+                      ("forge","let _ = who.key;","E0616","key"),
+                      ("send","let _ = c.key(17,true,0);","E0599","key"),
+                      ("destroy","let lease=c.map(h,4,4).unwrap(); let _=c.destroy(h); lease.release();","E0499","more than once"),
+                      ("release","let mut lease=c.map(h,4,4).unwrap(); let p=lease.words(); lease.release(); p[0]=0;","E0505","borrowed"),
+                      ("page","let _=ticket.expected;","E0616","expected"),
+                  ]:
+                      snippet="use desktop_clients::clients::*; pub fn p(c:&mut Endpoint<'_>, who:Principal, ticket:Ticket, h:u64) { "+statement+" }"
+                      out=target/("rejected-"+label+".rlib")
+                      need(not out.exists() and all(sha(read(f))==h for f,h in pins.items()),"control input")
+                      run("reject-"+label,["rustc","--edition=2021","--crate-type=lib","--error-format=json",*deps,
+                          "--crate-name","denied","-","-o",str(out)],invalid=(snippet,code,subject))
+              need(all(sha(read(f))==h for f,h in pins.items()),"dependency after")
+          print("CANVAS_PASS cases=13 executions=26 refusals=6 host=1 guest=0 hardware=0")
+          PY
+          sha256sum --check --quiet "$proof/source"
+          git ls-files --stage -z | sha256sum | cmp - "$proof/index"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          echo "HOST_ONLY_COMPLETE base=$SOURCE_SHA sources=$(wc -l < "$proof/source") virtual=0 hardware=0"
