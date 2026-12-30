@@ -1,5 +1,5 @@
 name: AIOS public host checks
-run-name: B141G · Recheck the camera age fix and cross build the controller
+run-name: B147 - MEOW OS verify worker binding and integrated desktop package
 'on':
   workflow_dispatch:
 permissions:
@@ -10,26 +10,40 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/robot-b141g-clock-20261227'
-    name: B141G host / ${{ matrix.check }}
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/servo-147-foldcheck'
+    name: B147 host / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 1
       matrix:
-        check: [host-tests, bridge-worker-kernel, physical-ranges, reservations]
+        check: [package]
     env:
       CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '3'
+      CARGO_BUILD_JOBS: '1'
+      RECEIPT_PIN: '3d0afb403e9f4233933ea6f5020c1655b05f2d7380a082fd68977fd35ea79f76'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
+      SOURCE_SHA: '7894197776298f6ec21003f0230c74ea79043ee2'
       REVISION: desktop-boot
     steps:
+      - name: Install Ubuntu software emulation and FAT tools
+        if: matrix.check == 'package'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS" = Linux
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" != 0
+          sudo -n apt-get -q update
+          sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -qy --no-install-recommends install qemu-system-x86 ovmf mtools python3-gi qemu-system-modules-opengl
+          dpkg-query -W qemu-system-x86 ovmf mtools python3-gi qemu-system-modules-opengl
+          echo "b1e1b3e8864d032baf3d562a77017a9b47f3b30a13f072f1f502f241ee50c6d2  /usr/lib/x86_64-linux-gnu/qemu/ui-dbus.so" | sha256sum --check
+          sha256sum /usr/bin/qemu-system-x86_64 /usr/share/OVMF/OVMF_{CODE,VARS}_4M.fd
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
+          ref: '7894197776298f6ec21003f0230c74ea79043ee2'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -41,36 +55,113 @@ jobs:
           rustup show active-toolchain
           rustc -Vv
           test "$(rustc -V | cut -d' ' -f2)" = 1.98.0
-          echo "B141G portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Exercise 3024 timing traces and all 97 controller, vision and desktop tests
-        if: matrix.check == 'host-tests'
+          echo "B147 portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Recheck bounded host groups and negative controls before packaging
         shell: bash
         run: |
           set -euo pipefail
-          for part in receipt-age host-tests; do
-            bash tests/robot-stability/run.sh "$part"
+          umask 077
+          test "$(id -u)" != 0
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          for var in RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS RUSTDOCFLAGS; do
+            test -z "${!var:-}"
           done
-      - name: Compile 33 programs, link UEFI and verify all 34 embeddings
-        if: matrix.check == 'bridge-worker-kernel'
+          proof="$(mktemp -d "$RUNNER_TEMP/check-XXXXXXXX")"
+          test "$(stat -c %a "$proof")" = 700
+          export CARGO_TARGET_DIR="$proof/target"
+          export CARGO_INCREMENTAL=0
+          export PROOF="$proof"
+          mkdir -m 700 "$CARGO_TARGET_DIR"
+          cat > "$proof/before.sha256" <<'BINDING'
+          43fe72589a197b86faab8b9c0c09435f57b5d18ceeb2443d37d6abfc1ed79599  .cargo/config.toml
+          ed2f6d8750996fbb3830b4228fd41f61489ccdbf15ddf5161dfbab405cf97afc  Cargo.lock
+          017f4e9fda4477cd3ce6d63bd7ed0b1b465647eb2f63239c527e3c58b1115488  Cargo.toml
+          c49ad4dd6d7912683b9fd04f9955972bd7db1e89f9171296f06653fd7e7f00d6  rust-toolchain.toml
+          7cd73be051a28bc9197eb6e7f28fb2a38e2babd7423c27658f0d28305dbc3d34  tests/robot-stability/check.sh
+          1c8be670520ba61591ea73508c0861ae5037c03d3f6072d8ada482eac5a2d4a4  tests/robot-stability/continuity.sh
+          e5064dc12bb30d5c7af8b594eb458e3eb88c9e4264f9f5356ffdc495ecdea2d3  tests/robot-stability/desktop_host.py
+          3d0afb403e9f4233933ea6f5020c1655b05f2d7380a082fd68977fd35ea79f76  tests/robot-stability/desktop_receipt.py
+          753cbc1853fb781cec689216861fe81045e5f3ee6ffe01e78d710a46c5264892  tests/robot-stability/freshness.sh
+          c3e8a92a9e5e3ce31bcfce3a3f0e5dbc91dd337983491410eaa826a4b243df53  tests/robot-stability/guest.py
+          e2710abd1dcc098711825408a1668d0dde71a47481821e8fe09ea8b882e9537f  tests/robot-stability/inputs.sha256
+          6f73078fa183ae5e3faaf7e019983e85a728cb563645566d29c5d900dbfb7612  tests/robot-stability/joint.sh
+          1dc7afa8d87af1fd1a78b990d32696a23128b18b6fc885286c85a505d1e4b187  tests/robot-stability/khz.sh
+          806a47f2f318cad2d8eaedc7723c8a3e06aa9fbc0891182d34f42f121769e4d4  tests/robot-stability/khz_guest.py
+          81dc7549e66f53de160f7689a6ae7e9e336f2eaad35c499b84fd03f28f884f8e  tests/robot-stability/limits.sh
+          7cd73be051a28bc9197eb6e7f28fb2a38e2babd7423c27658f0d28305dbc3d34  tests/robot-stability/media.sh
+          01da9b31239452c36d0b89d3d563701c058a717a4b4a1032cd326ceda3b6cb5d  tests/robot-stability/nv_monitor.py
+          d423a560ab54580bf30164ad2b4a0b87d33ea6961cf6cef4971647837dce06b8  tests/robot-stability/nvdisplay.sh
+          b0c1fc48c657db1b2a2fefa80baa5d4c44cca5b5fad705260abb78f1f61927a3  tests/robot-stability/nvimage.sh
+          53d39cfb65e2c7b0894eb0b92fa1e1c52a2621f6aae2a54836078f6595f528da  tests/robot-stability/package.sh
+          ae9c66a68edffdc81b3e27ebd848876e11fec33e12006041c25c891b4ec802e9  tests/robot-stability/probe.py
+          fe3cf6fee4d99dac2cdf2a1d8906cdeda1e3fd6c311347df39e170ecfcc39e83  tests/robot-stability/recovery.sh
+          ece3f6fddef3f1eddcbb3d584c2b9be4df5d2e43f3813b01a30057f243fe886b  tests/robot-stability/ros.sh
+          0ecb9a3d891740afb44b35649de696bb3378ee07768b2891d9eeac0e8b4464a7  tests/robot-stability/runner.py
+          e6880074344b50affc3025ff9bbeeb39ae2b691dd920999a0e7d265f906d001c  tests/robot-stability/select_worker.py
+          959482161cbcc5fe95908865a9484d25eb853322984c40fdd38f204c1459d0c8  tests/robot-stability/turns.sh
+          BINDING
+          sha256sum --check "$proof/before.sha256"
+          git ls-files --stage -z | sha256sum | tee "$proof/index"
+          git ls-files -z | xargs -0 sha256sum > "$proof/source"
+          export HOST_SCRIPT_PIN=e5064dc12bb30d5c7af8b594eb458e3eb88c9e4264f9f5356ffdc495ecdea2d3
+          python3 -I -B tests/robot-stability/desktop_host.py host
+          sha256sum --check --quiet "$proof/source"
+          git ls-files --stage -z | sha256sum | cmp - "$proof/index"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          echo "HOST_ONLY_COMPLETE base=$SOURCE_SHA sources=$(wc -l < "$proof/source") virtual=0 hardware=0"
+
+      - name: Fetch the pinned NVDriver Rust sources and notices
+        if: matrix.check == 'package'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: nvdriver/nvdriver
+          ref: '84225abe7d4097cf51fb43c7fbe33441f9d38603'
+          path: nv-upstream
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /src/common/abi/
+            /src/nvidia/
+            /Cargo.toml
+            /LICENSE
+            /NOTICE.txt
+            /rust-toolchain.toml
+            /licenses/
+      - name: Verify and run the selected isolated check
+        shell: bash
+        env:
+          MODE: ${{ matrix.check }}
+        run: |
+          set -euo pipefail
+          test "$MODE" = package
+          echo "7cd73be051a28bc9197eb6e7f28fb2a38e2babd7423c27658f0d28305dbc3d34  tests/robot-stability/media.sh" | sha256sum --check
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          echo "$RECEIPT_PIN  tests/robot-stability/desktop_receipt.py" | sha256sum --check
+          python3 -I -B tests/robot-stability/desktop_receipt.py before
+          bash tests/robot-stability/media.sh "$MODE"
+      - name: Read the embedded programs, disk and firmware into one receipt
+        id: fixture
+        if: success()
         shell: bash
         run: |
           set -euo pipefail
-          for part in bridge-worker-kernel; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Train on procedural images and test 3480 obstruction sequences
-        if: matrix.check == 'physical-ranges'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in physical-ranges; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Exercise concurrent inference and ROS plus two simulated hours
-        if: matrix.check == 'reservations'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in concurrent endurance; do
-            bash tests/robot-stability/run.sh "$part"
-          done
+          echo "$RECEIPT_PIN  tests/robot-stability/desktop_receipt.py" | sha256sum --check
+          python3 -I -B tests/robot-stability/desktop_receipt.py receipt
+      - name: Retain the verified host-only snapshot for independent readback
+        if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: meow-os-desktop-host
+          path: |
+            ${{ runner.temp }}/aios-verified-media/base.img
+            ${{ runner.temp }}/aios-verified-media/from-fat.efi
+            ${{ runner.temp }}/aios-verified-media/desktop.json
+            ${{ runner.temp }}/aios-verified-media/sources.sha256
+            ${{ runner.temp }}/aios-verified-media/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 6
