@@ -176,7 +176,8 @@ def submission(serial, keys, width, height, cell, machine):
             lines[sent-1] == command and lines[-1] == PROMPT.encode(),
             "unmatched command, keyboard submit or prompt")
     reply = lines[sent+1:-1]
-    require(reply and not any(b"[DESKTOP]" in x or b"[KBD]" in x for x in lines[ready+1:]),
+    require(reply and not any(b"[DESKTOP]" in x or b"[KBD]" in x
+                              for i, x in enumerate(lines) if i > ready and i != sent),
             "empty reply, focus change or extra event")
     if keys == "help":
         require(reply == help_lines() and reply[:2] == [b"AIOS boot shell", b"  help       this list"] and

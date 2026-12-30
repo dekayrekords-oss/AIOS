@@ -111,6 +111,8 @@ class Smoke(unittest.TestCase):
                               (b"aios> help", b"aios> test"), (b"AIOS boot shell", b"reply"),
                               (b"[DESKTOP:READY]", b"[DESKTOP:READY]\naios> help"),
                               (b"aios> help", b"[DESKTOP] launcher: assistant opened\naios> help"),
+                              (b"aios> help", b"[KBD] focus lost\naios> help"),
+                              (b"AIOS boot shell", b"[KBD] focus lost\nAIOS boot shell"),
                               (b"[KBD] submit", b"[KBD] submit bytes=4 from_kbd=5\n[KBD] submit"),
                               (b"[KBD] submit", b"[KBD] submit\naios> \n[KBD] submit"),
                               (b"cell=8", b"cell=16"), (b"cell=8", b"cell=08"),
