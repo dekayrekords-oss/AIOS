@@ -2497,10 +2497,11 @@ m3: budget_cap_hits=12 normal_progress=34 rt_misses=0
         for replacement in [
             kv.replace("equal=1", "equal=0"),
             kv.replace("tokens=7", "tokens=0"),
+            kv.replacen("tokens=7", "tokens=6", 1),
             kv.replace("tokens=7", "rt_misses=0"),
             kv.repeat(2),
         ] {
-            assert!(protocol::m3_envelope(&log.replace(kv, &replacement)).is_err());
+            assert!(protocol::m3_envelope(&log.replace(kv, &replacement)).is_err(), "{replacement}");
         }
         assert!(protocol::m3_envelope(&log.replace(&preamble, kv)).is_err());
         let live = m3_log(false);

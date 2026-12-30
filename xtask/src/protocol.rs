@@ -818,7 +818,7 @@ pub fn m3_envelope(text: &str) -> Result<Option<M3Profile>, String> {
                     values[i] = word.parse().map_err(|_| "invalid three-zone count")?;
                 }
                 if saw_kv || tokens.next().is_some() || values[3] == 0 || values[4] == 0
-                    || values[5] != values[6] || values[7] != 1
+                    || values[5] == 0 || values[5] != values[6] || values[7] != 1
                 {
                     return Err("duplicate or contradictory three-zone diagnostic".into());
                 }
