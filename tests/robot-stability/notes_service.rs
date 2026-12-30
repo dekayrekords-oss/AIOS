@@ -40,6 +40,43 @@ fn unpack(index:usize,user:u64,bytes:&[u8])->Answer<(String,Option<Vec<u8>>)> {
     Ok((name,(bytes[23]==1).then(||bytes[end..].to_vec())))
 }
 
+
+// A reviewed revision carries one inverse line edit and its local audit
+// in the SAME journal record as the file, never a separately flushed log.
+// A regular Notes save remains NOTE01 and expires the inverse.
+// MEOWED01 | action | parent generation | review | start | new len |
+// inverse len | inverse UTF-8 | one complete NOTE01, including owner.
+type Entry=(u8,u64,u64,usize,usize,String);
+fn decode_record(index:usize,user:u64,generation:u64,raw:&[u8])
+    -> Answer<(String,Option<Vec<u8>>,Option<Entry>)> {
+    if !raw.starts_with(b"MEOWED01") {
+        let (name,content)=unpack(index,user,raw)?;
+        return Ok((name,content,None));
+    }
+    if raw.len()<31 || index>=DRAFT || !matches!(raw[8],1|2) {return Err(Issue::Text);}
+    let parent=u64::from_le_bytes(raw[9..17].try_into().unwrap());
+    let review=u64::from_le_bytes(raw[17..25].try_into().unwrap());
+    let field=|at:usize|u16::from_le_bytes(raw[at..at+2].try_into().unwrap()) as usize;
+    let (start,changed,kept)=(field(25),field(27),field(29));
+    if parent==0 || review==0 || parent.checked_add(1)!=Some(generation)
+        || kept>512 || changed>512 || raw.len()<31+kept {return Err(Issue::Changed);}
+    let prior=core::str::from_utf8(&raw[31..31+kept]).map_err(|_|Issue::Text)?;
+    let (name,content)=unpack(index,user,&raw[31+kept..])?;
+    let full=core::str::from_utf8(content.as_deref().ok_or(Issue::Text)?).map_err(|_|Issue::Text)?;
+    let end=start+changed;
+    let now=full.get(start..end).ok_or(Issue::Text)?;
+    if now==prior || [now,prior].iter().any(|s|s.chars().any(|c|c.is_control() && c!='\t'))
+        || full.len()-changed+kept>LIMIT || (start>0 && full.as_bytes()[start-1]!=10)
+        || !(end==full.len() || full[end..].starts_with('\n') || full[end..].starts_with("\r\n")) {
+        return Err(Issue::Text);
+    }
+    Ok((name,content,Some((raw[8],parent,review,start,changed,prior.to_string()))))
+}
+
+#[cfg(review_control)]
+#[path="review_vault.rs"]
+pub mod review;
+
 pub struct Vault {
     user:u64, broker:Broker, caller:Channel, live:bool, disks:Vec<Disk>, generations:Vec<u64>,
     names:Vec<Option<String>>, private:Option<Vec<u8>>, pub space:usize, pub draft_space:usize,
@@ -67,7 +104,7 @@ impl Vault {
             let mut disk=Disk::from_stable(stable);
             let d=disk.recover().map_err(|_|Issue::Uncertain)?;
             if d.tx.checked_add(1)!=Some(d.generation){return Err(Issue::Changed);}
-            let (name,content)=unpack(i,user,&d.data.ok_or(Issue::Text)?)?;
+            let (name,content,_)=decode_record(i,user,d.generation,&d.data.ok_or(Issue::Text)?)?;
             if i==DRAFT {private=content;} else if let Some(data)=content {
                 names.push(Some(name.clone()));
                 records.push((name,data));

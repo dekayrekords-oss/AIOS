@@ -193,6 +193,12 @@ impl Inspector {
         Ok(id)
     }
 
+    /// Compare a trusted editor's previously selected handle. Does not
+    /// export a grant or replace a fresh broker check at commit time.
+    pub fn bound(&self,id:SourceId,grant:Grant,rev:Revision)->bool {
+        self.resolve(id).is_ok_and(|s|s.selected==grant && s.version==rev)
+    }
+
     pub fn remove(&mut self,id:SourceId) -> bool {
         let Some(i)=self.sources.iter().position(|s|s.id==id) else {return false;};
         self.sources.swap_remove(i);
