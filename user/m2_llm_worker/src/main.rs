@@ -918,6 +918,7 @@ fn publish_par(resp_pub: &mut RingPublisher, raw: &[u8], req_id: u64) -> Result<
         }
         if clock_ns() >= deadline { return Err(10); }
         yield_();
+        if resp_pub.is_closed() { return Err(10); }
     }
     Err(10)
 }
@@ -1262,6 +1263,9 @@ fn sample_par(
         publish_par(resp_pub, &raw, seq.req_id)?;
     }
     yield_();
+    // A peer can close while its last chunk is being consumed. Check now
+    // instead of generating a final frame or yielding a second time.
+    if resp_pub.is_closed() { return Err(10); }
 
     if stop_after(
         seq.pos,

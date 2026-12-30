@@ -5,8 +5,8 @@ test "$#" = 1
 test "$1" = "package" -o "$1" = "simulation"
 test "$PWD" = "$GITHUB_WORKSPACE"
 src=tests/robot-stability
-echo "5d619fd9c9053c23e3c895215824f64285b0811e83d25c551c2b833e755d4b98  $src/turns.sh" | sha256sum --check
-echo "57077fe989e7203c33b7c0776e3d4010576918a1fa652c9d7850342206370652  $src/inputs.sha256" | sha256sum --check
+echo "f9e2676229e2abb276ee87c4d905d6d42623d0aa1c784a4ca4e61b6812bb4cd9  $src/turns.sh" | sha256sum --check
+echo "15fd463f47b59870b2167f2184caefe6055dfc9d852151b700e5fe5e46c2f1bb  $src/inputs.sha256" | sha256sum --check
 # Use exactly the verified compiler and program inventory steps from the
 # prior branch. Stop before the other matrix arms and keep their workdir.
 test -z "${AIOS_B146_SIM_PIT+x}"

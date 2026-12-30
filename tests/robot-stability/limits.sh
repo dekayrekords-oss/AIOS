@@ -11,7 +11,7 @@ echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/ro
 # Reuse the reviewed and pinned preparation only. No old suites run.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
 echo "d2cabe48cc911aab34098d28d6ac4b95b6c58385f8aa8c15a68133e306541f42  limits.rs" | sha256sum --check
-echo "5d619fd9c9053c23e3c895215824f64285b0811e83d25c551c2b833e755d4b98  turns.sh" | sha256sum --check
+echo "f9e2676229e2abb276ee87c4d905d6d42623d0aa1c784a4ca4e61b6812bb4cd9  turns.sh" | sha256sum --check
 sha256sum limits.rs revision-f/source/sdk/m2_gguf/src/model.rs
 if [[ "$1" == "bounds-debug" ]]; then
     r=(rustc --edition=2021 -C opt-level=0 -C overflow-checks=on -C debug-assertions=yes)

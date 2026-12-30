@@ -17,7 +17,7 @@ target=$(sha256sum revision-f/source/user/m2_llm_worker/src/main.rs | cut -d' ' 
 grep -Fx "$target  revision-f/source/user/m2_llm_worker/src/main.rs" inputs.sha256
 python3 -I -B disk.py "$target"
 sha256sum selected_disk.rs > "$out/disk.sha256"
-echo "ea5061249c699533babb748b0507e3e472d1d1a6af0b988a20cc56e99440e4b7  revision-f/source/user/m2_llm_worker/src/main.rs" | sha256sum --check
+echo "93291b6e716c1fb5c96bce7a317885e817537a83ec455fd767f7c54857c3f27b  revision-f/source/user/m2_llm_worker/src/main.rs" | sha256sum --check
 echo "e17a3293b297d2d394cdaf6a827df6f0942db5b10a05a4a0a42d3c4776f85232  join.py" | sha256sum --check
 python3 -I -B join.py
 sha256sum measured.rs joint.rs parallel.rs admit.rs > "$out/test.sha256"

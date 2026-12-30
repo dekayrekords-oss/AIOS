@@ -274,6 +274,22 @@ fn blocked_publisher_is_bounded_even_when_clock_stops(){
     let t=TICKS.get();
     assert_eq!(publish_par(&mut out,&[0;LlmResponse::BYTES],88),Err(10));
     assert_eq!((out.attempts,TICKS.get()),(1,t));
+    // Stall a real full ring with a frozen time source. No publisher
+    // call may follow a close that happened while yielding.
+    let mut busy=RingPublisher::new();
+    busy.congested=true;
+    let bytes=[0;LlmResponse::BYTES];
+    for i in 0..16 {busy.publish(&bytes,1,i).unwrap();}
+    FROZEN.set(true);
+    for offset in 1..=PAR_RETRY_LIMIT {
+        TICKS.set(0);
+        busy.stop=offset;
+        let before=busy.attempts;
+        assert_eq!(publish_par(&mut busy,&bytes,10),Err(10));
+        assert_eq!((TICKS.get(),busy.attempts-before),(offset,offset));
+    }
+    FROZEN.set(false);
+    println!("BATCH_RETRY_CLOSE positions={} extra_publishes=0",PAR_RETRY_LIMIT);
     println!("BATCH_STALL full_retries={} closed_attempts=1 frozen=bounded",PAR_RETRY_LIMIT);
 }
 

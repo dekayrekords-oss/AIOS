@@ -17,7 +17,7 @@ def prepare(work,run,bind,verify):
     exe=out/'pair-peer'
     source=work/'revision-f/source'
     digest=core.sha(source/'user/m2_llm_worker/src/main.rs')
-    assert digest=='ea5061249c699533babb748b0507e3e472d1d1a6af0b988a20cc56e99440e4b7'
+    assert digest=='93291b6e716c1fb5c96bce7a317885e817537a83ec455fd767f7c54857c3f27b'
     cfg=['rustc','--edition=2021','-O','-C','overflow-checks=on']
     steps=[
         ('pair-read',[sys.executable,'-I','-B','disk.py',digest],'selected_disk.rs'),
