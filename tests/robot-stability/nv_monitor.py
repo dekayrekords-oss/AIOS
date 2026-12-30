@@ -43,7 +43,7 @@ SOURCE = {
     "disk.py": "0e3dc2ce74836a3f32ab065a4e3b4e2cfa637c007d66bf1a784050b2b9d9a51f",
     "recovery.py": "171f04d7f67a24a2b497b29561741de4a4ad57282a2a15735de96307716c1124",
     "observer.py": "4e40d08ddad9d812c3b78d9589c929490c6ac7e587eacd2b9314cb449b576af4",
-    "runner.py": "fb00e95685ac107d71e5059202e3ec48775064066571cac19b7e6c091687645a",
+    "runner.py": "165d0225006f1461554ae0c6775bb6b857a08fdbad15607cacf270ac4d1574c8",
     "witness.py": "4971ecce6f6c1b189bf30db3efd28178723f12c5efde63d32cd107856491e31d",
     "replay.rs": "5d05a4a37c246b8585e15477a8e5ce431773b6ba16840faebb2723487b1391c3",
 }
@@ -2305,7 +2305,7 @@ def exit_controls():
     print("TAIL_CONTROLS valid=4 refused=%d"%len(invalid),flush=True)
 
 
-def pit_record(raw):
+def pit_record(raw, long_clock=False):
     tags=(b"[SERVO] ref ",b"[SERVO] median ",b"[APIC] timer:",b"[ONBOARD] sched ")
     rows=[s for s in raw.splitlines() if s.startswith(tags)]
     need([raw.count(t) for t in tags]==[3,1,1,1] and len(rows)==6,"clock record counts")
@@ -2331,13 +2331,110 @@ def pit_record(raw):
     bus,tsc=fields(rb"\[APIC\] timer: mode=(?:periodic|tsc-deadline) period=200us "
                    rb"bus_hz=(\d{1,12}) tsc_hz=(\d{1,12}) tsc_deadline_cpu=(?:true|false)",rows[4])
     sched,=fields(rb"\[ONBOARD\] sched hz=(\d{1,12}) samples=\d{1,20} slow=\d{1,20}",rows[5])
-    need((bus,tsc)==(b,h) and h==sched,"programmed median")
+    rate=h
+    if long_clock:
+        rate=long_receipt(raw,h)[-1]
+    else:
+        need(b"[RATE]" not in raw,"unexpected long-clock evidence")
+    need((bus,tsc)==(b,rate) and rate==sched,"programmed median")
     return i,b,h,ob,oh
 
 
-def pit_bounds(raw, measured=False):
+def long_intersection(points, prior):
+    """Rebuild the counter and intersect integer bounds before using its rate."""
+    need(len(points)==257 and 100000000<=prior<=10000000000,"long-clock profile")
+    total=0
+    origins=[]
+    low=[]
+    high=[]
+    last=None
+    for i,(index,a,b,c) in enumerate(points):
+        need(i==index and 0<a<b<2**64 and b-a<=prior//1000 and 0<=c<=65535,
+             "long-clock bracket")
+        if last is not None:
+            prev,after,old_count,_=last
+            need(a-after>=prior*32//1000 and b-prev<=prior*48//1000,"long-clock gap")
+            advance=(old_count-c)%65536
+            need(advance>=2 and (a-after)*1193182*200<=(advance+1)*prior*201
+                 and (b-prev)*1193182*200>=(advance-1)*prior*199,"long-clock step")
+            total+=advance
+            for x,y,_,t in origins+[last]:
+                elapsed=total-t
+                low.append((a-y)*1193182//(elapsed+1))
+                high.append(-(-(b-x)*1193182//(elapsed-1)))
+        last=(a,b,c,total)
+        if i<16:
+            origins.append(last)
+    lo,hi=max(low),min(high)
+    need(8*1193182<=total<=11*1193182 and prior*199<=lo*200<=hi*200<=prior*201
+         and (hi-lo)*2000000<=lo,"incompatible long-clock intervals")
+    return total,prior,lo,hi,(lo+hi)//2
+
+
+def long_receipt(raw, prior):
+    rows=[line for line in raw.splitlines() if line.startswith(b"[RATE]")]
+    need(raw.count(b"[RATE]")==len(rows)==258 and
+         raw.index(b"[SERVO] median ")<raw.index(b"[RATE]") and
+         raw.rindex(b"[RATE]")<raw.index(b"[APIC] timer:"),"long-clock sequence")
+    points=[]
+    for row in rows[:-1]:
+        match=re.fullmatch(rb"\[RATE\] i=(\d{1,3}) pre=(\d{1,20}) post=(\d{1,20}) count=(\d{1,5})",row)
+        need(match is not None,"long-clock sample format")
+        points.append(tuple(map(int,match.groups())))
+    result=long_intersection(points,prior)
+    need(rows[-1]==b"[RATE] ticks=%d prior=%d lo=%d hi=%d hz=%d"%result,
+         "long-clock publication")
+    return result
+
+
+def long_controls(make):
+    old=make([(40000000,80000000)]*3)
+    h=pit_record(old)[2]
+    exact=2000000000
+    def fixture(a):
+        return [(i,1+i*66000000,51+i*66000000,(a-i*33*1193182//1000)%65536) for i in range(257)]
+    def sample(p):
+        return b"[RATE] i=%d pre=%d post=%d count=%d"%p
+    def wrap(points,hz):
+        result=long_intersection(points,h)
+        need(result[2]<=exact<=result[3] and result[4]!=h,"known frequency")
+        summary=b"[RATE] ticks=%d prior=%d lo=%d hi=%d hz=%d"%result
+        raw=b"\r\n".join([*(sample(p) for p in points),summary,b""])
+        programmed=result[4] if hz is None else hz
+        return old.replace(b"[APIC]",raw+b"[APIC]").replace(b"tsc_hz=%d"%h,b"tsc_hz=%d"%programmed).replace(
+            b"sched hz=%d"%h,b"sched hz=%d"%programmed)
+    for phase in [0,1,32768,65535]:
+        valid=wrap(fixture(phase),None)
+        need(pit_record(valid,True)==pit_record(old),"paired long calibration")
+    points=fixture(65535)
+    def replace(i,p):
+        return valid.replace(sample(points[i])+b"\r\n",sample(p)+b"\r\n")
+    _,a,b,c=points[128]
+    rows=valid.splitlines(keepends=True)
+    bad=[old,wrap(points,h),valid.replace(b"[RATE] ticks=",b"[RATE] ticks=1"),
+         valid.replace(b"[RATE] i=",b"[RATE] k=",1),
+         valid.replace(b"[RATE] i=1 ",b"[RATE] i=0 "),
+         valid.replace(b" prior=",b" prior=1"),
+         valid.replace(b" lo=",b" lo=1"),valid.replace(b" hi=",b" hi=1"),
+         valid.replace(b"sched hz=",b"sched hz=1"),valid.replace(b"tsc_hz=",b"tsc_hz=1"),
+         valid.replace(rows[8],b""),valid+rows[8],valid.replace(rows[8],rows[9]),
+         valid.replace(rows[8],b"")+rows[8],
+         replace(128,(128,a,b,65536)),replace(128,(128,a,a,c)),
+         replace(128,(128,a,b,c+8)),replace(128,(128,a,b,(c+3000)%65536)),
+         replace(128,(128,a,b,points[127][3])),replace(128,(128,a+40000000,b+40000000,c)),
+         replace(128,(128,2**64,2**64+50,c)),replace(128,(128,a,b+3000000,c))]
+    for row,extended in [(valid,False)]+[(x,True) for x in bad]:
+        try:
+            pit_record(row,extended)
+        except RuntimeError:
+            continue
+        raise RuntimeError("accepted invalid long-clock receipt")
+    print("LONG_CONTROLS valid=4 refused=%d"%(len(bad)+1),flush=True)
+
+
+def pit_bounds(raw, measured=False, long_clock=False):
     # First validate the complete deployed timer and scheduler transcript.
-    chosen=pit_record(raw)
+    chosen=pit_record(raw,long_clock)
     tags=(b"[SERVO] edges ",b"[SERVO] raw_median ",b"[SERVO] ref ")
     rows=[s for s in raw.splitlines() if s.startswith(tags)]
     need([raw.count(t) for t in tags]==[3,1,3] and len(rows)==7,"edge record counts")
@@ -2522,6 +2619,7 @@ def pit_controls():
         raise RuntimeError("false clock receipt")
     print("PIT_CONTROLS valid=2 refused=%d"%len(invalid),flush=True)
     phase_controls(make)
+    long_controls(make)
     pit_bound_controls(make)
 
 

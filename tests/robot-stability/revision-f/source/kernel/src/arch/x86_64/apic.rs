@@ -565,7 +565,7 @@ fn lab_calibrate(prior: (u64, u64)) -> Result<(u64, u64), super::boot_policy::Re
     let (bus, tsc) = samples[index];
     crate::kprintln!("[SERVO] median i={} bus={} tsc={} prior_bus={} prior_tsc={}",
         index, bus, tsc, prior.0, prior.1);
-    Ok((bus, tsc))
+    lab_program_rate(bus, tsc)
 }
 
 /// Measure the APIC bus clock and the TSC against the PIT.
@@ -630,6 +630,107 @@ fn lab_reject(
         crate::kprintln!("[SERVO] calibration_failure stage={} i={} captured={}", stage, i, captured);
     }
     reason
+}
+
+// In the long software lab only, QEMU keeps the third masked mode-0 PIT
+// counter running modulo 65536 after terminal count. Use only fresh latches.
+// No scheduler or command timestamp is available during this calibration.
+fn lab_extended_rate(
+    prior: u64,
+    mut stamp: impl FnMut() -> u64,
+    mut latch: impl FnMut() -> (u64, u64, u16),
+) -> Option<(u64, u64, u64, u64)> {
+    if !(100_000_000..=10_000_000_000).contains(&prior) {
+        return None;
+    }
+    let mut lower = 0u64;
+    let mut upper = u64::MAX;
+    let mut ticks = 0u64;
+    let mut anchors = [(0u64, 0u64, 0u64); 16];
+    let mut last = (0u64, 0u64, 0u16);
+    for i in 0..=256usize {
+        let mut observed = last.1;
+        if i > 0 {
+            let target = observed.checked_add(prior * 32 / 1000)?;
+            // A stopped clock, rollback, long preemption or potential double
+            // wrap is fatal. Never skip an interval or retry a bad latch.
+            for _ in 0..8_000_000 {
+                let now = stamp();
+                if now < observed {
+                    return None;
+                }
+                observed = now;
+                if observed >= target {
+                    break;
+                }
+            }
+            if observed < target {
+                return None;
+            }
+        }
+        let (pre, post, count) = latch();
+        if pre == 0 || pre < observed || post <= pre || post - pre > prior / 1000 {
+            return None;
+        }
+        if i > 0 {
+            if post - last.0 > prior * 48 / 1000 {
+                return None;
+            }
+            let step = u64::from(last.2.wrapping_sub(count));
+            if step <= 1 {
+                return None;
+            }
+            let scale = u128::from(PIT_HZ);
+            let reference = u128::from(prior);
+            let shortest = u128::from(pre - last.1) * scale;
+            let longest = u128::from(post - last.0) * scale;
+            if shortest * 200 > u128::from(step + 1) * reference * 201
+                || longest * 200 < u128::from(step - 1) * reference * 199
+            {
+                return None;
+            }
+            ticks += step;
+            // One tick of quantization on a difference of two floors.
+            // Require every adjacent interval and every origin constraint.
+            let adjacent = (last.0, last.1, ticks - step);
+            for &(a, b, t) in anchors[..i.min(16)].iter().chain(core::iter::once(&adjacent)) {
+                let d = ticks - t;
+                let lo = u128::from(pre - b) * scale / u128::from(d + 1);
+                let hi = (u128::from(post - a) * scale + u128::from(d - 2)) / u128::from(d - 1);
+                lower = lower.max(u64::try_from(lo).ok()?);
+                upper = upper.min(u64::try_from(hi).ok()?);
+                if lower > upper {
+                    return None;
+                }
+            }
+        }
+        if i < anchors.len() {
+            anchors[i] = (pre, post, ticks);
+        }
+        last = (pre, post, count);
+        crate::kprintln!("[RATE] i={} pre={} post={} count={}", i, pre, post, count);
+    }
+    if ticks < 8 * PIT_HZ || ticks > 11 * PIT_HZ
+        || u128::from(upper - lower) * 2_000_000 > u128::from(lower)
+        || lower * 200 < prior * 199 || upper * 200 > prior * 201
+    {
+        return None;
+    }
+    Some((ticks, lower, upper, lower + (upper - lower) / 2))
+}
+
+fn lab_program_rate(bus: u64, prior: u64) -> Result<(u64, u64), super::boot_policy::Refusal> {
+    let fail = |stage| lab_reject(stage, 3, 384, super::boot_policy::Refusal::BadCalibration);
+    match option_env!("MEOW_OS_M1_LAB_PROFILE") {
+        None | Some("uninterrupted-60-v1") => Ok((bus, prior)),
+        Some("uninterrupted-300-v1") => {
+            let (ticks, lo, hi, hz) = lab_extended_rate(prior, lab_stamp, lab_count_latch)
+                .ok_or_else(|| fail("long-counter"))?;
+            crate::kprintln!("[RATE] ticks={} prior={} lo={} hi={} hz={}", ticks, prior, lo, hi, hz);
+            Ok((bus, hz))
+        }
+        _ => Err(fail("long-profile")),
+    }
 }
 
 /// The measured APIC bus frequency (0 before [`timer_calibrate`]).

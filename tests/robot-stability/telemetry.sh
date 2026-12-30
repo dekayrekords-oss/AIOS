@@ -11,7 +11,7 @@ cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 # Reuse the original exact 752-input assembly and the before/after guard.
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "3b55f163f56933a73d91417bec95e49af16e0a2ee2861b7e58e6c2d37531ad80  telemetry.rs" | sha256sum --check
+echo "f35449c9dec3d980f3762ac0a527046fd588be3e2b31387097c4c97ec4b0dd7f  telemetry.rs" | sha256sum --check
 export LAB_COUNT_CAPTURE="$out/count_latch.rs"
 export LAB_EDGE_WAIT="$out/edge_wait.rs"
 export LAB_FREQ_POLICY="$out/frequency_policy.rs"
@@ -290,17 +290,21 @@ stage=app[app.index("fn lab_calibrate("):app.index("/// The measured APIC bus fr
 assert stage.count('option_env!("AIOS_B146_SIM_PIT")')==3
 assert stage.count("lab_reject(")==10 and stage.count("CALIBRATED.store(true")==1
 with Path(os.environ["LAB_CALIBRATION_PATH"]).open("x") as f:
-    f.write(stage)
+    extra=app[app.index("fn lab_extended_rate("):app.index("/// The measured APIC bus frequency")]
+    assert stage.count("lab_program_rate(bus, tsc)")==1
+    assert extra.count('option_env!("MEOW_OS_M1_LAB_PROFILE")')==1 and extra.count("lab_reject(")==1
+    assert extra.count("lab_extended_rate(prior, lab_stamp, lab_count_latch)")==1
+    f.write(stage+extra)
 freq=policy.index("pub fn calibration_frequencies(")
 with Path(os.environ["LAB_FREQ_POLICY"]).open("x") as f:
     f.write(policy[freq:policy.index("\n}",freq)+2]+"\n")
 # Validate the exact public log decoder before any guest runs.
 import re
 text=Path("nv_monitor.py").read_text()
-start=text.index("def pit_record(raw):")
+start=text.index("def pit_record(raw, long_clock=False):")
 stop=text.index("    pit_bound_controls(make)\n",start)+len("    pit_bound_controls(make)\n")
 section=text[start:stop]
-assert hashlib.sha256(section.encode()).hexdigest()=="7206e439825bec1a74343bfd7afb32ccfd1a052bdc54c37d92c68b6ecd1f4c97"
+assert hashlib.sha256(section.encode()).hexdigest()=="6a8b9cf7b6450e0d54db58cc5c86908fc984dee6f6c40aceeb334859b4d511b6"
 def check_edge(valid,reason):
     if not valid: raise RuntimeError(reason)
 ns={"need":check_edge,"re":re}
@@ -443,6 +447,8 @@ grep -Fq 'ADVICE_RESERVE wakes=1000001 ordinary=750000 flags=160 extremes=6' "$o
 grep -Fq 'CLOCK_PORT cap=200000 valid=1 rejected=5 real_io=0' "$out/wire.log"
 grep -Fq 'PHASE_ORACLE ratios=3744 observations=479232 flags=bounded' "$out/wire.log"
 grep -Fq 'PHASE_REFUSAL early=true overflow=true reversal=true incomplete=true' "$out/wire.log"
+grep -Fq 'LONG_PATH success=1 refused=2 real_io=0' "$out/wire.log"
+grep -Fq 'LONG_BOUNDS timelines=52 refused=15 real_io=0' "$out/wire.log"
 grep -Fq 'CALIBRATION_PATH cuts=15 ordinary=2 success=1 real_io=0' "$out/wire.log"
 grep -Fq 'PHASE_IO exact=5 real_io=0' "$out/wire.log"
 grep -Fq 'CLOCK_SPAN bounds=30720 order=21 overflow=2 guards=2' "$out/wire.log"

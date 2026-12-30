@@ -3104,6 +3104,11 @@ mod calibration_stages {
         static TRIPLETS: AtomicUsize = AtomicUsize::new(0);
 
         macro_rules! option_env {
+            ("MEOW_OS_M1_LAB_PROFILE") => {{
+                if cut("long-ok") || cut("long-counter") { Some("uninterrupted-300-v1") }
+                else if cut("long-profile") { Some("unknown-profile") }
+                else { Some("uninterrupted-60-v1") }
+            }};
             ("AIOS_B146_SIM_PIT") => {{
                 if cut("ordinary") || cut("ordinary-bad") { None }
                 else if cut("profile") { Some("unexpected") }
@@ -3133,7 +3138,70 @@ mod calibration_stages {
             assert_eq!(ticks, CAL_WINDOW_TICKS);
             if cut("reference-io") { Err(Refusal::PitTimeout) } else { Ok(()) }
         }
-        fn lab_count_latch() -> (u64, u64, u16) { panic!("unreachable port") }
+        fn lab_stamp() -> u64 {
+            assert!(cut("long-ok") || cut("long-counter"));
+            CLOCK.fetch_add(1_000_000, Ordering::SeqCst)
+        }
+        fn lab_count_latch() -> (u64, u64, u16) {
+            assert!(cut("long-ok") || cut("long-counter"));
+            let t = CLOCK.fetch_add(800, Ordering::SeqCst);
+            let count = (t * PIT_HZ / 2_000_000_000) as u16;
+            (t - 25, t + 25, if cut("long-counter") { 14 } else { 0u16.wrapping_sub(count) })
+        }
+        pub(super) fn bounds() {
+            use std::cell::Cell;
+            // Generate exact rational counter timelines with many modulo
+            // crossings, including zero, without using the estimator.
+            let run = |hz: u64, prior: u64, phase: u16, width: u64, fault: usize| {
+                let index = Cell::new(0usize);
+                let cursor = Cell::new(500_000u64);
+                let result = lab_extended_rate(prior, || {
+                    if index.get() == 129 && fault == 1 { return 0; }
+                    let d = if index.get() == 129 && fault == 2 { 100 } else { 33 };
+                    cursor.set(cursor.get() + hz * d / 1000);
+                    cursor.get()
+                }, || {
+                    let i = index.get();
+                    index.set(i + 1);
+                    let t = cursor.get();
+                    let k = ((t - 500_000) as u128 * 1_193_182 / hz as u128) as u16;
+                    let c = phase.wrapping_sub(k);
+                    let row = (t, t + width, c);
+                    if i != 129 { return row; }
+                    match fault {
+                        3 => (t, t, c),
+                        4 => (t - 1, t + width, c),
+                        5 => (t, t + width, c.wrapping_add(2_000)),
+                        6 => (t, t + width, c.wrapping_add(6)),
+                        7 => (t, t + hz / 500, c),
+                        _ => row,
+                    }
+                });
+                if result.is_some() { assert_eq!(index.get(), 257); }
+                result
+            };
+            for hz in [100_000_000u64, 700_000_003, 2_000_000_000, 4_651_271_973, 10_000_000_000] {
+                for prior in [hz, hz + hz / 1000, hz - hz / 1000] {
+                    if !(100_000_000..=10_000_000_000).contains(&prior) { continue; }
+                    for phase in [0, 1, 32_768, 65_535] {
+                        let (ticks, lo, hi, chosen) = run(hz, prior, phase, hz / 20_000_000, 0).unwrap();
+                        assert!(lo <= hz && hz <= hi);
+                        assert!(ticks > PIT_HZ * 8 && (hi - lo) * 2_000_000 <= lo);
+                        assert_eq!(chosen, lo + (hi - lo) / 2);
+                    }
+                }
+            }
+            let hz = 2_000_000_000u64;
+            for fault in 1..=7 {
+                assert!(run(hz, hz, 0, 50, fault).is_none(), "fault {fault}");
+            }
+            for prior in [0, 99_999_999, hz + hz / 80, 10_000_000_001, u64::MAX] {
+                assert!(run(hz, prior, 0, 50, 0).is_none());
+            }
+            assert!(run(hz, hz, 0, 100_000, 0).is_none());
+            assert!(lab_extended_rate(hz, || 100, || (1,100,1)).is_none());
+            assert!(lab_extended_rate(hz, || 100, || (u64::MAX - 1, u64::MAX, 0)).is_none());
+        }
         #[derive(Default)]
         struct LabPhase { n: usize }
         impl LabPhase {
@@ -3184,7 +3252,11 @@ mod calibration_stages {
             let outcome = timer_calibrate();
             let published = (BUS_HZ.load(SeqCst), TSC_HZ.load(SeqCst));
             let log = super::LOG.with(|log| log.borrow().clone());
-            if stage == "ok" || stage == "ordinary" {
+            if stage == "ok" || stage == "ordinary" || stage == "long-ok" {
+                if stage == "long-ok" {
+                    assert!(published.1.abs_diff(2_000_000_000) <= 500);
+                    assert_ne!(published.1, 80_000_000 * PIT_HZ / 47_727);
+                }
                 assert_eq!(outcome, Ok(published));
                 assert!(published.0 > 0 && published.1 > 0 && CALIBRATED.load(SeqCst));
                 assert_eq!(TRIPLETS.load(SeqCst), if stage == "ordinary" { 0 } else { 3 });
@@ -3217,6 +3289,14 @@ mod calibration_stages {
             verify(stage, Some((3,384)));
         }
         println!("CALIBRATION_PATH cuts=15 ordinary=2 success=1 real_io=0");
+        verify("long-ok", None);
+        for stage in ["long-counter", "long-profile"] { verify(stage, Some((3,384))); }
+        println!("LONG_PATH success=1 refused=2 real_io=0");
+    }
+    #[test]
+    fn long_reference_encloses_known_rates_and_rejects_inconsistent_reads() {
+        register_model::bounds();
+        println!("LONG_BOUNDS timelines=52 refused=15 real_io=0");
     }
 }
 
