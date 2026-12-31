@@ -9,12 +9,11 @@
 //! the scheduler lock is taken twice, if user memory is copied or a pin is
 //! dropped under it, or if a page is walked outside it. The group lifecycle,
 //! the adapter and the glue are the real ones.
-use groups::sched_model::cpu_budget::Limit;
 use groups::syscall::{self, host, SyscallFrame};
-use groups::thread_adapter::{Caller, Leaf, ProcessService, Table};
+use groups::thread_adapter::{Caller, Leaf, Table};
 use groups::thread_group::entry::Fault;
-use groups::thread_group::{Error, Group};
 use groups::thread_kernel::{call, live, run, Done, Kernel, Threads};
+use groups::thread_proc::{group_cpu_policy, GroupCpuPolicy};
 use groups::thread_v1::{self as sdk, Call, Packet};
 use std::cell::{Cell, RefCell};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -128,12 +127,14 @@ impl Kernel for Model {
         assert!(guard.state.held.get(), "FS base installed outside G1");
         true
     }
-    fn group() -> std::result::Result<Group<ProcessService>, Error> {
-        let limit = Limit::new(100, 10, 7, 15).unwrap();
+    fn cpu_policy(guard: &mut Held, _who: Caller) -> Option<GroupCpuPolicy> {
+        // Stage E2: the old model group (affinity 15, RT CPU 2 reserved,
+        // budget mask 7) as a policy; the real `make_group` builds it.
+        assert!(guard.state.held.get(), "CPU policy read outside G1");
         if NO_CPU.with(Cell::get) {
-            return Group::new(ProcessService::new(), limit, 0, 0, 0);
+            return None;
         }
-        Group::new(ProcessService::new(), limit, 15, 4, 0)
+        group_cpu_policy(15, 4, 15, Some(7), 0)
     }
     fn exit(&mut self, code: i64) -> ! {
         assert!(!self.0.held.get(), "exit with the scheduler lock held");
@@ -482,17 +483,19 @@ fn test_dispatch_foreign_pages_denied() {
         legacy += u32::from(got.0 == Out::Value(u64::MAX));
         commits += u32::from(got.1 .0 == 3);
     }
-    // The descriptor page now maps another frame than the one mirrored.
-    let remap = |m: &Model| set_leaf(m, IN, Some(leaf(IN + 0x300_0000, false, false)));
+    // Stage E2 re-pin of case 8 (name and counts kept): the mirror is per
+    // call, so a page remapped between calls is accepted; the case is now a
+    // same-call alias, the descriptor page on the entry page's frame.
+    let alias = |m: &Model| set_leaf(m, IN, Some(leaf(TEXT + 0x200_0000, false, false)));
     let m = model();
     assert_eq!(dispatch(&m, &spawn), u64::MAX);
     let (first, ..) = counts(&m);
-    remap(&m);
+    alias(&m);
     assert_eq!(dispatch(&m, &spawn), u64::MAX);
     let (second, ..) = counts(&m);
     let mut d = model();
     assert_eq!(run(&mut d, &spawn), Done::Refused(Fault::Exhausted));
-    remap(&d);
+    alias(&d);
     assert_eq!(run(&mut d, &spawn), Done::Refused(Fault::Denied));
     assert_eq!(counts(&d), counts(&m));
     denied += 1;

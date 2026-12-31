@@ -11,14 +11,19 @@
 //!   that faults and never returns cannot leave the address space pinned.
 //! - No guard: the address-space pin, only for a call that walks. Taking it
 //!   takes the scheduler lock itself.
-//! - G1: identity again, the group, the page walk under the pin, `trap`;
-//!   for an accepted set-TLS, the FS base is installed before G1 ends.
+//! - G1: identity again, the CPU policy (Stage E2), the group, the page walk
+//!   under the pin, `trap`; for an accepted set-TLS, the FS base is installed
+//!   before G1 ends. A thread exit that leaves other members live holds its
+//!   group slot with an operation from before `trap`.
 //! - G2, only for a spawn: commit `NoFrame`, which rolls back. This stage
 //!   allocates nothing.
 //! - With no guard held the pin is dropped (its drop takes the lock), and
 //!   only then may a process exit leave the syscall.
+//! - Stage E2: a thread exit that left other members live is refused
+//!   safely: in its own G2 the operation is released and the group sealed.
 #![cfg(thread_words)]
 
+use crate::sched_model::cpu_budget::Limit;
 use crate::syscall::SyscallFrame;
 use crate::thread_adapter::{
     fetch, gate, Caller, Fetch, Leaf, ProcessService, Route, Scratch, Table, UserCopy, Walk,
@@ -26,6 +31,7 @@ use crate::thread_adapter::{
 use crate::thread_group::entry::Fault;
 use crate::thread_group::{Allocation, Error, Group, SET_TLS};
 use crate::thread_model as policy;
+use crate::thread_proc::GroupCpuPolicy;
 
 const PAGE_BYTES: usize = policy::PAGE_SIZE as usize;
 
@@ -103,7 +109,9 @@ pub trait Kernel {
     /// Make `base` the calling thread's FS base, saved for its next
     /// switch-in. Under G1 only. `false`: refused, nothing changed.
     fn install_tls(guard: &mut Self::Guard, base: u64) -> bool;
-    fn group() -> Result<Group<ProcessService>, Error>;
+    /// Stage E2 (OQ2): the CPU policy for the caller's group, read from its
+    /// process under G1. `None` refuses the group.
+    fn cpu_policy(guard: &mut Self::Guard, who: Caller) -> Option<GroupCpuPolicy>;
     /// Leave the syscall window and exit the process. No guard, no pin.
     fn exit(&mut self, code: i64) -> !;
 }
@@ -114,6 +122,14 @@ pub enum Done {
     Return(u64),
     Refused(Fault),
     Exit(i64),
+}
+
+/// The group a process opens, from its CPU policy: a full-share budget
+/// (period 1, quota 1) on the policy's mask. No policy: no CPU.
+pub fn make_group(policy: Option<GroupCpuPolicy>) -> Result<Group<ProcessService>, Error> {
+    let p = policy.ok_or(Error::NoCpu)?;
+    let limit = Limit::new(1, 1, u64::from(p.limit_mask), p.eligible).ok_or(Error::NoCpu)?;
+    Group::new(ProcessService::new(), limit, p.affinity, p.rt_isolated, p.now)
 }
 
 struct Copier<'a, K: Kernel>(&'a mut K);
@@ -159,11 +175,24 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
 
     // G1: the same caller, its group, the walk under the pin, trap.
     let mut g1 = k.lock();
+    let mut exit_op = None;
     let step = if K::identity(&mut g1) == Some(who) {
+        // The policy is read before the table is borrowed from the guard.
+        let policy = K::cpu_policy(&mut g1, who);
         let walk = Pinned { kernel: &*k, pin: pin.as_ref() };
         let table = K::threads(&mut g1);
-        let result = match table.open(who, K::group) {
-            Ok(_) => table.trap(who, frame, fetched, &scratch, &walk),
+        let result = match table.open(who, || make_group(policy)) {
+            Ok(_) => {
+                exit_op = table.retain_exit(who, frame);
+                let result = table.trap(who, frame, fetched, &scratch, &walk);
+                // A refused exit, or one that sealed the group, keeps nothing.
+                if result.is_err() || table.is_sealed(who.pid) {
+                    if let Some(op) = exit_op.take() {
+                        table.release_exit_op(who.pid, op);
+                    }
+                }
+                result
+            }
             Err(fault) => Err(fault),
         };
         match result {
@@ -214,6 +243,21 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
             drop(pin);
             Done::Exit(code)
         }
+        Route::ThreadExit(_) => {
+            // Stage E2 until E5b: no thread may leave alone yet. Refused
+            // safely in its own G2: the held operation is released and the
+            // group sealed, as an unsealed exit was before. Never reached
+            // while every spawn rolls back.
+            let mut g2 = k.lock();
+            let table = K::threads(&mut g2);
+            if let Some(op) = exit_op {
+                table.release_exit_op(who.pid, op);
+            }
+            table.kill_process(who.pid, who.pid_generation);
+            drop(g2);
+            drop(pin);
+            Done::Refused(Fault::Stale)
+        }
         Route::Refuse => {
             drop(pin);
             Done::Refused(Fault::Stale)
@@ -234,10 +278,9 @@ pub fn call<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> u64 {
 pub(crate) mod live {
     use super::{call, Caller, Kernel, Leaf, Threads, SLOTS};
     use crate::proc::{self, AspacePin, SchedGuard};
-    use crate::sched_model::cpu_budget::Limit;
     use crate::syscall::SyscallFrame;
-    use crate::thread_adapter::{ProcessService, Table};
-    use crate::thread_group::{Error, Group};
+    use crate::thread_adapter::Table;
+    use crate::thread_proc::GroupCpuPolicy;
     use core::cell::UnsafeCell;
 
     const _: () = assert!(SLOTS == proc::MAX_PROCS);
@@ -277,12 +320,8 @@ pub(crate) mod live {
         fn install_tls(guard: &mut SchedGuard, base: u64) -> bool {
             proc::set_current_fs_base_locked(guard, base)
         }
-        fn group() -> Result<Group<ProcessService>, Error> {
-            // OQ2 is open. Placeholder: a full-share limit on every CPU, no
-            // reserved CPU, so the group adds no second budget. Every spawn
-            // commits NoFrame and rolls back, so the budget is never charged.
-            let limit = Limit::new(1, 1, 0, u32::MAX).ok_or(Error::NoCpu)?;
-            Group::new(ProcessService::new(), limit, u32::MAX, 0, 0)
+        fn cpu_policy(guard: &mut SchedGuard, who: Caller) -> Option<GroupCpuPolicy> {
+            proc::group_cpu_policy_locked(guard, who.pid, who.tid)
         }
         fn exit(&mut self, code: i64) -> ! {
             crate::arch::leave_syscall_window();

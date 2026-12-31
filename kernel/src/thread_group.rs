@@ -255,6 +255,32 @@ impl<E: Endpoint> Group<E> {
         Ok(())
     }
 
+    /// Stage E2 (OQ1): forget every mirrored page. The adapter mirrors the
+    /// pages one call names and clears them again before the call ends.
+    pub fn clear_mirror(&mut self) { self.memory.fill(None); }
+    /// The plan of a pending reservation and the physical address of its
+    /// control word, only while that reservation is still preparing.
+    pub fn reserved(&self, r: Reservation) -> Result<(Start, Option<u64>)> {
+        let Reservation(caller, id) = r;
+        let t = self.slot(id)?;
+        if t.phase != Phase::Preparing(caller) { return Err(Error::Gone); }
+        Ok((t.start, t.control.map(|k| k.phys_page + u64::from(k.offset))))
+    }
+    /// True when a member other than `caller` is live.
+    pub fn has_other_live(&self, caller: Id) -> bool {
+        self.slots.iter().flatten().any(|t| t.id() != caller && t.phase == Phase::Live)
+    }
+    /// The exit status of `id` has been published outside the group: drop its
+    /// control word so the slot and the word can be reused.
+    pub fn ack_published(&mut self, id: Id) -> Result<()> {
+        let mut t = self.slot(id)?;
+        if !matches!(t.phase, Phase::Exited(_)) { return Err(Error::Invalid); }
+        t.control = None;
+        self.put(t);
+        self.sweep();
+        Ok(())
+    }
+
     pub fn dispatch(&mut self, thread: Id, cpu: usize, local: u64, now: u64) -> Result<Run> {
         let t = self.caller(thread)?;
         if cpu >= 32 || t.start.ordinary_mask & (1u32 << cpu) == 0 { return Err(Error::NoCpu); }

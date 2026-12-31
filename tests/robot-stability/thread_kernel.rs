@@ -2,12 +2,11 @@
 //! model that fails the test if the scheduler lock is taken twice, if user
 //! memory is copied or a pin is dropped under it, or if a page is walked
 //! outside it. The group lifecycle and the adapter are the real ones.
-use groups::sched_model::cpu_budget::Limit;
 use groups::syscall::SyscallFrame;
-use groups::thread_adapter::{Caller, Leaf, ProcessService, Table};
+use groups::thread_adapter::{Caller, Leaf, Table};
 use groups::thread_group::entry::Fault;
-use groups::thread_group::{Error, Group};
 use groups::thread_kernel::{call, run, Done, Kernel, Threads};
+use groups::thread_proc::{group_cpu_policy, GroupCpuPolicy};
 use groups::thread_v1::{self as sdk, Call, Packet};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -120,12 +119,14 @@ impl Kernel for Model {
         assert!(guard.state.held.get(), "FS base installed outside G1");
         true
     }
-    fn group() -> std::result::Result<Group<ProcessService>, Error> {
-        let limit = Limit::new(100, 10, 7, 15).unwrap();
+    fn cpu_policy(guard: &mut Held, _who: Caller) -> Option<GroupCpuPolicy> {
+        // Stage E2: the old model group (affinity 15, RT CPU 2 reserved,
+        // budget mask 7) as a policy; the real `make_group` builds it.
+        assert!(guard.state.held.get(), "CPU policy read outside G1");
         if NO_CPU.with(Cell::get) {
-            return Group::new(ProcessService::new(), limit, 0, 0, 0);
+            return None;
         }
-        Group::new(ProcessService::new(), limit, 15, 4, 0)
+        group_cpu_policy(15, 4, 15, Some(7), 0)
     }
     fn exit(&mut self, code: i64) -> ! {
         assert!(!self.0.held.get(), "exit with the scheduler lock held");
@@ -165,6 +166,8 @@ fn frame(call: Call, stack: u64) -> SyscallFrame {
 }
 
 /// (occupied, remaining budget, sealed) of the caller's group, if any.
+/// Stage E2: the group is built by the real `make_group` (quota 1), so an
+/// untouched budget has 1 left (was 10 with the model's own group).
 fn shape(m: &Model, who: Caller) -> Option<(usize, u64, bool)> {
     let table = m.0.table.borrow();
     let g = table.as_ref().unwrap().group(who.pid, who.pid_generation)?;
@@ -187,7 +190,7 @@ fn test_glue_spawn_commits_noframe_and_rolls_back() {
         let (locks, copies, pins, walks) = counts(&m);
         assert_eq!((locks, copies, pins), (3 * round, round, round));
         assert!(walks >= 4 * round);
-        assert_eq!(shape(&m, MAIN), Some((1, 10, false)));
+        assert_eq!(shape(&m, MAIN), Some((1, 1, false)));
     }
     assert_eq!(call(&mut m, &f), u64::MAX);
     let (locks, copies, pins, _) = counts(&m);
@@ -204,7 +207,7 @@ fn test_glue_length_is_exactly_56() {
     }
     let (_, copies, pins, walks) = counts(&m);
     assert_eq!((copies, pins, walks), (0, 0, 0));
-    assert_eq!(shape(&m, MAIN), Some((1, 10, false)));
+    assert_eq!(shape(&m, MAIN), Some((1, 1, false)));
     assert_eq!(run(&mut m, &frame(packet().at(IN), 0)), Done::Refused(Fault::Exhausted));
     let (_, copies, pins, _) = counts(&m);
     assert_eq!((copies, pins), (1, 1));
@@ -229,7 +232,7 @@ fn test_glue_invalid_registers_touch_nothing() {
     assert_eq!(run(&mut m, &frame(c, 0)), Done::Refused(Fault::Invalid));
     let (_, copies, pins, walks) = counts(&m);
     assert_eq!((copies, pins, walks), (0, 0, 0));
-    assert_eq!(shape(&m, MAIN), Some((1, 10, false)));
+    assert_eq!(shape(&m, MAIN), Some((1, 1, false)));
 }
 
 #[test]
@@ -279,7 +282,7 @@ fn test_glue_pages_not_in_the_walk_are_denied() {
     assert_eq!(run(&mut m, &frame(packet().at(IN), 0)), Done::Refused(Fault::Denied));
     let (_, copies, pins, _) = counts(&m);
     assert_eq!((copies, pins), (1, 1));
-    assert_eq!(shape(&m, MAIN), Some((1, 10, false)));
+    assert_eq!(shape(&m, MAIN), Some((1, 1, false)));
 }
 
 #[test]
@@ -318,7 +321,7 @@ fn test_glue_self_and_tls_success() {
     let (_, copies, pins, walks) = counts(&m);
     assert_eq!((copies, pins), (0, 3));
     assert!(walks >= 2);
-    assert_eq!(shape(&m, MAIN), Some((1, 10, false)));
+    assert_eq!(shape(&m, MAIN), Some((1, 1, false)));
 }
 
 #[test]

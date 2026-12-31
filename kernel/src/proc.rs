@@ -1299,6 +1299,29 @@ pub(crate) fn current_identity_locked(sg: &mut SchedGuard) -> Option<(u16, u32, 
     Some((pid, p.generation, tid, tid_generation))
 }
 
+/// Stage E2 (OQ2): the CPU policy for the thread group of `pid`, created on
+/// the first syscall 43-46 of the calling thread `tid`. Caller holds
+/// `sched.runq`. The rule is `thread_proc::group_cpu_policy`; this only reads
+/// the parent thread's affinity, the isolated RT CPUs, the ordinary CPUs that
+/// take work, the process budget's mask and the budget clock. `None` refuses
+/// the group (the call is Unavailable).
+pub(crate) fn group_cpu_policy_locked(sg: &mut SchedGuard, pid: u16, tid: u16)
+    -> Option<crate::thread_proc::GroupCpuPolicy>
+{
+    if pid == 0 || pid as usize >= MAX_PROCS || tid == IDLE_TID || tid as usize >= MAX_THREADS {
+        return None;
+    }
+    let t = &threads(sg)[tid as usize];
+    if !t.present || t.pid != pid {
+        return None;
+    }
+    let parent_affinity = t.affinity;
+    let rt_isolated = rt_isolated_cpus();
+    let eligible = ordinary_cpus(rt_isolated);
+    let budget_mask = table(sg)[pid as usize].cpu_budget.as_ref().map(|b| b.mask());
+    crate::thread_proc::group_cpu_policy(parent_affinity, rt_isolated, eligible, budget_mask, budget_clock())
+}
+
 /// Returns 0 (the kernel) when this CPU is idle or holds a stale id.
 fn current_pid_checked() -> u16 {
     let mut sg = lock_sched();

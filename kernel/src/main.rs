@@ -108,6 +108,10 @@ mod thread_adapter;
 // `kernel/build.rs` sets the cfg. Nothing calls it: dispatch is unchanged.
 #[allow(dead_code)]
 mod thread_kernel;
+// Pure per-process thread rules (Stage E2: the group CPU policy). Host
+// suites compile the same file; `proc` gathers its inputs under the guard.
+#[allow(dead_code)]
+mod thread_proc;
 // Lock diagnostics (Gate 5C). No `crate::` dependencies and no allocator, so
 // `xtask/src/sync_diag_tests.rs` compiles the same file on the host and tests
 // the diagnostics the kernel will run. The kernel `LockSource` lives in

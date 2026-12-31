@@ -13,14 +13,14 @@
 //!
 //! [REAL] tests run the real code. [GUARD] tests read the real kernel
 //! sources with comment lines removed.
-use groups::sched_model::cpu_budget::Limit;
 use groups::syscall::SyscallFrame;
 use groups::thread_adapter::{fetch, Caller, Fetch, Leaf, ProcessService, Scratch, Table, UserCopy};
 use groups::thread_group::entry::Fault;
-use groups::thread_group::{Error, Group};
+use groups::thread_group::Group;
 use groups::thread_kernel::{
     call, run, Done, Kernel, Threads, GROUP_MAX_BYTES, SCRATCH_BYTES, THREADS_MAX_BYTES,
 };
+use groups::thread_proc::{group_cpu_policy, GroupCpuPolicy};
 use groups::thread_v1::{self as sdk, Call, Packet};
 use std::cell::{Cell, RefCell};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -198,9 +198,11 @@ impl Kernel for Model {
         assert!(guard.state.held.get(), "FS base installed outside G1");
         true
     }
-    fn group() -> std::result::Result<Group<ProcessService>, Error> {
-        let limit = Limit::new(100, 10, 7, 15).unwrap();
-        Group::new(ProcessService::new(), limit, 15, 4, 0)
+    fn cpu_policy(guard: &mut Held, _who: Caller) -> Option<GroupCpuPolicy> {
+        // Stage E2: the old model group (affinity 15, RT CPU 2 reserved,
+        // budget mask 7) as a policy; the real `make_group` builds it.
+        assert!(guard.state.held.get(), "CPU policy read outside G1");
+        group_cpu_policy(15, 4, 15, Some(7), 0)
     }
     fn exit(&mut self, code: i64) -> ! {
         assert!(!self.0.held.get(), "exit with the scheduler lock held");

@@ -10,8 +10,8 @@
 use crate::syscall::SyscallFrame;
 use crate::thread_group::entry::{Borrowed, Fault};
 use crate::thread_group::{
-    Access, Allocation, Effect, Endpoint, Error, Group, Id, Page, Reservation, Start, SET_TLS,
-    THREAD_SPAWN,
+    Access, Allocation, Effect, Endpoint, Error, Group, Id, Op, Page, Reservation, Start, SET_TLS,
+    THREAD_EXIT, THREAD_SPAWN,
 };
 use crate::thread_model as policy;
 
@@ -19,8 +19,10 @@ const REQUEST: u64 = 56;
 const PAGE: u64 = policy::PAGE_SIZE;
 const PAGE_BYTES: usize = policy::PAGE_SIZE as usize;
 const MEMBERS: usize = policy::MAX_USER_THREADS_PER_PROCESS as usize;
-/// The group mirrors at most 16 pages; the shadow records the same entries.
-const SHADOW: usize = 16;
+/// Pages one call can name: two for the descriptor, then entry, control, TLS.
+const NAMED: usize = 5;
+/// Pages already mirrored by the current call (Stage E2, A-MUST-2).
+type Seen = [Option<Page>; NAMED];
 
 /// The calling kernel thread as the scheduler names it. Never a register.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,18 +97,21 @@ pub enum Route {
     Return(u64),
     Commit(Reservation),
     ProcessExit(i64),
+    /// Stage E2: a thread exit that left other members live. The glue
+    /// decides what happens to the thread; until Stage E5b it is refused.
+    ThreadExit(i64),
     Refuse,
 }
 
 /// Pure routing. A fault returns the legacy value. A thread exit leaves the
-/// process only when it sealed the group; otherwise it is refused.
+/// process only when it sealed the group; otherwise it is a thread exit.
 pub fn route(result: Result<Effect, Fault>, sealed: bool, code: i64) -> Route {
     match result {
         Err(fault) => Route::Return(fault.legacy()),
         Ok(Effect::Return(value)) => Route::Return(value),
         Ok(Effect::Allocate(reservation)) => Route::Commit(reservation),
         Ok(Effect::Terminate) if sealed => Route::ProcessExit(code),
-        Ok(Effect::Terminate) => Route::Refuse,
+        Ok(Effect::Terminate) => Route::ThreadExit(code),
     }
 }
 
@@ -144,8 +149,6 @@ struct Entry<E: Endpoint> {
     group: Group<E>,
     /// Kernel thread bound to each group slot, indexed like the group.
     members: [Option<Member>; MEMBERS],
-    /// Pages mirrored into the group, which keeps its own copy private.
-    shadow: [Option<Page>; SHADOW],
 }
 
 fn word(bytes: &[u8], at: usize) -> u64 {
@@ -156,11 +159,14 @@ fn word(bytes: &[u8], at: usize) -> u64 {
 
 impl<E: Endpoint> Entry<E> {
     /// Mirror the page at `base` as the current walk shows it. The walk is
-    /// authoritative, whatever was mirrored before: a page that is missing,
-    /// not user, executable where `execute` is false, changed since it was
-    /// mirrored (the group has no unmap) or refused by the group is Denied.
-    /// A full mirror is Exhausted.
-    fn mirror(&mut self, base: u64, walk: &impl Walk, execute: bool) -> Result<Page, Fault> {
+    /// authoritative: the group's mirror holds only this call's pages (it is
+    /// cleared before and after every call). A page that is missing, not
+    /// user, executable where `execute` is false or refused by the group
+    /// (another page of this call on the same frame) is Denied. A page this
+    /// call already mirrored is reused, never mapped twice. A full mirror is
+    /// Exhausted.
+    fn mirror(&mut self, base: u64, walk: &impl Walk, execute: bool, seen: &mut Seen)
+        -> Result<Page, Fault> {
         let Some(leaf) = walk.leaf(base) else { return Err(Fault::Denied) };
         if !leaf.user {
             return Err(Fault::Denied);
@@ -176,7 +182,7 @@ impl<E: Endpoint> Entry<E> {
             Access::Read
         };
         let page = Page { base, frame: leaf.frame, access };
-        if let Some(old) = self.shadow.iter().flatten().find(|p| p.base == base) {
+        if let Some(old) = seen.iter().flatten().find(|p| p.base == base) {
             return if *old == page { Ok(page) } else { Err(Fault::Denied) };
         }
         match self.group.map(page) {
@@ -184,7 +190,7 @@ impl<E: Endpoint> Entry<E> {
             Err(Error::Full) => return Err(Fault::Exhausted),
             Err(_) => return Err(Fault::Denied),
         }
-        if let Some(free) = self.shadow.iter_mut().find(|p| p.is_none()) {
+        if let Some(free) = seen.iter_mut().find(|p| p.is_none()) {
             *free = Some(page);
         }
         Ok(page)
@@ -194,13 +200,13 @@ impl<E: Endpoint> Entry<E> {
     /// be mirrored refuses the call. When the scratch copy carries the v1
     /// header, also mirror the entry, control and TLS pages it names, with
     /// the same refusal. Only kernel scratch is read here.
-    fn descriptor(&mut self, address: u64, scratch: &Scratch, walk: &impl Walk)
+    fn descriptor(&mut self, address: u64, scratch: &Scratch, walk: &impl Walk, seen: &mut Seen)
         -> Result<[Option<Page>; 2], Fault> {
         let first = address & !(PAGE - 1);
         let last = (address + REQUEST - 1) & !(PAGE - 1);
-        let mut pages = [Some(self.mirror(first, walk, false)?), None];
+        let mut pages = [Some(self.mirror(first, walk, false, seen)?), None];
         if last != first {
-            pages[1] = Some(self.mirror(last, walk, false)?);
+            pages[1] = Some(self.mirror(last, walk, false, seen)?);
         }
         let at = (address - first) as usize;
         let bytes = &scratch.as_flattened()[at..at + REQUEST as usize];
@@ -208,12 +214,54 @@ impl<E: Endpoint> Entry<E> {
             for offset in [8, 40, 48] {
                 let va = word(bytes, offset);
                 if (policy::USER_MIN..policy::USER_TOP).contains(&va) {
-                    self.mirror(va & !(PAGE - 1), walk, true)?;
+                    self.mirror(va & !(PAGE - 1), walk, true, seen)?;
                 }
             }
         }
         Ok(pages)
     }
+
+    /// Mirror what this call names and run the group's `trap` over it. Never
+    /// inlined: the per-call `Seen` and the views stay in this frame, off the
+    /// frame of the glue's `call`, whose deepest path (group creation) sets
+    /// the S1 stack bound.
+    #[inline(never)]
+    fn checked(&mut self, id: Id, frame: &SyscallFrame, fetched: Fetch,
+               scratch: &Scratch, walk: &impl Walk) -> Result<Effect, Fault> {
+        let mut seen: Seen = [None; NAMED];
+        let mut pages = [None; 2];
+        if self.group.registers(id).is_ok() {
+            if let Fetch::Copied(address) = fetched {
+                if gate(frame) == Some(address) {
+                    pages = self.descriptor(address, scratch, walk, &mut seen)?;
+                }
+            } else if frame.rax == SET_TLS && frame.rsi == 0 && frame.rdx == 0
+                && frame.r10 == 0 && frame.r8 == 0 && frame.rdi != 0
+                && policy::tls_base_valid(frame.rdi) {
+                self.mirror(frame.rdi & !(PAGE - 1), walk, true, &mut seen)?;
+            }
+        }
+        let owner = self.group.owner();
+        let one: [Borrowed<'_>; 1];
+        let two: [Borrowed<'_>; 2];
+        let views: &[Borrowed<'_>] = match pages {
+            [Some(a), Some(b)] => {
+                two = [Borrowed::new(owner, a, &scratch[0]), Borrowed::new(owner, b, &scratch[1])];
+                &two
+            }
+            [Some(a), None] => {
+                one = [Borrowed::new(owner, a, &scratch[0])];
+                &one
+            }
+            _ => &[],
+        };
+        self.group.trap(id, frame, views)
+    }
+}
+
+/// A thread exit with valid registers: number 44 and rsi, rdx, r10, r8 zero.
+fn exit_registers(frame: &SyscallFrame) -> bool {
+    frame.rax == THREAD_EXIT && frame.rsi == 0 && frame.rdx == 0 && frame.r10 == 0 && frame.r8 == 0
 }
 
 /// Fixed table of process groups keyed by (pid, pid generation).
@@ -281,9 +329,7 @@ impl<E: Endpoint, const N: usize> Table<E, N> {
         let owner = group.owner();
         let mut members = [None; MEMBERS];
         members[0] = Some(Member { tid: who.tid, generation: who.tid_generation, id: owner });
-        self.slots[i] = Some(Entry {
-            pid: who.pid, generation: who.pid_generation, group, members, shadow: [None; SHADOW],
-        });
+        self.slots[i] = Some(Entry { pid: who.pid, generation: who.pid_generation, group, members });
         Ok(owner)
     }
 
@@ -311,38 +357,79 @@ impl<E: Endpoint, const N: usize> Table<E, N> {
     /// Phase 2, under the scheduler guard: resolve the caller, mirror the
     /// pages the scratch copy names, build the borrowed views and run `trap`.
     /// A refused fetch passes no pages and lets `trap` refuse. A required
-    /// page the current walk does not allow refuses before `trap`.
+    /// page the current walk does not allow refuses before `trap`. Stage E2
+    /// (OQ1): the group's mirror is cleared before and after, whatever the
+    /// outcome, so no frame mirrored by an earlier call is ever trusted.
     pub fn trap(&mut self, who: Caller, frame: &SyscallFrame, fetched: Fetch,
                 scratch: &Scratch, walk: &impl Walk) -> Result<Effect, Fault> {
         let id = self.caller(who)?;
         let e = self.entry_mut(who.pid).ok_or(Fault::Stale)?;
-        let mut pages = [None; 2];
-        if e.group.registers(id).is_ok() {
-            if let Fetch::Copied(address) = fetched {
-                if gate(frame) == Some(address) {
-                    pages = e.descriptor(address, scratch, walk)?;
-                }
-            } else if frame.rax == SET_TLS && frame.rsi == 0 && frame.rdx == 0
-                && frame.r10 == 0 && frame.r8 == 0 && frame.rdi != 0
-                && policy::tls_base_valid(frame.rdi) {
-                e.mirror(frame.rdi & !(PAGE - 1), walk, true)?;
+        e.group.clear_mirror();
+        let result = e.checked(id, frame, fetched, scratch, walk);
+        e.group.clear_mirror();
+        result
+    }
+
+    /// The plan and control-word address of a pending reservation.
+    pub fn reserved(&self, pid: u16, reservation: Reservation) -> Result<(Start, Option<u64>), Fault> {
+        let e = self.entry(pid).ok_or(Fault::Stale)?;
+        e.group.reserved(reservation).map_err(Fault::from)
+    }
+
+    /// True when the group of `pid` holds a live member other than `caller`.
+    pub fn has_other_live(&self, pid: u16, caller: Id) -> bool {
+        self.entry(pid).is_some_and(|e| e.group.has_other_live(caller))
+    }
+
+    /// True when the group of `pid` is sealed.
+    pub fn is_sealed(&self, pid: u16) -> bool {
+        self.entry(pid).is_some_and(|e| e.group.sealed())
+    }
+
+    /// Before `trap` of a thread exit with valid registers that leaves other
+    /// members live: hold the caller's slot with an operation, so the exited
+    /// member stays in the group until the kernel has finished with it.
+    /// `None` for any other call, or when no other member is live.
+    pub fn retain_exit(&mut self, who: Caller, frame: &SyscallFrame) -> Option<Op> {
+        if !exit_registers(frame) {
+            return None;
+        }
+        let id = self.caller(who).ok()?;
+        if !self.has_other_live(who.pid, id) {
+            return None;
+        }
+        self.entry_mut(who.pid)?.group.retain(id).ok()
+    }
+
+    /// Give back an operation `retain_exit` took. `false`: nothing held it.
+    pub fn release_exit_op(&mut self, pid: u16, op: Op) -> bool {
+        self.entry_mut(pid).is_some_and(|e| e.group.release(op).is_ok())
+    }
+
+    /// An exited member is off its CPU: release its operation, drop its
+    /// published control word and unbind its kernel thread. The control word
+    /// of a detached or sealed member is already gone (Gone or Invalid), which
+    /// is expected. `false` only for another refusal.
+    pub fn finish_exited_member(&mut self, pid: u16, op: Option<Op>, id: Id) -> bool {
+        let Some(e) = self.entry_mut(pid) else { return false };
+        if let Some(op) = op {
+            let _ = e.group.release(op);
+        }
+        let acked = matches!(e.group.ack_published(id), Ok(()) | Err(Error::Gone | Error::Invalid));
+        for m in e.members.iter_mut() {
+            if m.is_some_and(|bound| bound.id == id) {
+                *m = None;
             }
         }
-        let owner = e.group.owner();
-        let one: [Borrowed<'_>; 1];
-        let two: [Borrowed<'_>; 2];
-        let views: &[Borrowed<'_>] = match pages {
-            [Some(a), Some(b)] => {
-                two = [Borrowed::new(owner, a, &scratch[0]), Borrowed::new(owner, b, &scratch[1])];
-                &two
-            }
-            [Some(a), None] => {
-                one = [Borrowed::new(owner, a, &scratch[0])];
-                &one
-            }
-            _ => &[],
-        };
-        e.group.trap(id, frame, views)
+        acked
+    }
+
+    /// Seal the group of exactly this process generation. `false` when the
+    /// table holds no such group.
+    pub fn kill_process(&mut self, pid: u16, generation: u32) -> bool {
+        let Some(e) = self.entry_mut(pid).filter(|e| e.generation == generation) else { return false };
+        e.group.kill();
+        true
     }
 
     /// Commit a reservation in the group that issued it. The lookup is by pid
@@ -354,8 +441,9 @@ impl<E: Endpoint, const N: usize> Table<E, N> {
         e.group.commit(reservation, result).map_err(Fault::from)
     }
 
-    /// Route a checked result. An exit that did not seal the group kills it
-    /// and is refused.
+    /// Route a checked result. Stage E2: an exit that did not seal the group
+    /// is a `ThreadExit`, settled by the glue; `route` no longer refuses, and
+    /// a `Refuse` would still kill the group here.
     pub fn settle(&mut self, pid: u16, frame: &SyscallFrame, result: Result<Effect, Fault>) -> Route {
         let sealed = self.entry(pid).is_some_and(|e| e.group.sealed());
         let next = route(result, sealed, frame.rdi as i64);

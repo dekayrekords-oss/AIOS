@@ -393,6 +393,9 @@ fn test_adapter_foreign_or_executable_page_denied() {
     assert_eq!(call(&mut t, MAIN, &f, &mut mem, &bare), Err(Fault::Denied));
 }
 
+// Stage E2 re-pin (name kept for the 21-test census): the mirror is per
+// call, so a valid remap since the last call is accepted; an invalid page
+// in the current walk is still denied.
 #[test]
 fn test_adapter_remapped_page_denied() {
     let (mut t, _) = opened::<1>();
@@ -400,19 +403,34 @@ fn test_adapter_remapped_page_denied() {
     let f = frame(packet().at(IN), 0);
     let Effect::Allocate(res) = call(&mut t, MAIN, &f, &mut mem, &space()).unwrap() else { panic!() };
     assert_eq!(t.commit(MAIN.pid, res, Allocation::NoFrame), Err(Fault::Exhausted));
+    let mut writable = space();
+    edit(&mut writable, IN).writable = true;
+    let mut valid = vec![writable];
     for base in [IN, TEXT, CONTROL, TLS] {
         let mut moved = space();
         edit(&mut moved, base).frame += 0x10_0000;
-        assert_eq!(call(&mut t, MAIN, &f, &mut mem, &moved), Err(Fault::Denied));
+        valid.push(moved);
     }
-    let mut writable = space();
-    edit(&mut writable, IN).writable = true;
-    assert_eq!(call(&mut t, MAIN, &f, &mut mem, &writable), Err(Fault::Denied));
+    for s in &valid {
+        let Effect::Allocate(res) = call(&mut t, MAIN, &f, &mut mem, s).unwrap() else { panic!() };
+        assert_eq!(t.commit(MAIN.pid, res, Allocation::NoFrame), Err(Fault::Exhausted));
+    }
+    let mut invalid = Vec::new();
+    let mut s = space(); edit(&mut s, IN).executable = true; invalid.push(s);
+    let mut s = space(); edit(&mut s, IN).user = false; invalid.push(s);
+    let mut s = space(); edit(&mut s, IN).frame = TEXT+0x200_0000; invalid.push(s);
+    let mut s = space(); edit(&mut s, TEXT).executable = false; invalid.push(s);
+    for s in &invalid {
+        assert_eq!(call(&mut t, MAIN, &f, &mut mem, s), Err(Fault::Denied));
+    }
     assert_eq!(t.group(MAIN.pid, MAIN.pid_generation).unwrap().occupied(), 1);
     let Effect::Allocate(res) = call(&mut t, MAIN, &f, &mut mem, &space()).unwrap() else { panic!() };
     assert_eq!(t.commit(MAIN.pid, res, Allocation::NoFrame), Err(Fault::Exhausted));
 }
 
+// Stage E2 re-pin (name kept for the 21-test census): the mirror is cleared
+// at the start and end of every call, so it never fills across calls; 17 and
+// more sequential set-TLS pages all succeed, and so does the spawn after.
 #[test]
 fn test_adapter_mirror_full_is_exhausted() {
     let (mut t, owner) = opened::<1>();
@@ -422,18 +440,15 @@ fn test_adapter_mirror_full_is_exhausted() {
         s.0.push((base, leaf(base+0x200_0000, true, false)));
     }
     let mut mem = user(0, &packet());
-    for k in 0..16 {
+    for k in 0..17 {
         let f = frame(sdk::set_tls(SPARE + k*4096 + 8), 0);
         assert_eq!(call(&mut t, MAIN, &f, &mut mem, &s), Ok(Effect::Return(0)));
     }
-    let last = SPARE + 15*4096 + 8;
-    assert_eq!(t.group(MAIN.pid, MAIN.pid_generation).unwrap().registers(owner).unwrap().tls, last);
-    // The 17th page finds no room. Nothing is evicted and nothing changes.
-    let f = frame(sdk::set_tls(SPARE + 16*4096), 0);
-    assert_eq!(call(&mut t, MAIN, &f, &mut mem, &s), Err(Fault::Exhausted));
+    let last = SPARE + 16*4096 + 8;
     assert_eq!(t.group(MAIN.pid, MAIN.pid_generation).unwrap().registers(owner).unwrap().tls, last);
     assert_eq!(call(&mut t, MAIN, &frame(sdk::set_tls(SPARE), 0), &mut mem, &s), Ok(Effect::Return(0)));
-    assert_eq!(call(&mut t, MAIN, &frame(packet().at(IN), 0), &mut mem, &s), Err(Fault::Exhausted));
+    let Effect::Allocate(res) = call(&mut t, MAIN, &frame(packet().at(IN), 0), &mut mem, &s).unwrap() else { panic!() };
+    assert_eq!(t.commit(MAIN.pid, res, Allocation::NoFrame), Err(Fault::Exhausted));
     assert_eq!(t.group(MAIN.pid, MAIN.pid_generation).unwrap().occupied(), 1);
     assert_eq!(mem.copies, 1);
 }
@@ -507,9 +522,13 @@ fn test_route_terminate_sealed_is_process_exit() {
     assert!(t.release(MAIN.pid, MAIN.pid_generation));
 }
 
+// Stage E2 re-pin (name kept for the 21-test census): an unsealed exit is
+// routed as `Route::ThreadExit`; the slot is held by the exit operation
+// taken before `trap`; the glue's interim refusal releases the operation and
+// seals the group, as `settle` did before.
 #[test]
 fn test_route_terminate_unsealed_refused_after_kill() {
-    assert_eq!(route(Ok(Effect::Terminate), false, 4), Route::Refuse);
+    assert_eq!(route(Ok(Effect::Terminate), false, 4), Route::ThreadExit(4));
     let (mut t, _) = opened::<1>();
     let s = space();
     let mut mem = user(0, &packet());
@@ -518,12 +537,17 @@ fn test_route_terminate_unsealed_refused_after_kill() {
     let kid = Caller { tid: 10, tid_generation: 1, ..MAIN };
     t.bind(kid, child.id).unwrap();
     let f = frame(sdk::exit(4), 0);
+    let op = t.retain_exit(MAIN, &f).expect("a live sibling keeps the exit slot");
     let result = call(&mut t, MAIN, &f, &mut mem, &s);
     assert_eq!(result, Ok(Effect::Terminate));
     let g = t.group(MAIN.pid, MAIN.pid_generation).unwrap();
     assert!(!g.sealed());
+    assert_eq!(g.occupied(), 2);
     assert_eq!(g.service().revoked(), 0);
-    assert_eq!(t.settle(MAIN.pid, &f, result), Route::Refuse);
+    assert_eq!(t.settle(MAIN.pid, &f, result), Route::ThreadExit(4));
+    assert!(!t.is_sealed(MAIN.pid));
+    assert!(t.release_exit_op(MAIN.pid, op));
+    assert!(t.kill_process(MAIN.pid, MAIN.pid_generation));
     let g = t.group(MAIN.pid, MAIN.pid_generation).unwrap();
     assert!(g.sealed() && g.drained());
     assert_eq!(g.service().revoked(), 1);

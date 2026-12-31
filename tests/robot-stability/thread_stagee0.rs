@@ -8,12 +8,11 @@
 //! model that fails the test if the scheduler lock is taken twice, if user
 //! memory is copied or a pin is dropped under it, if a page is walked outside
 //! it, or if the FS base is installed outside it.
-use groups::sched_model::cpu_budget::Limit;
 use groups::syscall::SyscallFrame;
-use groups::thread_adapter::{Caller, Leaf, ProcessService, Table};
+use groups::thread_adapter::{Caller, Leaf, Table};
 use groups::thread_group::entry::Fault;
-use groups::thread_group::{Error, Group};
 use groups::thread_kernel::{call, run, walk_user_page, Done, Kernel, Threads};
+use groups::thread_proc::{group_cpu_policy, GroupCpuPolicy};
 use groups::thread_v1::{self as sdk, Call, Packet};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -256,9 +255,11 @@ impl Kernel for Model {
         s.installed.borrow_mut().push(base);
         true
     }
-    fn group() -> std::result::Result<Group<ProcessService>, Error> {
-        let limit = Limit::new(100, 10, 7, 15).unwrap();
-        Group::new(ProcessService::new(), limit, 15, 4, 0)
+    fn cpu_policy(guard: &mut Held, _who: Caller) -> Option<GroupCpuPolicy> {
+        // Stage E2: the old model group (affinity 15, RT CPU 2 reserved,
+        // budget mask 7) as a policy; the real `make_group` builds it.
+        assert!(guard.state.held.get(), "CPU policy read outside G1");
+        group_cpu_policy(15, 4, 15, Some(7), 0)
     }
     fn exit(&mut self, code: i64) -> ! {
         panic!("no test leaves the process here ({code})")
