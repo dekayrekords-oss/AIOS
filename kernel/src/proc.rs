@@ -189,10 +189,9 @@ pub struct Proc {
     stack_run_pages: u64,
     /// This process's (single, in this phase) thread, 0 when none.
     thread: u16,
-    /// Threads of this process that have not terminated or faulted. Stage
-    /// E4b only sets it (1 at spawn); the exit and kill paths keep it from
-    /// Stage E4c.
-    #[allow(dead_code)]
+    /// Threads of this process that have not terminated or faulted: 1 at
+    /// spawn; from Stage E4c2 every exit and kill path counts a thread out
+    /// exactly once, and the reap resets it.
     live_threads: u16,
     /// Stacks of spawned threads, index `slot_tid - 2` (`thread_proc`). Empty
     /// until a spawn installs a record (Stage E5b); `owns_range` and
@@ -711,10 +710,8 @@ struct Thread {
     // ── thread group exit (Stage E4b fields, used from Stage E4c) ─────────
     /// The group exit operation a thread-only exit still holds, released by
     /// `finish_thread` once the thread is off its CPU. `None` until then.
-    #[allow(dead_code)]
     exit_group_op: Option<crate::thread_group::Op>,
     /// The group member that exit leaves, acknowledged with the operation.
-    #[allow(dead_code)]
     exit_group_id: Option<crate::thread_group::Id>,
 }
 
@@ -4136,10 +4133,14 @@ pub fn exit_current(code: i64) -> ! {
             arch::halt();
         }
     }
-    let waitq_cleanup = {
+    let (waitq_cleanup, siblings) = {
         let mut sg = lock_sched();
         let (pid, wq) = {
             let t = &mut threads(&mut sg)[tid as usize];
+            // Exit wins over a kill deposited on this thread: clearing it here,
+            // in the section that makes the thread dead, is what keeps
+            // `finish_thread` from counting this thread a second time.
+            t.kill_requested = false;
             t.exit_code = code;
             t.state = if code < 0 {
                 ThreadState::Faulted
@@ -4181,17 +4182,159 @@ pub fn exit_current(code: i64) -> ! {
             }
             (t.pid, wq)
         };
-        {
+        // Stage E4c2: the process exits with every thread. The caller leaves
+        // once; a running process takes this code (a zombie or killed one is
+        // not re-stamped), and its thread group is sealed in this section so
+        // no member can be added or published after it.
+        let generation = {
             let p = &mut table(&mut sg)[pid as usize];
-            p.exit_code = code;
-            p.state = S_ZOMBIE;
-        }
-        wq
+            p.live_threads = p.live_threads.saturating_sub(1);
+            if p.state == S_RUNNING {
+                p.exit_code = code;
+                p.state = S_ZOMBIE;
+            }
+            p.generation
+        };
+        crate::thread_kernel::live::kill_process_locked(&mut sg, pid, generation);
+        let siblings = end_siblings_locked(&mut sg, pid, tid, code);
+        (wq, siblings)
     };
     if let Some((b, g)) = waitq_cleanup {
         crate::waitq::remove_entry(b, tid, g);
     }
+    // Sibling waitq entries and reschedule IPIs, outside `sched.runq`.
+    siblings.finish();
     return_to_scheduler();
+}
+
+/// Stage E4c2: siblings a process exit could not finish under the lock.
+/// Their waitq entries are removed and the IPIs sent after `sched.runq` is
+/// dropped (`finish`). A process holds at most 8 threads (the main thread
+/// and 7 spawned), so at most 7 siblings.
+struct SiblingEnd {
+    waitq: [(u16, u8, u64); 7],
+    len: usize,
+    ipi_mask: u32,
+    overflow: u16,
+}
+
+impl SiblingEnd {
+    fn finish(&self) {
+        for &(tid, b, g) in &self.waitq[..self.len] {
+            crate::waitq::remove_entry(b, tid, g);
+        }
+        if self.overflow != 0 {
+            crate::kprintln!("sched: exit: {} sibling waitq entries over the bound were left", self.overflow);
+        }
+        for cpu in 0..u32::BITS as usize {
+            if self.ipi_mask & (1u32 << cpu) != 0 {
+                crate::arch::x86_64::smp::reschedule(cpu);
+            }
+        }
+    }
+}
+
+/// Stage E4c2: a thread that is not on any CPU dies where it stands, the way
+/// `terminate` kills a non-resident thread: dead with `code`, its two IPC
+/// references released, the kill request cleared. Returns its waitq entry,
+/// which the caller removes after dropping `sched.runq`. Under `sched.runq`;
+/// the caller takes it off the runqueue and counts it out of `live_threads`.
+fn kill_thread_now_locked(t: &mut Thread, code: i64) -> Option<(u8, u64)> {
+    t.exit_code = code;
+    t.state = if code < 0 {
+        ThreadState::Faulted
+    } else {
+        ThreadState::Terminated
+    };
+    t.has_pending = false;
+    let wq = if t.waitq_active {
+        t.waitq_active = false;
+        t.waitq_deadline_ms = 0;
+        t.waitq_has_result = false;
+        Some((t.waitq_bucket, t.waitq_gen))
+    } else {
+        t.waitq_has_result = false;
+        t.waitq_cleanup.take()
+    };
+    // Read each key before clearing it, and release under the same lock that
+    // made the thread dead (see `terminate_checked`).
+    let was_blocked_on = t.blocked_on;
+    t.blocked_on = 0;
+    t.recv_deadline = 0;
+    t.wake_tick = 0;
+    let was_holding = t.held_port;
+    t.held_port = 0;
+    if was_holding != 0 {
+        crate::ipc::port_end_op(was_holding);
+    }
+    if was_blocked_on != 0 {
+        crate::ipc::port_release_waiter(was_blocked_on);
+    }
+    t.kill_requested = false;
+    wq
+}
+
+/// Stage E4c2: the process of the exiting thread `tid` is gone, so every
+/// other live thread of `pid` goes too. One off every CPU dies here (one
+/// `live_threads` decrement each, off the runqueue); one resident on another
+/// CPU gets the kill deposited, applied by `finish_thread` on its own CPU.
+/// Under `sched.runq`, in the exit's own section.
+fn end_siblings_locked(sg: &mut SchedGuard, pid: u16, tid: u16, code: i64) -> SiblingEnd {
+    let mut out = SiblingEnd { waitq: [(0, 0, 0); 7], len: 0, ipi_mask: 0, overflow: 0 };
+    for s in 1..MAX_THREADS as u16 {
+        if s == tid {
+            continue;
+        }
+        let t = &mut threads(sg)[s as usize];
+        if !t.present || t.pid != pid || t.state.is_dead() {
+            continue;
+        }
+        if t.run_cpu != NO_CPU {
+            t.kill_requested = true;
+            t.kill_code = code;
+            percpu::cpu_slot(t.run_cpu as usize).request_reschedule();
+            if (t.run_cpu as u32) < u32::BITS {
+                out.ipi_mask |= 1u32 << t.run_cpu;
+            }
+            continue;
+        }
+        let wq = kill_thread_now_locked(t, code);
+        runq_take(sg, s);
+        let p = &mut table(sg)[pid as usize];
+        p.live_threads = p.live_threads.saturating_sub(1);
+        if let Some((b, g)) = wq {
+            if out.len < out.waitq.len() {
+                out.waitq[out.len] = (s, b, g);
+                out.len += 1;
+            } else {
+                out.overflow = out.overflow.saturating_add(1);
+            }
+        }
+    }
+    out
+}
+
+/// Stage E4c2: free a thread-table slot. The one place a finished thread's
+/// FPU state and FS base are scrubbed; `reap_checked` calls it for every
+/// slot of the process and `finish_thread` for a spawned thread that died.
+/// Under `sched.runq`: the caller passes the slot borrowed from its guard.
+fn clear_thread_slot_locked(t: &mut Thread) {
+    t.present = false;
+    t.state = ThreadState::Terminated;
+    t.has_ctx = false;
+    t.fpu.sanitize_zero();
+    t.fs_base = 0;
+    t.has_pending = false;
+    t.waitq_active = false;
+    t.waitq_has_result = false;
+    t.waitq_cleanup = None;
+    t.cr3 = 0;
+    t.resident_hold_cpu = NO_CPU;
+}
+
+/// Stage E4c2: no thread of `pid` is live (present, this pid, not dead).
+fn all_threads_dead_locked(sg: &mut SchedGuard, pid: u16) -> bool {
+    !threads(sg).iter().skip(1).any(|t| rules::is_live_thread(t.present, t.pid == pid, t.state.is_dead()))
 }
 
 /// Stage E4c1: the current thread leaves; its process stays unless it was
@@ -4445,6 +4588,16 @@ fn terminate_checked(pid: u16, code: i64, owner: Option<u64>, local_budget: bool
         if tid as usize >= MAX_THREADS {
             return false;
         }
+        // Stage E4c2: refuse before any deposit when *any* thread of the
+        // process is the caller. A process cannot terminate itself through
+        // here; its own thread would be killed under it.
+        let current = sched().current;
+        if current != IDLE_TID && (current as usize) < MAX_THREADS {
+            let c = &threads(&mut sg)[current as usize];
+            if c.present && c.pid == pid {
+                return false;
+            }
+        }
         tid
     };
     // A thread resident on another CPU has to come off it first. This is what
@@ -4468,7 +4621,16 @@ fn terminate_checked(pid: u16, code: i64, owner: Option<u64>, local_budget: bool
     // `finish_thread` queues it forever, because `kill_requested` was cleared
     // here. A resident thread still only gets a deposit: applying the kill
     // under it would race the CPU that is about to write its frame.
-    let outcome = {
+    //
+    // Stage E4c2: every live thread of the process, in one section. The group
+    // is sealed first; a thread off every CPU dies here (one `live_threads`
+    // decision each through `rules::finish_kill_decision`, the last stamps the
+    // process `S_KILLED`); a resident one gets the deposit.
+    let mut waitq_cleanup = [(0u16, 0u8, 0u64); MAX_THREADS];
+    let mut cleanups = 0usize;
+    let mut resident = [(0u16, NO_CPU); MAX_THREADS];
+    let mut deposits = 0usize;
+    let invariant = {
         let mut sg = lock_sched();
         if let Some(k) = owner {
             let p = &table(&mut sg)[pid as usize];
@@ -4480,118 +4642,94 @@ fn terminate_checked(pid: u16, code: i64, owner: Option<u64>, local_budget: bool
                 return false;
             }
         }
-        let local = {
-            let t = &mut threads(&mut sg)[tid as usize];
-            if !t.present || t.state.is_dead() {
-                return false;
+        if all_threads_dead_locked(&mut sg, pid) {
+            return false;
+        }
+        let generation = table(&mut sg)[pid as usize].generation;
+        crate::thread_kernel::live::kill_process_locked(&mut sg, pid, generation);
+        let mut invariant = false;
+        for s in 1..MAX_THREADS as u16 {
+            let t = &mut threads(&mut sg)[s as usize];
+            if !t.present || t.pid != pid || t.state.is_dead() {
+                continue;
             }
             if t.run_cpu != NO_CPU {
                 t.kill_requested = true;
                 t.kill_code = code;
                 percpu::cpu_slot(t.run_cpu as usize).request_reschedule();
-                Err(t.run_cpu)
-            } else {
-                t.exit_code = code;
-                t.state = if code < 0 {
-                    ThreadState::Faulted
-                } else {
-                    ThreadState::Terminated
-                };
-                t.has_pending = false;
-                let wq = if t.waitq_active {
-                    t.waitq_active = false;
-                    t.waitq_deadline_ms = 0;
-                    t.waitq_has_result = false;
-                    Some((t.waitq_bucket, t.waitq_gen))
-                } else {
-                    t.waitq_has_result = false;
-                    t.waitq_cleanup.take()
-                };
-                // Killing a *parked* thread is the ordinary case for a receiver, and it is
-                // the one that used to leak: the waiter reference was taken when the thread
-                // parked and nothing gave it back, so the port stayed pinned for the rest
-                // of the boot. Read the key before clearing it, and release under the same
-                // lock that made the thread dead.
-                let was_blocked_on = t.blocked_on;
-                t.blocked_on = 0;
-                t.recv_deadline = 0;
-                t.wake_tick = 0;
-                // Same reason as `exit_current`: a thread killed mid-operation has an
-                // operation reference nobody else can reach. This is the *remote* kill path,
-                // so it is the one where another CPU does the killing while the victim is
-                // inside a syscall — exactly the window the reference exists to cover.
-                let was_holding = t.held_port;
-                t.held_port = 0;
-                if was_holding != 0 {
-                    crate::ipc::port_end_op(was_holding);
-                }
-                if was_blocked_on != 0 {
-                    crate::ipc::port_release_waiter(was_blocked_on);
-                }
-                // The request has been honoured: the thread is dead, so nothing is left
-                // for it to refuse. Clearing it here is what keeps a recycled slot from
-                // inheriting a kill that was never completed.
-                t.kill_requested = false;
-                Ok(wq)
+                resident[deposits] = (s, t.run_cpu);
+                deposits += 1;
+                continue;
             }
-        };
-        match local {
-            Err(owner) => Err(owner),
-            Ok(wq) => {
-                // Take it off the runqueue, not merely out of consideration.
-                //
-                // A killed thread that stayed queued would leave a stale entry naming a
-                // slot that is about to be handed to the next process — and `runq_push`
-                // refuses a duplicate, so that next process would be silently refused a
-                // place in the queue and would never run. `rq_pop_for` would have skipped
-                // the stale entry eventually, but "eventually" is not a guarantee: the
-                // loop that reaps a killed thread returns as soon as the thread is dead,
-                // so nothing is obliged to pop again.
-                runq_take(&mut sg, tid);
-                let p = &mut table(&mut sg)[pid as usize];
-                p.exit_code = code;
-                p.state = S_KILLED;
-                Ok(wq)
+            // Killing a *parked* thread is the ordinary case for a receiver: its
+            // waiter and operation references are given back by
+            // `kill_thread_now_locked` under this lock.
+            let wq = kill_thread_now_locked(t, code);
+            if let Some((b, g)) = wq {
+                waitq_cleanup[cleanups] = (s, b, g);
+                cleanups += 1;
+            }
+            // Take it off the runqueue, not merely out of consideration.
+            //
+            // A killed thread that stayed queued would leave a stale entry naming a
+            // slot that is about to be handed to the next process — and `runq_push`
+            // refuses a duplicate, so that next process would be silently refused a
+            // place in the queue and would never run.
+            runq_take(&mut sg, s);
+            let p = &mut table(&mut sg)[pid as usize];
+            match rules::finish_kill_decision(true, p.live_threads, p.state, code) {
+                rules::ProcUpdate::Last { state, code } => {
+                    p.live_threads = 0;
+                    p.exit_code = code;
+                    p.state = state;
+                }
+                rules::ProcUpdate::Decrement { live_after } => p.live_threads = live_after,
+                rules::ProcUpdate::NoOp => {}
+                rules::ProcUpdate::Invariant => invariant = true,
             }
         }
+        invariant
     };
-    match outcome {
-        Err(cpu_owner) => {
-            // A reschedule IPI is a request, not a command: it only shortens the
-            // wait. Even without it, the owner's slice expires every SLICE_TICKS,
-            // which is where the kill lands.
-            crate::arch::x86_64::smp::reschedule(cpu_owner as usize);
-            if wait_kill_finalized(tid) {
-                return true;
+    if invariant {
+        crate::kprintln!("sched: terminate pid={pid}: a live thread with no live thread counted");
+    }
+    for &(s, b, g) in &waitq_cleanup[..cleanups] {
+        crate::waitq::remove_entry(b, s, g);
+    }
+    // A reschedule IPI is a request, not a command: it only shortens the
+    // wait. Even without it, the owner's slice expires every SLICE_TICKS,
+    // which is where the kill lands.
+    for &(_, cpu) in &resident[..deposits] {
+        crate::arch::x86_64::smp::reschedule(cpu as usize);
+    }
+    for &(s, _) in &resident[..deposits] {
+        if wait_kill_finalized(s) {
+            continue;
+        }
+        // Withdraw the deposits that have not landed. `run_thread` refuses to
+        // enter a thread carrying one, so leaving it set on a thread that is
+        // still live would strand it — never runnable, never dead either.
+        // Refusing the kill is the honest answer; deferring it to some later
+        // scheduling point is not a promise this function can keep.
+        let mut sg = lock_sched();
+        if let Some(k) = owner {
+            let p = &table(&mut sg)[pid as usize];
+            if !p.present || p.reaping || p.thread != tid || p.generation != (k >> 32) as u32
+                || threads(&mut sg)[tid as usize].pid != pid
+            {
+                return false;
             }
-            // Withdraw the deposit. `run_thread` refuses to enter a thread carrying
-            // it, so leaving it set on a thread that is still live would strand it
-            // — never runnable, never dead either. Refusing the kill is the honest
-            // answer; deferring it to some later scheduling point is not a promise
-            // this function can keep.
-            let mut sg = lock_sched();
-            if let Some(k) = owner {
-                let p = &table(&mut sg)[pid as usize];
-                if !p.present || p.reaping || p.thread != tid || p.generation != (k >> 32) as u32
-                    || threads(&mut sg)[tid as usize].pid != pid
-                {
-                    return false;
-                }
-            }
-            let t = &mut threads(&mut sg)[tid as usize];
-            if t.present && !t.state.is_dead() {
+        }
+        for &(r, _) in &resident[..deposits] {
+            let t = &mut threads(&mut sg)[r as usize];
+            if t.present && t.pid == pid && !t.state.is_dead() {
                 t.kill_requested = false;
                 t.kill_code = 0;
             }
-            false
         }
-        Ok(waitq_cleanup) => {
-            if let Some((b, g)) = waitq_cleanup {
-                crate::waitq::remove_entry(b, tid, g);
-            }
-            true
-        }
+        return false;
     }
+    true
 }
 
 fn thread_is_dead_locked(sg: &mut SchedGuard, tid: u16) -> bool {
@@ -5157,11 +5295,11 @@ fn finish_thread(tid: u16) {
         };
         shootdown_rt::leave_space(pid);
     }
-    let waitq_cleanup = {
+    let (waitq_cleanup, invariant) = {
         let mut sg = lock_sched();
         let used = bill_ticks(&mut sg, tid);
         end_cpu_charge(&mut sg, tid);
-        let (wq_cleanup, kill_update, queue_state) = {
+        let (wq_cleanup, kill_update, queue_state, gone) = {
             let t = &mut threads(&mut sg)[tid as usize];
             t.switches = t.switches.saturating_add(1);
             t.has_ctx = true;
@@ -5174,11 +5312,22 @@ fn finish_thread(tid: u16) {
             // provably off-CPU the instant `run_cpu` drops below, no other CPU
             // can observe a half-updated state, and the dead state skips the
             // requeue below.
+            //
+            // Stage E4c2: `was_alive` is read before anything is applied. A
+            // thread that already left (`exit_current` and
+            // `exit_thread_current` clear the request and count the thread out
+            // in their own section) is not touched again: exit wins, and
+            // `rules::finish_kill_decision` makes it a no-op.
             let mut wq_cleanup = None;
             let mut kill_update = None;
             if t.kill_requested {
                 let kill_code = t.kill_code;
                 let pid = t.pid;
+                let was_alive = !t.state.is_dead();
+                t.kill_requested = false;
+                kill_update = Some((pid, kill_code, was_alive));
+            }
+            if let Some((_, kill_code, true)) = kill_update {
                 t.exit_code = kill_code;
                 t.state = if kill_code < 0 {
                     ThreadState::Faulted
@@ -5217,14 +5366,12 @@ fn finish_thread(tid: u16) {
                 t.recv_deadline = 0;
                 t.wake_tick = 0;
                 t.held_port = 0;
-                t.kill_requested = false;
                 if was_holding != 0 {
                     crate::ipc::port_end_op(was_holding);
                 }
                 if was_blocked_on != 0 {
                     crate::ipc::port_release_waiter(was_blocked_on);
                 }
-                kill_update = Some((pid, kill_code));
             }
             // Release the residency claim *before* the thread becomes visible to
             // another CPU again. These two stores are a single atomic step from
@@ -5240,12 +5387,64 @@ fn finish_thread(tid: u16) {
             if matches!(queue_state, ThreadState::Running | ThreadState::Runnable) {
                 t.state = ThreadState::Runnable;
             }
-            (wq_cleanup, kill_update, queue_state)
+            // Stage E4c2: a dead thread is off its CPU for good. The group
+            // exit it still holds (set by a thread-only exit) is handed back
+            // here, once.
+            let gone = if queue_state.is_dead() {
+                Some((t.pid, t.exit_group_op.take(), t.exit_group_id.take()))
+            } else {
+                None
+            };
+            (wq_cleanup, kill_update, queue_state, gone)
         };
-        if let Some((pid, kill_code)) = kill_update {
+        let mut invariant = false;
+        if let Some((pid, kill_code, was_alive)) = kill_update {
             let p = &mut table(&mut sg)[pid as usize];
-            p.exit_code = kill_code;
-            p.state = S_KILLED;
+            let generation = p.generation;
+            let seal = match rules::finish_kill_decision(was_alive, p.live_threads, p.state, kill_code) {
+                rules::ProcUpdate::Last { state, code } => {
+                    p.live_threads = 0;
+                    p.exit_code = code;
+                    p.state = state;
+                    true
+                }
+                rules::ProcUpdate::Decrement { live_after } => {
+                    p.live_threads = live_after;
+                    false
+                }
+                rules::ProcUpdate::NoOp => false,
+                rules::ProcUpdate::Invariant => {
+                    invariant = true;
+                    false
+                }
+            };
+            if seal {
+                crate::thread_kernel::live::kill_process_locked(&mut sg, pid, generation);
+            }
+        }
+        if let Some((pid, op, id)) = gone {
+            if let Some(id) = id {
+                // Gone or Invalid from the acknowledgement is expected for a
+                // detached or sealed member (the adapter ignores both).
+                crate::thread_kernel::live::finish_exited_member_locked(&mut sg, pid, op, id);
+            }
+            // A spawned thread's stack stays mapped, owned by no thread, until
+            // a later spawn on its slot reuses it or the reap reclaims it.
+            let main_tid = {
+                let p = &mut table(&mut sg)[pid as usize];
+                for r in p.thread_stacks.iter_mut().flatten() {
+                    if r.state == rules::StackSlotState::Live && r.owner_tid == tid {
+                        r.state = rules::StackSlotState::RetiredMapped;
+                        r.owner_tid = 0;
+                    }
+                }
+                if p.present { p.thread } else { 0 }
+            };
+            // A spawned thread's slot is freed now; the main slot keeps the exit
+            // code for `join` and `ps` until the reap.
+            if main_tid != 0 && main_tid != tid {
+                clear_thread_slot_locked(&mut threads(&mut sg)[tid as usize]);
+            }
         }
         if matches!(queue_state, ThreadState::Running | ThreadState::Runnable) {
             // A voluntary yield left it Runnable: round-robin, back of the
@@ -5258,8 +5457,13 @@ fn finish_thread(tid: u16) {
         // CPU says "running tid" and the thread says "resident nowhere", or the
         // other way round.
         set_current_idle();
-        wq_cleanup
+        (wq_cleanup, invariant)
     };
+    if invariant {
+        crate::kprintln!("sched: finish_thread tid={tid}: a kill applied with no live thread counted");
+    }
+    // A recycled tid cannot match this entry: its generation comes from the
+    // global, monotonic waitq counter.
     if let Some((b, g)) = waitq_cleanup {
         crate::waitq::remove_entry(b, tid, g);
     }
@@ -6430,12 +6634,47 @@ pub fn join(pid: u16) -> Option<i64> {
         }
         tid
     };
-    if !thread_is_dead(tid) && !drive_until_dead(tid) {
+    // Stage E4c2: every thread of the process, not only the main one.
+    if !drive_until_all_dead(pid) {
         crate::kprintln!("wait: pid={pid} tid={tid} did not finish, giving up");
         return None;
     }
     let mut sg = lock_sched();
-    Some(threads(&mut sg)[tid as usize].exit_code)
+    Some(process_exit_code_locked(&mut sg, pid, tid))
+}
+
+/// Stage E4c2: drive the scheduler until no thread of `pid` is live, one
+/// live thread at a time (each wait is `drive_until_dead`'s, with its
+/// budgets). False if a wait gave up. Bounded: a process holds at most 8
+/// threads, and the loop gives up after `2 * MAX_THREADS` rounds.
+fn drive_until_all_dead(pid: u16) -> bool {
+    for _ in 0..2 * MAX_THREADS {
+        let next = {
+            let mut sg = lock_sched();
+            (1..MAX_THREADS as u16).find(|&s| {
+                let t = &threads(&mut sg)[s as usize];
+                rules::is_live_thread(t.present, t.pid == pid, t.state.is_dead())
+            })
+        };
+        let Some(s) = next else { return true };
+        if !drive_until_dead(s) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Stage E4c2: the exit code `join` and the reap report. A process that
+/// never spawned reports its main thread's code, as before; one that did
+/// reports the process code, which the last thread to leave set (the same
+/// rule as the `ps` row).
+fn process_exit_code_locked(sg: &mut SchedGuard, pid: u16, tid: u16) -> i64 {
+    let p = &table(sg)[pid as usize];
+    if p.thread_stacks.iter().any(Option::is_some) {
+        p.exit_code
+    } else {
+        threads(sg)[tid as usize].exit_code
+    }
 }
 
 /// Reap a terminated process, releasing its frames and its thread slot.
@@ -6522,7 +6761,8 @@ fn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {
             }
             (p.thread, p.generation)
         };
-        if tid as usize >= MAX_THREADS || !thread_is_dead_locked(&mut sg, tid) {
+        // Stage E4c2: every thread of the process is dead, not only the main.
+        if tid as usize >= MAX_THREADS || !thread_is_dead_locked(&mut sg, tid) || !all_threads_dead_locked(&mut sg, pid) {
             return None;
         }
         table(&mut sg)[pid as usize].reaping = true;
@@ -6531,8 +6771,19 @@ fn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {
     let _claim = ReapClaim { pid, generation };
     // A remote CPU that faulted this thread may still be unwinding toward
     // `finish_thread`. The lock is not held: `finish_thread` needs it.
+    // Stage E4c2: the main thread, then every other slot of the process.
     if !wait_not_resident(tid) {
         return None;
+    }
+    for s in 1..MAX_THREADS as u16 {
+        let other = {
+            let mut sg = lock_sched();
+            let t = &threads(&mut sg)[s as usize];
+            s != tid && t.present && t.pid == pid
+        };
+        if other && !wait_not_resident(s) {
+            return None;
+        }
     }
 
     // Close any file this process' handle table still names, before
@@ -6603,16 +6854,16 @@ fn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {
     // Move the prebuilt runs out under the scheduler lock. Every refused
     // teardown restores this exact allocation for retry; reclaim still runs
     // outside sched.runq and before frame reuse, in image-then-stack order.
-    let (code, runs, stack_run_base, guard_pages) = {
+    let (code, runs, stack_run_base, guard_pages, stacks) = {
         let mut sg = lock_sched();
         if !table(&mut sg)[pid as usize].present {
             return None;
         }
-        let code = threads(&mut sg)[tid as usize].exit_code;
+        let code = process_exit_code_locked(&mut sg, pid, tid);
         let p = &mut table(&mut sg)[pid as usize];
         let runs = core::mem::take(&mut p.reap_runs);
         let guard_pages = p.stack_run_pages.saturating_sub(p.stack_pages);
-        (code, runs, p.stack_run_base, guard_pages)
+        (code, runs, p.stack_run_base, guard_pages, p.thread_stacks)
     };
     let runs = reap_storage::TakenRuns::new(runs, |runs| {
         let mut sg = lock_sched();
@@ -6641,11 +6892,53 @@ fn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {
         );
         return None;
     }
+    // Stage E4c2: spawned-thread stacks. A mapped record (retired, or still
+    // marked live by a thread that died off its CPU) is unmapped and its
+    // usable frames reclaimed through `unmap_reclaim`, then its guard frame
+    // is freed, all before the final flush. Each record is dropped as soon
+    // as its frames are back, so a refused reap retries only what is left.
+    for (i, rec) in stacks.iter().enumerate() {
+        let Some(r) = rec else { continue };
+        if r.state == rules::StackSlotState::RetiredUnmappedPendingFlush {
+            continue;
+        }
+        let (lo, _) = crate::thread_model::usable_range(r.slot_tid, r.stack_pages);
+        let guard = r.run_pages.saturating_sub(r.stack_pages);
+        let usable_phys = r.run_base.saturating_add(guard.saturating_mul(4096));
+        if let Err(e) = shootdown_rt::unmap_reclaim(pid, lo, r.stack_pages, usable_phys) {
+            reopen_aspace(pid, generation);
+            shootdown_rt::note_destroy_refused();
+            crate::kprintln!("shootdown: reap pid={pid} RETAINED: {e}; thread stack {i} kept");
+            return None;
+        }
+        if guard > 0 && !mm::with(|fa| fa.free(r.run_base, guard)) {
+            reopen_aspace(pid, generation);
+            shootdown_rt::note_destroy_refused();
+            crate::kprintln!("shootdown: reap pid={pid} RETAINED: thread stack {i} guard free refused");
+            return None;
+        }
+        drop_stack_record(pid, generation, i);
+    }
     if let Err(e) = shootdown_rt::flush_before_destroy(pid) {
         reopen_aspace(pid, generation);
         shootdown_rt::note_destroy_refused();
         crate::kprintln!("shootdown: reap pid={pid} RETAINED: {e}; page tables kept");
         return None;
+    }
+    // Stage E4c2: frames already unmapped whose shootdown did not complete
+    // are freed only now, after the full flush.
+    for (i, rec) in stacks.iter().enumerate() {
+        let Some(r) = rec else { continue };
+        if r.state != rules::StackSlotState::RetiredUnmappedPendingFlush {
+            continue;
+        }
+        if r.run_pages > 0 && !mm::with(|fa| fa.free(r.run_base, r.run_pages)) {
+            reopen_aspace(pid, generation);
+            shootdown_rt::note_destroy_refused();
+            crate::kprintln!("shootdown: reap pid={pid} RETAINED: thread stack {i} pending frames free refused");
+            return None;
+        }
+        drop_stack_record(pid, generation, i);
     }
 
     // Take the address space under the scheduler lock so `pml4_of` cannot
@@ -6695,6 +6988,9 @@ fn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {
             // reservation when the last such region retires, under the
             // generation check.
             let outstanding = p.shm_frames.pages;
+            // Stage E4c2: no thread and no stack record is left.
+            p.thread_stacks = NO_THREAD_STACKS;
+            p.live_threads = 0;
             p.retained = outstanding != 0;
             p.cpu_budget = None;
             p.present = false;
@@ -6710,19 +7006,15 @@ fn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {
             p.shm_regions_created = 0;
             p.open_files = 0;
         }
-        {
-            let t = &mut threads(&mut sg)[tid as usize];
-            t.present = false;
-            t.state = ThreadState::Terminated;
-            t.has_ctx = false;
-            t.fpu.sanitize_zero();
-            t.fs_base = 0;
-            t.has_pending = false;
-            t.waitq_active = false;
-            t.waitq_has_result = false;
-            t.waitq_cleanup = None;
-            t.cr3 = 0;
-            t.resident_hold_cpu = NO_CPU;
+        // Stage E4c2: the process's thread group is sealed and its table slot
+        // freed once drained; then every remaining thread slot is cleared.
+        if !crate::thread_kernel::live::release_process_locked(&mut sg, pid, generation) {
+            crate::kprintln!("proc::reap: pid={pid} thread group not drained; slot kept");
+        }
+        for (s, t) in threads(&mut sg).iter_mut().enumerate().skip(1) {
+            if t.present && t.pid == pid || s == tid as usize {
+                clear_thread_slot_locked(t);
+            }
         }
         held_shm
     };
@@ -6735,6 +7027,16 @@ fn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {
     }
     runs.commit();
     Some(code)
+}
+
+/// Stage E4c2: a reclaimed spawned-thread stack leaves the process record,
+/// if the reap still owns this generation.
+fn drop_stack_record(pid: u16, generation: u32, i: usize) {
+    let mut sg = lock_sched();
+    let p = &mut table(&mut sg)[pid as usize];
+    if p.present && p.generation == generation {
+        p.thread_stacks[i] = None;
+    }
 }
 
 /// Spawn, run to completion, and reap `name`. Returns the exit code.
@@ -7274,10 +7576,17 @@ pub fn kill(pid: u16) -> bool {
     if terminate(pid, -1) {
         true
     } else {
-        // Already dead, or it is the current thread: fall back to the old
-        // marking behaviour so `kill` on a zombie still reports success.
+        // Already dead: keep the old marking so `kill` on a zombie still
+        // reports success. Stage E4c2: only when nothing of the process is
+        // alive (`rules::kill_fallback_decision`). A kill of the caller's own
+        // process, or one refused while a thread still lives, stamps nothing
+        // and reports false.
         let mut sg = lock_sched();
+        let any_non_dead = !all_threads_dead_locked(&mut sg, pid);
         let p = &mut table(&mut sg)[pid as usize];
+        if !rules::kill_fallback_decision(p.live_threads, any_non_dead) {
+            return false;
+        }
         p.state = S_KILLED;
         p.exit_code = -1;
         true

@@ -97,7 +97,8 @@ fn test_proc_saves_fs_base_per_thread() {
     assert_eq!(PROC.matches(".fs_base = ").count(), 3);
     // Stage E4c1: the spawn reset is factored into `init_thread_slot_locked`.
     once(PROC, "    t.fpu.init_clean();\n    t.fs_base = 0;\n");
-    once(PROC, "            t.fpu.sanitize_zero();\n            t.fs_base = 0;\n");
+    // Stage E4c2: the reap reset is factored into `clear_thread_slot_locked`.
+    once(PROC, "    t.fpu.sanitize_zero();\n    t.fs_base = 0;\n");
     once(PROC, "    threads(sg)[tid as usize].fs_base = base;\n");
 }
 

@@ -3,7 +3,8 @@
 //! rules (`owns_range`, `resource_counts`, `service_status`, `set_affinity`,
 //! `set_resident_hold`, `thread_of`, `ps`, `budget_sample`). The teardown
 //! functions (`exit_current`, `terminate_checked`, `kill`, `finish_thread`,
-//! `join`, `reap_checked`) are byte-identical to Stage E0.
+//! `join`, `reap_checked`) were byte-identical to Stage E0 through Stage
+//! E4c1; Stage E4c2 rewrites them and test 3 now pins the rewritten bytes.
 //!
 //! `proc.rs` cannot build on the host. [GUARD] tests read its source (comment
 //! lines removed, except the teardown hashes, which cover the raw bytes).
@@ -316,15 +317,17 @@ fn owns_range(p: &OwnsProc, addr: u64, len: u64, children: bool) -> bool {
 /// [GUARD] B-SHOULD-5. `Proc` gains `live_threads` and `thread_stacks`,
 /// `Thread` gains `exit_group_op` and `exit_group_id`. They are initialized
 /// only where a slot is created: `Thread::empty`, `proc::init` (the
-/// `Proc` slots) and `spawn_profile`. `reap_checked` names none of them.
+/// `Proc` slots) and `spawn_profile`. Stage E4c2: the teardown paths use
+/// them, so none keeps `#[allow(dead_code)]`, and `reap_checked` reads the
+/// stack records and resets `thread_stacks` and `live_threads`.
 #[test]
 fn test_e4b_proc_fields_and_spawn_inits_guard() {
     let code = code_only(PROC);
     let procs = between(&code, "pub struct Proc {\n", "\n}\n");
-    once(procs, "    thread: u16,\n    #[allow(dead_code)]\n    live_threads: u16,\n    thread_stacks: rules::ThreadStacks,\n");
+    once(procs, "    thread: u16,\n    live_threads: u16,\n    thread_stacks: rules::ThreadStacks,\n");
     let thread = between(&code, "struct Thread {\n", "\n}\n");
-    once(thread, "    #[allow(dead_code)]\n    exit_group_op: Option<crate::thread_group::Op>,\n");
-    once(thread, "    #[allow(dead_code)]\n    exit_group_id: Option<crate::thread_group::Id>,");
+    once(thread, "    exit_group_op: Option<crate::thread_group::Op>,\n    exit_group_id: Option<crate::thread_group::Id>,");
+    assert!(!procs.contains("#[allow(dead_code)]\n    live_threads") && !thread.contains("#[allow(dead_code)]\n    exit_group_"));
     once(&code, "const NO_THREAD_STACKS: rules::ThreadStacks = [None; 7];\n");
     let empty = between(&code, "impl Thread {\n", "\n}\n");
     once(empty, "            resident_hold_cpu: NO_CPU,\n            exit_group_op: None,\n            exit_group_id: None,\n");
@@ -343,8 +346,10 @@ fn test_e4b_proc_fields_and_spawn_inits_guard() {
     // Every mention: the declaration and the inits above, and for
     // `thread_stacks` the three readers that use it (owns_range,
     // resource_counts, ps). Stage E4c1: `exit_thread_current` reads
-    // `live_threads` once and writes it in two arms (3 -> 6).
-    for (name, count) in [("live_threads", 6), ("thread_stacks", 6), ("exit_group_op", 3), ("exit_group_id", 3), ("NO_THREAD_STACKS", 3)] {
+    // `live_threads` once and writes it in two arms (3 -> 6). Stage E4c2:
+    // the teardown rewrites (live_threads 6 -> 18, thread_stacks 6 -> 11,
+    // exit_group_op/id 3 -> 4 each, NO_THREAD_STACKS 3 -> 4).
+    for (name, count) in [("live_threads", 18), ("thread_stacks", 11), ("exit_group_op", 4), ("exit_group_id", 4), ("NO_THREAD_STACKS", 4)] {
         assert_eq!(code.matches(name).count(), count, "`{name}`");
     }
     let reap = between(PROC, "\nfn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {", "\n}\n");
@@ -352,7 +357,10 @@ fn test_e4b_proc_fields_and_spawn_inits_guard() {
     for name in ["live_threads", "thread_stacks", "exit_group_op", "exit_group_id", "NO_THREAD_STACKS"] {
         reap_edits += reap.matches(name).count();
     }
-    assert_eq!(reap_edits, 0, "reap_checked is not touched in Stage E4b");
+    // Stage E4c2: the stack-record snapshot, the reset of thread_stacks to
+    // NO_THREAD_STACKS and of live_threads (0 -> 4).
+    assert_eq!(reap_edits, 4, "reap_checked reads the records and resets the fields (Stage E4c2)");
+    once(reap, "            p.thread_stacks = NO_THREAD_STACKS;\n            p.live_threads = 0;\n");
     // Review note on Stage E4a: the fresh-thread RFLAGS are also checked
     // against both sanitize masks, next to the literal check Stage E4a pins.
     let consts = between(&code, "const _: () = {\n    assert!(rules::S_EMPTY == S_EMPTY);", "\n};\n");
@@ -482,9 +490,11 @@ fn test_e4b_owns_range_and_readers_bound_to_thread_proc_guard() {
     println!("STAGEE4B_BOUND readers={readers} view_sites={view_sites} owns_helper=1 main_stack_accessors=2");
 }
 
-/// [GUARD] The teardown functions are byte-identical to Stage E0
-/// (63a032a2): each body, from its signature to the first closing brace in
-/// column 0, raw (comments included), hashes to the value it had there.
+/// [GUARD] The teardown functions are byte-identical to their Stage E4c2
+/// rewrite (they were the Stage E0 63a032a2 bytes through Stage E4c1): each
+/// body, from its signature to the first closing brace in column 0, raw
+/// (comments included), hashes to the value it has at Stage E4c2. A later
+/// edit to any of them must re-pin here.
 #[test]
 fn test_e4b_teardown_functions_unchanged_hash_guard() {
     assert_eq!(
@@ -493,14 +503,14 @@ fn test_e4b_teardown_functions_unchanged_hash_guard() {
         "sha256 self-check"
     );
     let bodies = [
-        ("\npub fn exit_current(code: i64) -> ! {", "09b803160689e6e144a542161ca892f01e8c83d6ad00e187cbaca793d46e064a"),
+        ("\npub fn exit_current(code: i64) -> ! {", "4ce2ef97582598bfa6ac5a041e7dcc6b227a4da0ed91df03834fa186fbe04072"),
         ("\nfn terminate_checked(pid: u16, code: i64, owner: Option<u64>, local_budget: bool) -> bool {",
-         "be094c7efc405ecc9200b5545f1deb36dfd26d3941698703f9aeadf416b68a88"),
-        ("\npub fn kill(pid: u16) -> bool {", "276df6cfad84252892cc93c1a60eefcb094a4cf0a3300dc819236635ffc064ec"),
-        ("\nfn finish_thread(tid: u16) {", "5e8cbdabfc66428734fbf9fa55fe57e34c79f669e4cad628e050589a33d05c2d"),
-        ("\npub fn join(pid: u16) -> Option<i64> {", "137c8bbab6c030917d364bbc2518d2446e0758bdba9e25370f7de365349eb3bb"),
+         "2a8e93eb5017b30971883835255e57779ff7d04b16c819f903f8dfcbee55e197"),
+        ("\npub fn kill(pid: u16) -> bool {", "a36ef626eccf2a028d9baff895532c142ab2efd74736b1358bf97aedfaca3348"),
+        ("\nfn finish_thread(tid: u16) {", "82e5084e6556318919b5aab08f1bd109ed4e7fd0df42a19da3527fa005af1269"),
+        ("\npub fn join(pid: u16) -> Option<i64> {", "48e70f926ec018392bb55a43793fda5984043a3427c0017c8f9e27c3c1e18301"),
         ("\nfn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {",
-         "0c721572ec3a270d05e5622c8d113cb7a919d8d0f0bfcb16aa0ef1b024c378b4"),
+         "96a54989c7bc7ad72b8719f4ab9ec34ca81902b5ebfa6c7856e193f2a6fdfec0"),
     ];
     let mut unchanged = 0;
     for (head, want) in bodies {
@@ -509,7 +519,7 @@ fn test_e4b_teardown_functions_unchanged_hash_guard() {
         assert_eq!(sha256_hex(PROC[at..at + len].as_bytes()), want, "`{}` changed", head.trim());
         unchanged += 1;
     }
-    println!("STAGEE4B_TEARDOWN unchanged={unchanged} base=63a032a2");
+    println!("STAGEE4B_TEARDOWN unchanged={unchanged} base=e4c2");
 }
 
 /// [MODEL -> GUARD: test_e4b_owns_range_and_readers_bound_to_thread_proc_guard]

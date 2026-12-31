@@ -6,7 +6,8 @@
 //! the `live` group-table hooks `kill_process_locked`,
 //! `finish_exited_member_locked` and `release_process_locked`. The six
 //! teardown functions (`exit_current`, `terminate_checked`, `kill`,
-//! `finish_thread`, `join`, `reap_checked`) are still the Stage E0 bytes.
+//! `finish_thread`, `join`, `reap_checked`) were still the Stage E0 bytes in
+//! Stage E4c1; Stage E4c2 rewrites them and test 4 pins the rewritten bytes.
 //!
 //! `proc.rs`, `waitq.rs` and `thread_kernel::live` cannot build on the host.
 //! [GUARD] tests read their source (comment lines removed, except the
@@ -152,7 +153,8 @@ fn test_e4c1_exit_thread_current_bound_to_decision_and_clears_kill_guard() {
     assert_eq!(body.matches("p.live_threads = ").count(), 2);
     let seal_sites = body.matches("kill_process_locked(").count();
     assert_eq!(seal_sites, 1);
-    assert_eq!(code.matches("kill_process_locked(").count(), 1, "proc.rs seals only here in Stage E4c1");
+    // Stage E4c2: exit_current, terminate_checked and finish_thread seal too (1 -> 4).
+    assert_eq!(code.matches("kill_process_locked(").count(), 4, "proc.rs seal sites (Stage E4c2)");
     assert_eq!(code.matches("exit_thread_current(").count(), 1, "defined, not called yet");
     once(&code, "#[allow(dead_code)]\npub(crate) fn exit_thread_current(code: i64) -> ! {");
     // The live hooks: exact bodies, each forwarding to the adapter table.
@@ -262,9 +264,10 @@ fn test_e4c1_waitq_wake_key_lock_order_guard() {
     println!("STAGEE4C1_WAKE_KEY steps={} bucket_locks={locks} order=bucket_sched_ipi callers=0", steps.len());
 }
 
-/// [GUARD] The six teardown functions are still byte-identical to Stage E0
-/// (63a032a2): each body, from its signature to the first closing brace in
-/// column 0, raw (comments included), hashes to the value it had there.
+/// [GUARD] The six teardown functions are byte-identical to their Stage
+/// E4c2 rewrite (Stage E4c1 pinned the Stage E0 63a032a2 bytes here): each
+/// body, from its signature to the first closing brace in column 0, raw
+/// (comments included), hashes to the value it has at Stage E4c2.
 #[test]
 fn test_e4c1_existing_teardown_bodies_still_unchanged_guard() {
     assert_eq!(
@@ -273,14 +276,14 @@ fn test_e4c1_existing_teardown_bodies_still_unchanged_guard() {
         "sha256 self-check"
     );
     let bodies = [
-        ("\npub fn exit_current(code: i64) -> ! {", "09b803160689e6e144a542161ca892f01e8c83d6ad00e187cbaca793d46e064a"),
+        ("\npub fn exit_current(code: i64) -> ! {", "4ce2ef97582598bfa6ac5a041e7dcc6b227a4da0ed91df03834fa186fbe04072"),
         ("\nfn terminate_checked(pid: u16, code: i64, owner: Option<u64>, local_budget: bool) -> bool {",
-         "be094c7efc405ecc9200b5545f1deb36dfd26d3941698703f9aeadf416b68a88"),
-        ("\npub fn kill(pid: u16) -> bool {", "276df6cfad84252892cc93c1a60eefcb094a4cf0a3300dc819236635ffc064ec"),
-        ("\nfn finish_thread(tid: u16) {", "5e8cbdabfc66428734fbf9fa55fe57e34c79f669e4cad628e050589a33d05c2d"),
-        ("\npub fn join(pid: u16) -> Option<i64> {", "137c8bbab6c030917d364bbc2518d2446e0758bdba9e25370f7de365349eb3bb"),
+         "2a8e93eb5017b30971883835255e57779ff7d04b16c819f903f8dfcbee55e197"),
+        ("\npub fn kill(pid: u16) -> bool {", "a36ef626eccf2a028d9baff895532c142ab2efd74736b1358bf97aedfaca3348"),
+        ("\nfn finish_thread(tid: u16) {", "82e5084e6556318919b5aab08f1bd109ed4e7fd0df42a19da3527fa005af1269"),
+        ("\npub fn join(pid: u16) -> Option<i64> {", "48e70f926ec018392bb55a43793fda5984043a3427c0017c8f9e27c3c1e18301"),
         ("\nfn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {",
-         "0c721572ec3a270d05e5622c8d113cb7a919d8d0f0bfcb16aa0ef1b024c378b4"),
+         "96a54989c7bc7ad72b8719f4ab9ec34ca81902b5ebfa6c7856e193f2a6fdfec0"),
     ];
     let mut unchanged = 0;
     for (head, want) in bodies {
@@ -289,7 +292,7 @@ fn test_e4c1_existing_teardown_bodies_still_unchanged_guard() {
         assert_eq!(sha256_hex(PROC[at..at + len].as_bytes()), want, "`{}` changed", head.trim());
         unchanged += 1;
     }
-    println!("STAGEE4C1_TEARDOWN unchanged={unchanged} base=63a032a2");
+    println!("STAGEE4C1_TEARDOWN unchanged={unchanged} base=e4c2");
 }
 
 // ---- Model of exit_thread_current (the steps test 1 pins) -------------------
