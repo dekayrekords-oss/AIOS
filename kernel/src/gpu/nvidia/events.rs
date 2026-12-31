@@ -5,7 +5,7 @@
 //! (`POST_EVENT`, `RC_TRIGGERED`, `OS_ERROR_LOG`) and classifies a GSP timeout
 //! into the error type and fatality the driver derives. The GMCAPI
 //! `MMU_FAULT_QUEUED` notification is decoded too, but on its own path: see
-//! [`MmuFaultQueued`] for why it is not an RM RPC payload.
+//! the `MMU_FAULT_QUEUED` section below for why it is not an RM RPC payload.
 //!
 //! No `crate::` dependencies and no allocator, so `xtask/src/gpu_tests.rs`
 //! compiles this exact file. Every constant and field offset cites the MIT
@@ -33,8 +33,9 @@ pub const EVENT_GSP_RUN_CPU_SEQUENCER: u32 = 0x1002;
 pub const EVENT_POST_EVENT: u32 = 0x1003;
 /// `NV_VGPU_MSG_EVENT_RC_TRIGGERED`.
 pub const EVENT_RC_TRIGGERED: u32 = 0x1004;
-/// `NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED` — see [`MmuFaultQueued`]; the payload
-/// travels as a GMCAPI command, not as an RM RPC event body.
+/// `NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED` — the payload travels as a GMCAPI
+/// command (`GMCAPI_CMD_MMU_FAULT_QUEUED`, no payload), not as an RM RPC event
+/// body.
 #[cfg(test)]
 pub const EVENT_MMU_FAULT_QUEUED: u32 = 0x1005;
 /// `NV_VGPU_MSG_EVENT_OS_ERROR_LOG`.
@@ -390,24 +391,21 @@ pub fn os_error_log_string<'a>(buf: &'a [u8], log: &OsErrorLog) -> Result<&'a [u
 }
 
 // ── MMU_FAULT_QUEUED ────────────────────────────────────────────────────────
-
-/// The `MMU_FAULT_QUEUED` notification.
-///
-/// This is **not** an RM RPC event body. `NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED`
-/// (`rpc_global_enums.h:260`) is in the event-number enum, but there is no
-/// `rpc_mmu_fault_queued_v*` struct in `g_rpc-structures.h`, because the
-/// message travels on the GMCAPI path: `gmcapi_table.h:284-293` declares it as
-/// `GMCAPI_ID(MEMORY_MGMT, 0x0001)` with `input_type = GMCAPI_NONE`,
-/// `output_type = GMCAPI_NONE` and `flags = GMCAPI_FLAGS_FIRE_AND_FORGET`, and
-/// the handler `gmcapiMmuFaultQueued` (`kernel_gsp.c:1285`) only calls
-/// `osQueueMMUFaultHandler`. So the correct decode is: a GMCAPI header whose
-/// command id is `0x00040001`, with no payload at all.
-///
-/// "Callers shall not wait on the response from this API. RPC infrastructure
-/// will not send any response back, but may log failures."
-/// (`gmcapi_base.h`, `GMCAPI_FLAGS_FIRE_AND_FORGET`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MmuFaultQueued;
+//
+// The `MMU_FAULT_QUEUED` notification is **not** an RM RPC event body.
+// `NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED` (`rpc_global_enums.h:260`) is in the
+// event-number enum, but there is no `rpc_mmu_fault_queued_v*` struct in
+// `g_rpc-structures.h`, because the message travels on the GMCAPI path:
+// `gmcapi_table.h:284-293` declares it as `GMCAPI_ID(MEMORY_MGMT, 0x0001)`
+// with `input_type = GMCAPI_NONE`, `output_type = GMCAPI_NONE` and
+// `flags = GMCAPI_FLAGS_FIRE_AND_FORGET`, and the handler
+// `gmcapiMmuFaultQueued` (`kernel_gsp.c:1285`) only calls
+// `osQueueMMUFaultHandler`. So the correct decode is: a GMCAPI header whose
+// command id is `0x00040001`, with no payload at all.
+//
+// "Callers shall not wait on the response from this API. RPC infrastructure
+// will not send any response back, but may log failures."
+// (`gmcapi_base.h`, `GMCAPI_FLAGS_FIRE_AND_FORGET`).
 
 /// `GMCAPI_CATEGORY_MEMORY_MGMT` = 0x04 (`gmcapi_table.h:284`).
 #[cfg(test)]

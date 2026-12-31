@@ -1267,7 +1267,7 @@ impl Compositor {
 
     /// Called by the desktop immediately after a complete transfer. Damage
     /// alone says nothing about which window supplied the final pixels.
-    #[cfg(any(test, target_os = "uefi"))]
+    #[cfg(test)]
     pub fn client_region_visible(&self, win: WinId, local: Rect) -> bool {
         let Some(i) = self.index_of(win) else { return false };
         let client = self.windows[i].client_rect();
@@ -2544,12 +2544,6 @@ pub fn window_rect(win: WinId) -> Option<Rect> {
 /// See [`Compositor::window_client_rect`].
 pub fn window_client_rect(win: WinId) -> Option<Rect> {
     with(|c| c.window_client_rect(win)).flatten()
-}
-
-/// A refused borrow cannot prove which window was visible.
-#[cfg(target_os = "uefi")]
-pub(super) fn client_region_visible(win: WinId, local: Rect) -> bool {
-    with(|c| c.client_region_visible(win, local)).unwrap_or(false)
 }
 
 /// See [`Compositor::window_title`]. Clones the title out of the global.
