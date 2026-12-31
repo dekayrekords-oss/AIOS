@@ -274,8 +274,8 @@ pub struct BlockPort {
     /// Completions reaped while waiting for a different request.
     ///
     /// A blocking call must not recycle a buffer belonging to a request
-    /// somebody else submitted asynchronously and still owns; it holds the
-    /// completion here instead for that owner.
+    /// somebody else submitted and still owns; it holds the completion here
+    /// until `spin_for` consumes it when waiting for that request id.
     stash: VecDeque<Completion>,
     /// Bounded reset-recovery budget and terminal state.
     ///
