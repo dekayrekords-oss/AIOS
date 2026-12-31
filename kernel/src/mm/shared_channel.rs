@@ -751,6 +751,10 @@ fn create_with_owner_inner(
 /// PTE is touched. The case worth naming is a retry after a partially-failed
 /// map, which does leave a record behind: unmapping that record first is both
 /// how the slot is freed and how the pinned frames come back.
+///
+/// Stage E5a: a span that overlaps the user stack guard or the thread-stack
+/// window, or any page `cr3` already maps, is refused before a reference is
+/// taken or a PTE is touched.
 /// # Safety
 ///
 /// The caller must guarantee that `cr3` names the same live address-space root
@@ -766,10 +770,28 @@ pub unsafe fn map_into_cr3(region_id: RegionId, cr3: u64, vaddr: u64) -> Result<
         let Some(i) = region_index(&s, region_id) else {
             return Err("shared: region not found");
         };
+        // Stage E5a (E4a review SHOULD-1): never into the user stack guard or
+        // the thread-stack window (every slot's guard and usable range), the
+        // same refusals as the hinted map.
+        let span = s.regions[i].frames.pages;
+        if overlaps_user_stack_guard(vaddr, span) {
+            return Err("shared: vaddr overlaps user stack guard");
+        }
+        if crate::thread_model::overlaps_stack_window(vaddr, span) {
+            return Err("shared: vaddr overlaps thread stack window");
+        }
         // Claim the span before taking the reference, so one record always
         // names exactly one reference and one span.
-        if slot_claimed(&s, cr3, vaddr, s.regions[i].frames.pages) {
+        if slot_claimed(&s, cr3, vaddr, span) {
             return Err("shared: target range already mapped");
+        }
+        // Stage E5a (SHOULD-1): never overwrite a page the table already
+        // maps (the kernel mirror included), checked before any reference
+        // or PTE, as the hinted map does.
+        for p in 0..span {
+            if vmm::walk(cr3, vaddr.saturating_add(p * PAGE_SIZE)).is_some() {
+                return Err("shared: target range already mapped in page table");
+            }
         }
         let is_huge = s.regions[i].frames.is_huge();
         if is_huge
@@ -854,6 +876,8 @@ pub unsafe fn map_into_cr3(region_id: RegionId, cr3: u64, vaddr: u64) -> Result<
 }
 
 /// Map a shared region into process `pid`'s address space at `vaddr`.
+/// Stage E5a: refused, like [`map_into_cr3`], inside the thread-stack window
+/// or the user stack guard, and over any page the process already maps.
 pub fn map_into(region_id: RegionId, pid: u16, vaddr: u64) -> Result<(), &'static str> {
     let pin = crate::proc::pin_aspace(pid).ok_or("shared: process not found")?;
     // SAFETY: `pin` keeps this exact root live and unrecycled through the call.

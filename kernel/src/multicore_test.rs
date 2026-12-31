@@ -5094,7 +5094,10 @@ fn test_tlb_reclaim_identity() -> Outcome {
     let first_still = crate::mm::vmm::walk(pml4, UNMAP_REUSE_VA).is_some();
     let shared_ok = match crate::mm::shared_channel::create(1) {
         Ok(id) => {
-            let v = 0x00B0_0000u64;
+            // Stage E5a: `map_into` refuses a page the process already maps,
+            // and 11 MiB is in every process's kernel mirror; use a page above
+            // RAM that nothing else in this test maps.
+            let v = 0x1_0010_0000u64;
             let mapped = crate::mm::shared_channel::map_into(id, pid, v);
             let sph = crate::mm::shared_channel::phys_base(id);
             let refused = if let (Ok(()), Some(sp)) = (mapped, sph) {

@@ -39,11 +39,11 @@
 //!
 //! The complete user state of a thread is its [`ThreadFrame`]: 15 GPRs in
 //! `SyscallFrame` order followed by the five-qword IRET frame
-//! (`rip`, `cs`, `rflags`, `user_rsp`, `ss`). It is 168 bytes — the same size
-//! and shape as the IRQ path's `IrqTrapFrame` (see
-//! `arch::x86_64::IrqTrapFrame`, which cross-asserts this) — so the §3
-//! preemption path can fill the same struct from an interrupt frame instead of
-//! a syscall frame without changing the switcher.
+//! (`rip`, `cs`, `rflags`, `user_rsp`, `ss`). It is 160 bytes — the IRQ
+//! path's `IrqTrapFrame` carries the same registers plus a vector slot in 168
+//! (see `arch::x86_64::IrqTrapFrame`, which cross-asserts both sizes) — so the
+//! §3 preemption path can fill the same struct from an interrupt frame instead
+//! of a syscall frame without changing the switcher.
 //!
 //! On top of the frame a switch needs CR3 (never in any frame) and the
 //! [`KernelCtx`](crate::arch::KernelCtx) of the scheduler loop. Everything else — GS base,
@@ -7037,6 +7037,61 @@ fn drop_stack_record(pid: u16, generation: u32, i: usize) {
     if p.present && p.generation == generation {
         p.thread_stacks[i] = None;
     }
+}
+
+/// Stage E5a: stack-record invariant breaches seen by the spawn path (a
+/// `Live` record at a slot the group holds free, or a hand-back that found
+/// its slot taken). Counted only; never expected to move.
+static THREAD_STACK_INVARIANTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Stage E5a: the spawned-stack index of group slot `slot_tid`, if any.
+fn stack_index(slot_tid: u16) -> Option<usize> {
+    let i = (slot_tid as usize).checked_sub(rules::CHILD_SLOT_MIN as usize)?;
+    (slot_tid <= rules::CHILD_SLOT_MAX).then_some(i)
+}
+
+/// Stage E5a, under G1 of a spawn (`sched.runq`): the retired record at
+/// `slot_tid` leaves the process for that spawn, which reuses or reclaims it
+/// and hands back what is left under G2 (`put_retired_stack_locked`). Only a
+/// retired record is taken: a `Live` one at a slot the group holds free is
+/// counted, left untouched, and refuses the spawn (A-SHOULD-2).
+pub(crate) fn take_retired_stack_locked(sg: &mut SchedGuard, pid: u16, slot_tid: u16)
+    -> crate::thread_kernel::TakeRetired {
+    use crate::thread_kernel::TakeRetired;
+    let Some(i) = stack_index(slot_tid) else { return TakeRetired::Empty };
+    let p = &mut table(sg)[pid as usize];
+    if !p.present {
+        return TakeRetired::Empty;
+    }
+    match p.thread_stacks[i] {
+        None => TakeRetired::Empty,
+        Some(r) if r.state == rules::StackSlotState::Live => {
+            THREAD_STACK_INVARIANTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            TakeRetired::LiveInvariant
+        }
+        Some(r) => {
+            p.thread_stacks[i] = None;
+            TakeRetired::Record(r)
+        }
+    }
+}
+
+/// Stage E5a, under G2 of a spawn (`sched.runq`), while the reservation
+/// still owns `slot_tid`: a retired record goes back to the process, to be
+/// reused by the next spawn on the slot or reclaimed by the reap. `false`
+/// (counted, never expected): no such process or the slot already holds a
+/// record, which is left as it is.
+pub(crate) fn put_retired_stack_locked(sg: &mut SchedGuard, pid: u16, slot_tid: u16, record: rules::ThreadStackRecord)
+    -> bool {
+    let p = &mut table(sg)[pid as usize];
+    let free = stack_index(slot_tid).filter(|&i| p.present && p.thread_stacks[i].is_none()
+        && record.state != rules::StackSlotState::Live && record.slot_tid == slot_tid);
+    let Some(i) = free else {
+        THREAD_STACK_INVARIANTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return false;
+    };
+    p.thread_stacks[i] = Some(record);
+    true
 }
 
 /// Spawn, run to completion, and reap `name`. Returns the exit code.

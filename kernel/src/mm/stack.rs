@@ -427,6 +427,170 @@ impl UserStack {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Spawned-thread stacks (Stage E5a)
+// ---------------------------------------------------------------------------
+
+/// The stack of a spawned user thread: a run of `1 + pages` frames, the
+/// first one the guard's (allocated, never mapped), the rest mapped USER RW
+/// at `thread_model::usable_range(slot_tid, pages)` inside the thread-stack
+/// window. Every frame, map, unmap and shootdown of such a stack happens
+/// here, so the syscall glue names none of them.
+///
+/// Locking: the page-table writes run under `vmm.pt` (rank 1) and nothing
+/// else; a shootdown and every free run with no lock held, never under
+/// `sched.runq`. A frame that was mapped is freed only after a shootdown
+/// over its page completed; until then the frames stay in a
+/// `RetiredUnmappedPendingFlush` record.
+pub struct ThreadStack;
+
+impl ThreadStack {
+    /// A run of `1 + pages` frames; `None` for a size outside
+    /// `1..=MAX_THREAD_STACK_PAGES` or when no run is free.
+    pub fn allocate(pages: u64) -> Option<u64> {
+        if pages == 0 || pages > crate::thread_model::MAX_THREAD_STACK_PAGES {
+            return None;
+        }
+        mm::alloc_frame_range(USER_GUARD_PAGES + pages).map(|frame| frame.start)
+    }
+
+    /// Zero the `pages` usable frames after the guard frame, through the
+    /// kernel's identity map.
+    pub fn zero_frames(run_base: u64, pages: u64) {
+        let start = run_base + USER_GUARD_PAGES * mm::PAGE_SIZE;
+        // SAFETY: the run is owned by the caller (fresh from the allocator, or
+        // a retired record taken out of its process) and identity-mapped.
+        unsafe { core::ptr::write_bytes(start as *mut u8, 0, (pages * mm::PAGE_SIZE) as usize) };
+    }
+
+    /// Map the usable frames at the slot's usable range under `vmm.pt`. The
+    /// slot's guard page and usable range must be absent first, and the
+    /// guard must still be absent after. `Err(k)`: refused with `k` pages
+    /// left mapped, for [`Self::unmap_and_free`] to undo.
+    pub fn map_pages(pml4: u64, slot_tid: u16, run_base: u64, pages: u64) -> Result<(), u64> {
+        let (lo, top) = crate::thread_model::usable_range(slot_tid, pages);
+        let (guard, _) = crate::thread_model::guard_range(slot_tid, pages);
+        let _pt = vmm::lock_pt();
+        let mut va = guard;
+        while va < top {
+            if vmm::walk(pml4, va).is_some() {
+                return Err(0);
+            }
+            va += mm::PAGE_SIZE;
+        }
+        for i in 0..pages {
+            let pa = run_base + (USER_GUARD_PAGES + i) * mm::PAGE_SIZE;
+            if vmm::map_page(pml4, lo + i * mm::PAGE_SIZE, pa, flags::USER_RW).is_err() {
+                return Err(i);
+            }
+        }
+        if guard_state(pml4, Range::new(lo, pages)) != GuardState::Unmapped {
+            return Err(pages);
+        }
+        Ok(())
+    }
+
+    /// Undo a refused [`Self::map_pages`] that left `mapped` pages mapped.
+    /// The pages are unmapped under `vmm.pt`; with none mapped the whole run
+    /// is freed at once. Otherwise the frames are freed only once a
+    /// shootdown over the unmapped pages completed; if it did not, only the
+    /// never-mapped tail is freed and the guard frame plus the `mapped`
+    /// frames are returned as a `RetiredUnmappedPendingFlush` record.
+    pub fn unmap_and_free(pid: u16, pml4: u64, slot_tid: u16, run_base: u64, pages: u64, mapped: u64)
+        -> Option<crate::thread_proc::ThreadStackRecord> {
+        let (lo, _) = crate::thread_model::usable_range(slot_tid, pages);
+        let mut stuck = false;
+        {
+            let _pt = vmm::lock_pt();
+            for i in 0..mapped {
+                stuck |= vmm::unmap_page(pml4, lo + i * mm::PAGE_SIZE).is_err();
+            }
+        }
+        let record = |state, run_pages| crate::thread_proc::ThreadStackRecord {
+            state,
+            owner_tid: 0,
+            slot_tid,
+            stack_pages: pages,
+            run_base,
+            run_pages,
+        };
+        if stuck {
+            // A page that could not be unmapped is still mapped: nothing is
+            // freed; the whole run stays a mapped record for the reap.
+            return Some(record(crate::thread_proc::StackSlotState::RetiredMapped, USER_GUARD_PAGES + pages));
+        }
+        if mapped == 0 {
+            free_run(run_base, USER_GUARD_PAGES + pages);
+            return None;
+        }
+        let range = crate::mm::shootdown::VaRange::new(lo, mapped);
+        let outcome = match range {
+            Some(r) => crate::mm::shootdown_rt::shootdown(pid, crate::mm::shootdown::Op::Unmap, r),
+            None => crate::mm::shootdown_rt::Outcome::NoSpace,
+        };
+        if outcome.is_complete() {
+            free_run(run_base, USER_GUARD_PAGES + pages);
+            None
+        } else {
+            let owed = USER_GUARD_PAGES + mapped;
+            if pages > mapped {
+                free_run(run_base + owed * mm::PAGE_SIZE, pages - mapped);
+            }
+            Some(record(crate::thread_proc::StackSlotState::RetiredUnmappedPendingFlush, owed))
+        }
+    }
+
+    /// Give a retired record's frames back. A mapped record goes through
+    /// `shootdown_rt::unmap_reclaim` (unmap, shootdown, then free of the
+    /// usable frames) and its guard frames are freed after it succeeded. A
+    /// pending-flush record is shot down again and freed only once that
+    /// completed. `Err`: refused, the record is unchanged.
+    pub fn reclaim_retired(pid: u16, record: crate::thread_proc::ThreadStackRecord)
+        -> Result<(), crate::thread_proc::ThreadStackRecord> {
+        use crate::thread_proc::StackSlotState;
+        let (lo, _) = crate::thread_model::usable_range(record.slot_tid, record.stack_pages);
+        let guard = record.run_pages.saturating_sub(record.stack_pages);
+        match record.state {
+            StackSlotState::RetiredMapped => {
+                let usable = record.run_base + guard * mm::PAGE_SIZE;
+                if crate::mm::shootdown_rt::unmap_reclaim(pid, lo, record.stack_pages, usable).is_ok() {
+                    free_run(record.run_base, guard);
+                    Ok(())
+                } else {
+                    Err(record)
+                }
+            }
+            StackSlotState::RetiredUnmappedPendingFlush => {
+                let mapped = record.run_pages.saturating_sub(USER_GUARD_PAGES);
+                let range = crate::mm::shootdown::VaRange::new(lo, mapped);
+                let complete = match range {
+                    Some(r) => crate::mm::shootdown_rt::shootdown(pid, crate::mm::shootdown::Op::Unmap, r).is_complete(),
+                    None => mapped == 0,
+                };
+                if complete {
+                    free_run(record.run_base, record.run_pages);
+                    Ok(())
+                } else {
+                    Err(record)
+                }
+            }
+            StackSlotState::Live => Err(record),
+        }
+    }
+}
+
+/// Free `pages` frames at `base`; a refusal is counted and reported (the
+/// frames leak, as in [`UserStack::release_frames`]). No lock is held.
+fn free_run(base: u64, pages: u64) {
+    if pages == 0 {
+        return;
+    }
+    if !mm::with(|fa| fa.free(base, pages)) {
+        RUN_FREE_REFUSED.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        crate::kprintln!("stack: thread stack free refused at 0x{:x} x{} pages -- frames leaked", base, pages);
+    }
+}
+
 /// What the page tables say about a stack's guard slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuardState {

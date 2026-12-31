@@ -133,6 +133,35 @@ impl Kernel for Model {
         assert_eq!(self.0.pins_live.get(), 0, "exit with the address space pinned");
         std::panic::panic_any(Exited(code))
     }
+    // Stage E5a: this model has no frames. A spawn takes nothing under G1,
+    // allocation fails in Phase 1.5 (F1), and the reservation rolls back as
+    // before; the other stack hooks are never reached.
+    fn take_retired_stack(guard: &mut Held, _pid: u16, _slot_tid: u16) -> groups::thread_kernel::TakeRetired {
+        assert!(guard.state.held.get(), "retired stack taken outside G1");
+        groups::thread_kernel::TakeRetired::Empty
+    }
+    fn put_retired_stack(_guard: &mut Held, _pid: u16, _slot_tid: u16, _record: groups::thread_proc::ThreadStackRecord) -> bool {
+        panic!("no stack record exists in this model")
+    }
+    fn alloc_stack_frames(&mut self, _pages: u64) -> Option<u64> {
+        assert!(!self.0.held.get(), "stack frames allocated under the scheduler lock");
+        assert_eq!(self.0.pins_live.get(), 1, "stack frames allocated without the pin");
+        None
+    }
+    fn zero_stack_frames(&mut self, _run_base: u64, _pages: u64) {
+        panic!("no frames in this model")
+    }
+    fn map_stack_pages(&mut self, _pin: &Pin, _slot_tid: u16, _run_base: u64, _pages: u64) -> Result<(), u64> {
+        panic!("no frames in this model")
+    }
+    fn unmap_and_free_stack(&mut self, _pin: &Pin, _pid: u16, _slot_tid: u16, _run_base: u64, _pages: u64,
+                            _mapped: u64) -> Option<groups::thread_proc::ThreadStackRecord> {
+        panic!("no frames in this model")
+    }
+    fn reclaim_retired_stack(&mut self, _pin: &Pin, _pid: u16, _record: groups::thread_proc::ThreadStackRecord)
+        -> Result<(), groups::thread_proc::ThreadStackRecord> {
+        panic!("no stack record exists in this model")
+    }
 }
 
 fn leaf(frame: u64, writable: bool, executable: bool) -> Leaf {

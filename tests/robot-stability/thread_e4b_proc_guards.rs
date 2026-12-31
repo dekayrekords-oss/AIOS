@@ -348,8 +348,11 @@ fn test_e4b_proc_fields_and_spawn_inits_guard() {
     // resource_counts, ps). Stage E4c1: `exit_thread_current` reads
     // `live_threads` once and writes it in two arms (3 -> 6). Stage E4c2:
     // the teardown rewrites (live_threads 6 -> 18, thread_stacks 6 -> 11,
-    // exit_group_op/id 3 -> 4 each, NO_THREAD_STACKS 3 -> 4).
-    for (name, count) in [("live_threads", 18), ("thread_stacks", 11), ("exit_group_op", 4), ("exit_group_id", 4), ("NO_THREAD_STACKS", 4)] {
+    // exit_group_op/id 3 -> 4 each, NO_THREAD_STACKS 3 -> 4). Stage E5a:
+    // the spawn's take and hand-back (`take_retired_stack_locked` reads and
+    // clears, `put_retired_stack_locked` checks and fills: thread_stacks
+    // 11 -> 15).
+    for (name, count) in [("live_threads", 18), ("thread_stacks", 15), ("exit_group_op", 4), ("exit_group_id", 4), ("NO_THREAD_STACKS", 4)] {
         assert_eq!(code.matches(name).count(), count, "`{name}`");
     }
     let reap = between(PROC, "\nfn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {", "\n}\n");

@@ -1429,6 +1429,9 @@ fn unmap_original_leaves(
     let Some(pml4) = crate::proc::pml4_of(pid) else {
         return Err("unmap_reclaim: no pml4");
     };
+    // Stage E5a: the leaf removals run under `vmm.pt` (rank 1), like every
+    // other user page-table write; no other lock is held here.
+    let _pt = crate::mm::vmm::lock_pt();
     for i in 0..pages {
         let va = vaddr.saturating_add(i.saturating_mul(4096));
         let expect = phys.saturating_add(i.saturating_mul(4096));

@@ -15,8 +15,12 @@
 //!   under the pin, `trap`; for an accepted set-TLS, the FS base is installed
 //!   before G1 ends. A thread exit that leaves other members live holds its
 //!   group slot with an operation from before `trap`.
-//! - G2, only for a spawn: commit `NoFrame`, which rolls back. This stage
-//!   allocates nothing.
+//! - Stage E5a: under G1 a spawn also takes its slot's retired stack
+//!   record. Phase 1.5, with no guard and the pin held, reuses, reclaims or
+//!   allocates, zeroes and maps the child's stack. G2, only for a spawn:
+//!   the stack goes back to the process as a retired record and the
+//!   reservation commits `NoFrame`, which rolls back. A spawn still never
+//!   succeeds in this stage.
 //! - With no guard held the pin is dropped (its drop takes the lock), and
 //!   only then may a process exit leave the syscall.
 //! - Stage E2: a thread exit that left other members live is refused
@@ -34,7 +38,7 @@ use crate::thread_adapter::{
 use crate::thread_group::entry::Fault;
 use crate::thread_group::{Allocation, Error, Group, SET_TLS, THREAD_EXIT, THREAD_SELF, THREAD_SPAWN};
 use crate::thread_model as policy;
-use crate::thread_proc::{call_group_policy, GroupCpuPolicy};
+use crate::thread_proc::{call_group_policy, GroupCpuPolicy, StackSlotState, ThreadStackRecord};
 
 const PAGE_BYTES: usize = policy::PAGE_SIZE as usize;
 
@@ -119,6 +123,119 @@ pub trait Kernel {
     fn cpu_policy(guard: &mut Self::Guard, who: Caller) -> Option<GroupCpuPolicy>;
     /// Leave the syscall window and exit the process. No guard, no pin.
     fn exit(&mut self, code: i64) -> !;
+
+    // Stage E5a: the child stack. Two hooks run under a guard; the five
+    // Phase 1.5 hooks run with no guard and the pin held, and allocate,
+    // zero, map, unmap and free (the lock contract: never under G1 or G2).
+
+    /// Under G1 only: the record of `slot_tid` leaves the process for the
+    /// spawn that reserved the slot. Only a retired record is taken; a
+    /// `Live` record at a free slot is reported and left in place.
+    fn take_retired_stack(guard: &mut Self::Guard, pid: u16, slot_tid: u16) -> TakeRetired;
+    /// Under G2 only, while the reservation still owns the slot: hand a
+    /// retired record back to the process. `false`: the slot was taken.
+    fn put_retired_stack(guard: &mut Self::Guard, pid: u16, slot_tid: u16, record: ThreadStackRecord) -> bool;
+    /// Phase 1.5: a run of `1 + pages` frames (the first is the guard's).
+    /// `None`: out of memory.
+    fn alloc_stack_frames(&mut self, pages: u64) -> Option<u64>;
+    /// Phase 1.5: zero the `pages` usable frames after the guard frame.
+    fn zero_stack_frames(&mut self, run_base: u64, pages: u64);
+    /// Phase 1.5: map the usable frames at the slot's usable range, after
+    /// checking that the slot's guard and usable range are absent, and check
+    /// the guard is still absent after. `Err(k)`: refused with `k` pages
+    /// left mapped (0 when the slot was occupied or the first map failed;
+    /// `pages` when the guard check failed).
+    fn map_stack_pages(&mut self, pin: &Self::Pin, slot_tid: u16, run_base: u64, pages: u64) -> Result<(), u64>;
+    /// Phase 1.5: undo a refused map of `mapped` pages. Unmapped pages are
+    /// shot down before any frame is freed; `Some`: the shootdown did not
+    /// complete and the record keeps the frames still owed.
+    fn unmap_and_free_stack(&mut self, pin: &Self::Pin, pid: u16, slot_tid: u16, run_base: u64, pages: u64,
+                            mapped: u64) -> Option<ThreadStackRecord>;
+    /// Phase 1.5: give a retired record's frames back. `Err`: refused (a
+    /// busy shootdown), the record is unchanged.
+    fn reclaim_retired_stack(&mut self, pin: &Self::Pin, pid: u16, record: ThreadStackRecord)
+        -> Result<(), ThreadStackRecord>;
+}
+
+/// What `Kernel::take_retired_stack` found at a slot (Stage E5a).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TakeRetired {
+    /// No record.
+    Empty,
+    /// A retired record, now out of the process and owned by this spawn.
+    Record(ThreadStackRecord),
+    /// A `Live` record at a slot the group holds free (A-SHOULD-2): left
+    /// untouched; the spawn is refused.
+    LiveInvariant,
+}
+
+/// What Phase 1.5 leaves for G2 (Stage E5a).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Stack {
+    /// No plan: nothing was taken or touched.
+    Nothing,
+    /// `TakeRetired::LiveInvariant`: nothing touched, refused Unavailable.
+    LiveInvariant,
+    /// F1: no frames.
+    Oom,
+    /// Branch B refused: the record goes back unchanged, refused Unavailable.
+    ReclaimFailed(ThreadStackRecord),
+    /// F2: the frames are freed, or held by a pending-flush record.
+    MapFailed(Option<ThreadStackRecord>),
+    /// Branch C: allocated, zeroed and mapped.
+    FreshMapped(ThreadStackRecord),
+    /// Branch A: a retired stack of the same size, zeroed again.
+    Reused(ThreadStackRecord),
+}
+
+impl Stack {
+    /// The record G2 hands back to the process, if any.
+    fn retired(self) -> Option<ThreadStackRecord> {
+        match self {
+            Stack::ReclaimFailed(r) | Stack::MapFailed(Some(r)) | Stack::FreshMapped(r) | Stack::Reused(r) => Some(r),
+            Stack::Nothing | Stack::LiveInvariant | Stack::Oom | Stack::MapFailed(None) => None,
+        }
+    }
+    /// A refusal that is not the rollback's own.
+    fn fault(self) -> Option<Fault> {
+        match self {
+            Stack::LiveInvariant | Stack::ReclaimFailed(_) => Some(Fault::Unavailable),
+            _ => None,
+        }
+    }
+}
+
+/// Phase 1.5 (Stage E5a): no guard, the pin held. Branch A reuses a retired
+/// stack of the same size; Branch B gives any other retired record back
+/// first, and a refusal there allocates nothing; Branch C allocates, zeroes
+/// and maps a fresh stack, and a refused map is undone here.
+fn prepare_stack<K: Kernel>(k: &mut K, pin: &K::Pin, pid: u16, slot_tid: u16, pages: u64, retired: TakeRetired) -> Stack {
+    match retired {
+        TakeRetired::LiveInvariant => return Stack::LiveInvariant,
+        TakeRetired::Record(record) if record.state == StackSlotState::RetiredMapped && record.stack_pages == pages => {
+            k.zero_stack_frames(record.run_base, pages);
+            return Stack::Reused(record);
+        }
+        TakeRetired::Record(record) => {
+            if let Err(still) = k.reclaim_retired_stack(pin, pid, record) {
+                return Stack::ReclaimFailed(still);
+            }
+        }
+        TakeRetired::Empty => {}
+    }
+    let Some(run_base) = k.alloc_stack_frames(pages) else { return Stack::Oom };
+    k.zero_stack_frames(run_base, pages);
+    match k.map_stack_pages(pin, slot_tid, run_base, pages) {
+        Ok(()) => Stack::FreshMapped(ThreadStackRecord {
+            state: StackSlotState::RetiredMapped,
+            owner_tid: 0,
+            slot_tid,
+            stack_pages: pages,
+            run_base,
+            run_pages: 1 + pages,
+        }),
+        Err(mapped) => Stack::MapFailed(k.unmap_and_free_stack(pin, pid, slot_tid, run_base, pages, mapped)),
+    }
 }
 
 /// Outcome of one call, after every guard and the pin are released.
@@ -222,6 +339,18 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
     } else {
         Err(Fault::Stale)
     };
+    // Stage E5a: a spawn's slot and size, and the retired stack record of
+    // that slot, taken under G1.
+    let plan = match step {
+        Ok(Route::Commit(reservation)) => match K::threads(&mut g1).reserved(who.pid, reservation) {
+            Ok((start, _control)) => {
+                let slot_tid = policy::unpack_tid(start.id.raw());
+                Some((slot_tid, start.pages, K::take_retired_stack(&mut g1, who.pid, slot_tid)))
+            }
+            Err(_) => None,
+        },
+        _ => None,
+    };
     drop(g1);
 
     let route = match step {
@@ -237,15 +366,30 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
             Done::Return(value)
         }
         Route::Commit(reservation) => {
-            // G2. No frame is allocated in this stage: the reviewed rollback.
+            // Phase 1.5: no guard, the pin held.
+            let stack = match (plan, pin.as_ref()) {
+                (Some((slot_tid, pages, retired)), Some(p)) => prepare_stack(k, p, who.pid, slot_tid, pages, retired),
+                (Some((_, _, TakeRetired::Record(record))), None) => Stack::ReclaimFailed(record),
+                _ => Stack::Nothing,
+            };
+            // G2, one guard and one release with no return inside: the stack
+            // goes back to the process while the reservation still owns its
+            // slot, then the reservation rolls back (Stage E5a dry run).
             let mut g2 = k.lock();
-            let rolled = K::threads(&mut g2).commit(who.pid, reservation, Allocation::NoFrame);
+            let done = {
+                if let (Some((slot_tid, _, _)), Some(record)) = (plan, stack.retired()) {
+                    K::put_retired_stack(&mut g2, who.pid, slot_tid, record);
+                }
+                let rolled = K::threads(&mut g2).commit(who.pid, reservation, Allocation::NoFrame);
+                match (stack.fault(), rolled) {
+                    (Some(fault), _) => Done::Refused(fault),
+                    (None, Ok(start)) => Done::Return(start.id.raw()),
+                    (None, Err(fault)) => Done::Refused(fault),
+                }
+            };
             drop(g2);
             drop(pin);
-            match rolled {
-                Ok(start) => Done::Return(start.id.raw()),
-                Err(fault) => Done::Refused(fault),
-            }
+            done
         }
         Route::ProcessExit(code) => {
             drop(pin);
@@ -288,8 +432,10 @@ pub(crate) mod live {
     use crate::proc::{self, AspacePin, SchedGuard};
     use crate::syscall::SyscallFrame;
     use crate::thread_adapter::Table;
+    use super::TakeRetired;
+    use crate::mm::stack::ThreadStack;
     use crate::thread_group::{Id, Op};
-    use crate::thread_proc::GroupCpuPolicy;
+    use crate::thread_proc::{GroupCpuPolicy, ThreadStackRecord};
     use core::cell::UnsafeCell;
 
     const _: () = assert!(SLOTS == proc::MAX_PROCS);
@@ -335,6 +481,29 @@ pub(crate) mod live {
         fn exit(&mut self, code: i64) -> ! {
             crate::arch::leave_syscall_window();
             proc::exit_current(code)
+        }
+        fn take_retired_stack(guard: &mut SchedGuard, pid: u16, slot_tid: u16) -> TakeRetired {
+            proc::take_retired_stack_locked(guard, pid, slot_tid)
+        }
+        fn put_retired_stack(guard: &mut SchedGuard, pid: u16, slot_tid: u16, record: ThreadStackRecord) -> bool {
+            proc::put_retired_stack_locked(guard, pid, slot_tid, record)
+        }
+        fn alloc_stack_frames(&mut self, pages: u64) -> Option<u64> {
+            ThreadStack::allocate(pages)
+        }
+        fn zero_stack_frames(&mut self, run_base: u64, pages: u64) {
+            ThreadStack::zero_frames(run_base, pages)
+        }
+        fn map_stack_pages(&mut self, pin: &AspacePin, slot_tid: u16, run_base: u64, pages: u64) -> Result<(), u64> {
+            ThreadStack::map_pages(pin.pml4(), slot_tid, run_base, pages)
+        }
+        fn unmap_and_free_stack(&mut self, pin: &AspacePin, pid: u16, slot_tid: u16, run_base: u64, pages: u64,
+                                mapped: u64) -> Option<ThreadStackRecord> {
+            ThreadStack::unmap_and_free(pid, pin.pml4(), slot_tid, run_base, pages, mapped)
+        }
+        fn reclaim_retired_stack(&mut self, _pin: &AspacePin, pid: u16, record: ThreadStackRecord)
+            -> Result<(), ThreadStackRecord> {
+            ThreadStack::reclaim_retired(pid, record)
         }
     }
 
