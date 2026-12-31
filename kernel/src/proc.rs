@@ -157,6 +157,9 @@ const S_RUNNING: u8 = 1;
 const S_ZOMBIE: u8 = 2;
 const S_KILLED: u8 = 3;
 
+/// A process with no spawned-thread stack.
+const NO_THREAD_STACKS: rules::ThreadStacks = [None; 7];
+
 pub struct Proc {
     present: bool,
     cpu_budget: Option<sched_model::cpu_budget::Budget>,
@@ -186,6 +189,15 @@ pub struct Proc {
     stack_run_pages: u64,
     /// This process's (single, in this phase) thread, 0 when none.
     thread: u16,
+    /// Threads of this process that have not terminated or faulted. Stage
+    /// E4b only sets it (1 at spawn); the exit and kill paths keep it from
+    /// Stage E4c.
+    #[allow(dead_code)]
+    live_threads: u16,
+    /// Stacks of spawned threads, index `slot_tid - 2` (`thread_proc`). Empty
+    /// until a spawn installs a record (Stage E5b); `owns_range` and
+    /// `resource_counts` already read it.
+    thread_stacks: rules::ThreadStacks,
     address_space: Option<AddressSpace>,
     /// Counted borrowers of this address space. A borrow keeps the raw PML4
     /// alive while a caller walks or mutates it outside `sched.runq`.
@@ -475,6 +487,11 @@ const _: () = {
     assert!(rules::USER_CS == arch::x86_64::gdt::USER_CS as u64);
     assert!(rules::USER_DS == arch::x86_64::gdt::USER_DS as u64);
     assert!(rules::USER_RFLAGS == 0x202);
+    // Stage E4b: the fresh-thread RFLAGS survive both sanitize masks (the
+    // syscall-return mask here and the scheduler's), so neither the resume
+    // path nor a later save can change them.
+    assert!((rules::USER_RFLAGS & RFLAGS_SANITIZE_MASK) == rules::USER_RFLAGS);
+    assert!((rules::USER_RFLAGS & sched_model::RFLAGS_SANITIZE_MASK) == rules::USER_RFLAGS);
 };
 
 impl ThreadFrame {
@@ -690,6 +707,15 @@ struct Thread {
     /// still land and be acked on the held CPU), and a slot reset clears it in
     /// [`alloc_tid`], so a recycled slot can never inherit a hold.
     resident_hold_cpu: u16,
+
+    // ── thread group exit (Stage E4b fields, used from Stage E4c) ─────────
+    /// The group exit operation a thread-only exit still holds, released by
+    /// `finish_thread` once the thread is off its CPU. `None` until then.
+    #[allow(dead_code)]
+    exit_group_op: Option<crate::thread_group::Op>,
+    /// The group member that exit leaves, acknowledged with the operation.
+    #[allow(dead_code)]
+    exit_group_id: Option<crate::thread_group::Id>,
 }
 
 /// The `cpu_id` meaning "none": not on a runqueue, not running.
@@ -757,6 +783,8 @@ impl Thread {
             kill_requested: false,
             kill_code: 0,
             resident_hold_cpu: NO_CPU,
+            exit_group_op: None,
+            exit_group_id: None,
         }
     }
 }
@@ -1278,6 +1306,8 @@ pub fn init() {
                     stack_run_base: 0,
                     stack_run_pages: 0,
                     thread: 0,
+                    live_threads: 0,
+                    thread_stacks: NO_THREAD_STACKS,
                     address_space: None,
                     aspace_pins: 0,
                     aspace_sealed: false,
@@ -1586,6 +1616,13 @@ pub fn owns_range(pid: u16, addr: u64, len: u64) -> bool {
             return true;
         }
 
+        // Stage E4b: the usable pages of a live spawned thread's stack. Guard
+        // pages, retired stacks and malformed records own nothing. No record
+        // exists until Stage E5b, so today this refuses everything.
+        if child_stack_owns(&p.thread_stacks, addr, len) {
+            return true;
+        }
+
         let phys = PML4_PHYS[pid as usize].load(core::sync::atomic::Ordering::Acquire);
         if phys == 0 {
             None
@@ -1597,6 +1634,14 @@ pub fn owns_range(pid: u16, addr: u64, len: u64) -> bool {
         Some(cr3) => crate::mm::shared_channel::cr3_owns_range(cr3, addr, len),
         None => false,
     }
+}
+
+/// `owns_range`'s spawned-stack check (`rules::owns_child_stack`), kept
+/// out of line: `owns_range` is on the syscall 43-46 copy path, and its own
+/// frame stays as it was.
+#[inline(never)]
+fn child_stack_owns(stacks: &rules::ThreadStacks, addr: u64, len: u64) -> bool {
+    rules::owns_child_stack(stacks, addr, len)
 }
 
 /// True when every page of `[addr, addr+len)` is present, writable and
@@ -3212,17 +3257,21 @@ pub fn set_resident_hold(pid: u16, cpu: Option<usize>) -> bool {
     if cpu.is_some() && table(&mut sg).get(pid as usize).is_some_and(|p| p.cpu_budget.is_some()) {
         return false;
     }
+    // Stage E4b: every thread of the process, not only the first found. An
+    // invalid CPU is refused before any thread is touched, as before.
+    let hold = match cpu {
+        Some(c) if c < NO_CPU as usize => c as u16,
+        Some(_) => return false,
+        None => NO_CPU,
+    };
+    let mut found = false;
     for t in threads(&mut sg).iter_mut().skip(1) {
         if t.present && t.pid == pid {
-            t.resident_hold_cpu = match cpu {
-                Some(c) if c < NO_CPU as usize => c as u16,
-                Some(_) => return false,
-                None => NO_CPU,
-            };
-            return true;
+            t.resident_hold_cpu = hold;
+            found = true;
         }
     }
-    false
+    found
 }
 
 /// Whether `pid`'s thread is currently held resident on `cpu`.
@@ -5666,9 +5715,13 @@ pub(crate) fn budget_sample(key: u64) -> Option<BudgetSample> {
     }
     let p = &table(&mut sg)[pid as usize];
     if p.reaping { return None; }
-    let tid = p.thread as usize;
+    let main_tid = p.thread;
     let usage = p.cpu_budget.as_ref().map(|b| b.usage());
     let capped = p.cpu_budget.as_ref().is_some_and(|b| !b.eligible(0, budget_clock()));
+    // Stage E4b: the live main thread, else the first live thread, that is
+    // off-CPU with affinity exactly CPU 0; a finished single thread as before.
+    let views = thread_views(&mut sg, pid);
+    let tid = rules::select_budget_sample_tid(main_tid, &views)? as usize;
     let t = threads(&mut sg).get(tid)?;
     if !t.present || t.pid != pid || t.run_cpu != NO_CPU || t.affinity != 1 {
         return None;
@@ -5881,6 +5934,8 @@ fn spawn_profile(
             t.sched_class = sched_model::SchedClass::Normal;
             t.kill_requested = false;
             t.kill_code = 0;
+            t.exit_group_op = None;
+            t.exit_group_id = None;
         }
         let procs = table(&mut sg);
         let p = &mut procs[pid as usize];
@@ -5910,6 +5965,8 @@ fn spawn_profile(
             | syscall::CAP_FILE;
         p.exit_code = 0;
         p.thread = tid;
+        p.live_threads = 1;
+        p.thread_stacks = NO_THREAD_STACKS;
         let published = image
             .address_space
             .as_ref()
@@ -6198,9 +6255,9 @@ pub fn set_affinity(pid: u16, mask: u32) -> bool {
     if pid as usize >= MAX_PROCS || pid == 0 || mask == 0 {
         return false;
     }
-    let owner = {
+    let owners = {
         let mut sg = lock_sched();
-        let tid = {
+        let main_tid = {
             let p = &table(&mut sg)[pid as usize];
             if !p.present {
                 return false;
@@ -6213,30 +6270,46 @@ pub fn set_affinity(pid: u16, mask: u32) -> bool {
             }
             p.thread
         };
-        if tid == 0 || tid as usize >= MAX_THREADS {
+        if main_tid == 0 || main_tid as usize >= MAX_THREADS {
             return false;
         }
-        let was_resident = {
-            let t = &mut threads(&mut sg)[tid as usize];
-            if !t.present || t.state.is_dead() {
-                return false;
+        // Stage E4b: every live thread of the process takes the mask, each
+        // re-placed exactly as the single thread was. CPUs that hold one of
+        // them are collected, without allocating, for the nudge below.
+        let mut updated = false;
+        let mut owners = 0u32;
+        for tid in 1..MAX_THREADS as u16 {
+            let was_resident = {
+                let t = &mut threads(&mut sg)[tid as usize];
+                if !t.present || t.pid != pid || t.state.is_dead() {
+                    continue;
+                }
+                let was_resident = t.run_cpu;
+                t.affinity = mask;
+                was_resident
+            };
+            updated = true;
+            if was_resident == NO_CPU && runq_take(&mut sg, tid) {
+                runq_push(&mut sg, tid);
             }
-            let was_resident = t.run_cpu;
-            t.affinity = mask;
-            was_resident
-        };
-        if was_resident == NO_CPU && runq_take(&mut sg, tid) {
-            runq_push(&mut sg, tid);
+            if was_resident != NO_CPU {
+                percpu::cpu_slot(was_resident as usize).request_reschedule();
+                if (was_resident as u32) < u32::BITS {
+                    owners |= 1u32 << was_resident;
+                }
+            }
         }
-        if was_resident != NO_CPU {
-            percpu::cpu_slot(was_resident as usize).request_reschedule();
+        if !updated {
+            return false;
         }
-        was_resident
+        owners
     };
-    if owner != NO_CPU {
-        // Nudge the owning CPU toward its next scheduling point, where
-        // `finish_thread` re-places the thread under the new mask.
-        crate::arch::x86_64::smp::reschedule(owner as usize);
+    for cpu in 0..u32::BITS {
+        if owners & (1u32 << cpu) != 0 {
+            // Nudge the owning CPU toward its next scheduling point, where
+            // `finish_thread` re-places the thread under the new mask.
+            crate::arch::x86_64::smp::reschedule(cpu as usize);
+        }
     }
     true
 }
@@ -6328,16 +6401,14 @@ pub(crate) fn service_status(key: u64) -> crate::svcmgr_model::ServiceStatus {
     if !p.present {
         return Retired;
     }
-    let tid = p.thread as usize;
-    let Some(t) = threads(&mut sg).get(tid) else { return Pending };
-    if !t.present || t.pid != pid || t.kill_requested {
-        Pending
-    } else if !t.state.is_dead() {
-        Alive
-    } else if t.run_cpu != NO_CPU {
-        Pending
-    } else {
-        Dead
+    // Stage E4b: the thread half over every thread of the process; with one
+    // thread this is the single-thread rule unchanged.
+    let main_tid = p.thread;
+    let views = thread_views(&mut sg, pid);
+    match rules::service_status_decision(main_tid, &views) {
+        rules::ServiceDecision::Pending => Pending,
+        rules::ServiceDecision::Alive => Alive,
+        rules::ServiceDecision::Dead => Dead,
     }
 }
 
@@ -6669,17 +6740,27 @@ pub fn ps() {
             if !p.present {
                 None
             } else {
-                Some((p.pid, p.thread, p.name, p.exit_code))
+                Some((p.pid, p.thread, p.name, p.exit_code, p.thread_stacks.iter().any(Option::is_some)))
             }
         };
-        let Some((pid, tid, name, exit_code)) = row else {
+        let Some((pid, main_tid, name, exit_code, spawned)) = row else {
             continue;
         };
-        let (state, ticks, sched_count, yields, code) = if (tid as usize) < MAX_THREADS {
-            let t = &threads(&mut sg)[tid as usize];
-            (t.state, t.ticks, t.sched_count, t.yields, t.exit_code)
-        } else {
-            (ThreadState::Terminated, 0, 0, 0, exit_code)
+        // Stage E4b: the live main thread, else the lowest live thread, else
+        // the main slot (a single thread prints exactly what it printed). A
+        // process that spawned threads and has none live shows its own exit
+        // code: the last thread's, not the main thread's.
+        let views = thread_views(&mut sg, pid);
+        let (tid, state, ticks, sched_count, yields, code) = match rules::select_ps_row_with_exit(main_tid, exit_code, spawned, &views) {
+            rules::PsRow::Thread(tid) => {
+                let t = &threads(&mut sg)[tid as usize];
+                (tid, t.state, t.ticks, t.sched_count, t.yields, t.exit_code)
+            }
+            rules::PsRow::LastExit { tid, code } => {
+                let t = &threads(&mut sg)[tid as usize];
+                (tid, t.state, t.ticks, t.sched_count, t.yields, code)
+            }
+            rules::PsRow::Exited { code } => (main_tid, ThreadState::Terminated, 0, 0, 0, code),
         };
         let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
         // SAFETY: names are ASCII command / registry bytes, same as `Proc::name_str`.
@@ -6814,11 +6895,31 @@ pub fn thread_of(pid: u16) -> Option<u16> {
         return None;
     }
     let p = &table(&mut sg)[pid as usize];
-    if p.present && p.thread != 0 {
-        Some(p.thread)
-    } else {
-        None
+    if !p.present || p.thread == 0 {
+        return None;
     }
+    // Stage E4b: the live main thread, else the lowest live thread, else the
+    // main slot (a single-threaded zombie reports it, as before).
+    let main_tid = p.thread;
+    let views = thread_views(&mut sg, pid);
+    rules::select_primary_tid(main_tid, &views)
+}
+
+/// Stage E4b: what the `thread_proc` reader rules need to know about every
+/// thread slot, for `pid`, read under the scheduler guard. Index = tid.
+fn thread_views(sg: &mut SchedGuard, pid: u16) -> [rules::ThreadView; MAX_THREADS] {
+    let mut views = [rules::ThreadView::default(); MAX_THREADS];
+    for (v, t) in views.iter_mut().zip(threads(sg).iter()) {
+        *v = rules::ThreadView {
+            present: t.present,
+            pid_matches: t.pid == pid,
+            dead: t.state.is_dead(),
+            resident: t.run_cpu != NO_CPU,
+            kill_requested: t.kill_requested,
+            affinity: t.affinity,
+        };
+    }
+    views
 }
 
 /// Scheduler-wide counters.
@@ -6961,7 +7062,8 @@ pub fn resource_counts() -> ResourceCounts {
             if !p.present {
                 continue;
             }
-            stack_pages = stack_pages.saturating_add(p.stack_run_pages);
+            // Stage E4b: the main run plus every spawned-stack record.
+            stack_pages = stack_pages.saturating_add(rules::total_stack_run_pages(p.stack_run_pages, &p.thread_stacks));
             handles += p.handles.count();
             if let Some(aspace) = p.address_space.as_ref() {
                 aspaces.push(aspace.pml4_phys());

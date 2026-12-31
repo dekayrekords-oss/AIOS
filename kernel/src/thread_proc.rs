@@ -299,6 +299,10 @@ pub enum PsRow {
     Thread(u16),
     /// No thread slot to read: `terminated`, the process exit code, zeros.
     Exited { code: i64 },
+    /// Stage E4b: every thread of a process that spawned threads is dead.
+    /// Print this (main) slot's state and counters with the process exit
+    /// code, which the last thread to leave set.
+    LastExit { tid: u16, code: i64 },
 }
 
 /// `ps`: the live main thread, else the lowest-indexed live thread; with
@@ -311,6 +315,21 @@ pub fn select_ps_row(main_tid: u16, proc_exit_code: i64, threads: &[ThreadView])
         PsRow::Thread(tid)
     } else {
         PsRow::Exited { code: proc_exit_code }
+    }
+}
+
+/// `ps` (Stage E4b): [`select_ps_row`], except that when the process has
+/// spawned threads (`spawned`: it still holds a spawned-stack record) and no
+/// thread is live, the row carries the process exit code. The main thread
+/// may have left first with its own code A while a sibling left last with
+/// B; the process exited with B. A process that never spawned gets exactly
+/// [`select_ps_row`], so single-threaded `ps` output does not change.
+pub fn select_ps_row_with_exit(main_tid: u16, proc_exit_code: i64, spawned: bool, threads: &[ThreadView]) -> PsRow {
+    match select_ps_row(main_tid, proc_exit_code, threads) {
+        PsRow::Thread(tid) if spawned && first_live(main_tid, threads).is_none() => {
+            PsRow::LastExit { tid, code: proc_exit_code }
+        }
+        row => row,
     }
 }
 

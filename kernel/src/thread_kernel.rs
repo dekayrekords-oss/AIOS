@@ -113,7 +113,9 @@ pub trait Kernel {
     /// switch-in. Under G1 only. `false`: refused, nothing changed.
     fn install_tls(guard: &mut Self::Guard, base: u64) -> bool;
     /// Stage E2 (OQ2): the CPU policy for the caller's group, read from its
-    /// process under G1. `None` refuses the group.
+    /// process under G1. `None` when the process has none; since Stage E4a a
+    /// thread exit, thread-self or set-TLS then still opens the budget-less
+    /// group (`NO_BUDGET_GROUP`) and only a spawn is refused.
     fn cpu_policy(guard: &mut Self::Guard, who: Caller) -> Option<GroupCpuPolicy>;
     /// Leave the syscall window and exit the process. No guard, no pin.
     fn exit(&mut self, code: i64) -> !;
