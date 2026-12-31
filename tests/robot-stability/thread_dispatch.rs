@@ -290,7 +290,7 @@ fn test_dispatch_43_happy_path_rdi_rsi_only() {
     assert_eq!(out, Out::Value(u64::MAX));
     assert_eq!((locks, copies, pins), (3, 1, 1));
     assert!(walks >= 4, "descriptor, entry, control and TLS pages walked");
-    assert_eq!(after, Some((1, 10, false)));
+    assert_eq!(after, Some((1, 1, false)));
     assert_eq!(direct(&nothing, &frame(spawn, STACK)), Done::Refused(Fault::Exhausted));
     assert_eq!(seen(&nothing, &frame(spawn, STACK), false), want, "the arm adds nothing to the glue");
     let (mut calls, mut commits, mut rollbacks) = (0, 0, 0);
@@ -300,7 +300,7 @@ fn test_dispatch_43_happy_path_rdi_rsi_only() {
             assert_eq!(got, want, "register slot {slot} = {value:#x} changed the spawn");
             calls += 1;
             commits += u32::from(got.1 .0 == 3);
-            rollbacks += u32::from(got.0 == Out::Value(u64::MAX) && got.2 == Some((1, 10, false)));
+            rollbacks += u32::from(got.0 == Out::Value(u64::MAX) && got.2 == Some((1, 1, false)));
         }
     }
     println!("DISPATCH_SPAWN calls={} commits={} rollbacks={} registers={SLOTS} values={}",
@@ -322,7 +322,7 @@ fn test_dispatch_43_refuses_nonzero_rdx_r10_r8() {
                 assert_eq!(out, Out::Value(u64::MAX), "call {} register {k} = {value:#x}", c.number);
                 assert_eq!(locks, 2, "refused before any commit");
                 assert_eq!(pins, u32::from(c.number == sdk::TLS), "only set-TLS pins, as in Stage C");
-                assert_eq!(after, Some((1, 10, false)), "no state change");
+                assert_eq!(after, Some((1, 1, false)), "no state change");
                 assert_eq!(seen(&nothing, &f, false), got);
                 assert_eq!(direct(&nothing, &f), Done::Refused(Fault::Invalid));
                 refused += 1;
