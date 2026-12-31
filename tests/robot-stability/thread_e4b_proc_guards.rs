@@ -15,9 +15,9 @@
 //! first, a binding from the Stage E4a reviews).
 use groups::thread_model::{guard_range, usable_range, PAGE_SIZE, USER_STACK_VA_TOP};
 use groups::thread_proc::{
-    owns_child_stack, select_budget_sample_tid, select_primary_tid, select_ps_row,
+    exit_thread_decision, owns_child_stack, select_budget_sample_tid, select_primary_tid, select_ps_row,
     select_ps_row_with_exit, service_status_decision, PsRow, ServiceDecision, StackSlotState, ThreadStackRecord,
-    ThreadStacks, ThreadView,
+    ThreadStacks, ThreadView, ProcUpdate, S_RUNNING, S_ZOMBIE,
 };
 
 const PROC: &str = include_str!("../../kernel/src/proc.rs");
@@ -330,15 +330,21 @@ fn test_e4b_proc_fields_and_spawn_inits_guard() {
     once(empty, "            resident_hold_cpu: NO_CPU,\n            exit_group_op: None,\n            exit_group_id: None,\n");
     let init = between(&code, "pub fn init() {\n", "\n}\n");
     once(init, "                    thread: 0,\n                    live_threads: 0,\n                    thread_stacks: NO_THREAD_STACKS,\n");
+    // Stage E4c1: the thread half of the spawn init is factored into
+    // `init_thread_slot_locked`, which `spawn_profile` calls before the
+    // process half.
+    let slot = between(&code, "fn init_thread_slot_locked(", "\n}\n");
+    once(slot, "    t.kill_code = 0;\n    t.exit_group_op = None;\n    t.exit_group_id = None;");
     let spawn = between(&code, "fn spawn_profile(\n", "\n}\n");
     in_order(spawn, &[
-        "            t.kill_code = 0;\n            t.exit_group_op = None;\n            t.exit_group_id = None;\n",
+        "        init_thread_slot_locked(&mut threads(&mut sg)[tid as usize], tid, pid, name, cr3, entry);\n",
         "        p.thread = tid;\n        p.live_threads = 1;\n        p.thread_stacks = NO_THREAD_STACKS;\n",
     ]);
     // Every mention: the declaration and the inits above, and for
     // `thread_stacks` the three readers that use it (owns_range,
-    // resource_counts, ps).
-    for (name, count) in [("live_threads", 3), ("thread_stacks", 6), ("exit_group_op", 3), ("exit_group_id", 3), ("NO_THREAD_STACKS", 3)] {
+    // resource_counts, ps). Stage E4c1: `exit_thread_current` reads
+    // `live_threads` once and writes it in two arms (3 -> 6).
+    for (name, count) in [("live_threads", 6), ("thread_stacks", 6), ("exit_group_op", 3), ("exit_group_id", 3), ("NO_THREAD_STACKS", 3)] {
         assert_eq!(code.matches(name).count(), count, "`{name}`");
     }
     let reap = between(PROC, "\nfn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {", "\n}\n");
@@ -617,6 +623,36 @@ fn test_e4b_model_readers_and_service_status() {
             single_equiv += 3;
         }
     }
+    // Stage E4c1 (E4b review binding): end to end over the real rules. A
+    // spawned process runs main (tid 3) and a sibling (tid 5); main exits
+    // with A, then the sibling exits last with B. `exit_thread_decision`
+    // leaves the process running after the first exit and stamps B after the
+    // last; `ps` then shows (3, dead, B) where the reader before Stage E4b
+    // showed main's own A.
+    const A: i64 = 3;
+    const B: i64 = 42;
+    let mut ts = table(&[(3, live(PID, 1, NO_CPU)), (5, live(PID, 1, NO_CPU))]);
+    let (mut state, mut live_threads, mut code) = (S_RUNNING, 2u16, 0i64);
+    for (tid, exit) in [(3usize, A), (5, B)] {
+        ts[tid] = exited(PID, exit, NO_CPU);
+        match exit_thread_decision(live_threads, state, exit) {
+            ProcUpdate::Decrement { live_after } => live_threads = live_after,
+            ProcUpdate::Last { state: s, code: c } => {
+                live_threads = 0;
+                state = s;
+                code = c;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!((state, live_threads, code), (S_ZOMBIE, 0, B));
+    let q = ModelProc { exit_code: code, spawned: true, ..p };
+    let shown = ps_row(&q, &ts);
+    let before = ps_row_before(&q, &ts);
+    assert_eq!(shown, (3, true, B), "ps shows the process code after the main thread exited first");
+    assert_eq!(before, (3, true, A), "the reader before Stage E4b showed the main thread's own code");
+    assert_ne!(shown, before);
+    println!("STAGEE4B_PS_E2E main_code={A} last_code={B} shown={} before={} spawned=1", shown.2, before.2);
     let key = u64::from(PID) | (2u64 << 32);
     let with = |f: &dyn Fn(&mut ModelProc)| {
         let mut q = p;
@@ -691,9 +727,19 @@ fn test_e4b_ps_row_shows_process_exit_code_after_main_exits_first() {
     for (i, (main, t, spawned, want)) in cases.iter().enumerate() {
         let got = select_ps_row_with_exit(*main, B, *spawned, &t[..]);
         assert_eq!(got, *want, "ps exit case {}", i + 1);
-        if let PsRow::LastExit { code, .. } = got {
-            assert_ne!(code, A, "never the main thread's own code");
+        // The code the row prints, as `proc::ps` does: a `Thread` row prints
+        // that thread's own code (main exited with A, the sibling with B).
+        let printed = match got {
+            PsRow::Thread(tid) if tid == *main => A,
+            PsRow::Thread(_) => B,
+            PsRow::LastExit { code, .. } | PsRow::Exited { code } => code,
+        };
+        if let PsRow::LastExit { .. } = got {
+            assert_ne!(printed, A, "never the main thread's own code");
             last_exit += 1;
+        }
+        if !*spawned {
+            assert_eq!(printed, A, "a process that never spawned prints the main thread's code");
         }
     }
     let mut unspawned_equiv = 0;

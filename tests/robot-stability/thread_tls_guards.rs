@@ -95,7 +95,8 @@ fn test_proc_saves_fs_base_per_thread() {
     once(empty, "            fs_base: 0,\n");
     // Every write: spawn and reap reset it, set-TLS sets it.
     assert_eq!(PROC.matches(".fs_base = ").count(), 3);
-    once(PROC, "            t.fpu.init_clean();\n            t.fs_base = 0;\n");
+    // Stage E4c1: the spawn reset is factored into `init_thread_slot_locked`.
+    once(PROC, "    t.fpu.init_clean();\n    t.fs_base = 0;\n");
     once(PROC, "            t.fpu.sanitize_zero();\n            t.fs_base = 0;\n");
     once(PROC, "    threads(sg)[tid as usize].fs_base = base;\n");
 }

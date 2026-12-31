@@ -193,3 +193,38 @@ pub fn wake_word(addr: u64, count: u64) -> u64 {
     }
     woken
 }
+
+/// Stage E4c1: wake up to `count` threads waiting on the word `key` names,
+/// for a kernel writer that already resolved the word to its physical
+/// address (the joinable thread-exit control word, from Stage E5b; nothing
+/// calls this yet). Same order as `wake_word`: the bucket lock (rank 1),
+/// `sched.runq` (rank 3) inside it per woken thread, the bucket lock dropped
+/// before any reschedule IPI. Never called with `sched.runq` held.
+#[allow(dead_code)]
+pub(crate) fn wake_key(key: WaitKey, count: u64) -> u64 {
+    if count == 0 {
+        return 0;
+    }
+    let bucket_idx = waitq_model::bucket_index(key);
+    let mut ipi_mask = 0u64;
+    let woken = {
+        let mut bucket = BUCKETS[bucket_idx].lock();
+        bucket.pop_matching(key, count, |entry| {
+            match crate::proc::resolve_waitq_wake(entry.tid, entry.gen, WAIT_WOKEN) {
+                Some(maybe_cpu) => {
+                    if let Some(cpu) = maybe_cpu {
+                        if cpu < 64 {
+                            ipi_mask |= 1u64 << cpu;
+                        }
+                    }
+                    true
+                }
+                None => false,
+            }
+        })
+    };
+    if ipi_mask != 0 {
+        crate::proc::send_waitq_ipis(ipi_mask);
+    }
+    woken
+}

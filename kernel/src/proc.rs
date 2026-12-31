@@ -4194,6 +4194,92 @@ pub fn exit_current(code: i64) -> ! {
     return_to_scheduler();
 }
 
+/// Stage E4c1: the current thread leaves; its process stays unless it was
+/// the last live thread. Not called yet: the live thread exit (syscall 44
+/// with other members live) is wired in Stage E5b, until then `run` refuses
+/// it safely.
+///
+/// Under one `sched.runq` section: a kill deposited earlier is cleared (exit
+/// wins, so `finish_thread` cannot decrement a second time), the thread is
+/// marked `Terminated` and gives back its IPC references, and
+/// `rules::exit_thread_decision` updates `live_threads` once. Only the last
+/// live thread of a running process zombifies it with `code` and seals its
+/// thread group (`kill_process_locked`, exactly this pid generation) in the
+/// same section; an already zombie or killed process is never re-stamped.
+/// The waitq entry, if any, is removed after the lock is dropped.
+#[allow(dead_code)]
+pub(crate) fn exit_thread_current(code: i64) -> ! {
+    prepare_current_for_nonreturning_exit();
+    let tid = sched().current;
+    if tid == IDLE_TID {
+        crate::kprintln!("sched: exit_thread_current from the idle thread");
+        loop {
+            arch::halt();
+        }
+    }
+    let (waitq_cleanup, invariant) = {
+        let mut sg = lock_sched();
+        let (pid, wq) = {
+            let t = &mut threads(&mut sg)[tid as usize];
+            t.kill_requested = false;
+            t.exit_code = code;
+            t.state = ThreadState::Terminated;
+            t.has_pending = false;
+            let wq = if t.waitq_active {
+                t.waitq_active = false;
+                t.waitq_deadline_ms = 0;
+                t.waitq_has_result = false;
+                Some((t.waitq_bucket, t.waitq_gen))
+            } else {
+                t.waitq_has_result = false;
+                t.waitq_cleanup.take()
+            };
+            // As in `exit_current`: give back the port wait and the operation
+            // reference before the keys are cleared.
+            let was_blocked_on = t.blocked_on;
+            t.blocked_on = 0;
+            t.recv_deadline = 0;
+            t.wake_tick = 0;
+            let was_holding = t.held_port;
+            t.held_port = 0;
+            if was_holding != 0 {
+                crate::ipc::ipc_state().end_op(was_holding);
+            }
+            if was_blocked_on != 0 {
+                crate::ipc::port_release_waiter(was_blocked_on);
+            }
+            (t.pid, wq)
+        };
+        let p = &mut table(&mut sg)[pid as usize];
+        let generation = p.generation;
+        let (seal, invariant) = match rules::exit_thread_decision(p.live_threads, p.state, code) {
+            rules::ProcUpdate::Last { state, code } => {
+                p.live_threads = 0;
+                p.exit_code = code;
+                p.state = state;
+                (true, false)
+            }
+            rules::ProcUpdate::Decrement { live_after } => {
+                p.live_threads = live_after;
+                (false, false)
+            }
+            rules::ProcUpdate::NoOp => (false, false),
+            rules::ProcUpdate::Invariant => (false, true),
+        };
+        if seal {
+            crate::thread_kernel::live::kill_process_locked(&mut sg, pid, generation);
+        }
+        (wq, invariant)
+    };
+    if invariant {
+        crate::kprintln!("sched: exit_thread_current with no live thread counted (tid {tid})");
+    }
+    if let Some((b, g)) = waitq_cleanup {
+        crate::waitq::remove_entry(b, tid, g);
+    }
+    return_to_scheduler();
+}
+
 /// Terminate a process that is *not* the current thread: a blocked or sleeping
 /// one, or one the shell killed. Its frames stay allocated until `wait` reaps
 /// it, so a killed thread can never be switched to.
@@ -5730,6 +5816,63 @@ pub(crate) fn budget_sample(key: u64) -> Option<BudgetSample> {
         wake: t.wake_tick, stopped: t.start_tick, capped, usage })
 }
 
+/// Stage E4c1: reset one thread-table slot to a fresh, blocked thread of
+/// `pid` (the slot's generation advances). The one place a new thread's
+/// FPU state and FS base are reset; `spawn_profile` calls it today, and the
+/// child spawn of a later stage calls it before it sets the entry state.
+/// Under `sched.runq`: the caller passes the slot borrowed from its guard.
+fn init_thread_slot_locked(t: &mut Thread, tid: u16, pid: u16, name: &str, cr3: u64, entry: u64) {
+    t.present = true;
+    t.tid = tid;
+    t.pid = pid;
+    t.generation += 1; // alloc_tid retires exhausted slots
+    t.name = fresh_name(name);
+    t.state = ThreadState::Blocked;
+    t.exit_code = 0;
+    t.frame = ThreadFrame::empty();
+    t.fpu.init_clean();
+    t.fs_base = 0;
+    t.has_ctx = false;
+    t.cr3 = cr3;
+    t.entry = entry;
+    t.user_rsp = 0;
+    t.argc = 0;
+    t.argv = 0;
+    t.sched_count = 0;
+    t.switches = 0;
+    t.yields = 0;
+    t.ticks = 0;
+    t.start_tick = 0;
+    t.slice_overruns = 0;
+    t.preemptions = 0;
+    t.wake_tick = 0;
+    t.blocked_on = 0;
+    t.wakeups = 0;
+    t.has_pending = false;
+    t.pending_len = 0;
+    t.recv_buf = 0;
+    t.recv_len = 0;
+    t.held_port = 0;
+    t.waitq_active = false;
+    t.waitq_gen = 0;
+    t.waitq_bucket = 0;
+    t.waitq_deadline_ms = 0;
+    t.waitq_has_result = false;
+    t.waitq_result = 0;
+    t.waitq_cleanup = None;
+    t.affinity = AFFINITY_ALL;
+    t.assigned_cpu = NO_CPU;
+    t.run_cpu = NO_CPU;
+    t.last_cpu = NO_CPU;
+    t.cpu_mask = 0;
+    t.migrations = 0;
+    t.sched_class = sched_model::SchedClass::Normal;
+    t.kill_requested = false;
+    t.kill_code = 0;
+    t.exit_group_op = None;
+    t.exit_group_id = None;
+}
+
 fn spawn_profile(
     name: &str,
     args: &[&str],
@@ -5885,58 +6028,7 @@ fn spawn_profile(
         // same slot through its own `&mut`. The grant ledgers were reserved
         // before loading, so their pushes do not allocate under this lock.
         let mut sg = lock_sched();
-        {
-            let t = &mut threads(&mut sg)[tid as usize];
-            t.present = true;
-            t.tid = tid;
-            t.pid = pid;
-            t.generation += 1; // alloc_tid retires exhausted slots
-            t.name = fresh_name(name);
-            t.state = ThreadState::Blocked;
-            t.exit_code = 0;
-            t.frame = ThreadFrame::empty();
-            t.fpu.init_clean();
-            t.fs_base = 0;
-            t.has_ctx = false;
-            t.cr3 = cr3;
-            t.entry = entry;
-            t.user_rsp = 0;
-            t.argc = 0;
-            t.argv = 0;
-            t.sched_count = 0;
-            t.switches = 0;
-            t.yields = 0;
-            t.ticks = 0;
-            t.start_tick = 0;
-            t.slice_overruns = 0;
-            t.preemptions = 0;
-            t.wake_tick = 0;
-            t.blocked_on = 0;
-            t.wakeups = 0;
-            t.has_pending = false;
-            t.pending_len = 0;
-            t.recv_buf = 0;
-            t.recv_len = 0;
-            t.held_port = 0;
-            t.waitq_active = false;
-            t.waitq_gen = 0;
-            t.waitq_bucket = 0;
-            t.waitq_deadline_ms = 0;
-            t.waitq_has_result = false;
-            t.waitq_result = 0;
-            t.waitq_cleanup = None;
-            t.affinity = AFFINITY_ALL;
-            t.assigned_cpu = NO_CPU;
-            t.run_cpu = NO_CPU;
-            t.last_cpu = NO_CPU;
-            t.cpu_mask = 0;
-            t.migrations = 0;
-            t.sched_class = sched_model::SchedClass::Normal;
-            t.kill_requested = false;
-            t.kill_code = 0;
-            t.exit_group_op = None;
-            t.exit_group_id = None;
-        }
+        init_thread_slot_locked(&mut threads(&mut sg)[tid as usize], tid, pid, name, cr3, entry);
         let procs = table(&mut sg);
         let p = &mut procs[pid as usize];
         p.present = true;
@@ -6277,6 +6369,8 @@ pub fn set_affinity(pid: u16, mask: u32) -> bool {
         // re-placed exactly as the single thread was. CPUs that hold one of
         // them are collected, without allocating, for the nudge below.
         let mut updated = false;
+        // Every CPU index fits the u32 nudge mask (Stage E4b review).
+        const _: () = assert!(percpu::MAX_CPUS <= u32::BITS as usize);
         let mut owners = 0u32;
         for tid in 1..MAX_THREADS as u16 {
             let was_resident = {

@@ -288,6 +288,7 @@ pub(crate) mod live {
     use crate::proc::{self, AspacePin, SchedGuard};
     use crate::syscall::SyscallFrame;
     use crate::thread_adapter::Table;
+    use crate::thread_group::{Id, Op};
     use crate::thread_proc::GroupCpuPolicy;
     use core::cell::UnsafeCell;
 
@@ -342,5 +343,32 @@ pub(crate) mod live {
     #[inline(never)]
     pub fn thread_syscall(frame: &SyscallFrame) -> u64 {
         call(&mut Live, frame)
+    }
+
+    // Stage E4c1: the group table as `proc` sees it, under the scheduler
+    // guard `proc` already holds. Nothing calls these yet: the thread exit
+    // uses the first from Stage E4c1 (unreachable until E5b), the teardown
+    // rewrites of Stage E4c2 use all three.
+
+    /// Seal the group of exactly this process generation (`proc` passes
+    /// the pid and `p.generation`). `false`: the table holds no such group.
+    #[allow(dead_code)]
+    pub(crate) fn kill_process_locked(guard: &mut SchedGuard, pid: u16, generation: u32) -> bool {
+        Live::threads(guard).kill_process(pid, generation)
+    }
+
+    /// An exited member is off its CPU: release its operation, drop its
+    /// published control word (Gone or Invalid is expected for a detached or
+    /// sealed member) and unbind its kernel thread.
+    #[allow(dead_code)]
+    pub(crate) fn finish_exited_member_locked(guard: &mut SchedGuard, pid: u16, op: Option<Op>, id: Id) -> bool {
+        Live::threads(guard).finish_exited_member(pid, op, id)
+    }
+
+    /// The process is reaped: seal its group and free the table slot once
+    /// drained. `true` when no slot holds this (pid, generation) any more.
+    #[allow(dead_code)]
+    pub(crate) fn release_process_locked(guard: &mut SchedGuard, pid: u16, generation: u32) -> bool {
+        Live::threads(guard).release(pid, generation)
     }
 }
