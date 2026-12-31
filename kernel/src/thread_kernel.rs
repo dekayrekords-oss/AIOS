@@ -1,5 +1,5 @@
-//! Kernel glue for syscalls 43-46 (Stage C). Nothing calls it yet:
-//! `dispatch_syscall` is unchanged.
+//! Kernel glue for syscalls 43-46. `dispatch_syscall` routes all four here
+//! through `live::thread_syscall` (Stage D).
 //!
 //! `run` is the whole sequence, written once against the `Kernel` trait so
 //! host tests drive the same code with a model that checks the lock order.
@@ -159,7 +159,7 @@ pub fn call<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> u64 {
 }
 
 #[cfg(target_os = "uefi")]
-mod live {
+pub(crate) mod live {
     use super::{call, Caller, Kernel, Leaf, Threads, SLOTS};
     use crate::proc::{self, AspacePin, SchedGuard};
     use crate::sched_model::cpu_budget::Limit;
@@ -211,8 +211,8 @@ mod live {
         }
         fn group() -> Result<Group<ProcessService>, Error> {
             // OQ2 is open. Placeholder: a full-share limit on every CPU, no
-            // reserved CPU, so the group adds no second budget. Nothing is
-            // dispatched in this stage, so the budget is never charged.
+            // reserved CPU, so the group adds no second budget. Every spawn
+            // commits NoFrame and rolls back, so the budget is never charged.
             let limit = Limit::new(1, 1, 0, u32::MAX).ok_or(Error::NoCpu)?;
             Group::new(ProcessService::new(), limit, u32::MAX, 0, 0)
         }
@@ -222,7 +222,7 @@ mod live {
         }
     }
 
-    /// The future syscall 43-46 arm. No caller yet.
+    /// The syscall 43-46 arm of `dispatch_syscall`.
     pub fn thread_syscall(frame: &SyscallFrame) -> u64 {
         call(&mut Live, frame)
     }

@@ -3,14 +3,19 @@
 //! `kernel/src/thread_kernel.rs` runs one call as G0 (identity), no guard
 //! (pin, one user copy), G1 (walk and trap), then G2 only to commit a
 //! `NoFrame` rollback. These guards pin that order in the source, and pin
-//! `kernel/src/syscall.rs` to the reviewed bytes, so dispatch is unchanged.
+//! `kernel/src/syscall.rs`: the Stage A-C bytes plus exactly one arm, the
+//! Stage D route of 43-46 to the glue, inserted just before `other =>`.
 //!
 //! Only `std` and `include_*!` paths relative to this file are used, so the
 //! file also compiles on its own with `rustc --test`.
 
 const GLUE: &str = include_str!("../../kernel/src/thread_kernel.rs");
 const SYSCALL: &[u8] = include_bytes!("../../kernel/src/syscall.rs");
-const SYSCALL_SHA256: &str = "4b2c06874ea45263d15e786ec5c2d1ad5547b528ed30dc6507620136ad7972da";
+const SYSCALL_SHA256: &str = "664584e012c20b474ad70706ec9ea8972a90ceca60bd39062d6bea5e5f69550b";
+/// `kernel/src/syscall.rs` as Stages A-C reviewed it, before the Stage D arm.
+const BASE_SHA256: &str = "4b2c06874ea45263d15e786ec5c2d1ad5547b528ed30dc6507620136ad7972da";
+const ARM_FIRST: &str = "        // Thread syscalls 43-46 (spawn, exit, self, set TLS). The whole saved\n";
+const OTHER_ARM: &str = "        other => {\n";
 
 /// The text from `start` up to, not including, the next `end`.
 fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
@@ -155,4 +160,12 @@ fn test_syscall_rs_unchanged_hash() {
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     assert_eq!(hex(&sha256(SYSCALL)), SYSCALL_SHA256, "kernel/src/syscall.rs changed");
+    // Take the one Stage D arm out again: what is left is the reviewed file.
+    let text = std::str::from_utf8(SYSCALL).expect("utf-8 source");
+    let arm = once(text, ARM_FIRST);
+    let other = once(text, OTHER_ARM);
+    assert!(arm < other, "the thread arm sits just before `other =>`");
+    let base = [&SYSCALL[..arm], &SYSCALL[other..]].concat();
+    assert_eq!(hex(&sha256(&base)), BASE_SHA256, "only the thread arm was added");
+    assert_eq!(text[arm..other].lines().count(), 8, "the thread arm is 8 lines");
 }

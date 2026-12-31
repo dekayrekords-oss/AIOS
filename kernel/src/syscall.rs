@@ -940,6 +940,14 @@ pub fn dispatch_syscall(frame: &SyscallFrame) -> u64 {
             unsafe { crate::mm::heap::test_fault_under_allocator(a0) as u64 }
         }
         SYS_CPU_FEATURES => crate::arch::x86_64::fpu::user_features(),
+        // Thread syscalls 43-46 (spawn, exit, self, set TLS). The whole saved
+        // frame goes to the kernel glue, which names the caller from the
+        // scheduler and leaves every register check to `trap`; this arm reads
+        // no local above and never r9. Every refusal returns u64::MAX.
+        crate::thread_group::THREAD_SPAWN
+        | crate::thread_group::THREAD_EXIT
+        | crate::thread_group::THREAD_SELF
+        | crate::thread_group::SET_TLS => crate::thread_kernel::live::thread_syscall(frame),
         other => {
             deny(other, "unknown op");
             u64::MAX
