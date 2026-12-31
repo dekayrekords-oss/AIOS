@@ -20,6 +20,10 @@
 //! memory maps refuse the thread-stack window and mapped pages), the
 //! spawned-stack record lifecycle guard, the E4c2 review pins of the
 //! teardown helpers, and the `ThreadFrame` size in the `proc.rs` docs.
+//! Stage E5a r2 (review 1): a spawn reclaims a retired stack itself (unmap,
+//! shootdown, free) and never takes an entry in the reap's 64-entry
+//! reclaim-record table; a refused hand-back is reclaimed after G2 or its
+//! frames are counted, and the spawn is refused Stale.
 use groups::syscall::SyscallFrame;
 use groups::thread_adapter::{Caller, Leaf, Table};
 use groups::thread_group::entry::Fault;
@@ -176,11 +180,26 @@ struct State {
     puts: Cell<u32>,
     reclaims: Cell<u32>,
     invariants: Cell<u32>,
+    // The reap's reclaim-record table (`shootdown_rt::RECLAIM_RECS`, 64
+    // entries, cleared only by `destroy_space` at the end of a reap), as
+    // (usable va, pages) keys, and the most entries ever in use.
+    recs: RefCell<Vec<(u64, u64)>>,
+    recs_max: Cell<usize>,
+    // Refused hand-backs: released after G2, or kept out of use (frames).
+    put_refused: Cell<u32>,
+    released: Cell<u32>,
+    orphaned: Cell<u32>,
+    orphans: RefCell<BTreeSet<u64>>,
     // Injections.
     oom: Cell<bool>,
     map_refuse: Cell<Option<u64>>,
     shootdown_busy: Cell<bool>,
     reclaim_busy: Cell<bool>,
+    // Control only: reclaim at a spawn the r1 way (through the reap's table).
+    table_path: Cell<bool>,
+    put_refuse: Cell<bool>,
+    // Every unmap of a refused map fails (the `stuck` arm of unmap_and_free).
+    unmap_stuck: Cell<bool>,
 }
 
 struct Model(Rc<State>);
@@ -212,7 +231,21 @@ fn index(slot_tid: u16) -> usize {
     (slot_tid - 2) as usize
 }
 
+/// Capacity of `shootdown_rt::RECLAIM_RECS`.
+const RECLAIM_RECS: usize = 64;
+
 impl State {
+    /// Take an entry in the reap's reclaim-record table for a mapped record,
+    /// as `unmap_reclaim` does; `false` when the table is full.
+    fn claim(&self, r: &ThreadStackRecord) -> bool {
+        let mut recs = self.recs.borrow_mut();
+        if recs.len() == RECLAIM_RECS {
+            return false;
+        }
+        recs.push((usable_range(r.slot_tid, r.stack_pages).0, r.stack_pages));
+        self.recs_max.set(self.recs_max.get().max(recs.len()));
+        true
+    }
     /// Phase 1.5: no guard, the pin held (the lock contract).
     fn phase15(&self) {
         assert!(!self.held.get(), "Phase 1.5 hook under the scheduler lock");
@@ -316,6 +349,10 @@ impl Kernel for Model {
         assert_eq!(pid, MAIN.pid);
         assert_ne!(record.state, StackSlotState::Live);
         assert_eq!((record.slot_tid, record.owner_tid), (slot_tid, 0));
+        if s.put_refuse.get() {
+            s.put_refused.set(s.put_refused.get() + 1);
+            return false;
+        }
         s.puts.set(s.puts.get() + 1);
         let mut records = s.records.borrow_mut();
         assert!(records[index(slot_tid)].is_none(), "two records for one slot (I4)");
@@ -365,6 +402,17 @@ impl Kernel for Model {
         let s = &self.0;
         s.phase15();
         assert_eq!(pid, MAIN.pid);
+        if s.unmap_stuck.take() {
+            // No page came off: the whole run stays, as a mapped record.
+            return Some(ThreadStackRecord {
+                state: StackSlotState::RetiredMapped,
+                owner_tid: 0,
+                slot_tid,
+                stack_pages: pages,
+                run_base,
+                run_pages: 1 + pages,
+            });
+        }
         s.unmap(slot_tid, pages, mapped);
         if mapped == 0 {
             s.free(run_base, 1 + pages);
@@ -394,13 +442,61 @@ impl Kernel for Model {
         if s.reclaim_busy.get() {
             return Err(record);
         }
-        reclaim(s, record);
-        Ok(())
+        if s.table_path.get() && record.state == StackSlotState::RetiredMapped && !s.claim(&record) {
+            return Err(record);
+        }
+        reclaim_spawn(s, record)
+    }
+    fn release_orphan_stack(&mut self, pin: Option<&Pin>, pid: u16, record: ThreadStackRecord) -> bool {
+        let s = &self.0;
+        s.phase15();
+        assert!(pin.is_some(), "a Commit route always holds the pin");
+        assert_eq!(pid, MAIN.pid);
+        match reclaim_spawn(s, record) {
+            Ok(()) => {
+                s.released.set(s.released.get() + 1);
+                true
+            }
+            Err(still) => {
+                s.orphaned.set(s.orphaned.get() + 1);
+                let mut orphans = s.orphans.borrow_mut();
+                for f in 0..still.run_pages {
+                    assert!(orphans.insert(still.run_base + f * PAGE_SIZE));
+                }
+                false
+            }
+        }
     }
 }
 
-/// What `ThreadStack::reclaim_retired` and the reap do with a record whose
-/// shootdown completes.
+/// What `ThreadStack::reclaim_retired` does at a spawn (r2): a mapped record
+/// is unmapped and shot down, and freed only if the shootdown completed;
+/// otherwise it comes back pending-flush, holding the whole run. A pending
+/// record is shot down again. No reclaim-record table entry.
+fn reclaim_spawn(s: &State, r: ThreadStackRecord) -> Result<(), ThreadStackRecord> {
+    match r.state {
+        StackSlotState::RetiredMapped => {
+            s.unmap(r.slot_tid, r.stack_pages, r.stack_pages);
+            s.shootdowns.set(s.shootdowns.get() + 1);
+            if s.shootdown_busy.get() {
+                return Err(ThreadStackRecord { state: StackSlotState::RetiredUnmappedPendingFlush, ..r });
+            }
+            s.free(r.run_base, r.run_pages);
+            Ok(())
+        }
+        StackSlotState::RetiredUnmappedPendingFlush => {
+            s.shootdowns.set(s.shootdowns.get() + 1);
+            if s.shootdown_busy.get() {
+                return Err(r);
+            }
+            s.free(r.run_base, r.run_pages);
+            Ok(())
+        }
+        StackSlotState::Live => Err(r),
+    }
+}
+
+/// What the reap does with a record (its flush waits until complete).
 fn reclaim(s: &State, r: ThreadStackRecord) {
     match r.state {
         StackSlotState::RetiredMapped => {
@@ -481,21 +577,34 @@ fn check(m: &Model) -> u64 {
             }
         }
     }
-    assert_eq!(*s.frames.borrow(), held, "frames out == frames held by records (I1)");
+    for f in s.orphans.borrow().iter() {
+        assert!(held.insert(*f), "an orphaned frame also held by a record");
+    }
+    assert_eq!(*s.frames.borrow(), held, "frames out == frames held by records or counted orphans (I1)");
     assert_eq!(*s.mapped.borrow(), mapped, "mapped pages == pages of mapped records (I2)");
     held.len() as u64
 }
 
-/// The reap: every record reclaimed (a busy shootdown is not modelled
-/// here). Returns the frames still out afterwards.
-fn reap(m: &Model) -> u64 {
+/// The reap: a mapped record goes through `unmap_reclaim` (one entry in the
+/// reclaim-record table, refused when the table is full), every record is
+/// reclaimed (its flush waits), then `destroy_space` clears the process's
+/// entries. Returns the frames still out afterwards (counted orphans only).
+fn reap_result(m: &Model) -> Result<u64, &'static str> {
     let s = &m.0;
     let records: Vec<ThreadStackRecord> = s.records.borrow_mut().iter_mut().filter_map(Option::take).collect();
     for r in records {
+        if r.state == StackSlotState::RetiredMapped && !s.claim(&r) {
+            return Err("reclaim record table full");
+        }
         reclaim(s, r);
     }
-    assert_eq!(check(m), 0);
-    s.frames.borrow().len() as u64
+    s.recs.borrow_mut().clear();
+    assert_eq!(check(m), s.orphans.borrow().len() as u64);
+    Ok(s.frames.borrow().len() as u64)
+}
+
+fn reap(m: &Model) -> u64 {
+    reap_result(m).expect("the reap")
 }
 
 /// The record at the test slot.
@@ -723,27 +832,155 @@ fn test_e5a_all_pre_phase15_refusals_touch_zero_memory() {
 }
 
 /// The seven `Live` stack hooks, exactly.
-const LIVE_HOOKS: [&str; 7] = [
+/// [REAL glue / MODEL hooks -> GUARD: test_e5a_live_hooks_and_thread_stack_shootdown_before_free_guard]
+/// Review 1 MUST-1. 72 spawns, each of another size than the one before, so
+/// each one after the first reclaims the mapped stack the last one handed
+/// back (Branch B). The spawn-time reclaim takes no entry in the reap's
+/// 64-entry reclaim-record table, so the table stays empty however long the
+/// loop runs, and the reap afterwards still succeeds. A busy shootdown turns
+/// the mapped record into a pending-flush one holding the whole run, and the
+/// next spawn finishes it. Control: the r1 path (through the table) fills it
+/// at the 64th reclaim and the reap fails, so the model sees the bug.
+#[test]
+fn test_e5a_spawn_reclaim_keeps_reclaim_table_bounded_and_reap_succeeds() {
+    const SPAWNS: u64 = 72;
+    let pages_of = |i: u64| 1 + i % 16;
+    let mut m = model();
+    for i in 0..SPAWNS {
+        assert_eq!(spawn(&mut m, pages_of(i) * PAGE_SIZE), Done::Refused(Fault::Exhausted), "spawn {i}");
+        let r = record(&m).expect("handed back");
+        assert_eq!((r.state, r.stack_pages), (StackSlotState::RetiredMapped, pages_of(i)));
+        assert_eq!(check(&m), 1 + pages_of(i));
+        assert!(rolled_back(&m));
+    }
+    assert_eq!(m.0.reclaims.get() as u64, SPAWNS - 1, "every spawn after the first reclaimed the last stack");
+    assert_eq!(m.0.recs_max.get(), 0, "no reclaim-record table entry from a spawn");
+    // A busy shootdown at a Branch B: unmapped, kept whole as pending-flush.
+    let before = record(&m).unwrap();
+    m.0.shootdown_busy.set(true);
+    assert_eq!(spawn(&mut m, pages_of(SPAWNS) * PAGE_SIZE), Done::Refused(Fault::Unavailable));
+    m.0.shootdown_busy.set(false);
+    let pending = record(&m).unwrap();
+    assert_eq!(pending, ThreadStackRecord { state: StackSlotState::RetiredUnmappedPendingFlush, ..before });
+    assert_eq!(check(&m), before.run_pages, "the whole run stays accounted for");
+    assert!(m.0.mapped.borrow().is_empty());
+    assert_eq!(spawn(&mut m, pages_of(SPAWNS) * PAGE_SIZE), Done::Refused(Fault::Exhausted));
+    assert_eq!(record(&m).unwrap().state, StackSlotState::RetiredMapped);
+    assert_eq!(m.0.recs_max.get(), 0);
+    let out = reap_result(&m).expect("the reap still succeeds");
+    assert_eq!(out, 0);
+    // Control: the r1 spawn path through the table.
+    let mut c = model();
+    c.0.table_path.set(true);
+    let mut refused_at = None;
+    for i in 0..SPAWNS {
+        let done = spawn(&mut c, pages_of(i) * PAGE_SIZE);
+        if done == Done::Refused(Fault::Unavailable) && refused_at.is_none() {
+            refused_at = Some(i);
+        }
+        check(&c);
+    }
+    assert_eq!(refused_at, Some(RECLAIM_RECS as u64 + 1), "the 65th spawn finds the table full");
+    assert_eq!(reap_result(&c), Err("reclaim record table full"));
+    println!("STAGEE5A_RECLAIM_TABLE spawns={SPAWNS} branch_b={} table_max={} table_cap={RECLAIM_RECS} busy_pending=1 reap_ok=1 frames_out={out} r1_control_full_at={}",
+             SPAWNS - 1, m.0.recs_max.get(), refused_at.unwrap());
+}
+
+/// [REAL glue / MODEL hooks -> GUARD: test_e5a_glue_single_noframe_commit_guard]
+/// Review 1 SHOULD-1. A hand-back refused in G2 is never dropped: the spawn
+/// is refused Stale, and after G2 (no guard, the pin held) the stack is
+/// reclaimed and its frames freed (a fresh stack and a reused one), or, when
+/// that reclaim is refused too, its frames are counted as kept out of use.
+/// Frames out always equal the frames records hold plus those counted.
+#[test]
+fn test_e5a_refused_handback_is_released_or_counted_never_leaked() {
+    // A fresh stack (Branch C) whose hand-back is refused.
+    let mut m = model();
+    m.0.put_refuse.set(true);
+    assert_eq!(spawn(&mut m, SMALL), Done::Refused(Fault::Stale));
+    assert_eq!(spawn_value(&mut m, SMALL), u64::MAX);
+    assert_eq!((m.0.put_refused.get(), m.0.released.get(), m.0.orphaned.get()), (2, 2, 0));
+    assert_eq!(record(&m), None);
+    assert_eq!(check(&m), 0, "both stacks freed");
+    assert!(m.0.mapped.borrow().is_empty());
+    assert!(rolled_back(&m));
+    // A reused stack (Branch A) whose hand-back is refused.
+    m.0.put_refuse.set(false);
+    assert_eq!(spawn(&mut m, LARGE), Done::Refused(Fault::Exhausted));
+    assert_eq!(check(&m), 17);
+    m.0.put_refuse.set(true);
+    let allocs = m.0.allocs.get();
+    assert_eq!(spawn(&mut m, LARGE), Done::Refused(Fault::Stale));
+    assert_eq!(m.0.allocs.get(), allocs, "reused, not allocated");
+    assert_eq!((record(&m), check(&m)), (None, 0));
+    assert_eq!(m.0.released.get(), 3);
+    // Its release refused too (a busy shootdown): the frames are counted.
+    m.0.shootdown_busy.set(true);
+    assert_eq!(spawn(&mut m, SMALL), Done::Refused(Fault::Stale));
+    m.0.shootdown_busy.set(false);
+    assert_eq!(m.0.orphaned.get(), 1);
+    assert_eq!(m.0.orphans.borrow().len(), 3, "the whole run of the orphan is counted");
+    assert_eq!(check(&m), 3, "frames out are exactly the counted ones");
+    assert!(m.0.mapped.borrow().is_empty(), "the orphan was unmapped");
+    assert!(rolled_back(&m));
+    assert!(!m.0.held.get() && m.0.pins_live.get() == 0);
+    let out = reap(&m);
+    assert_eq!(out, 3);
+    println!("STAGEE5A_HANDBACK refused={} released={} kept_counted={} kept_frames={out} fault=stale leaked=0",
+             m.0.put_refused.get(), m.0.released.get(), m.0.orphaned.get());
+}
+
+/// [REAL glue / MODEL hooks -> GUARD: test_e5a_live_hooks_and_thread_stack_shootdown_before_free_guard]
+/// Review 2 SHOULD-2. The `stuck` arm of `unmap_and_free`: the guard check
+/// fails after every page was mapped (k = pages) and the undo cannot unmap.
+/// Nothing is shot down or freed; the whole run comes back as a mapped
+/// record and is handed back in G2, Exhausted. In E5a (dry run) the next
+/// spawn of that size reuses it (Branch A; binding for E5b: such a record is
+/// never reused for a live child), one of another size reclaims it (Branch
+/// B), and the reap leaves no frame out.
+#[test]
+fn test_e5a_f2_unmap_stuck_keeps_the_whole_run_accounted() {
+    let mut m = model();
+    m.0.map_refuse.set(Some(16));
+    m.0.unmap_stuck.set(true);
+    assert_eq!(spawn(&mut m, LARGE), Done::Refused(Fault::Exhausted));
+    let stuck = record(&m).expect("handed back");
+    assert_eq!((stuck.state, stuck.stack_pages, stuck.run_pages), (StackSlotState::RetiredMapped, 16, 17));
+    assert_eq!(touched(&m), (1, 1, 16, 0, 0, 0), "no unmap, no shootdown, no free");
+    assert_eq!(check(&m), 17);
+    assert!(rolled_back(&m));
+    assert_eq!(spawn(&mut m, LARGE), Done::Refused(Fault::Exhausted));
+    assert_eq!(record(&m), Some(stuck), "dry run: reused (E5b must not do this for a live child)");
+    assert_eq!(spawn(&mut m, SMALL), Done::Refused(Fault::Exhausted));
+    assert_eq!(record(&m).unwrap().stack_pages, 2);
+    assert_eq!(check(&m), 3);
+    let out = reap(&m);
+    println!("STAGEE5A_F2_STUCK stuck=1 kept_pages=17 shootdowns=0 frees=0 reused_dry=1 reclaimed=1 frames_out={out}");
+}
+
+const LIVE_HOOKS: [&str; 8] = [
     "        fn take_retired_stack(guard: &mut SchedGuard, pid: u16, slot_tid: u16) -> TakeRetired {\n            proc::take_retired_stack_locked(guard, pid, slot_tid)\n        }\n",
     "        fn put_retired_stack(guard: &mut SchedGuard, pid: u16, slot_tid: u16, record: ThreadStackRecord) -> bool {\n            proc::put_retired_stack_locked(guard, pid, slot_tid, record)\n        }\n",
     "        fn alloc_stack_frames(&mut self, pages: u64) -> Option<u64> {\n            ThreadStack::allocate(pages)\n        }\n",
     "        fn zero_stack_frames(&mut self, run_base: u64, pages: u64) {\n            ThreadStack::zero_frames(run_base, pages)\n        }\n",
     "        fn map_stack_pages(&mut self, pin: &AspacePin, slot_tid: u16, run_base: u64, pages: u64) -> Result<(), u64> {\n            ThreadStack::map_pages(pin.pml4(), slot_tid, run_base, pages)\n        }\n",
     "        fn unmap_and_free_stack(&mut self, pin: &AspacePin, pid: u16, slot_tid: u16, run_base: u64, pages: u64,\n                                mapped: u64) -> Option<ThreadStackRecord> {\n            ThreadStack::unmap_and_free(pid, pin.pml4(), slot_tid, run_base, pages, mapped)\n        }\n",
-    "        fn reclaim_retired_stack(&mut self, _pin: &AspacePin, pid: u16, record: ThreadStackRecord)\n            -> Result<(), ThreadStackRecord> {\n            ThreadStack::reclaim_retired(pid, record)\n        }\n",
+    "        fn reclaim_retired_stack(&mut self, pin: &AspacePin, pid: u16, record: ThreadStackRecord)\n            -> Result<(), ThreadStackRecord> {\n            ThreadStack::reclaim_retired(pid, pin.pml4(), record)\n        }\n",
+    "        fn release_orphan_stack(&mut self, pin: Option<&AspacePin>, pid: u16, record: ThreadStackRecord) -> bool {\n            ThreadStack::release_orphan(pid, pin.map(|p| p.pml4()), record)\n        }\n",
 ];
 
 const PHASE15_HOOKS: [&str; 5] =
     ["alloc_stack_frames(", "zero_stack_frames(", "map_stack_pages(", "unmap_and_free_stack(", "reclaim_retired_stack("];
 
-/// [GUARD] B-MUST-3 + A-NEW-MUST-3 + B-SHOULD-2. The seven `Live` stack hooks
+/// [GUARD] B-MUST-3 + A-NEW-MUST-3 + B-SHOULD-2. The eight `Live` stack hooks
 /// forward exactly to `proc` (the two guard-held ones) and to
 /// `mm::stack::ThreadStack` (the five Phase 1.5 ones). In `run`, `take` is
 /// inside G1, `put` inside G2, and Phase 1.5 (`prepare_stack`) between them
 /// with no guard; `prepare_stack` takes no guard. In `ThreadStack`, every
 /// page-table write is under `vmm.pt`, a freed frame that was mapped is freed
-/// only after a completed shootdown (or inside `unmap_reclaim`), and the
-/// non-complete arm keeps the frames in a pending-flush record.
+/// only after a completed shootdown, and the non-complete arm keeps the
+/// frames in a pending-flush record. r2: no `unmap_reclaim` in stack.rs (the
+/// reap is its only caller), and a refused hand-back is released after G2.
 /// `shootdown_rt::unmap_original_leaves` removes leaves under `vmm.pt`.
 #[test]
 fn test_e5a_live_hooks_and_thread_stack_shootdown_before_free_guard() {
@@ -759,7 +996,7 @@ fn test_e5a_live_hooks_and_thread_stack_shootdown_before_free_guard() {
         let calls = if name == "zero_stack_frames(" { 2 } else { 1 };
         assert_eq!(glue.matches(name).count(), 2 + calls, "`{name}`");
     }
-    for name in ["take_retired_stack(", "put_retired_stack("] {
+    for name in ["take_retired_stack(", "put_retired_stack(", "release_orphan_stack("] {
         assert_eq!(glue.matches(name).count(), 3, "`{name}`: trait, run, Live");
     }
     let run = between(&glue, "pub fn run<K: Kernel>", "\npub fn call<");
@@ -768,14 +1005,18 @@ fn test_e5a_live_hooks_and_thread_stack_shootdown_before_free_guard() {
     let g1_end = once(run, "drop(g1);");
     let arm_at = once(run, "Route::Commit(reservation) => {");
     assert!(g1 < take && take < g1_end && g1_end < arm_at, "take in G1");
-    // The commit arm: Phase 1.5 with no guard, then put and commit in G2.
+    // The commit arm: Phase 1.5 with no guard, then put and commit in G2,
+    // then (r2) a refused hand-back released with no guard, before the pin
+    // goes.
     let arm = between(run, "Route::Commit(reservation) => {", "Route::ProcessExit(code) => {");
     in_order(arm, &[
         "prepare_stack(k, p, who.pid, slot_tid, pages, retired)",
         "let mut g2 = k.lock();",
-        "K::put_retired_stack(&mut g2, who.pid, slot_tid, record);",
+        "if K::put_retired_stack(&mut g2, who.pid, slot_tid, record) { None } else { Some(record) }",
         ".commit(who.pid, reservation, Allocation::NoFrame)",
+        "(Some(_), _, _) => Done::Refused(Fault::Stale),",
         "drop(g2);",
+        "if let Some(record) = orphan {\n                k.release_orphan_stack(pin.as_ref(), who.pid, record);\n            }",
         "drop(pin);\n            done",
     ]);
     let prepare = between(&glue, "fn prepare_stack<K: Kernel>(", "\n}\n");
@@ -806,15 +1047,32 @@ fn test_e5a_live_hooks_and_thread_stack_shootdown_before_free_guard() {
     ]);
     assert_eq!(unmap.matches("free_run(").count(), 3);
     assert_eq!(unmap.matches("vmm::lock_pt()").count(), 1);
-    let reclaim = between(&stack, "    pub fn reclaim_retired(pid: u16, record: crate::thread_proc::ThreadStackRecord)", "\n    }\n");
+    // r2 (review 1 MUST-1): the spawn-time reclaim checks, unmaps under
+    // vmm.pt, shoots down and frees itself; no `unmap_reclaim` (whose
+    // record-table entry only `destroy_space` clears) anywhere in stack.rs.
+    let reclaim = between(&stack, "    pub fn reclaim_retired(pid: u16, pml4: u64, record: crate::thread_proc::ThreadStackRecord)", "\n    }\n");
     in_order(reclaim, &[
-        "if crate::mm::shootdown_rt::unmap_reclaim(pid, lo, record.stack_pages, usable).is_ok() {\n                    free_run(record.run_base, guard);\n                    Ok(())\n                } else {\n                    Err(record)",
-        "Some(r) => crate::mm::shootdown_rt::shootdown(pid, crate::mm::shootdown::Op::Unmap, r).is_complete(),",
+        "if record.run_pages != USER_GUARD_PAGES + record.stack_pages {\n                    return Err(record);",
+        "let _pt = vmm::lock_pt();",
+        "Some(m) if (m.phys & !(mm::PAGE_SIZE - 1)) == pa => {}\n                            _ => return Err(record),",
+        "stuck |= vmm::unmap_page(pml4, lo + i * mm::PAGE_SIZE).is_err();",
+        "if stuck {\n                    return Err(record);",
+        "state: StackSlotState::RetiredUnmappedPendingFlush,\n                    ..record",
+        "Some(r) => crate::mm::shootdown_rt::shootdown(pid, crate::mm::shootdown::Op::Unmap, r).is_complete(),\n                    None => false,",
+        "if complete {\n                    free_run(record.run_base, record.run_pages);\n                    Ok(())\n                } else {\n                    Err(pending)",
+        "Some(r) => crate::mm::shootdown_rt::shootdown(pid, crate::mm::shootdown::Op::Unmap, r).is_complete(),\n                    None => mapped == 0,",
         "if complete {\n                    free_run(record.run_base, record.run_pages);\n                    Ok(())\n                } else {\n                    Err(record)",
         "StackSlotState::Live => Err(record),",
     ]);
     assert_eq!(reclaim.matches("free_run(").count(), 2);
-    assert!(!reclaim.contains("lock_pt") && !reclaim.contains("vmm::"), "reclaim writes no page table itself");
+    assert_eq!(reclaim.matches("vmm::lock_pt()").count(), 1);
+    assert_eq!(stack.matches("unmap_reclaim").count(), 0, "no reclaim-record table entry from a spawn");
+    assert_eq!(code_only(PROC).matches("shootdown_rt::unmap_reclaim(").count(), 1, "the reap only");
+    let orphan = between(&stack, "    pub fn release_orphan(pid: u16, pml4: Option<u64>, record: crate::thread_proc::ThreadStackRecord) -> bool {", "\n    }\n");
+    in_order(orphan, &["let reclaimed = match pml4 {", "Some(pml4) => Self::reclaim_retired(pid, pml4, record),", "None => Err(record),",
+                       "Ok(()) => true,", "ORPHANED_STACK_FRAMES.fetch_add(still.run_pages, core::sync::atomic::Ordering::SeqCst);",
+                       "crate::kprintln!(", "false"]);
+    assert!(!orphan.contains("free_run(") && !orphan.contains("vmm::"), "an orphan is freed only through reclaim_retired");
     let alloc = between(&stack, "    pub fn allocate(pages: u64) -> Option<u64> {", "\n    }\n");
     once(alloc, "if pages == 0 || pages > crate::thread_model::MAX_THREAD_STACK_PAGES {");
     once(alloc, "mm::alloc_frame_range(USER_GUARD_PAGES + pages)");
@@ -827,7 +1085,7 @@ fn test_e5a_live_hooks_and_thread_stack_shootdown_before_free_guard() {
     in_order(leaves, &["let Some(pml4) = crate::proc::pml4_of(pid) else {", "let _pt = crate::mm::vmm::lock_pt();",
                        "for i in 0..pages {", "if crate::mm::vmm::unmap_page(pml4, va).is_err() {"]);
     assert_eq!(rt.matches("lock_pt()").count(), 1);
-    println!("STAGEE5A_LIVE_HOOKS live_hooks={} take_in_g1=1 put_in_g2=1 phase15_outside_guards=1 shootdown_before_free=2 unmap_reclaim_lock_pt=1",
+    println!("STAGEE5A_LIVE_HOOKS live_hooks={} take_in_g1=1 put_in_g2=1 phase15_outside_guards=1 shootdown_before_free=2 unmap_reclaim_lock_pt=1 spawn_unmap_reclaim=0 orphan_after_g2=1",
              LIVE_HOOKS.len());
 }
 
@@ -854,7 +1112,8 @@ fn test_e5a_glue_has_no_vmm_walk_or_banned_substrings_guard() {
 /// [GUARD] B-MUST-2. Stage C `test_glue_commits_only_noframe` holds as it is
 /// (one `.commit(`, the `NoFrame` one, one `Allocation::`), and the
 /// `Route::Commit` arm holds one guard, one release, and no `return`
-/// inside the guard: `let done = { .. }; drop(g2); drop(pin); done`.
+/// inside the guard: `let (done, orphan) = { .. }; drop(g2);` then (r2)
+/// an orphan released with no guard, `drop(pin); done`.
 #[test]
 fn test_e5a_glue_single_noframe_commit_guard() {
     once(GLUE, ".commit(");
@@ -870,8 +1129,12 @@ fn test_e5a_glue_single_noframe_commit_guard() {
     let inside = between(arm, "let mut g2 = k.lock();", "drop(g2);");
     assert!(!inside.contains("return"), "no early return inside G2");
     assert!(!inside.contains("Err(Fault::Invalid)"));
-    in_order(arm, &["let stack = match (plan, pin.as_ref()) {", "let mut g2 = k.lock();", "let done = {",
-                    "drop(g2);\n            drop(pin);\n            done\n"]);
+    in_order(arm, &["let stack = match (plan, pin.as_ref()) {", "let mut g2 = k.lock();", "let (done, orphan) = {",
+                    "(done, orphan)\n            };\n            drop(g2);\n",
+                    "            }\n            drop(pin);\n            done\n"]);
+    let after = between(arm, "drop(g2);", "drop(pin);");
+    assert_eq!(after.matches("k.release_orphan_stack(pin.as_ref(), who.pid, record);").count(), 1);
+    assert!(!after.contains("k.lock()") && !after.contains("K::"), "the orphan is released with no guard");
     assert!(!arm.contains("return"), "no return anywhere in the commit arm");
     // E0: one `Err(Fault::Invalid)` and one `drop(g1);` in run.
     once(run, "Err(Fault::Invalid)");
@@ -963,7 +1226,9 @@ fn test_e5a_stack_records_leave_only_at_spawn_or_reap_guard() {
     in_order(&put, &["p.thread_stacks[i].is_none()", "record.state != rules::StackSlotState::Live", "p.thread_stacks[i] = Some(record);"]);
     let finish = body("\nfn finish_thread(tid: u16) {");
     once(&finish, "for r in p.thread_stacks.iter_mut().flatten() {");
-    assert!(!finish.contains("= None") || !finish.contains("thread_stacks[") , "finish_thread keeps the record");
+    // Strict (review 2 NOTE-2): no indexed write and no whole-array write.
+    assert!(!finish.contains("thread_stacks["), "finish_thread indexes no record");
+    assert!(!finish.contains("thread_stacks ="), "finish_thread replaces no array");
     once(&code, "                    thread_stacks: NO_THREAD_STACKS,\n");
     // Callers: the glue hooks only.
     assert_eq!(code.matches("take_retired_stack_locked(").count(), 1);
@@ -977,9 +1242,10 @@ fn test_e5a_stack_records_leave_only_at_spawn_or_reap_guard() {
                         "k.zero_stack_frames(record.run_base, pages);\n            return Stack::Reused(record);",
                         "if let Err(still) = k.reclaim_retired_stack(pin, pid, record) {\n                return Stack::ReclaimFailed(still);"]);
     once(&glue, "Stack::ReclaimFailed(r) | Stack::MapFailed(Some(r)) | Stack::FreshMapped(r) | Stack::Reused(r) => Some(r),");
-    once(&glue, "if let (Some((slot_tid, _, _)), Some(record)) = (plan, stack.retired()) {");
+    once(&glue, "let orphan = match (plan, stack.retired()) {");
+    once(&glue, "if K::put_retired_stack(&mut g2, who.pid, slot_tid, record) { None } else { Some(record) }");
     once(&glue, "(Some((_, _, TakeRetired::Record(record))), None) => Stack::ReclaimFailed(record),");
-    println!("STAGEE5A_RECORDS writers=6 removals=spawn_take,reap drop_sites=2 resets=2 flips=1 glue_handback=1");
+    println!("STAGEE5A_RECORDS writers=6 removals=spawn_take,reap drop_sites=2 resets=2 flips=1 glue_handback=1 handback_checked=1");
 }
 
 /// The six E4c2 teardown helpers, one pin each (E4c2 review 2 SHOULD-1):

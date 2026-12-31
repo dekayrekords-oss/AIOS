@@ -540,24 +540,56 @@ impl ThreadStack {
         }
     }
 
-    /// Give a retired record's frames back. A mapped record goes through
-    /// `shootdown_rt::unmap_reclaim` (unmap, shootdown, then free of the
-    /// usable frames) and its guard frames are freed after it succeeded. A
-    /// pending-flush record is shot down again and freed only once that
-    /// completed. `Err`: refused, the record is unchanged.
-    pub fn reclaim_retired(pid: u16, record: crate::thread_proc::ThreadStackRecord)
+    /// Give a retired record's frames back, on the spawn path. A mapped record
+    /// is checked page by page under `vmm.pt` (each usable page must still map
+    /// its own frame; otherwise nothing is touched and the record comes back
+    /// unchanged), unmapped there, then shot down; its frames are freed only
+    /// once that shootdown completed. If it did not, the record comes back as
+    /// `RetiredUnmappedPendingFlush` holding the whole run. A pending-flush
+    /// record is shot down again and freed only once that completed.
+    /// Stage E5a r2 (review 1 MUST-1): no `shootdown_rt::unmap_reclaim` here,
+    /// so a spawn never takes an entry in the reclaim-record table (only the
+    /// reap uses it, and `destroy_space` clears it). `Err`: refused, with the
+    /// record that now describes the run.
+    pub fn reclaim_retired(pid: u16, pml4: u64, record: crate::thread_proc::ThreadStackRecord)
         -> Result<(), crate::thread_proc::ThreadStackRecord> {
         use crate::thread_proc::StackSlotState;
         let (lo, _) = crate::thread_model::usable_range(record.slot_tid, record.stack_pages);
-        let guard = record.run_pages.saturating_sub(record.stack_pages);
         match record.state {
             StackSlotState::RetiredMapped => {
-                let usable = record.run_base + guard * mm::PAGE_SIZE;
-                if crate::mm::shootdown_rt::unmap_reclaim(pid, lo, record.stack_pages, usable).is_ok() {
-                    free_run(record.run_base, guard);
+                if record.run_pages != USER_GUARD_PAGES + record.stack_pages {
+                    return Err(record);
+                }
+                let mut stuck = false;
+                {
+                    let _pt = vmm::lock_pt();
+                    for i in 0..record.stack_pages {
+                        let pa = record.run_base + (USER_GUARD_PAGES + i) * mm::PAGE_SIZE;
+                        match vmm::walk(pml4, lo + i * mm::PAGE_SIZE) {
+                            Some(m) if (m.phys & !(mm::PAGE_SIZE - 1)) == pa => {}
+                            _ => return Err(record),
+                        }
+                    }
+                    for i in 0..record.stack_pages {
+                        stuck |= vmm::unmap_page(pml4, lo + i * mm::PAGE_SIZE).is_err();
+                    }
+                }
+                if stuck {
+                    return Err(record);
+                }
+                let pending = crate::thread_proc::ThreadStackRecord {
+                    state: StackSlotState::RetiredUnmappedPendingFlush,
+                    ..record
+                };
+                let complete = match crate::mm::shootdown::VaRange::new(lo, record.stack_pages) {
+                    Some(r) => crate::mm::shootdown_rt::shootdown(pid, crate::mm::shootdown::Op::Unmap, r).is_complete(),
+                    None => false,
+                };
+                if complete {
+                    free_run(record.run_base, record.run_pages);
                     Ok(())
                 } else {
-                    Err(record)
+                    Err(pending)
                 }
             }
             StackSlotState::RetiredUnmappedPendingFlush => {
@@ -577,7 +609,37 @@ impl ThreadStack {
             StackSlotState::Live => Err(record),
         }
     }
+
+    /// Stage E5a r2 (review 1 SHOULD-1): a stack whose hand-back to the process
+    /// was refused under G2. Called after G2 with no guard and the pin held:
+    /// the run is reclaimed as at a spawn ([`Self::reclaim_retired`]). If that
+    /// is refused (or there is no pin to name the address space), the frames
+    /// cannot be freed safely; they are counted in `ORPHANED_STACK_FRAMES` and
+    /// reported, never silently dropped. `false`: not freed. Never inlined:
+    /// this cold path adds nothing to the frame of the syscall 43 glue.
+    #[inline(never)]
+    pub fn release_orphan(pid: u16, pml4: Option<u64>, record: crate::thread_proc::ThreadStackRecord) -> bool {
+        let reclaimed = match pml4 {
+            Some(pml4) => Self::reclaim_retired(pid, pml4, record),
+            None => Err(record),
+        };
+        match reclaimed {
+            Ok(()) => true,
+            Err(still) => {
+                ORPHANED_STACK_FRAMES.fetch_add(still.run_pages, core::sync::atomic::Ordering::SeqCst);
+                crate::kprintln!(
+                    "stack: orphaned thread stack pid={} slot={} run=0x{:x} x{} pages kept out of use",
+                    pid, still.slot_tid, still.run_base, still.run_pages
+                );
+                false
+            }
+        }
+    }
 }
+
+/// Stage E5a r2: frames of thread stacks whose hand-back was refused and whose
+/// reclaim was refused too (kept out of use, never freed).
+static ORPHANED_STACK_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Free `pages` frames at `base`; a refusal is counted and reported (the
 /// frames leak, as in [`UserStack::release_frames`]). No lock is held.

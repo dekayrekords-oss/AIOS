@@ -151,10 +151,15 @@ pub trait Kernel {
     /// complete and the record keeps the frames still owed.
     fn unmap_and_free_stack(&mut self, pin: &Self::Pin, pid: u16, slot_tid: u16, run_base: u64, pages: u64,
                             mapped: u64) -> Option<ThreadStackRecord>;
-    /// Phase 1.5: give a retired record's frames back. `Err`: refused (a
-    /// busy shootdown), the record is unchanged.
+    /// Phase 1.5: give a retired record's frames back (unmap, shootdown,
+    /// then free; never the reap's reclaim-record table). `Err`: refused,
+    /// with the record that now describes the run.
     fn reclaim_retired_stack(&mut self, pin: &Self::Pin, pid: u16, record: ThreadStackRecord)
         -> Result<(), ThreadStackRecord>;
+    /// After G2, no guard, the pin held (Stage E5a r2): a stack whose
+    /// hand-back was refused is reclaimed, or its frames are counted as kept
+    /// out of use; it is never dropped. `false`: not freed.
+    fn release_orphan_stack(&mut self, pin: Option<&Self::Pin>, pid: u16, record: ThreadStackRecord) -> bool;
 }
 
 /// What `Kernel::take_retired_stack` found at a slot (Stage E5a).
@@ -374,20 +379,31 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
             };
             // G2, one guard and one release with no return inside: the stack
             // goes back to the process while the reservation still owns its
-            // slot, then the reservation rolls back (Stage E5a dry run).
+            // slot, then the reservation rolls back (Stage E5a dry run). A
+            // refused hand-back keeps the record for after G2 and refuses
+            // the spawn Stale.
             let mut g2 = k.lock();
-            let done = {
-                if let (Some((slot_tid, _, _)), Some(record)) = (plan, stack.retired()) {
-                    K::put_retired_stack(&mut g2, who.pid, slot_tid, record);
-                }
+            let (done, orphan) = {
+                let orphan = match (plan, stack.retired()) {
+                    (Some((slot_tid, _, _)), Some(record)) => {
+                        if K::put_retired_stack(&mut g2, who.pid, slot_tid, record) { None } else { Some(record) }
+                    }
+                    _ => None,
+                };
                 let rolled = K::threads(&mut g2).commit(who.pid, reservation, Allocation::NoFrame);
-                match (stack.fault(), rolled) {
-                    (Some(fault), _) => Done::Refused(fault),
-                    (None, Ok(start)) => Done::Return(start.id.raw()),
-                    (None, Err(fault)) => Done::Refused(fault),
-                }
+                let done = match (orphan, stack.fault(), rolled) {
+                    (Some(_), _, _) => Done::Refused(Fault::Stale),
+                    (None, Some(fault), _) => Done::Refused(fault),
+                    (None, None, Ok(start)) => Done::Return(start.id.raw()),
+                    (None, None, Err(fault)) => Done::Refused(fault),
+                };
+                (done, orphan)
             };
             drop(g2);
+            // No guard, the pin still held: an orphan is reclaimed or counted.
+            if let Some(record) = orphan {
+                k.release_orphan_stack(pin.as_ref(), who.pid, record);
+            }
             drop(pin);
             done
         }
@@ -501,9 +517,12 @@ pub(crate) mod live {
                                 mapped: u64) -> Option<ThreadStackRecord> {
             ThreadStack::unmap_and_free(pid, pin.pml4(), slot_tid, run_base, pages, mapped)
         }
-        fn reclaim_retired_stack(&mut self, _pin: &AspacePin, pid: u16, record: ThreadStackRecord)
+        fn reclaim_retired_stack(&mut self, pin: &AspacePin, pid: u16, record: ThreadStackRecord)
             -> Result<(), ThreadStackRecord> {
-            ThreadStack::reclaim_retired(pid, record)
+            ThreadStack::reclaim_retired(pid, pin.pml4(), record)
+        }
+        fn release_orphan_stack(&mut self, pin: Option<&AspacePin>, pid: u16, record: ThreadStackRecord) -> bool {
+            ThreadStack::release_orphan(pid, pin.map(|p| p.pml4()), record)
         }
     }
 

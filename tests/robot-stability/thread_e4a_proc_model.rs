@@ -244,6 +244,9 @@ impl Kernel for Model {
         -> Result<(), groups::thread_proc::ThreadStackRecord> {
         panic!("no stack record exists in this model")
     }
+    fn release_orphan_stack(&mut self, _pin: Option<&Pin>, _pid: u16, _record: groups::thread_proc::ThreadStackRecord) -> bool {
+        panic!("no stack record exists in this model")
+    }
 }
 
 fn model(policy: Option<GroupCpuPolicy>) -> Model {
