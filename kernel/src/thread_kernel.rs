@@ -8,7 +8,8 @@
 //! - G0, a short scheduler guard: the caller's identity, from the scheduler.
 //! - No guard: the register pre-gate, then the address-space pin, then at
 //!   most one `copy_from_user`, which takes the scheduler lock itself.
-//! - G1: identity again, the group, the page walk under the pin, `trap`.
+//! - G1: identity again, the group, the page walk under the pin, `trap`;
+//!   for an accepted set-TLS, the FS base is installed before G1 ends.
 //! - G2, only for a spawn: commit `NoFrame`, which rolls back. This stage
 //!   allocates nothing.
 //! - With no guard held the pin is dropped (its drop takes the lock), and
@@ -24,6 +25,47 @@ use crate::thread_group::{Allocation, Error, Group, SET_TLS};
 use crate::thread_model as policy;
 
 const PAGE_BYTES: usize = policy::PAGE_SIZE as usize;
+
+// Page-table entry bits the walk reads (Intel SDM Vol. 3A, 4.5).
+const PRESENT: u64 = 1;
+const WRITABLE: u64 = 1 << 1;
+const USER: u64 = 1 << 2;
+const LARGE: u64 = 1 << 7;
+const NO_EXECUTE: u64 = 1 << 63;
+const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+
+/// What a user-mode access to `page` gets through the 4-level tables at
+/// `pml4`. `read(table, index)` is one entry of the table at physical
+/// `table`, 0 when it cannot be read. Every level must be present, or `None`.
+/// The access is the whole path's, not the leaf's: `user` and `writable` hold
+/// only if U/S and R/W are set at every level (PML4, PDPT, PD, PT), and
+/// `executable` only if no level sets NX. A PS bit ends the walk at the PDPT
+/// (1 GiB) or PD (2 MiB); at the PML4 it is reserved and refused.
+pub fn walk_user_page(pml4: u64, page: u64, read: impl Fn(u64, usize) -> u64) -> Option<Leaf> {
+    let mut table = pml4;
+    let (mut user, mut writable, mut executable) = (true, true, true);
+    for level in 0..4u32 {
+        let shift = 39 - 9 * level;
+        let entry = read(table, ((page >> shift) & 0x1ff) as usize);
+        if entry & PRESENT == 0 {
+            return None;
+        }
+        user &= entry & USER != 0;
+        writable &= entry & WRITABLE != 0;
+        executable &= entry & NO_EXECUTE == 0;
+        let large = level < 3 && entry & LARGE != 0;
+        if large && level == 0 {
+            return None;
+        }
+        if large || level == 3 {
+            let span = 1u64 << shift;
+            let frame = (entry & ADDRESS & !(span - 1)) | (page & (span - 1) & !(PAGE_BYTES as u64 - 1));
+            return Some(Leaf { frame, user, writable, executable });
+        }
+        table = entry & ADDRESS;
+    }
+    None
+}
 
 /// One table slot per process slot.
 pub const SLOTS: usize = 32;
@@ -44,6 +86,9 @@ pub trait Kernel {
     fn copy(&mut self, address: u64, out: &mut [u8]) -> bool;
     /// Read-only walk of the pinned tables. Called only under G1.
     fn leaf(&self, pin: &Self::Pin, page: u64) -> Option<Leaf>;
+    /// Make `base` the calling thread's FS base, saved for its next
+    /// switch-in. Under G1 only. `false`: refused, nothing changed.
+    fn install_tls(guard: &mut Self::Guard, base: u64) -> bool;
     fn group() -> Result<Group<ProcessService>, Error>;
     /// Leave the syscall window and exit the process. No guard, no pin.
     fn exit(&mut self, code: i64) -> !;
@@ -107,7 +152,19 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
             Err(fault) => Err(fault),
         };
         match result {
-            Ok(_) => Ok(table.settle(who.pid, frame, result)),
+            Ok(_) => {
+                let route = table.settle(who.pid, frame, result);
+                // An accepted set-TLS installs the base it recorded, or fails.
+                if frame.rax == SET_TLS && matches!(route, Route::Return(_)) {
+                    if policy::tls_base_valid(frame.rdi) && K::install_tls(&mut g1, frame.rdi) {
+                        Ok(route)
+                    } else {
+                        Err(Fault::Invalid)
+                    }
+                } else {
+                    Ok(route)
+                }
+            }
             Err(fault) => Err(fault),
         }
     } else {
@@ -200,14 +257,10 @@ pub(crate) mod live {
             crate::mm::usercopy::copy_from_user(out, address, len).is_ok()
         }
         fn leaf(&self, pin: &AspacePin, page: u64) -> Option<Leaf> {
-            let found = crate::mm::vmm::walk(pin.pml4(), page)?;
-            let attrs = found.attrs();
-            Some(Leaf {
-                frame: found.phys & !(crate::mm::PAGE_SIZE - 1),
-                user: attrs.user(),
-                writable: attrs.writable(),
-                executable: attrs.executable(),
-            })
+            super::walk_user_page(pin.pml4(), page, crate::mm::vmm::read_entry)
+        }
+        fn install_tls(guard: &mut SchedGuard, base: u64) -> bool {
+            proc::set_current_fs_base_locked(guard, base)
         }
         fn group() -> Result<Group<ProcessService>, Error> {
             // OQ2 is open. Placeholder: a full-share limit on every CPU, no

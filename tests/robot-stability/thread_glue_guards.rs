@@ -119,8 +119,9 @@ fn test_glue_copies_before_guard_and_walks_under_guard() {
         "order must be G0, pin, the one copy, G1, walk, trap, release"
     );
     assert_eq!(run[g0_end..g1].matches("k.lock()").count(), 0, "no guard between G0 and G1");
-    // The only user copy and the only page walk in the file.
-    for (needle, count) in [("copy_from_user(", 1), ("vmm::walk(", 1), ("fetch(", 1), (".copy(", 1)] {
+    // The only user copy and the only page walk in the file. Stage E0: the
+    // walk is `walk_user_page` (every level checked) over `vmm::read_entry`.
+    for (needle, count) in [("copy_from_user(", 1), ("vmm::read_entry", 1), ("walk_user_page(", 2), ("vmm::walk(", 0), ("fetch(", 1), (".copy(", 1)] {
         assert_eq!(GLUE.matches(needle).count(), count, "`{needle}` count");
     }
 }

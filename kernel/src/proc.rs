@@ -458,6 +458,9 @@ struct Thread {
     frame: ThreadFrame,
     /// Saved 64-byte-aligned FPU/SSE/AVX state, valid across switches.
     fpu: crate::fpu_model::FpuSaveArea,
+    /// FS base (SET_TLS, syscall 46): 0 or a canonical user address. Loaded
+    /// into `IA32_FS_BASE` by [`run_thread`] at every switch-in.
+    fs_base: u64,
     /// False for a never-run thread: [`run_thread`] enters it through
     /// `arch::jump_user` with `entry`/`user_rsp`/`argc`/`argv` instead.
     has_ctx: bool,
@@ -642,6 +645,7 @@ impl Thread {
             exit_code: 0,
             frame: ThreadFrame::empty(),
             fpu: crate::fpu_model::FpuSaveArea::zeroed(),
+            fs_base: 0,
             has_ctx: false,
             cr3: 0,
             entry: 0,
@@ -3590,6 +3594,46 @@ fn save_fpu_masked(area: &mut crate::fpu_model::FpuSaveArea) {
     crate::arch::x86_64::smp::restore_flags(flags);
 }
 
+/// Load `base` into `IA32_FS_BASE` (MSR 0xC000_0100). `wrmsr` raises #GP on a
+/// non-canonical value, so anything but a canonical user address (or 0) is
+/// refused unwritten. The kernel never uses FS and never sets CR4.FSGSBASE,
+/// so the base is not saved at switch-out: the saved `Thread::fs_base` is the
+/// truth, and a user `mov fs` that resets the live base lasts only until the
+/// next switch-in.
+fn write_fs_base(base: u64) -> bool {
+    const IA32_FS_BASE: u32 = 0xC000_0100;
+    if !canonical_user(base) {
+        return false;
+    }
+    // SAFETY: a canonical value in an architectural MSR the kernel itself
+    // never reads through; no memory is touched.
+    unsafe {
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") IA32_FS_BASE,
+            in("eax") base as u32,
+            in("edx") (base >> 32) as u32,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    true
+}
+
+/// SET_TLS (46): make `base` the FS base of the thread running on this CPU.
+/// It is saved in the thread's control block, which [`run_thread`] loads at
+/// every switch-in, and loaded now for the return to user mode. Refused,
+/// with nothing changed, unless `base` is 0 or a canonical user address and
+/// the caller is a live thread. The scheduler lock is held.
+pub(crate) fn set_current_fs_base_locked(sg: &mut SchedGuard, base: u64) -> bool {
+    if !canonical_user(base) {
+        return false;
+    }
+    let Some(packed) = percpu::current().current_thread else { return false };
+    let Ok(tid) = resolve_thread_locked(sg, packed) else { return false };
+    threads(sg)[tid as usize].fs_base = base;
+    write_fs_base(base)
+}
+
 /// Copy the live syscall frame into the current thread's [`ThreadFrame`].
 ///
 /// `ret_rax` is the value the thread will see in RAX when it is resumed: the
@@ -4812,10 +4856,12 @@ fn run_thread(tid: u16) {
             let fpu_ptr: *const crate::fpu_model::FpuSaveArea = &t.fpu;
             Some((
                 t.cr3, t.has_ctx, t.entry, t.user_rsp, t.argc, t.argv, t.frame, t.pid, fpu_ptr,
+                t.fs_base,
             ))
         }
     };
-    let Some((cr3, has_ctx, entry, user_rsp, argc, argv, saved, enter_pid, fpu_ptr)) = entry_state
+    let Some((cr3, has_ctx, entry, user_rsp, argc, argv, saved, enter_pid, fpu_ptr, fs_base)) =
+        entry_state
     else {
         // The pending message was undeliverable, or a remote kill was deposited
         // while `deliver_pending` ran: finalize through `finish_thread`.
@@ -4840,6 +4886,10 @@ fn run_thread(tid: u16) {
             this_cpu()
         );
     }
+
+    // This thread's own FS base, on both entry paths below. Only 0 or a
+    // canonical user value is ever saved, so the write cannot be refused.
+    write_fs_base(fs_base);
 
     // Enter. Both paths save the scheduler loop's `KernelCtx` and load the
     // thread's CR3; neither returns — every way out is `resume_kernel`.
@@ -5702,6 +5752,7 @@ fn spawn_profile(
             t.exit_code = 0;
             t.frame = ThreadFrame::empty();
             t.fpu.init_clean();
+            t.fs_base = 0;
             t.has_ctx = false;
             t.cr3 = cr3;
             t.entry = entry;
@@ -6409,6 +6460,7 @@ fn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {
             t.state = ThreadState::Terminated;
             t.has_ctx = false;
             t.fpu.sanitize_zero();
+            t.fs_base = 0;
             t.has_pending = false;
             t.waitq_active = false;
             t.waitq_has_result = false;

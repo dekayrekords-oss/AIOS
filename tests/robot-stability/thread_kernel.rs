@@ -115,6 +115,10 @@ impl Kernel for Model {
         s.walks.set(s.walks.get() + 1);
         s.space.borrow().iter().find(|(base, _)| *base == page).map(|(_, leaf)| *leaf)
     }
+    fn install_tls(guard: &mut Held, _base: u64) -> bool {
+        assert!(guard.state.held.get(), "FS base installed outside G1");
+        true
+    }
     fn group() -> std::result::Result<Group<ProcessService>, Error> {
         let limit = Limit::new(100, 10, 7, 15).unwrap();
         if NO_CPU.with(Cell::get) {
