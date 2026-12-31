@@ -6,8 +6,11 @@
 //! `live` implements the trait over `proc` and `mm` in the kernel build.
 //!
 //! - G0, a short scheduler guard: the caller's identity, from the scheduler.
-//! - No guard: the register pre-gate, then the address-space pin, then at
-//!   most one `copy_from_user`, which takes the scheduler lock itself.
+//! - No guard and no pin: the register pre-gate and at most one
+//!   `copy_from_user`. Stage E1: the copy comes before the pin, so a copy
+//!   that faults and never returns cannot leave the address space pinned.
+//! - No guard: the address-space pin, only for a call that walks. Taking it
+//!   takes the scheduler lock itself.
 //! - G1: identity again, the group, the page walk under the pin, `trap`;
 //!   for an accepted set-TLS, the FS base is installed before G1 ends.
 //! - G2, only for a spawn: commit `NoFrame`, which rolls back. This stage
@@ -71,6 +74,17 @@ pub fn walk_user_page(pml4: u64, page: u64, read: impl Fn(u64, usize) -> u64) ->
 pub const SLOTS: usize = 32;
 pub type Threads = Table<ProcessService, SLOTS>;
 
+// S1 (Stage E1): ceilings on the types the syscall path holds. `Scratch` is
+// a local of `run`; a `Group` is built on the stack when a process first
+// opens its slot; `Threads` is the static table and never on the stack.
+pub const SCRATCH_BYTES: usize = 8192;
+pub const GROUP_MAX_BYTES: usize = 5120;
+pub const THREADS_MAX_BYTES: usize = 196_608;
+const _: () = assert!(core::mem::size_of::<Scratch>() == SCRATCH_BYTES);
+const _: () = assert!(SCRATCH_BYTES == 2 * PAGE_BYTES);
+const _: () = assert!(core::mem::size_of::<Group<ProcessService>>() <= GROUP_MAX_BYTES);
+const _: () = assert!(core::mem::size_of::<Threads>() <= THREADS_MAX_BYTES);
+
 /// What the glue takes from the kernel.
 pub trait Kernel {
     /// Proof that the scheduler lock is held; dropping it releases the lock.
@@ -132,15 +146,16 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
     };
     let Some(who) = who else { return Done::Refused(Fault::Stale) };
 
-    // No guard: pin only for a call that walks, then at most one user copy.
+    // No guard and no pin: at most one user copy, after the pre-gate. A copy
+    // that faults and never returns holds nothing that must be given back.
+    let mut scratch: Scratch = [[0; PAGE_BYTES]; 2];
+    let copied = fetch(frame, &mut Copier(&mut *k), &mut scratch);
+
+    // No guard: pin only for a call that walks. Without the pin the copy is
+    // not used: trap sees a refused fetch and no page is walked.
     let walks = gate(frame).is_some() || frame.rax == SET_TLS;
     let pin = if walks { k.pin(who.pid) } else { None };
-    let mut scratch: Scratch = [[0; PAGE_BYTES]; 2];
-    let fetched = if pin.is_some() {
-        fetch(frame, &mut Copier(&mut *k), &mut scratch)
-    } else {
-        Fetch::Refused
-    };
+    let fetched = if pin.is_some() { copied } else { Fetch::Refused };
 
     // G1: the same caller, its group, the walk under the pin, trap.
     let mut g1 = k.lock();
@@ -275,7 +290,9 @@ pub(crate) mod live {
         }
     }
 
-    /// The syscall 43-46 arm of `dispatch_syscall`.
+    /// The syscall 43-46 arm of `dispatch_syscall`. Never inlined, so the
+    /// Stage E1 stack check finds it as the root of the 43-46 call graph.
+    #[inline(never)]
     pub fn thread_syscall(frame: &SyscallFrame) -> u64 {
         call(&mut Live, frame)
     }

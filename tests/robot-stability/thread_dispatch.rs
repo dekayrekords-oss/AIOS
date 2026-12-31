@@ -108,7 +108,8 @@ impl Kernel for Model {
     fn copy(&mut self, address: u64, out: &mut [u8]) -> bool {
         let s = &self.0;
         assert!(!s.held.get(), "copy_from_user under the scheduler lock");
-        assert_eq!(s.pins_live.get(), 1, "copy without the address-space pin");
+        // Stage E1: the one copy runs before the pin is taken.
+        assert_eq!(s.pins_live.get(), 0, "copy with the address-space pin held");
         assert_eq!(out.len(), 56);
         s.copies.set(s.copies.get() + 1);
         let Some(start) = address.checked_sub(IN) else { return false };
@@ -469,7 +470,7 @@ fn test_dispatch_foreign_pages_denied() {
         &|m| set_leaf(m, TEXT, Some(leaf(TEXT + 0x200_0000, false, false))),
         &|m| set_leaf(m, CONTROL, Some(leaf(CONTROL + 0x200_0000, false, false))),
         &|m| set_leaf(m, TLS, None),
-        // No address-space pin: nothing is copied or walked.
+        // No address-space pin: nothing is walked (Stage E1: the copy runs first).
         &|m| m.0.pinnable.set(false),
     ];
     let (mut denied, mut legacy, mut commits) = (0, 0, 0);

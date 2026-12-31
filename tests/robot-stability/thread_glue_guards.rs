@@ -114,9 +114,11 @@ fn test_glue_copies_before_guard_and_walks_under_guard() {
     let walk = once(run, "Pinned { kernel: &*k, pin: pin.as_ref() }");
     let trap = once(run, "table.trap(who, frame, fetched, &scratch, &walk)");
     let g1_end = once(run, "drop(g1);");
+    // Stage E1: the one copy comes before the pin (a copy that faults must
+    // not leave the address space pinned).
     assert!(
-        g0 < g0_end && g0_end < pin && pin < copy && copy < g1 && g1 < walk && walk < trap && trap < g1_end,
-        "order must be G0, pin, the one copy, G1, walk, trap, release"
+        g0 < g0_end && g0_end < copy && copy < pin && pin < g1 && g1 < walk && walk < trap && trap < g1_end,
+        "order must be G0, the one copy, pin, G1, walk, trap, release"
     );
     assert_eq!(run[g0_end..g1].matches("k.lock()").count(), 0, "no guard between G0 and G1");
     // The only user copy and the only page walk in the file. Stage E0: the

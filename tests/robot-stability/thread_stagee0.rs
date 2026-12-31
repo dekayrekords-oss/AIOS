@@ -230,7 +230,8 @@ impl Kernel for Model {
     fn copy(&mut self, address: u64, out: &mut [u8]) -> bool {
         let s = &self.0;
         assert!(!s.held.get(), "copy_from_user under the scheduler lock");
-        assert_eq!(s.pins_live.get(), 1, "copy without the address-space pin");
+        // Stage E1: the one copy runs before the pin is taken.
+        assert_eq!(s.pins_live.get(), 0, "copy with the address-space pin held");
         assert_eq!(out.len(), 56);
         s.copies.set(s.copies.get() + 1);
         let Some(start) = address.checked_sub(IN) else { return false };

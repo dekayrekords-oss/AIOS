@@ -96,7 +96,8 @@ impl Kernel for Model {
     fn copy(&mut self, address: u64, out: &mut [u8]) -> bool {
         let s = &self.0;
         assert!(!s.held.get(), "copy_from_user under the scheduler lock");
-        assert_eq!(s.pins_live.get(), 1, "copy without the address-space pin");
+        // Stage E1: the one copy runs before the pin is taken.
+        assert_eq!(s.pins_live.get(), 0, "copy with the address-space pin held");
         assert_eq!(out.len(), 56);
         s.copies.set(s.copies.get() + 1);
         if s.bump_on_copy.get() {
@@ -264,13 +265,14 @@ fn test_glue_pages_not_in_the_walk_are_denied() {
     let mut m = model();
     m.0.space.borrow_mut().retain(|(base, _)| *base != IN);
     assert_eq!(run(&mut m, &frame(packet().at(IN), 0)), Done::Refused(Fault::Denied));
-    // No pin: nothing is copied or walked, and trap sees no pages.
+    // No pin: nothing is walked, and trap sees no pages. Stage E1: the spawn
+    // descriptor is copied before the pin is asked for, so one copy runs.
     let mut m = model();
     m.0.pinnable.set(false);
     assert_eq!(run(&mut m, &frame(packet().at(IN), 0)), Done::Refused(Fault::Denied));
     assert_eq!(run(&mut m, &frame(sdk::set_tls(TLS), 0)), Done::Refused(Fault::Denied));
     let (_, copies, pins, walks) = counts(&m);
-    assert_eq!((copies, pins, walks), (0, 0, 0));
+    assert_eq!((copies, pins, walks), (1, 0, 0));
     // A failed copy is a refusal, never a fault.
     let mut m = model();
     m.0.memory.borrow_mut().clear();

@@ -82,7 +82,8 @@ pub fn gate(frame: &SyscallFrame) -> Option<u64> {
 /// Phase 1: copy the descriptor once, only after the pre-gate passed.
 pub fn fetch(frame: &SyscallFrame, user: &mut impl UserCopy, scratch: &mut Scratch) -> Fetch {
     let Some(address) = gate(frame) else { return Fetch::Refused };
-    *scratch = [[0; PAGE_BYTES]; 2];
+    // Zero in place: no 8 KiB right-hand-side temporary on the syscall stack.
+    scratch.as_flattened_mut().fill(0);
     let offset = (address % PAGE) as usize;
     let window = &mut scratch.as_flattened_mut()[offset..offset + REQUEST as usize];
     if user.copy(address, window) { Fetch::Copied(address) } else { Fetch::Refused }
