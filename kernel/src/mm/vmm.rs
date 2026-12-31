@@ -4,9 +4,26 @@
 //! Owns virtual-to-physical mappings only; physical frame ownership lives in
 //! `pmm`; per-process `AddressSpace` lives in `address_space`.
 
+use crate::lock_src::KernelLock;
 use crate::mm::{PhysRange, MAX_PHYS_RANGES};
+use crate::sync_diag::{DiagSpinLock, DiagSpinLockGuard};
 use core::arch::asm;
 use log::info;
+
+/// Serializes changes to the page tables of a live (published) user address
+/// space: every map and unmap of a user PML4 that other CPUs can also reach
+/// (SHM today; spawned thread stacks and shootdown leaf removal later) runs
+/// inside it. Class `vmm`, rank 1 (`docs/lock-ordering.md`): taken after
+/// `shm` (0), before `pmm` (2, a map may allocate a table) and `sched` (3);
+/// never held across a shootdown or while `sched.runq` is held. Boot and
+/// single-thread loaders that build an unpublished PML4 do not take it.
+static PT_LOCK: DiagSpinLock<(), KernelLock> = DiagSpinLock::new_named("vmm.pt", ());
+
+/// Take [`PT_LOCK`] (`vmm.pt`). Hold the guard only around the page-table
+/// writes themselves.
+pub(crate) fn lock_pt() -> DiagSpinLockGuard<'static, (), KernelLock> {
+    PT_LOCK.lock()
+}
 
 /// Size of a 4 KiB page.
 pub const PAGE_SIZE: u64 = 4096;

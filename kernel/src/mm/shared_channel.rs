@@ -800,7 +800,7 @@ pub unsafe fn map_into_cr3(region_id: RegionId, cr3: u64, vaddr: u64) -> Result<
         for c in 0..chunks {
             let v = vaddr + c * shm_model::HUGE_PAGE_SIZE;
             let p = phys + c * shm_model::HUGE_PAGE_SIZE;
-            if vmm::map_huge_page(cr3, v, p, flags::USER_RW).is_err() {
+            if pt_map_huge(cr3, v, p, flags::USER_RW).is_err() {
                 let _ = finish_mapping_publication(region_id, cr3, vaddr);
                 crate::kprintln!("[SHARED] huge map failed region {region_id} at chunk {c}");
                 return Err("shared: mapping failed");
@@ -813,7 +813,7 @@ pub unsafe fn map_into_cr3(region_id: RegionId, cr3: u64, vaddr: u64) -> Result<
         for i in 0..pages {
             let v = vaddr + i * PAGE_SIZE;
             let p = phys + i * PAGE_SIZE;
-            if vmm::map_page(cr3, v, p, flags::USER_RW).is_err() {
+            if pt_map(cr3, v, p, flags::USER_RW).is_err() {
                 // The partial record stays on purpose: [`unmap_cr3`] can retire
                 // what was installed, and the frames stay pinned meanwhile. Mark
                 // it Active first so unmap is allowed to claim the partial span.
@@ -1015,13 +1015,13 @@ fn unmap_cr3_impl(region_id: RegionId, cr3: u64, vaddr: u64) -> Result<(), &'sta
     if is_huge {
         let chunks = pages / shm_model::HUGE_PAGE_PAGES;
         for c in 0..chunks {
-            if vmm::unmap_huge_page(cr3, vaddr + c * shm_model::HUGE_PAGE_SIZE).is_err() {
+            if pt_unmap_huge(cr3, vaddr + c * shm_model::HUGE_PAGE_SIZE).is_err() {
                 refused += 1;
             }
         }
     } else {
         for i in 0..pages {
-            if vmm::unmap_page(cr3, vaddr + i * PAGE_SIZE).is_err() {
+            if pt_unmap(cr3, vaddr + i * PAGE_SIZE).is_err() {
                 refused += 1;
             }
         }
@@ -1197,6 +1197,31 @@ pub fn cr3_owns_range(cr3: u64, addr: u64, len: u64) -> bool {
     false
 }
 
+// Every page-table write this file makes to a user address space goes through
+// these four, each under `vmm.pt` (rank 1) for the one write only: no `shm`
+// lock is held at their call sites, and a failure path that takes `shm.reg`
+// runs after the guard is gone.
+
+fn pt_map(cr3: u64, vaddr: u64, paddr: u64, attrs: u64) -> Result<(), &'static str> {
+    let _pt = vmm::lock_pt();
+    vmm::map_page(cr3, vaddr, paddr, attrs)
+}
+
+fn pt_map_huge(cr3: u64, vaddr: u64, paddr: u64, attrs: u64) -> Result<(), &'static str> {
+    let _pt = vmm::lock_pt();
+    vmm::map_huge_page(cr3, vaddr, paddr, attrs)
+}
+
+fn pt_unmap(cr3: u64, vaddr: u64) -> Result<(), &'static str> {
+    let _pt = vmm::lock_pt();
+    vmm::unmap_page(cr3, vaddr)
+}
+
+fn pt_unmap_huge(cr3: u64, vaddr: u64) -> Result<(), &'static str> {
+    let _pt = vmm::lock_pt();
+    vmm::unmap_huge_page(cr3, vaddr)
+}
+
 /// Whether `[vaddr, vaddr + pages * PAGE_SIZE)` overlaps the deliberately
 /// unmapped guard page below the standard user stack.
 fn overlaps_user_stack_guard(vaddr: u64, pages: u64) -> bool {
@@ -1283,6 +1308,9 @@ pub unsafe fn map_into_cr3_with_prot(
                 if overlaps_user_stack_guard(hint, pages) {
                     return Err("shared: vaddr hint overlaps user stack guard");
                 }
+                if crate::thread_model::overlaps_stack_window(hint, pages) {
+                    return Err("shared: vaddr hint overlaps thread stack window");
+                }
                 if slot_claimed(&s, cr3, hint, pages) {
                     return Err("shared: target range already mapped");
                 }
@@ -1321,7 +1349,7 @@ pub unsafe fn map_into_cr3_with_prot(
         for c in 0..chunks {
             let v = vaddr + c * shm_model::HUGE_PAGE_SIZE;
             let p = phys + c * shm_model::HUGE_PAGE_SIZE;
-            if vmm::map_huge_page(cr3, v, p, pte_flags).is_err() {
+            if pt_map_huge(cr3, v, p, pte_flags).is_err() {
                 failed_at = Some(c * shm_model::HUGE_PAGE_PAGES);
                 break;
             }
@@ -1332,7 +1360,7 @@ pub unsafe fn map_into_cr3_with_prot(
         }
         if let Some(at) = failed_at {
             for j in 0..mapped_chunks {
-                let _ = vmm::unmap_huge_page(cr3, vaddr + j * shm_model::HUGE_PAGE_SIZE);
+                let _ = pt_unmap_huge(cr3, vaddr + j * shm_model::HUGE_PAGE_SIZE);
             }
             Err(at)
         } else {
@@ -1344,7 +1372,7 @@ pub unsafe fn map_into_cr3_with_prot(
         for i in 0..pages {
             let v = vaddr + i * PAGE_SIZE;
             let p = phys + i * PAGE_SIZE;
-            if vmm::map_page(cr3, v, p, pte_flags).is_err() {
+            if pt_map(cr3, v, p, pte_flags).is_err() {
                 failed_at = Some(i);
                 break;
             }
@@ -1355,7 +1383,7 @@ pub unsafe fn map_into_cr3_with_prot(
         }
         if let Some(at) = failed_at {
             for j in 0..mapped_pages {
-                let _ = vmm::unmap_page(cr3, vaddr + j * PAGE_SIZE);
+                let _ = pt_unmap(cr3, vaddr + j * PAGE_SIZE);
             }
             Err(at)
         } else {

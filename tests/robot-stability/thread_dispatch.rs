@@ -565,7 +565,9 @@ fn test_dispatch_fault_classes_reach_user_as_u64_max() {
         (Fault::Denied, &|m| set_leaf(m, IN, None), packet().at(IN)),
         (Fault::Invalid, &nothing, bad_length),
         (Fault::Exhausted, &nothing, packet().at(IN)),
-        (Fault::Unavailable, &|_| NO_CPU.with(|c| c.set(true)), sdk::current()),
+        // Stage E4a re-pin: without a CPU policy only a spawn is refused
+        // (thread-self works as in Stage E1), so the class is reached by 43.
+        (Fault::Unavailable, &|_| NO_CPU.with(|c| c.set(true)), packet().at(IN)),
     ];
     let mut classes: Vec<Fault> = Vec::new();
     let mut legacy = 0;

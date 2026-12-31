@@ -301,12 +301,17 @@ fn test_glue_full_table_is_exhausted() {
 
 #[test]
 fn test_glue_group_refused_is_unavailable() {
+    // Stage E4a re-pin (E2 binding, E1 parity on 44/45/46): without a CPU
+    // policy only a spawn is refused; thread-self opens the budget-less group.
     let mut m = model();
     NO_CPU.with(|c| c.set(true));
-    let refused = run(&mut m, &frame(sdk::current(), 0));
-    NO_CPU.with(|c| c.set(false));
+    let refused = run(&mut m, &frame(packet().at(IN), 0));
     assert_eq!(refused, Done::Refused(Fault::Unavailable));
     assert_eq!(shape(&m, MAIN), None);
+    let self_call = run(&mut m, &frame(sdk::current(), 0));
+    NO_CPU.with(|c| c.set(false));
+    assert!(matches!(self_call, Done::Return(_)));
+    assert!(shape(&m, MAIN).is_some());
     assert!(matches!(run(&mut m, &frame(sdk::current(), 0)), Done::Return(_)));
 }
 

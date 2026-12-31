@@ -21,6 +21,9 @@
 //!   only then may a process exit leave the syscall.
 //! - Stage E2: a thread exit that left other members live is refused
 //!   safely: in its own G2 the operation is released and the group sealed.
+//! - Stage E4a: with no CPU policy a thread exit (44), thread-self (45) or
+//!   set-TLS (46) opens the group without a budget, as before Stage E2; a
+//!   spawn (43) is refused (Unavailable), group or not.
 #![cfg(thread_words)]
 
 use crate::sched_model::cpu_budget::Limit;
@@ -29,9 +32,9 @@ use crate::thread_adapter::{
     fetch, gate, Caller, Fetch, Leaf, ProcessService, Route, Scratch, Table, UserCopy, Walk,
 };
 use crate::thread_group::entry::Fault;
-use crate::thread_group::{Allocation, Error, Group, SET_TLS};
+use crate::thread_group::{Allocation, Error, Group, SET_TLS, THREAD_EXIT, THREAD_SELF, THREAD_SPAWN};
 use crate::thread_model as policy;
-use crate::thread_proc::GroupCpuPolicy;
+use crate::thread_proc::{call_group_policy, GroupCpuPolicy};
 
 const PAGE_BYTES: usize = policy::PAGE_SIZE as usize;
 
@@ -179,9 +182,12 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
     let step = if K::identity(&mut g1) == Some(who) {
         // The policy is read before the table is borrowed from the guard.
         let policy = K::cpu_policy(&mut g1, who);
+        let policy = call_group_policy(policy, matches!(frame.rax, THREAD_EXIT | THREAD_SELF | SET_TLS));
         let walk = Pinned { kernel: &*k, pin: pin.as_ref() };
         let table = K::threads(&mut g1);
         let result = match table.open(who, || make_group(policy)) {
+            // A spawn never runs without a process CPU policy, group or not.
+            Ok(_) if policy.is_none() && frame.rax == THREAD_SPAWN => Err(Fault::Unavailable),
             Ok(_) => {
                 exit_op = table.retain_exit(who, frame);
                 let result = table.trap(who, frame, fetched, &scratch, &walk);

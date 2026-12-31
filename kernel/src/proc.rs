@@ -440,6 +440,74 @@ const _: () = {
     assert!(core::mem::offset_of!(ThreadFrame, user_ss) == 152);
 };
 
+// Stage E4a: `thread_proc` (pure, host-tested) mirrors the process states and
+// builds a spawned thread's first frame. The build fails here if a mirror or
+// the frame layout drifts from this file, `gdt` or the user-entry RFLAGS.
+use crate::thread_proc as rules;
+
+const _: () = {
+    assert!(rules::S_EMPTY == S_EMPTY);
+    assert!(rules::S_RUNNING == S_RUNNING);
+    assert!(rules::S_ZOMBIE == S_ZOMBIE);
+    assert!(rules::S_KILLED == S_KILLED);
+    assert!(core::mem::size_of::<rules::InitialFrame>() == core::mem::size_of::<ThreadFrame>());
+    assert!(core::mem::align_of::<rules::InitialFrame>() == core::mem::align_of::<ThreadFrame>());
+    assert!(core::mem::offset_of!(rules::InitialFrame, rax) == core::mem::offset_of!(ThreadFrame, rax));
+    assert!(core::mem::offset_of!(rules::InitialFrame, rcx) == core::mem::offset_of!(ThreadFrame, rcx));
+    assert!(core::mem::offset_of!(rules::InitialFrame, r11) == core::mem::offset_of!(ThreadFrame, r11));
+    assert!(core::mem::offset_of!(rules::InitialFrame, rdi) == core::mem::offset_of!(ThreadFrame, rdi));
+    assert!(core::mem::offset_of!(rules::InitialFrame, rsi) == core::mem::offset_of!(ThreadFrame, rsi));
+    assert!(core::mem::offset_of!(rules::InitialFrame, rdx) == core::mem::offset_of!(ThreadFrame, rdx));
+    assert!(core::mem::offset_of!(rules::InitialFrame, r10) == core::mem::offset_of!(ThreadFrame, r10));
+    assert!(core::mem::offset_of!(rules::InitialFrame, r8) == core::mem::offset_of!(ThreadFrame, r8));
+    assert!(core::mem::offset_of!(rules::InitialFrame, r9) == core::mem::offset_of!(ThreadFrame, r9));
+    assert!(core::mem::offset_of!(rules::InitialFrame, rbx) == core::mem::offset_of!(ThreadFrame, rbx));
+    assert!(core::mem::offset_of!(rules::InitialFrame, rbp) == core::mem::offset_of!(ThreadFrame, rbp));
+    assert!(core::mem::offset_of!(rules::InitialFrame, r12) == core::mem::offset_of!(ThreadFrame, r12));
+    assert!(core::mem::offset_of!(rules::InitialFrame, r13) == core::mem::offset_of!(ThreadFrame, r13));
+    assert!(core::mem::offset_of!(rules::InitialFrame, r14) == core::mem::offset_of!(ThreadFrame, r14));
+    assert!(core::mem::offset_of!(rules::InitialFrame, r15) == core::mem::offset_of!(ThreadFrame, r15));
+    assert!(core::mem::offset_of!(rules::InitialFrame, rip) == core::mem::offset_of!(ThreadFrame, rip));
+    assert!(core::mem::offset_of!(rules::InitialFrame, cs) == core::mem::offset_of!(ThreadFrame, cs));
+    assert!(core::mem::offset_of!(rules::InitialFrame, rflags) == core::mem::offset_of!(ThreadFrame, rflags));
+    assert!(core::mem::offset_of!(rules::InitialFrame, user_rsp) == core::mem::offset_of!(ThreadFrame, user_rsp));
+    assert!(core::mem::offset_of!(rules::InitialFrame, user_ss) == core::mem::offset_of!(ThreadFrame, user_ss));
+    assert!(rules::USER_CS == arch::x86_64::gdt::USER_CS as u64);
+    assert!(rules::USER_DS == arch::x86_64::gdt::USER_DS as u64);
+    assert!(rules::USER_RFLAGS == 0x202);
+};
+
+impl ThreadFrame {
+    /// The saved frame of a never-run spawned thread, from the frame
+    /// `thread_proc::initial_thread_frame` checked (same layout, asserted
+    /// above). Unused until Stage E5b.
+    #[allow(dead_code)]
+    pub(crate) const fn from_initial(f: rules::InitialFrame) -> Self {
+        ThreadFrame {
+            rax: f.rax,
+            rcx: f.rcx,
+            r11: f.r11,
+            rdi: f.rdi,
+            rsi: f.rsi,
+            rdx: f.rdx,
+            r10: f.r10,
+            r8: f.r8,
+            r9: f.r9,
+            rbx: f.rbx,
+            rbp: f.rbp,
+            r12: f.r12,
+            r13: f.r13,
+            r14: f.r14,
+            r15: f.r15,
+            rip: f.rip,
+            cs: f.cs,
+            rflags: f.rflags,
+            user_rsp: f.user_rsp,
+            user_ss: f.user_ss,
+        }
+    }
+}
+
 /// Thread control block.
 struct Thread {
     present: bool,
