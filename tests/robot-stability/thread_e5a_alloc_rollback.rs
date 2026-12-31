@@ -185,6 +185,8 @@ struct State {
     // (usable va, pages) keys, and the most entries ever in use.
     recs: RefCell<Vec<(u64, u64)>>,
     recs_max: Cell<usize>,
+    // Every entry ever taken (spawn or reap).
+    claims: Cell<u32>,
     // Refused hand-backs: released after G2, or kept out of use (frames).
     put_refused: Cell<u32>,
     released: Cell<u32>,
@@ -244,6 +246,7 @@ impl State {
         }
         recs.push((usable_range(r.slot_tid, r.stack_pages).0, r.stack_pages));
         self.recs_max.set(self.recs_max.get().max(recs.len()));
+        self.claims.set(self.claims.get() + 1);
         true
     }
     /// Phase 1.5: no guard, the pin held (the lock contract).
@@ -841,6 +844,9 @@ fn test_e5a_all_pre_phase15_refusals_touch_zero_memory() {
 /// the mapped record into a pending-flush one holding the whole run, and the
 /// next spawn finishes it. Control: the r1 path (through the table) fills it
 /// at the 64th reclaim and the reap fails, so the model sees the bug.
+/// r3: spawn-time and reap-time table use are measured apart. The spawns
+/// take 0 entries; the reap takes exactly 1 (the one mapped record left,
+/// through `unmap_reclaim`) and clears it at the end (`destroy_space`).
 #[test]
 fn test_e5a_spawn_reclaim_keeps_reclaim_table_bounded_and_reap_succeeds() {
     const SPAWNS: u64 = 72;
@@ -867,8 +873,17 @@ fn test_e5a_spawn_reclaim_keeps_reclaim_table_bounded_and_reap_succeeds() {
     assert_eq!(spawn(&mut m, pages_of(SPAWNS) * PAGE_SIZE), Done::Refused(Fault::Exhausted));
     assert_eq!(record(&m).unwrap().state, StackSlotState::RetiredMapped);
     assert_eq!(m.0.recs_max.get(), 0);
+    let spawn_claims = m.0.claims.get();
+    let spawn_table_max = m.0.recs_max.get();
+    assert_eq!((spawn_claims, spawn_table_max), (0, 0), "the spawns take no reclaim-record table entry");
+    let mapped_at_reap = m.0.records.borrow().iter().flatten().filter(|r| r.state == StackSlotState::RetiredMapped).count();
+    assert_eq!(mapped_at_reap, 1);
     let out = reap_result(&m).expect("the reap still succeeds");
     assert_eq!(out, 0);
+    let reap_entries = m.0.claims.get() - spawn_claims;
+    assert_eq!(reap_entries, 1, "the reap takes one entry per mapped record");
+    let table_after_reap = m.0.recs.borrow().len();
+    assert_eq!(table_after_reap, 0, "destroy_space clears the reap's entries");
     // Control: the r1 spawn path through the table.
     let mut c = model();
     c.0.table_path.set(true);
@@ -882,8 +897,8 @@ fn test_e5a_spawn_reclaim_keeps_reclaim_table_bounded_and_reap_succeeds() {
     }
     assert_eq!(refused_at, Some(RECLAIM_RECS as u64 + 1), "the 65th spawn finds the table full");
     assert_eq!(reap_result(&c), Err("reclaim record table full"));
-    println!("STAGEE5A_RECLAIM_TABLE spawns={SPAWNS} branch_b={} table_max={} table_cap={RECLAIM_RECS} busy_pending=1 reap_ok=1 frames_out={out} r1_control_full_at={}",
-             SPAWNS - 1, m.0.recs_max.get(), refused_at.unwrap());
+    println!("STAGEE5A_RECLAIM_TABLE spawns={SPAWNS} branch_b={} spawn_table_max={spawn_table_max} reap_entries={reap_entries} table_after_reap={table_after_reap} table_cap={RECLAIM_RECS} busy_pending=1 reap_ok=1 frames_out={out} r1_control_full_at={}",
+             SPAWNS - 1, refused_at.unwrap());
 }
 
 /// [REAL glue / MODEL hooks -> GUARD: test_e5a_glue_single_noframe_commit_guard]
