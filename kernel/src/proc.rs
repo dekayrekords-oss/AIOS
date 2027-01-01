@@ -4322,9 +4322,13 @@ fn end_siblings_locked(sg: &mut SchedGuard, pid: u16, tid: u16, code: i64) -> Si
 /// Never inlined: a cold path of `exit_current` and `terminate_checked`.
 #[inline(never)]
 fn release_killed_member_locked(sg: &mut SchedGuard, pid: u16, tid: u16) {
-    let tid_generation = threads(sg)[tid as usize].generation;
+    // Stage E5b-r2 (review 1 NOTE-1, hardening): a stash, should one ever be
+    // left on a thread killed where it stands, goes back with the member.
+    let t = &mut threads(sg)[tid as usize];
+    let (tid_generation, op) = (t.generation, t.exit_group_op.take());
+    t.exit_group_id = None;
     let pid_generation = table(sg)[pid as usize].generation;
-    crate::thread_kernel::live::release_killed_member_locked(sg, pid, pid_generation, tid, tid_generation);
+    crate::thread_kernel::live::release_killed_member_locked(sg, pid, pid_generation, tid, tid_generation, op);
 }
 
 /// Stage E4c2: free a thread-table slot. The one place a finished thread's
@@ -7116,9 +7120,10 @@ pub(crate) fn take_retired_stack_locked(sg: &mut SchedGuard, pid: u16, slot_tid:
 /// still owns `slot_tid`: a retired record goes back to the process, to be
 /// reused by the next spawn on the slot or reclaimed by the reap. `false`
 /// (counted, never expected): no such process or the slot already holds a
-/// record, which is left as it is.
-pub(crate) fn put_retired_stack_locked(sg: &mut SchedGuard, pid: u16, slot_tid: u16, record: rules::ThreadStackRecord)
-    -> bool {
+/// record, which is left as it is. Stage E5b-r2: only a `fresh` run (frames
+/// this spawn allocated) is charged to the retained-stack quota.
+pub(crate) fn put_retired_stack_locked(sg: &mut SchedGuard, pid: u16, slot_tid: u16, record: rules::ThreadStackRecord,
+                                       fresh: bool) -> bool {
     let p = &mut table(sg)[pid as usize];
     let free = stack_index(slot_tid).filter(|&i| p.present && p.thread_stacks[i].is_none()
         && record.state != rules::StackSlotState::Live && record.slot_tid == slot_tid);
@@ -7128,13 +7133,19 @@ pub(crate) fn put_retired_stack_locked(sg: &mut SchedGuard, pid: u16, slot_tid: 
     };
     // Stage E5b (E5a review 1 SHOULD-2): the retired runs a process keeps
     // are charged to a quota. Over it the hand-back is refused, and the
-    // glue reclaims the run after G2 (`release_orphan_stack`).
-    let retained = p.thread_stacks.iter().flatten()
-        .filter(|r| r.state != rules::StackSlotState::Live)
-        .fold(0u64, |n, r| n.saturating_add(r.run_pages));
-    if retained.saturating_add(record.run_pages) > RETAINED_STACK_FRAMES_MAX {
-        RETAINED_STACK_REFUSALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        return false;
+    // glue reclaims the run after G2 (`release_orphan_stack`). Stage E5b-r2
+    // (E5b review 1 SHOULD-1): only a fresh run is charged. A run the
+    // process already held (reused, or kept after a refused reclaim, or
+    // waiting for its flush) always goes back: refusing it would only retry
+    // the reclaim that just failed and strand its frames as an orphan.
+    if fresh {
+        let retained = p.thread_stacks.iter().flatten()
+            .filter(|r| r.state != rules::StackSlotState::Live)
+            .fold(0u64, |n, r| n.saturating_add(r.run_pages));
+        if retained.saturating_add(record.run_pages) > RETAINED_STACK_FRAMES_MAX {
+            RETAINED_STACK_REFUSALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
     }
     p.thread_stacks[i] = Some(record);
     true
@@ -7219,7 +7230,9 @@ pub(crate) fn g2_process_ready_locked(sg: &mut SchedGuard, pid: u16, pid_generat
 pub(crate) fn spawn_user_thread_locked(sg: &mut SchedGuard, pid: u16, tid: u16, record: rules::ThreadStackRecord,
                                        start: crate::thread_group::Start, mask: u32) -> bool {
     let first = rules::initial_thread_frame(start.entry, start.sp, start.arg);
-    let index = stack_index(record.slot_tid);
+    // Stage E5b-r2 (review 1 NOTE-3): the child's record index must be
+    // empty (G1 took the record; the reservation owns the slot until now).
+    let index = stack_index(record.slot_tid).filter(|&i| table(sg)[pid as usize].thread_stacks[i].is_none());
     let cr3 = pml4_of(pid);
     let claimed = alloc_tid(sg);
     let (Ok(claimed), Some(first), Some(i), Some(cr3)) = (claimed, first, index, cr3) else {

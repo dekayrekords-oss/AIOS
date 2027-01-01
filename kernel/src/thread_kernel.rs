@@ -144,7 +144,7 @@ pub trait Kernel {
     fn take_retired_stack(guard: &mut Self::Guard, pid: u16, slot_tid: u16) -> TakeRetired;
     /// Under G2 only, while the reservation still owns the slot: hand a
     /// retired record back to the process. `false`: the slot was taken.
-    fn put_retired_stack(guard: &mut Self::Guard, pid: u16, slot_tid: u16, record: ThreadStackRecord) -> bool;
+    fn put_retired_stack(guard: &mut Self::Guard, pid: u16, slot_tid: u16, record: ThreadStackRecord, fresh: bool) -> bool;
     /// Phase 1.5: a run of `1 + pages` frames (the first is the guard's).
     /// `None`: out of memory.
     fn alloc_stack_frames(&mut self, pages: u64) -> Option<u64>;
@@ -243,6 +243,11 @@ impl Stack {
             Stack::ReclaimFailed(r) | Stack::MapFailed(Some(r)) | Stack::FreshMapped(r) | Stack::Reused(r) => Some(r),
             Stack::Nothing | Stack::LiveInvariant | Stack::Oom | Stack::MapFailed(None) => None,
         }
+    }
+    /// Stage E5b-r2: frames this spawn allocated, the only run the retained
+    /// quota charges at hand-back.
+    fn fresh(self) -> bool {
+        matches!(self, Stack::FreshMapped(_))
     }
     /// A refusal that is not the rollback's own.
     fn fault(self) -> Option<Fault> {
@@ -529,7 +534,7 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
                 };
                 let orphan = match (spawned, plan, stack.retired()) {
                     (None, Some(plan), Some(record)) => {
-                        if K::put_retired_stack(&mut g2, who.pid, plan.slot_tid, record) { None } else { Some(record) }
+                        if K::put_retired_stack(&mut g2, who.pid, plan.slot_tid, record, stack.fresh()) { None } else { Some(record) }
                     }
                     _ => None,
                 };
@@ -640,8 +645,8 @@ pub(crate) mod live {
         fn take_retired_stack(guard: &mut SchedGuard, pid: u16, slot_tid: u16) -> TakeRetired {
             proc::take_retired_stack_locked(guard, pid, slot_tid)
         }
-        fn put_retired_stack(guard: &mut SchedGuard, pid: u16, slot_tid: u16, record: ThreadStackRecord) -> bool {
-            proc::put_retired_stack_locked(guard, pid, slot_tid, record)
+        fn put_retired_stack(guard: &mut SchedGuard, pid: u16, slot_tid: u16, record: ThreadStackRecord, fresh: bool) -> bool {
+            proc::put_retired_stack_locked(guard, pid, slot_tid, record, fresh)
         }
         fn alloc_stack_frames(&mut self, pages: u64) -> Option<u64> {
             ThreadStack::allocate(pages)
@@ -676,9 +681,13 @@ pub(crate) mod live {
             use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
             // SAFETY: `phys` is the control word the walk under this guard
             // just found mapped, user and writable in the pinned address
-            // space; physical memory is identity-mapped, the word is 32-byte
-            // aligned inside one page, and the guard keeps a concurrent unmap
-            // from completing its shootdown and freeing the frame.
+            // space; physical memory is identity-mapped and the word is
+            // 32-byte aligned inside one page. A concurrent unmap cannot
+            // complete its shootdown and free the frame before this store:
+            // the syscall runs with interrupts off while this CPU is in the
+            // process's shootdown active mask, so its acknowledgement waits
+            // (design r4 section 2b step 3; not the scheduler lock, which the
+            // shootdown initiator does not take).
             let at = |offset: usize| (phys + offset as u64) as *const u8;
             unsafe {
                 if let Some((tid, stack_top)) = words {
@@ -738,11 +747,11 @@ pub(crate) mod live {
     /// group: its member is resolved from the kernel thread and unbound like
     /// an exited one. `true` when it was not bound or is now released.
     pub(crate) fn release_killed_member_locked(guard: &mut SchedGuard, pid: u16, pid_generation: u32, tid: u16,
-                                               tid_generation: u32) -> bool {
+                                               tid_generation: u32, op: Option<Op>) -> bool {
         let table = Live::threads(guard);
         match table.caller(Caller { pid, pid_generation, tid, tid_generation }) {
-            Ok(id) => table.finish_exited_member(pid, None, id),
-            Err(_) => true,
+            Ok(id) => table.finish_exited_member(pid, op, id),
+            Err(_) => op.is_none_or(|op| table.release_exit_op(pid, op)),
         }
     }
 }

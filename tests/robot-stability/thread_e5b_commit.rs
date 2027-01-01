@@ -58,6 +58,8 @@ const LARGE: u64 = 65536;
 const KTHREADS: usize = 16;
 /// `mm::stack::NOT_REUSABLE` (D6).
 const NOT_REUSABLE: u16 = u16::MAX;
+/// `proc::RETAINED_STACK_FRAMES_MAX`: retired frames a process keeps.
+const RETAINED_STACK_FRAMES_MAX: u64 = 1024;
 
 // ---- Source helpers ---------------------------------------------------------
 
@@ -170,6 +172,11 @@ struct State {
     unmap_stuck: Cell<bool>,
     f5_collide: Cell<bool>,
     spawn_fail: Cell<bool>,
+    // Stage E5b-r2: the retained-stack quota, a refused reclaim, and the
+    // runs handed to `release_orphan_stack` after G2.
+    reclaim_refuse: Cell<bool>,
+    quota_refusals: Cell<u32>,
+    orphans: Cell<u32>,
 }
 
 struct Model(Rc<State>);
@@ -319,16 +326,27 @@ impl Kernel for Model {
             }
         }
     }
-    fn put_retired_stack(guard: &mut Held, pid: u16, slot_tid: u16, record: ThreadStackRecord) -> bool {
+    fn put_retired_stack(guard: &mut Held, pid: u16, slot_tid: u16, record: ThreadStackRecord, fresh: bool) -> bool {
         let s = &guard.state;
         assert!(s.held.get(), "retired stack handed back outside G2");
         assert_eq!(pid, MAIN.pid);
         assert_ne!(record.state, StackSlotState::Live);
         assert_eq!(record.slot_tid, slot_tid);
         assert!(record.owner_tid == 0 || record.owner_tid == NOT_REUSABLE);
-        s.puts.set(s.puts.get() + 1);
         let mut records = s.records.borrow_mut();
         assert!(records[index(slot_tid)].is_none(), "two records for one slot (I4)");
+        // `put_retired_stack_locked`: only a fresh run is charged.
+        if fresh {
+            let retained: u64 = records.iter().flatten()
+                .filter(|r| r.state != StackSlotState::Live)
+                .map(|r| r.run_pages)
+                .sum();
+            if retained + record.run_pages > RETAINED_STACK_FRAMES_MAX {
+                s.quota_refusals.set(s.quota_refusals.get() + 1);
+                return false;
+            }
+        }
+        s.puts.set(s.puts.get() + 1);
         records[index(slot_tid)] = Some(record);
         true
     }
@@ -402,12 +420,24 @@ impl Kernel for Model {
         let s = &self.0;
         s.phase15();
         assert_eq!(pid, MAIN.pid);
+        if s.reclaim_refuse.take() {
+            // Branch B refused (a shootdown that did not complete): the
+            // record comes back unchanged.
+            return Err(record);
+        }
         s.reclaims.set(s.reclaims.get() + 1);
         reclaim(s, record);
         Ok(())
     }
-    fn release_orphan_stack(&mut self, _pin: Option<&Pin>, _pid: u16, _record: ThreadStackRecord) -> bool {
-        panic!("no hand-back is refused in this model (Stage E5a covers it)")
+    fn release_orphan_stack(&mut self, pin: Option<&Pin>, pid: u16, record: ThreadStackRecord) -> bool {
+        // After G2, the pin held: the refused hand-back is reclaimed.
+        let s = &self.0;
+        s.phase15();
+        assert!(pin.is_some());
+        assert_eq!(pid, MAIN.pid);
+        s.orphans.set(s.orphans.get() + 1);
+        reclaim(s, record);
+        true
     }
     fn g2_prepare_spawn(guard: &mut Held, who: Caller, start: Start, control_ok: bool) -> Option<(u16, u32, u32)> {
         let s = &guard.state;
@@ -1251,7 +1281,7 @@ fn test_e5b_spawn_user_thread_uses_resume_user_and_initial_frame_guard() {
     let spawn = between(&code, "pub(crate) fn spawn_user_thread_locked(", "\n}\n");
     let steps = [
         "let first = rules::initial_thread_frame(start.entry, start.sp, start.arg);",
-        "let index = stack_index(record.slot_tid);",
+        "let index = stack_index(record.slot_tid).filter(|&i| table(sg)[pid as usize].thread_stacks[i].is_none());",
         "let cr3 = pml4_of(pid);",
         "let claimed = alloc_tid(sg);",
         "release_tid(sg, claimed);\n        }\n        return false;",
@@ -1520,7 +1550,12 @@ fn test_e5b_parent_killed_with_live_children_drains_group() {
     let glue = code_only(GLUE);
     let hook = between(&glue, "    pub(crate) fn release_killed_member_locked(", "\n    }\n");
     in_order(hook, &["match table.caller(Caller { pid, pid_generation, tid, tid_generation }) {",
-                     "Ok(id) => table.finish_exited_member(pid, None, id),", "Err(_) => true,"]);
+                     "Ok(id) => table.finish_exited_member(pid, op, id),",
+                     "Err(_) => op.is_none_or(|op| table.release_exit_op(pid, op)),"]);
+    // E5b-r2 (review 1 NOTE-1): a stash left on a killed sibling goes back with it.
+    let release = between(&code, "fn release_killed_member_locked(sg: &mut SchedGuard, pid: u16, tid: u16) {", "\n}\n");
+    in_order(release, &["let (tid_generation, op) = (t.generation, t.exit_group_op.take());", "t.exit_group_id = None;",
+                        "release_killed_member_locked(sg, pid, pid_generation, tid, tid_generation, op);"]);
     println!("STAGEE5B_KILL_TREE children=2 sealed={} members_released={members_released} drained={} released={} frames_out={frames_out}",
              sealed as u8, drained as u8, released as u8);
 }
@@ -1535,11 +1570,18 @@ fn test_e5b_retained_quota_and_counters_readable_guard() {
     once(&code, "const RETAINED_STACK_FRAMES_MAX: u64 = 1024;");
     let put = between(&code, "pub(crate) fn put_retired_stack_locked(", "\n}\n");
     in_order(put, &[
+        "fresh: bool) -> bool {",
+        "if fresh {",
         ".filter(|r| r.state != rules::StackSlotState::Live)",
         "if retained.saturating_add(record.run_pages) > RETAINED_STACK_FRAMES_MAX {",
-        "RETAINED_STACK_REFUSALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);\n        return false;",
+        "RETAINED_STACK_REFUSALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);\n            return false;",
         "p.thread_stacks[i] = Some(record);",
     ]);
+    // E5b-r2 (review 1 SHOULD-1): the glue charges only a fresh run.
+    let glue = code_only(GLUE);
+    once(&glue, "if K::put_retired_stack(&mut g2, who.pid, plan.slot_tid, record, stack.fresh()) { None } else { Some(record) }");
+    once(&glue, "    fn fresh(self) -> bool {\n        matches!(self, Stack::FreshMapped(_))\n    }\n");
+    once(&glue, "            proc::put_retired_stack_locked(guard, pid, slot_tid, record, fresh)\n");
     let counts = between(&code, "pub fn thread_stack_counts() -> (u64, u64, u64, u64) {", "\n}\n");
     let readable = ["THREAD_STACK_INVARIANTS.load(Relaxed)", "THREAD_BIND_INVARIANTS.load(Relaxed)",
                     "RETAINED_STACK_REFUSALS.load(Relaxed)", "mm::stack::orphaned_stack_frames()"];
@@ -1550,4 +1592,57 @@ fn test_e5b_retained_quota_and_counters_readable_guard() {
                    "\"thread stacks: invariants={invariants} bind_invariants={bind} quota_refused={quota} orphaned_frames={orphaned}\""]);
     once(&code_only(STACK), "pub fn orphaned_stack_frames() -> u64 {");
     println!("STAGEE5B_QUOTA max_frames=1024 refusal_counted=1 counters_readable={} ps_prints=1", readable.len());
+}
+
+/// [REAL glue / MODEL hooks -> GUARD: test_e5b_retained_quota_and_counters_readable_guard]
+/// E5b review 1 SHOULD-1. Seven children with 255-page stacks exit, so the
+/// process holds 1792 retired frames, over the 1024-frame quota. A run the
+/// process already held still goes back: a Branch B reclaim that is refused
+/// (`ReclaimFailed`) and a reused stack refused in G2 (F3) are handed back
+/// with no quota check, so no held run becomes an orphan. Only a fresh run
+/// over the quota is refused; it is reclaimed after G2, and nothing leaks.
+#[test]
+fn test_e5b_quota_charges_only_fresh_runs_and_never_orphans_a_held_stack() {
+    let mut m = model();
+    let big = 255 * PAGE_SIZE;
+    let mut kids = Vec::new();
+    for tid in 1..8u16 {
+        returned(spawn(&mut m, &detached(big)));
+        kids.push(child(&m, tid));
+    }
+    let children = kids.len();
+    for who in kids {
+        assert_eq!(exit_as(&mut m, who, 0), Done::ThreadExit(0));
+        assert!(finish(&m, who));
+    }
+    let retained = check(&m);
+    assert_eq!((children, retained), (7, 1792));
+    let first = record(&m, 2).expect("retired");
+    // A refused Branch B reclaim: the record goes back, uncharged.
+    m.0.reclaim_refuse.set(true);
+    assert_eq!(spawn(&mut m, &detached(SMALL)), Done::Refused(Fault::Unavailable));
+    assert_eq!(record(&m, 2), Some(first), "back unchanged");
+    let reclaim_failed_back = 1;
+    // A reused stack refused in G2 (F3): back, uncharged.
+    m.0.gap.set(Some(Gap::NotRunning));
+    assert_eq!(spawn(&mut m, &detached(big)), Done::Refused(Fault::Exhausted));
+    m.0.running.set(true);
+    assert_eq!(record(&m, 2), Some(first), "the same run, back");
+    let reused_back = 1;
+    let held_orphans = m.0.orphans.get();
+    assert_eq!((held_orphans, m.0.quota_refusals.get(), check(&m)), (0, 0, 1792));
+    assert_eq!(touched(&m), (7, 8, 7 * 255, 0, 0, 0), "no reclaim, no free: every held run kept");
+    // A fresh run over the quota: refused, then reclaimed after G2.
+    m.0.gap.set(Some(Gap::NotRunning));
+    assert_eq!(spawn(&mut m, &detached(SMALL)), Done::Refused(Fault::Stale));
+    m.0.running.set(true);
+    let (fresh_refused, fresh_reclaimed) = (m.0.quota_refusals.get(), m.0.orphans.get());
+    assert_eq!((fresh_refused, fresh_reclaimed), (1, 1));
+    assert_eq!(record(&m, 2), None);
+    assert_eq!(check(&m), 1536, "the slot's old run and the fresh run are both freed");
+    assert_eq!(touched(&m), (8, 9, 7 * 255 + 2, 255 + 2, 2, 2));
+    let (frames_out, maps_out) = reap(&m);
+    let leaked = frames_out + maps_out;
+    assert_eq!(leaked, 0);
+    println!("STAGEE5B_R2_QUOTA children={children} retained={retained} reclaim_failed_back={reclaim_failed_back} reused_back={reused_back} held_orphans={held_orphans} fresh_refused={fresh_refused} fresh_reclaimed={fresh_reclaimed} leaked={leaked} frames_out={frames_out}");
 }

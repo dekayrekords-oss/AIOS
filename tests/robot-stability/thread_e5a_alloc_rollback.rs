@@ -346,7 +346,7 @@ impl Kernel for Model {
             }
         }
     }
-    fn put_retired_stack(guard: &mut Held, pid: u16, slot_tid: u16, record: ThreadStackRecord) -> bool {
+    fn put_retired_stack(guard: &mut Held, pid: u16, slot_tid: u16, record: ThreadStackRecord, _fresh: bool) -> bool {
         let s = &guard.state;
         assert!(s.held.get(), "retired stack handed back outside G2");
         assert_eq!(pid, MAIN.pid);
@@ -1005,7 +1005,7 @@ fn test_e5a_f2_unmap_stuck_keeps_the_whole_run_accounted() {
 
 const LIVE_HOOKS: [&str; 8] = [
     "        fn take_retired_stack(guard: &mut SchedGuard, pid: u16, slot_tid: u16) -> TakeRetired {\n            proc::take_retired_stack_locked(guard, pid, slot_tid)\n        }\n",
-    "        fn put_retired_stack(guard: &mut SchedGuard, pid: u16, slot_tid: u16, record: ThreadStackRecord) -> bool {\n            proc::put_retired_stack_locked(guard, pid, slot_tid, record)\n        }\n",
+    "        fn put_retired_stack(guard: &mut SchedGuard, pid: u16, slot_tid: u16, record: ThreadStackRecord, fresh: bool) -> bool {\n            proc::put_retired_stack_locked(guard, pid, slot_tid, record, fresh)\n        }\n",
     "        fn alloc_stack_frames(&mut self, pages: u64) -> Option<u64> {\n            ThreadStack::allocate(pages)\n        }\n",
     "        fn zero_stack_frames(&mut self, run_base: u64, pages: u64) {\n            ThreadStack::zero_frames(run_base, pages)\n        }\n",
     "        fn map_stack_pages(&mut self, pin: &AspacePin, slot_tid: u16, run_base: u64, pages: u64) -> Result<(), u64> {\n            ThreadStack::map_pages(pin.pml4(), slot_tid, run_base, pages)\n        }\n",
@@ -1059,7 +1059,7 @@ fn test_e5a_live_hooks_and_thread_stack_shootdown_before_free_guard() {
         "prepare_stack(k, p, who.pid, plan.slot_tid, plan.start.pages, plan.retired)",
         "let mut g2 = k.lock();",
         ".commit(who.pid, reservation, allocation)",
-        "if K::put_retired_stack(&mut g2, who.pid, plan.slot_tid, record) { None } else { Some(record) }",
+        "if K::put_retired_stack(&mut g2, who.pid, plan.slot_tid, record, stack.fresh()) { None } else { Some(record) }",
         "(None, Some(_), _, _, _) => Done::Refused(Fault::Stale),",
         "drop(g2);",
         "if let Some(record) = orphan {\n                k.release_orphan_stack(pin.as_ref(), who.pid, record);\n            }",
@@ -1255,10 +1255,11 @@ fn test_e5a_shm_map_into_refuses_stack_window_and_mapped_pages_guard() {
 fn test_e5a_stack_records_leave_only_at_spawn_or_reap_guard() {
     let code = code_only(PROC);
     // Stage E5b: the spawn's `Live` record and the quota scan (15 -> 17;
-    // `thread_stacks[` 5 -> 6).
-    assert_eq!(code.matches("thread_stacks").count(), 17);
+    // `thread_stacks[` 5 -> 6). Stage E5b-r2: the spawn's empty-index check
+    // (17 -> 18; `thread_stacks[` 6 -> 7).
+    assert_eq!(code.matches("thread_stacks").count(), 18);
     assert_eq!(code.matches("thread_stacks = ").count(), 2);
-    assert_eq!(code.matches("thread_stacks[").count(), 6);
+    assert_eq!(code.matches("thread_stacks[").count(), 7);
     assert_eq!(code.matches("thread_stacks.iter_mut()").count(), 1);
     for banned in ["thread_stacks.take", "mem::take(&mut p.thread_stacks", "mem::replace(&mut p.thread_stacks", "thread_stacks.fill("] {
         assert!(!code.contains(banned), "`{banned}`");
@@ -1300,7 +1301,7 @@ fn test_e5a_stack_records_leave_only_at_spawn_or_reap_guard() {
     once(&glue, "Stack::ReclaimFailed(r) | Stack::MapFailed(Some(r)) | Stack::FreshMapped(r) | Stack::Reused(r) => Some(r),");
     once(&glue, "let orphan = match (spawned, plan, stack.retired()) {");
     once(&glue, "(None, Some(plan), Some(record)) => {");
-    once(&glue, "if K::put_retired_stack(&mut g2, who.pid, plan.slot_tid, record) { None } else { Some(record) }");
+    once(&glue, "if K::put_retired_stack(&mut g2, who.pid, plan.slot_tid, record, stack.fresh()) { None } else { Some(record) }");
     once(&glue, "(Some(Plan { retired: TakeRetired::Record(record), .. }), None) => Stack::ReclaimFailed(record),");
     once(&glue, "if K::spawn_child(&mut g2, who.pid, tid, record, start, mask) {");
     println!("STAGEE5A_RECORDS writers=7 removals=spawn_take,reap drop_sites=2 resets=2 flips=1 glue_handback=1 handback_checked=1");

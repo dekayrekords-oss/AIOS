@@ -216,7 +216,8 @@ impl Kernel for Model {
         assert!(guard.state.held.get(), "retired stack taken outside G1");
         groups::thread_kernel::TakeRetired::Empty
     }
-    fn put_retired_stack(_guard: &mut Held, _pid: u16, _slot_tid: u16, _record: groups::thread_proc::ThreadStackRecord) -> bool {
+    fn put_retired_stack(_guard: &mut Held, _pid: u16, _slot_tid: u16, _record: groups::thread_proc::ThreadStackRecord,
+                         _fresh: bool) -> bool {
         panic!("no stack record exists in this model")
     }
     fn alloc_stack_frames(&mut self, _pages: u64) -> Option<u64> {
