@@ -337,16 +337,6 @@ fn init_intel_units() -> Result<Vec<VtdUnit>, &'static str> {
     Ok(units)
 }
 
-pub fn init_vtd() -> Result<(), &'static str> {
-    let mut guard = IOMMU_STATE.lock();
-    if INIT_DONE.load(Ordering::Acquire) { return Ok(()) }
-    let units = init_intel_units()?;
-    guard.intel = Some(units);
-    INIT_DONE.store(true, Ordering::Release);
-    crate::kprintln!("VT-d: initialized");
-    Ok(())
-}
-
 pub fn init_iommu() -> Result<(), &'static str> {
     let mut guard = IOMMU_STATE.lock();
     if INIT_DONE.load(Ordering::Acquire) { return Ok(()) }

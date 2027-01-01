@@ -274,8 +274,8 @@ pub struct BlockPort {
     /// Completions reaped while waiting for a different request.
     ///
     /// A blocking call must not recycle a buffer belonging to a request
-    /// somebody else submitted asynchronously and still owns; it holds the
-    /// completion here instead, and [`Self::poll`] hands it to that owner.
+    /// somebody else submitted and still owns; it holds the completion here
+    /// until `spin_for` consumes it when waiting for that request id.
     stash: VecDeque<Completion>,
     /// Bounded reset-recovery budget and terminal state.
     ///
@@ -517,9 +517,8 @@ impl BlockPort {
         }
     }
 
-    /// Submit a read without waiting. The caller drives [`Self::poll`] and
-    /// owns the returned handle until the matching completion is reaped;
-    /// release it with [`Self::release`] and the completion's request id.
+    /// Submit a read without waiting. The caller owns the returned handle
+    /// until the matching completion is reaped and settled.
     pub fn submit_read(
         &mut self,
         lba: u64,
@@ -704,62 +703,6 @@ impl BlockPort {
                 Err(PortError::Submit(e))
             }
         }
-    }
-
-    /// Reap at most one completion. `now` is the caller's clock, for deadline
-    /// expiry; `None` disables it.
-    ///
-    /// The completion is settled against the frame lifecycle before it is
-    /// delivered: an Ok completion marks its frame Completed, so the caller
-    /// may read the payload and then [`Self::release`] it with the
-    /// completion's request id; a timed-out or cancelled completion
-    /// quarantines its frame — device ownership is unproven; a
-    /// DeviceError/Reset completion releases its frame (the device provably
-    /// let go, and a Reset completion only follows an acknowledged reset).
-    pub fn poll(&mut self, now: Option<u64>) -> Option<Completion> {
-        // Anything a blocking call set aside belongs to its submitter and is
-        // delivered before newly reaped work, so completions stay in order.
-        let c = match self.stash.pop_front() {
-            Some(c) => c,
-            None => self.session.poll(now)?,
-        };
-        match c.status {
-            ReqStatus::Ok => {
-                // Bind the completion to its frame. This is the one discard
-                // in this file that stays deliberately silent, and the reason
-                // is that its failure state is already the safe one: a refusal
-                // means the frame is not this pool's, or is no longer
-                // Submitted, so the frame remains Submitted — the state that
-                // must never be recycled. The caller's own release then fails
-                // closed with `InFlight` rather than returning the frame, and
-                // the timeout/cancel arm's `quarantine_or_log` (or a later
-                // acknowledged reset) is what moves it out. Nothing is lost
-                // silently here, so there is nothing to count.
-                let _ = self.pool.mark_completed(c.id.0);
-                Some(c)
-            }
-            ReqStatus::DeviceError | ReqStatus::Reset => {
-                if let Ok(bound) = self.pool.mark_completed(c.id.0) {
-                    self.pool.release_or_log(bound, c.id.0);
-                }
-                Some(c)
-            }
-            ReqStatus::TimedOut | ReqStatus::Canceled => {
-                self.pool.quarantine_or_log(c.id.0);
-                Some(c)
-            }
-        }
-    }
-
-    /// Return a reaped, successful completion's buffer to the pool.
-    ///
-    /// Authority is the frame's current handle **plus the completion's
-    /// request id**: a handle alone no longer releases anything. A premature
-    /// release — the completion has not been reaped, so the frame is still
-    /// Submitted — fails with [`PoolError::InFlight`] and the frame stays
-    /// unavailable.
-    pub fn release(&mut self, handle: BufferHandle, req: u64) -> Result<(), PoolError> {
-        self.pool.release(handle, req)
     }
 
     /// Synchronize the device's volatile cache to stable media, blocking
@@ -975,7 +918,7 @@ impl BlockPort {
     /// They are failed, never retried. A request whose completion was
     /// uncertain may have been a non-idempotent write, and re-issuing it would
     /// be a second write the caller did not ask for. They surface as
-    /// [`ReqStatus::Reset`] through [`Self::poll`], so their owner learns the
+    /// [`ReqStatus::Reset`] when reaped, so their owner learns the
     /// outcome instead of being left waiting.
     ///
     /// ## Serialization
