@@ -1,5 +1,5 @@
 name: AIOS public host checks
-run-name: B147 - Stage E5b-r2 - syscall 43 commits a runnable sibling thread (quota charges only fresh runs; review 1 notes)
+run-name: B147 - Stage E5b-r3 - syscall 43 commits a runnable sibling thread (group opened out of line; S1 stack margin)
 'on':
   workflow_dispatch:
 permissions:
@@ -23,13 +23,13 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '1'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: '5ea33f087e92fdb5dbc1bba74027c685453d6a76'
+      SOURCE_SHA: '5821e977bb51894f0f003f23be9aea1a2db019d1'
       RUST_BACKTRACE: "0"
     steps:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '5ea33f087e92fdb5dbc1bba74027c685453d6a76'
+          ref: '5821e977bb51894f0f003f23be9aea1a2db019d1'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -74,7 +74,7 @@ jobs:
           34f74c7a69809f31b99e195ad98bc690c9d679c7f0feaa3ef668104a62de799c  kernel/src/thread_proc.rs
           679b70af03178bddbaf717c37fc7c6c5718d287bd2b39d10e037ddca8daab5e3  kernel/src/thread_entry.rs
           e18a1b963e5f48866a863cf13023c8e35bb4ac3b4c5ce62afb1df36f3ada00e5  kernel/src/thread_adapter.rs
-          6bfd12202b527edc0c0cf70e67723b452db04e79c4d8a0bc982ff8915c271388  kernel/src/thread_kernel.rs
+          092940c472fc3b26dd912075daf95135a1589c8290b1337704f06fa60f85a967  kernel/src/thread_kernel.rs
           a23c21164d71d88546e1276749eb28bf9da2b4bd61f41c8a2b92cf11d2299734  kernel/src/waitq.rs
           217b4fac219528f2e6da3849d2f1c1a6ab0bf4cb4fbe256b4f52fabbf1cf72b8  kernel/src/mm/vmm.rs
           4de10085837f93fbef65f80b9a9297a4d593eeb4edba8bd262518c810460de53  kernel/src/mm/shared_channel.rs
@@ -92,8 +92,8 @@ jobs:
           fecf6bcc3cdee2ac32f4df7f69cde6e7a93280f58a7f2bf0a90ac3f72a751209  tests/robot-stability/thread_stagee0.rs
           4a60e84bbfd519eebb2ba742d944787fe4bb50e3f2e0632fed0d94dff86935a4  tests/robot-stability/thread_tls_guards.rs
           95ced0f2811a332f8590d7d569c3288f806c5bdbf0680d3d9c86421c31acdfd1  tests/robot-stability/thread_e1_s1.rs
-          150396f6c24b42bd0496405d3ca4bf736d8cab607c30cc94508bc4fed744bd3d  tests/robot-stability/thread_e2_adapter.rs
-          0999eebc84d8987df686439ba0451470bc6e25ab90cb4e8b7d7b68cb16c7a82f  tests/robot-stability/thread_e4a_proc_model.rs
+          f32abfb86ab70cc37be7a63ec4bc177d63028552ea273af5237a8bf0274a7f6b  tests/robot-stability/thread_e2_adapter.rs
+          b62c8b775e7abf79eb813c6c354b56d93d3dd688809ad52fda8c4833669fbc2e  tests/robot-stability/thread_e4a_proc_model.rs
           3b7d7290af13fe8c79808ca665b224a997806a1972a9037e4ebfe578068d81e2  tests/robot-stability/thread_e4b_proc_guards.rs
           e0f0638b344761f127fc4a372ee60072932614b31a93300bc92adb2eb0c4959b  tests/robot-stability/thread_e4c1_additions.rs
           02c076a4174337e9d78886221535459ad26b001e0710a202ea5ced4139a37b41  tests/robot-stability/thread_e4c2_teardown.rs
@@ -585,7 +585,8 @@ jobs:
           live_at=glue_code.index('#[cfg(target_os = "uefi")]\npub(crate) mod live {')
           need(all(glue_code.count(c)==1 and glue_code.index(c)<live_at for c in ceilings),"size ceilings outside live")
           root_text="    #[inline(never)]\n    pub fn thread_syscall(frame: &SyscallFrame) -> u64 {\n        call(&mut Live, frame)\n    }\n"
-          need(glue_code.count(root_text)==1 and kernel_glue.count("#[inline(never)]")==1 and glue_code.index(root_text)>live_at,"stack root")
+          need(glue_code.count(root_text)==1 and kernel_glue.count("#[inline(never)]")==2 and glue_code.count("#[inline(never)]\nfn open_group(table: &mut Threads, who: Caller, policy: Option<GroupCpuPolicy>) -> Result<Id, Fault> {\n    table.open(who, || make_group(policy))\n}\n")==1
+               and glue_code.index(root_text)>live_at,"stack root")
           need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
           print("STAGEE1_WIRED copy_before_pin=1 fill_in_place=1 ceilings=4 root=thread_syscall inline_never=1")
           suite_e1=root/"tests/robot-stability/thread_e1_s1.rs"
@@ -1017,10 +1018,10 @@ jobs:
                and "kernel/src/mm/vmm.rs" in deps and "kernel/src/mm/shared_channel.rs" in deps,"vmm.pt and SHM window")
           run_e4a=glue_code.split("pub fn run<K: Kernel>")[1].split("\npub fn call<")[0]
           steps_e4a=["let policy = K::cpu_policy(&mut g1, who);","let policy = call_group_policy(policy, matches!(frame.rax, THREAD_EXIT | THREAD_SELF | SET_TLS));",
-                     "table.open(who, || make_group(policy))","Ok(_) if policy.is_none() && frame.rax == THREAD_SPAWN => Err(Fault::Unavailable),",
+                     "open_group(table, who, policy)","Ok(_) if policy.is_none() && frame.rax == THREAD_SPAWN => Err(Fault::Unavailable),",
                      "table.trap(who, frame, fetched, &scratch, &walk)"]
           need(all(run_e4a.count(x)==1 for x in steps_e4a) and [run_e4a.index(x) for x in steps_e4a]==sorted(run_e4a.index(x) for x in steps_e4a)
-               and glue_code.count("call_group_policy(")==1 and kernel_glue.count("#[inline(never)]")==1,"empty policy rule")
+               and glue_code.count("call_group_policy(")==1 and kernel_glue.count("#[inline(never)]")==2 and "table.open(" not in run_e4a,"empty policy rule")
           need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
           print("STAGEE4A_WIRED rules=thread_proc states=4 offsets=20 selectors=2 vmm_pt=1 shm_lock_pt=4 shm_window=1 empty_policy=exit_self_tls")
           suite_e4a=root/"tests/robot-stability/thread_e4a_proc_model.rs"
@@ -1183,7 +1184,7 @@ jobs:
           live_4c1=glue_code.split('#[cfg(target_os = "uefi")]\npub(crate) mod live {\n')[1]
           need(all(live_4c1.count(h)==1 for h in hooks_4c1) and live_4c1.count("    use crate::thread_group::{Id, Op, Start};\n")==1 and "#[allow(dead_code)]" not in live_4c1
                and all(glue_code.count(n)==1 for n in ("kill_process_locked(","finish_exited_member_locked(","release_process_locked("))
-               and kernel_glue.count("#[inline(never)]")==1 and "alloc::" not in kernel_glue,"live group hooks")
+               and kernel_glue.count("#[inline(never)]")==2 and "alloc::" not in kernel_glue,"live group hooks")
           wake_head="\npub(crate) fn wake_key(key: WaitKey, count: u64) -> u64 {"
           need(waitq_code.count(wake_head)==1 and waitq_code.count("wake_key(")==1 and "#[allow(dead_code)]"+wake_head not in waitq_code
                and glue_code.count("crate::waitq::wake_key(")==1 and "wake_key(" not in proc_code,"wake_key called once, from the glue")
@@ -1360,7 +1361,7 @@ jobs:
           need(kernel_glue.count(".commit(")==1 and kernel_glue.count(".commit(who.pid, reservation, allocation)")==1
                and kernel_glue.count("Allocation::")==3 and kernel_glue.count("Allocation::NoFrame")==1 and not any(b in kernel_glue for b in ("pmm","alloc_frame","UserStack",".r9","vmm::walk("))
                and not any(b in glue_code for b in ("vmm::map_page","vmm::unmap_page","shootdown","lock_pt","free_run(","fa.free("))
-               and glue_code.count("crate::mm::")==3 and kernel_glue.count("#[inline(never)]")==1 and "alloc::" not in kernel_glue,"e5a glue names no frame or page-table write")
+               and glue_code.count("crate::mm::")==3 and kernel_glue.count("#[inline(never)]")==2 and "alloc::" not in kernel_glue,"e5a glue names no frame or page-table write")
           run_e5a=glue_code.split("pub fn run<K: Kernel>")[1].split("\npub fn call<")[0]
           ordered5(run_e5a,["let mut g1 = k.lock();","retired: K::take_retired_stack(&mut g1, who.pid, slot_tid),","drop(g1);","Route::Commit(reservation) => {"],"e5a take under G1")
           arm5=run_e5a.split("Route::Commit(reservation) => {")[1].split("Route::ProcessExit(code) => {")[0]
@@ -1549,7 +1550,7 @@ jobs:
           spawn5b=body5(proc_code,"pub(crate) fn spawn_user_thread_locked(")
           need(cold5b==2 and "alloc_tid" not in ready5b and "lock_sched" not in ready5b and "lock_sched" not in spawn5b
                and spawn5b.count("t.has_ctx = true;")==1 and "jump_user" not in spawn5b and spawn5b.count("t.fs_base = start.tls;")==1
-               and kernel_glue.count("#[inline(never)]")==1 and proc_code.count("thread_proc::")==2,"e5b cold paths in proc.rs")
+               and kernel_glue.count("#[inline(never)]")==2 and proc_code.count("thread_proc::")==2,"e5b cold paths in proc.rs")
           abandon5b=body5(adapter_code,"    pub fn abandon(&mut self, pid: u16, id: Id) -> bool {","\n    }\n")
           need("kill" not in abandon5b and abandon5b.count("let _ = e.group.exit(id, 0);")==1,"e5b F5 never seals")
           # E5b-r2 (review 1 SHOULD-1): the quota charges only a fresh run.
@@ -1557,8 +1558,13 @@ jobs:
           ordered5(put5b,["fresh: bool) -> bool {","if fresh {","if retained.saturating_add(record.run_pages) > RETAINED_STACK_FRAMES_MAX {","p.thread_stacks[i] = Some(record);"],"e5b-r2 quota charges fresh runs only")
           need(arm5b.count("if K::put_retired_stack(&mut g2, who.pid, plan.slot_tid, record, stack.fresh()) { None } else { Some(record) }")==1
                and glue_code.count("    fn fresh(self) -> bool {\n        matches!(self, Stack::FreshMapped(_))\n    }\n")==1,"e5b-r2 glue charges fresh runs only")
+          # E5b-r3 (S1 stack): the group is built in open_group, never inlined, so
+          # the scratch pages and a new group never share the frame of call.
+          need(glue_code.count("#[inline(never)]\nfn open_group(table: &mut Threads, who: Caller, policy: Option<GroupCpuPolicy>) -> Result<Id, Fault> {\n    table.open(who, || make_group(policy))\n}\n")==1 and glue_code.count("open_group(")==2
+               and run_e5b.count("match open_group(table, who, policy) {")==1 and "table.open(" not in run_e5b
+               and kernel_glue.count("#[inline(never)]")==2,"e5b-r3 group opened out of line")
           need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
-          print("STAGEE5B_WIRED commits=1 mapped=1 g2_locks=1 spawn_child=1 abandon_sites=2 wake_key_callers="+str(wake_callers),"cold="+str(cold5b),"quota=fresh_only")
+          print("STAGEE5B_WIRED commits=1 mapped=1 g2_locks=1 spawn_child=1 abandon_sites=2 wake_key_callers="+str(wake_callers),"cold="+str(cold5b),"quota=fresh_only","open=out_of_line")
           suite_e5b=root/"tests/robot-stability/thread_e5b_commit.rs"
           e5b_cases=names(read(suite_e5b).decode(),"",20)
           need(sorted(e5b_cases)==sorted(["test_e5b_spawn_allocates_outside_locks_commits_mapped_and_enqueues","test_e5b_f3_all_four_triggers_and_retired_reuse_accounting",
