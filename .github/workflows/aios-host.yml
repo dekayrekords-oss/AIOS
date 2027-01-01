@@ -2024,6 +2024,31 @@ jobs:
                          path=" ".join(s[0]+" "+nm[min(members[s[1]])][-60:]+":"+str(base[s[1]]) for s in steps)[3:],
                          sub=len(sub),sites=sum(len(G[m]["disp"]) for c in sub for m in members[c]),added=added,
                          fallthrough=sum(G[a]["fallthrough"] for a in starts),mid=sum(G[a]["mid"] for a in starts))
+              # Print-only diagnostics (Wider figures): never gated. Any error is kept
+              # as diag_error and printed as E1_DIAG_ERROR; no gated field is touched.
+              try:
+                  ap,k,c,arrow=[],K,rc,"->"
+                  while c is not None and len(ap)<400:
+                      ap.append((arrow,nm[min(members[c])],base[c],k))
+                      nx=pk[k][c]
+                      if nx is None:
+                          break
+                      if nx[0]=="d":
+                          c,arrow=nx[1],"->"
+                      else:
+                          k,c,arrow=k-1,nx[1],"=>"
+                  res["diag_all_path"]=ap
+                  ext=[]
+                  for t in sorted(globals().get("external",[])):
+                      hit=[a for a in starts if t in names_at[a]] or [a for a in starts if any(n.split(".llvm.")[0]==t for n in names_at[a])]
+                      a=hit[0] if hit else None
+                      if a is None or a not in comp:
+                          ext.append((t,None))
+                      else:
+                          ext.append((t,(deep[0][comp[a]],deep[K][comp[a]],int(any(disp[x] for x in closure([a],set()))),nm[a])))
+                  res["diag_external"]=ext
+              except Exception as exc:
+                  res["diag_error"]=type(exc).__name__+": "+str(exc)[:160]
               return res
           try:
               panic_gate=panic_measure()
@@ -2092,6 +2117,51 @@ jobs:
                            "unresolved=return_address: a direct call outside the code sections costs its return address only (count unresolved, each listed); a .s callee in neither the map nor the .s files fails the gate (unresolved_nowhere=0 gated, each listed as E1_PANIC_NOWHERE)",
                            "scope=thread_syscall: panic sites below the 43-46 root; the dispatch prefix is charged at its E1 maximum and its frames are cross-checked"]:
                   print("E1_PANIC_ASSUME "+pline,flush=True)
+              # Print-only (Wider figures): the all_paths chain, and E1 main with its calls
+              # outside the kernel crate charged at their link-map depth. Never gated.
+              try:
+                  if pg.get("diag_error"):
+                      raise RuntimeError(pg["diag_error"])
+                  dap=pg["diag_all_path"]
+                  print("E1_ALL_PATHS_PATH all_paths="+str(pg["all_paths"]),"chain_frames="+str(sum(f for _,_,f,_ in dap)),"nodes="+str(len(dap)),
+                        " ".join(("=>dyn(level "+str(lv+1)+") " if ar=="=>" else "-> ")+n[-70:]+":"+str(f) for ar,n,f,lv in dap)[3:],flush=True)
+                  xdeep={}
+                  for t,row in pg["diag_external"]:
+                      if row is None:
+                          print("E1_EXTERNAL_CALL callee="+t[-90:],"charged=8 link=missing real_nodyn=unknown real_dyn6=unknown",flush=True)
+                          continue
+                      d0,d6,dreach,lname=row
+                      xdeep[t]=(d0,d6)
+                      print("E1_EXTERNAL_CALL callee="+t[-90:],"charged=8","real_nodyn="+str(8+d0),"real_dyn6="+str(8+d6),"reaches_dispatch="+str(dreach),"link="+lname[-60:],flush=True)
+                  def e1_with(pick):
+                      memo={}
+                      for c0 in sorted(reach_from_root):
+                          work=[c0]
+                          while work:
+                              c=work[-1]
+                              if c in memo:
+                                  work.pop()
+                                  continue
+                              pend=[d for d in sorted(succ(c)) if d not in memo]
+                              if pend:
+                                  work.extend(pend)
+                                  continue
+                              work.pop()
+                              tail=8 if opaque(c) else 0
+                              for n in sccs[c]:
+                                  for t in funcs[n]["calls"]:
+                                      if t not in funcs:
+                                          tail=max(tail,8+pick(t))
+                              for d in succ(c):
+                                  tail=max(tail,8+memo[d])
+                              memo[c]=cost(c)+tail
+                      return entry_bytes+shim_bytes+lead+memo[root_c]
+                  miss=sum(1 for t,row in pg["diag_external"] if row is None)
+                  print("E1_MAIN_WITH_EXTERNAL main="+str(total),"nodyn="+str(e1_with(lambda t:xdeep[t][0] if t in xdeep else 0)),
+                        "dyn6="+str(e1_with(lambda t:xdeep[t][1] if t in xdeep else 0)),"externals="+str(len(pg["diag_external"])),"missing="+str(miss),
+                        "bound="+str(limit),"gated=0",flush=True)
+              except Exception as exc:
+                  print("E1_DIAG_ERROR "+type(exc).__name__+": "+str(exc)[:160]+" (print-only; no verdict changed)",flush=True)
           else:
               panic_gate["within"]=0
               print("E1_PANIC_STACK method="+pg["method"],"total=0 bound="+str(limit),"unbounded_edges=-1 main="+str(total),
