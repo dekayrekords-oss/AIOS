@@ -2335,7 +2335,7 @@ pub fn selftest() {
     let (th_passed, th_failed, th_skipped) = crate::thread_guest_test::run_all();
     passed += th_passed;
     failed += th_failed;
-    skipped += th_skipped;
+    skipped += th_skipped; #[cfg(meow_native_image)] native_guest_test::run_all(&mut passed, &mut failed, &mut skipped);
 
     crate::kprintln!(
         "[TEST:SUITE_COMPLETE] passed={} failed={} skipped={}",
@@ -2626,3 +2626,8 @@ fn parse_addr(w: &str) -> Option<u64> {
     let w = w.strip_prefix("0x").unwrap_or(w);
     u64::from_str_radix(w, 16).ok()
 }
+
+// Opt-in native C/C++ guest case; compiled only under cfg(meow_native_image).
+#[cfg(meow_native_image)]
+#[path = "native_guest_test.rs"]
+mod native_guest_test;

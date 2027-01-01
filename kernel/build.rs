@@ -16,4 +16,11 @@ fn main() {
     if dir.join("embedded/thread_smoke").is_file() {
         println!("cargo:rustc-cfg=thread_smoke_image");
     }
+    // Native C/C++ apps (sdk/native): embedded only when both ELFs were
+    // installed under embedded/native/ (a subdirectory, so the userspace
+    // freshness gate, which lists only regular files there, never sees them).
+    println!("cargo:rustc-check-cfg=cfg(meow_native_image)");
+    if dir.join("embedded/native/meow_c").is_file() && dir.join("embedded/native/meow_cpp").is_file() {
+        println!("cargo:rustc-cfg=meow_native_image");
+    }
 }

@@ -88,7 +88,7 @@ static PROGRAM_TABLE: [(&str, &[u8]); 34] = [
 ];
 
 /// Find a program by name.
-pub fn find(name: &str) -> Option<&'static [u8]> {
+#[cfg(not(meow_native_image))] pub fn find(name: &str) -> Option<&'static [u8]> {
     for (n, bytes) in PROGRAMS {
         if *n == name {
             return Some(bytes);
@@ -123,4 +123,29 @@ pub fn list_names() -> alloc::string::String {
         s.push_str(n);
     }
     s
+}
+
+// Native C/C++ apps built by `sdk/native/build.sh` and installed under
+// `kernel/embedded/native/`. Present only under `cfg(meow_native_image)`,
+// which `kernel/build.rs` sets when both ELFs exist; like `thread_smoke` they
+// stay out of `PROGRAMS`, so the listed inventory is unchanged.
+#[cfg(meow_native_image)]
+static MEOW_C: &[u8] = include_bytes!("../embedded/native/meow_c");
+
+#[cfg(meow_native_image)]
+static MEOW_CPP: &[u8] = include_bytes!("../embedded/native/meow_cpp");
+
+/// Find a program by name (native build: the table, `extra`, then the native apps).
+#[cfg(meow_native_image)]
+pub fn find(name: &str) -> Option<&'static [u8]> {
+    for (n, bytes) in PROGRAMS {
+        if *n == name {
+            return Some(bytes);
+        }
+    }
+    extra(name).or(match name {
+        "meow_c" => Some(MEOW_C),
+        "meow_cpp" => Some(MEOW_CPP),
+        _ => None,
+    })
 }
