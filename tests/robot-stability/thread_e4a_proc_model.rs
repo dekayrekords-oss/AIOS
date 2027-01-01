@@ -720,7 +720,7 @@ fn test_e4a_empty_cpu_policy_exit_self_and_set_tls_work_spawn_refused() {
     in_order(run_code, &[
         "let policy = K::cpu_policy(&mut g1, who);",
         "let policy = call_group_policy(policy, matches!(frame.rax, THREAD_EXIT | THREAD_SELF | SET_TLS));",
-        "table.open(who, || make_group(policy))",
+        "open_group(table, who, policy)",
         "Ok(_) if policy.is_none() && frame.rax == THREAD_SPAWN => Err(Fault::Unavailable),",
         "exit_op = table.retain_exit(who, frame);",
     ]);

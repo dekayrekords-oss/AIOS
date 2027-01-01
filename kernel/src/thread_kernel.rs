@@ -350,6 +350,15 @@ impl<K: Kernel> Walk for Pinned<'_, K> {
     }
 }
 
+/// Open the caller's group (Stage E5b-r3). Never inlined: a new group is
+/// built in this frame, apart from the scratch pages in the frame of `run`
+/// and `call`, under which the spawn's stack reclaim, shootdown and fatal
+/// paint run (the S1 stack bound).
+#[inline(never)]
+fn open_group(table: &mut Threads, who: Caller, policy: Option<GroupCpuPolicy>) -> Result<Id, Fault> {
+    table.open(who, || make_group(policy))
+}
+
 /// One 43-46 call. Registers never name the caller, a frame, an owner or a
 /// pin; r9 is not read.
 pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
@@ -380,7 +389,7 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
         let policy = K::cpu_policy(&mut g1, who);
         let policy = call_group_policy(policy, matches!(frame.rax, THREAD_EXIT | THREAD_SELF | SET_TLS));
         let table = K::threads(&mut g1);
-        let result = match table.open(who, || make_group(policy)) {
+        let result = match open_group(table, who, policy) {
             // A spawn never runs without a process CPU policy, group or not.
             Ok(_) if policy.is_none() && frame.rax == THREAD_SPAWN => Err(Fault::Unavailable),
             Ok(_) => {

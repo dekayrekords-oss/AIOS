@@ -542,7 +542,8 @@ fn test_e2_adapter_shadow_removed_guard() {
 /// its operation and member to its kernel thread under G1, after `trap`;
 /// `Route::ThreadExit` comes after `Done::Exit(code)`, takes no guard, drops
 /// the pin, then wakes the joiners and reports `Done::ThreadExit`, with no
-/// `todo!` or `unreachable!`.
+/// `todo!` or `unreachable!`. Stage E5b-r3: the group opens in the
+/// never-inlined `open_group`.
 #[test]
 fn test_e2_live_thread_exit_stashed_then_left_guard() {
     let code = code_only(GLUE);
@@ -551,7 +552,7 @@ fn test_e2_live_thread_exit_stashed_then_left_guard() {
         "let mut g1 = k.lock();",
         "let policy = K::cpu_policy(&mut g1, who);",
         "let table = K::threads(&mut g1);",
-        "table.open(who, || make_group(policy))",
+        "open_group(table, who, policy)",
         "exit_op = table.retain_exit(who, frame);",
         "table.trap(who, frame, fetched, &scratch, &walk)",
         "if result.is_err() || table.is_sealed(who.pid) {",
@@ -563,6 +564,11 @@ fn test_e2_live_thread_exit_stashed_then_left_guard() {
         "Done::ThreadExit(code)\n        }\n        Route::Refuse => {",
     ]);
     assert_eq!(run.matches(".release_exit_op(who.pid, op);").count(), 2);
+    // Stage E5b-r3: the group is opened out of line, the only call of the
+    // wrapper; `run` keeps no group in its frame.
+    once(&code, "#[inline(never)]\nfn open_group(table: &mut Threads, who: Caller, policy: Option<GroupCpuPolicy>) -> Result<Id, Fault> {\n    table.open(who, || make_group(policy))\n}\n");
+    assert_eq!(code.matches("open_group(").count(), 2);
+    assert!(!run.contains("table.open("));
     let g1 = once(run, "if result.is_err() || table.is_sealed(who.pid) {");
     let g1_end = once(run, "drop(g1);");
     for at in run.match_indices(".release_exit_op(who.pid, op);").map(|(i, _)| i) {
