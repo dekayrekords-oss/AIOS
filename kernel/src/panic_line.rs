@@ -9,6 +9,11 @@
 //! stands in its place. So no formatting dispatch, and no panic raised inside
 //! one, is reachable from the handler. Pure: no `crate::` paths, no `unsafe`,
 //! no indexing that can panic; host tests include this file directly.
+//!
+//! Stage E6a-2 r3: the same line writer, at a smaller capacity, builds the
+//! serial refusal notice and the `[LOCK:*]` diagnostics, so the lock and
+//! serial paths format nothing either (they closed the formatting cycle the
+//! panic-path bound charged six times).
 
 /// Bytes of the line: the fatal screen's message limit (512) plus one, so the
 /// screen still marks a line that did not fit.
@@ -21,16 +26,17 @@ pub const FMT_ELIDED: &[u8] = b"[fmt_elided]";
 /// line, which stays `PANIC_LINE_BYTES` long, so the screen marks it too.
 pub const TRUNCATED: &[u8] = b" [truncated]";
 
-/// A fixed line that stops at its capacity and remembers that it was cut.
-pub struct PanicLine {
-    buf: [u8; PANIC_LINE_BYTES],
+/// A fixed line of `N` bytes that stops at its capacity and remembers that
+/// it was cut.
+pub struct PanicLine<const N: usize = PANIC_LINE_BYTES> {
+    buf: [u8; N],
     len: usize,
     cut: bool,
 }
 
-impl PanicLine {
+impl<const N: usize> PanicLine<N> {
     pub const fn new() -> Self {
-        Self { buf: [0; PANIC_LINE_BYTES], len: 0, cut: false }
+        Self { buf: [0; N], len: 0, cut: false }
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
@@ -44,8 +50,8 @@ impl PanicLine {
         }
     }
 
-    pub fn push_decimal(&mut self, value: u32) {
-        let mut digits = [0u8; 10];
+    pub fn push_decimal(&mut self, value: u64) {
+        let mut digits = [0u8; 20];
         let mut used = 0;
         let mut rest = value;
         for slot in digits.iter_mut().rev() {
@@ -57,6 +63,14 @@ impl PanicLine {
             }
         }
         self.push(digits.get(digits.len() - used..).unwrap_or(&[]));
+    }
+
+    /// Two lowercase hex digits.
+    pub fn push_hex2(&mut self, value: u8) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let high = HEX.get(usize::from(value >> 4)).copied().unwrap_or(b'?');
+        let low = HEX.get(usize::from(value & 0xf)).copied().unwrap_or(b'?');
+        self.push(&[high, low]);
     }
 
     /// Mark a cut line: its last bytes become `TRUNCATED`.
@@ -85,9 +99,9 @@ pub fn render(line: &mut PanicLine, location: Option<(&str, u32, u32)>, message:
         line.push(b" at ");
         line.push(file.as_bytes());
         line.push(b":");
-        line.push_decimal(at_line);
+        line.push_decimal(u64::from(at_line));
         line.push(b":");
-        line.push_decimal(at_column);
+        line.push_decimal(u64::from(at_column));
     }
     line.push(b":\n");
     line.push(message.map_or(FMT_ELIDED, str::as_bytes));
