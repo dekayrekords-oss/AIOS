@@ -901,8 +901,17 @@ fn coexist_granted(argc: isize, argv: *const *const u8) -> isize {
         Err(c) => return c,
     };
 
-    if let Err(c) = verify_telemetry_ring(&telem_data_map, &telem_tail_map, None) {
-        return c;
+    // The projector may already have consumed any prefix, including all
+    // 16 records. Audit the completed first batch without taking its tail.
+    if let Err(error) = aios_bus::m1::audit_retained_telemetry(&mut telem_pub, TICK_DONE) {
+        use aios_bus::m1::TelemetryAuditError::*;
+        return match error {
+            Schema => 10,
+            Gap => 11,
+            Payload => 12,
+            Record => 13,
+            Read => 14,
+        };
     }
 
     // Give `m1_ai_worker` a 10 ms quiet window after observing `plant.tick = 16`

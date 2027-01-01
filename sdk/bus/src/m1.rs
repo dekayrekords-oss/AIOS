@@ -281,6 +281,64 @@ impl M1TelemetryRecord {
     }
 }
 
+/// A failure in the controller's post-run telemetry check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TelemetryAuditError {
+    Schema,
+    Gap,
+    Payload,
+    Record,
+    Read,
+}
+
+/// Inspect the entire first batch after its sole publisher has stopped writing.
+/// The world projector owns the live SPSC tail. Its reads advance the tail but
+/// never erase a slot. Before the first wrap, tick n must still be in slot n
+/// with sequence n + 1, even if the projector has drained the whole batch.
+/// A longer run needs a separate recorder, not a partial replay of this ring.
+pub fn audit_retained_telemetry(
+    publisher: &mut crate::ring::Publisher,
+    ticks: u64,
+) -> Result<(), TelemetryAuditError> {
+    use crate::header::SlotRead;
+    use TelemetryAuditError::*;
+
+    let data = publisher.region();
+    let layout = data.layout();
+    if layout.schema_id != TELEMETRY_SCHEMA_ID || layout.schema_version != SCHEMA_VERSION {
+        return Err(Schema);
+    }
+    if ticks == 0 || ticks > publisher.capacity() || data.head() != ticks {
+        return Err(Gap);
+    }
+    if publisher.tail_region().tail() > ticks {
+        return Err(Read);
+    }
+    let mut payload = [0u8; M1TelemetryRecord::BYTES];
+    // Capacity is a u32 slot count. The bound above makes this cast exact.
+    for tick in 0..ticks {
+        let slot = data.read_slot(tick as u32, &mut payload).map_err(|_| Read)?;
+        let SlotRead::Sample(info) = slot else {
+            return Err(Read);
+        };
+        if info.seq != tick + 1 {
+            return Err(Gap);
+        }
+        if info.len != payload.len() {
+            return Err(Payload);
+        }
+        let rec = M1TelemetryRecord::from_bytes(&payload).map_err(|_| Payload)?;
+        if rec.tick != tick
+            || rec.publish_ns < rec.wakeup_ns
+            || rec.publish_ns != info.stamp_ns
+            || rec.trace_id != info.trace_id
+        {
+            return Err(Record);
+        }
+    }
+    Ok(())
+}
+
 /// Bus time in nanoseconds. The user-target clock is
 /// [`crate::sys::clock_ns`], whose signature is `fn clock_ns() -> u64`
 /// (monotonic nanoseconds since boot, 0 before TSC calibration). Host tests
@@ -585,6 +643,130 @@ mod tests {
             trace_id: 0xAABB,
             flags: 0x3,
             _pad: 0,
+        }
+    }
+
+    fn with_telemetry_ring(f: impl FnOnce(&mut crate::RingPublisher, &crate::RingSubscriber)) {
+        let mut data_buf = Aligned::<8192>::new();
+        let mut tail_buf = Aligned::<4096>::new();
+        let config = topic_config(TOPIC_TELEMETRY).unwrap();
+        // One producer, one consumer. Both mappings outlive their raw views.
+        unsafe {
+            let data = Region::init(data_buf.0.as_mut_ptr(), 8192, config).unwrap();
+            let tail = crate::TailRegion::init(tail_buf.0.as_mut_ptr(), 4096).unwrap();
+            let mut producer = crate::RingPublisher::new(data, tail).unwrap();
+            let projector = crate::RingSubscriber::new(data, tail).unwrap();
+            f(&mut producer, &projector);
+        }
+    }
+
+    fn publish_tick(writer: &mut crate::RingPublisher, tick: u64) {
+        let rec = M1TelemetryRecord {
+            tick,
+            ..telemetry()
+        };
+        let mut bytes = [0; M1TelemetryRecord::BYTES];
+        rec.to_bytes(&mut bytes).unwrap();
+        writer.publish(&bytes, rec.publish_ns, rec.trace_id).unwrap();
+    }
+
+    #[test]
+    fn retained_telemetry_preserves_every_projector_prefix() {
+        use TelemetryAuditError::Gap;
+
+        for consumed in 0..=16 {
+            with_telemetry_ring(|writer, projector| {
+                assert_eq!(writer.capacity(), 16);
+                let mut bytes = [0; M1TelemetryRecord::BYTES];
+                let read_tick = |tick, bytes: &mut [u8]| {
+                    let crate::RingRead::Sample(info) = projector.read(bytes).unwrap() else {
+                        panic!("missing projector record");
+                    };
+                    assert_eq!(info.dropped, 0);
+                    assert_eq!(M1TelemetryRecord::from_bytes(bytes).unwrap().tick, tick);
+                };
+                for tick in 0..16 {
+                    publish_tick(writer, tick);
+                    if tick < consumed {
+                        read_tick(tick, &mut bytes);
+                    }
+                }
+                let tail = projector.tail_region();
+                assert_eq!(tail.tail(), consumed);
+                let before = (tail.tail(), tail.notify(), writer.region().notify());
+                assert_eq!(audit_retained_telemetry(writer, 16), Ok(()));
+                assert_eq!((tail.tail(), tail.notify(), writer.region().notify()), before);
+                for tick in consumed..16 {
+                    read_tick(tick, &mut bytes);
+                }
+                assert_eq!(projector.read(&mut bytes), Ok(crate::RingRead::Empty));
+                assert_eq!(audit_retained_telemetry(writer, 16), Ok(()));
+                publish_tick(writer, 16);
+                assert_eq!(audit_retained_telemetry(writer, 16), Err(Gap));
+                assert_eq!(audit_retained_telemetry(writer, 17), Err(Gap));
+                read_tick(16, &mut bytes);
+            });
+        }
+    }
+
+    #[test]
+    fn retained_telemetry_rejects_corrupt_ring_state() {
+        use TelemetryAuditError::*;
+        for (seq, tail_pos, foreign, error) in [
+            (2, 0, false, Gap),
+            (1, 2, false, Read),
+            (1, 0, true, Schema),
+        ] {
+            let mut data_buf = Aligned::<8192>::new();
+            let mut tail_buf = Aligned::<4096>::new();
+            let mut config = topic_config(TOPIC_TELEMETRY).unwrap();
+            if foreign {
+                config.schema_id = PLANT_STATE_SCHEMA_ID;
+            }
+            let mut payload = [0; M1TelemetryRecord::BYTES];
+            let mut rec = telemetry();
+            rec.tick = 0;
+            rec.to_bytes(&mut payload).unwrap();
+            // Construct the broken fixture before transferring the only
+            // writer view. No subscriber or live producer races these writes.
+            unsafe {
+                let data = Region::init(data_buf.0.as_mut_ptr(), 8192, config).unwrap();
+                let tail = crate::TailRegion::init(tail_buf.0.as_mut_ptr(), 4096).unwrap();
+                data.write_sample(0, seq, rec.publish_ns, 0, rec.trace_id, &payload)
+                    .unwrap();
+                data.set_head(1);
+                tail.set_tail(tail_pos);
+                let mut writer = crate::RingPublisher::new(data, tail).unwrap();
+                assert_eq!(audit_retained_telemetry(&mut writer, 1), Err(error));
+            }
+        }
+    }
+
+    #[test]
+    fn retained_telemetry_rejects_missing_short_and_inconsistent_samples() {
+        use TelemetryAuditError::*;
+        with_telemetry_ring(|writer, _| {
+            assert_eq!(audit_retained_telemetry(writer, 0), Err(Gap));
+            publish_tick(writer, 0);
+            assert_eq!(audit_retained_telemetry(writer, 2), Err(Gap));
+            writer.publish(&[1], 1, 1).unwrap();
+            assert_eq!(audit_retained_telemetry(writer, 2), Err(Payload));
+        });
+        for bad in 0..4 {
+            with_telemetry_ring(|writer, _| {
+                let mut rec = telemetry();
+                rec.tick = if bad == 0 { 1 } else { 0 };
+                if bad == 1 {
+                    rec.wakeup_ns = rec.publish_ns + 1;
+                }
+                let mut bytes = [0; M1TelemetryRecord::BYTES];
+                rec.to_bytes(&mut bytes).unwrap();
+                let stamp = rec.publish_ns + u64::from(bad == 2);
+                let trace = rec.trace_id + u64::from(bad == 3);
+                writer.publish(&bytes, stamp, trace).unwrap();
+                assert_eq!(audit_retained_telemetry(writer, 1), Err(Record));
+                assert_eq!(writer.tail_region().tail(), 0);
+            });
         }
     }
 
