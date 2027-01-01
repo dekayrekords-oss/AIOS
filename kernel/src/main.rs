@@ -69,6 +69,8 @@ mod panic;
 mod percpu;
 mod proc;
 mod ring3_test;
+// Stage E6b guest battery: sibling threads of a real user process.
+mod thread_guest_test;
 mod scheduler;
 // The scheduler's pure rules. No `crate::` dependencies and no allocator, so
 // `xtask/src/sched_model_tests.rs` compiles the same file on the host and unit

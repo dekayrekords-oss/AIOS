@@ -1,0 +1,12 @@
+[package]
+name = "thread_smoke"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "thread_smoke"
+path = "src/main.rs"
+
+[dependencies]
+userlib = { path = "../userlib" }

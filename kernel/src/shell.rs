@@ -2330,6 +2330,13 @@ pub fn selftest() {
     failed += nv_failed;
     skipped += nv_skipped;
 
+    // Stage E6b: sibling threads of one user process, spawned with syscall
+    // 43. After the batteries above, so AP scheduling is on.
+    let (th_passed, th_failed, th_skipped) = crate::thread_guest_test::run_all();
+    passed += th_passed;
+    failed += th_failed;
+    skipped += th_skipped;
+
     crate::kprintln!(
         "[TEST:SUITE_COMPLETE] passed={} failed={} skipped={}",
         passed,
