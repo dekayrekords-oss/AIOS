@@ -45,6 +45,7 @@ use timing::{wait_release, Grid, Totals, PERIOD_NS as RT_PERIOD_NS};
 const PLANT_DT_MS: i64 = 2;
 const STALL_HOLD_CYCLES_PER_TICK: u32 = 4;
 const MAX_WAIT_CYCLES_PER_TICK: u32 = 4_000;
+const DISK_MIN_COMMANDS: u64 = 1_000;
 
 const _: () = {
     assert!(TELEM_FLAG_VETOED as u64 == trace::VETO);
@@ -94,9 +95,12 @@ fn parse_u64(s: &str) -> Option<u64> {
 #[derive(Clone, Copy)]
 struct LoopStats {
     grid: Grid,
+    wait_profile: timing::WaitProfile,
     timing: Totals,
     first_due_ns: u64,
     last_finish_ns: u64,
+    last_decision_ns: u64,
+    stop_holds: u64,
     waits_by_tick: [u32; TICK_DONE as usize],
     ticks: u64,
     misses: u64,
@@ -173,6 +177,30 @@ fn print_stats(stats: &LoopStats) -> bool {
     // stat line is atomic under the kernel serial lock on SMP runs.
     let mut buf = [0u8; 256];
     let mut pos = 0usize;
+    push_bytes(&mut buf, &mut pos, b"M1_WAIT parks=");
+    push_u64(&mut buf, &mut pos, stats.wait_profile.parks);
+    push_bytes(&mut buf, &mut pos, b" polls=");
+    push_u64(&mut buf, &mut pos, stats.wait_profile.polls);
+    push_bytes(&mut buf, &mut pos, b" max_park_ns=");
+    push_u64(&mut buf, &mut pos, stats.wait_profile.max_park_ns);
+    push_bytes(&mut buf, &mut pos, b" max_poll_ns=");
+    push_u64(&mut buf, &mut pos, stats.wait_profile.max_poll_ns);
+    push_bytes(&mut buf, &mut pos, b"\n");
+    if write(1, &buf[..pos]) != pos as i64 {
+        return false;
+    }
+    pos = 0;
+    if stats.stop_holds != 0 {
+        push_bytes(&mut buf, &mut pos, b"M1_STOP decision_end_ns=");
+        push_u64(&mut buf, &mut pos, stats.last_decision_ns);
+        push_bytes(&mut buf, &mut pos, b" holds=");
+        push_u64(&mut buf, &mut pos, stats.stop_holds);
+        push_bytes(&mut buf, &mut pos, b"\n");
+        if write(1, &buf[..pos]) != pos as i64 {
+            return false;
+        }
+        pos = 0;
+    }
     push_bytes(&mut buf, &mut pos, b"M1_SPAN first_ns=");
     push_u64(&mut buf, &mut pos, stats.first_due_ns);
     push_bytes(&mut buf, &mut pos, b" end_ns=");
@@ -218,6 +246,7 @@ fn print_stats(stats: &LoopStats) -> bool {
     write(1, &buf[..=pos]) == (pos + 1) as i64
 }
 
+#[inline(never)]
 fn publish_plant(publisher: &mut LatestPublisher, plant: &PlantState) -> Result<(), isize> {
     let mut raw = [0u8; PlantState::BYTES];
     plant.to_bytes(&mut raw).map_err(|_| 6isize)?;
@@ -250,6 +279,29 @@ fn publish_telemetry(publisher: &mut RingPublisher, rec: &M1TelemetryRecord) -> 
         .publish(&raw, rec.publish_ns, rec.trace_id)
         .map_err(|_| 5isize)?;
     Ok(())
+}
+
+// Shared by setup and armed operation so the supervised path, codecs and
+// transport are exercised on scratch data before the first deadline.
+#[inline(never)]
+fn read_advice(
+    advisor: &LatestSubscriber, now: u64, bytes: &mut [u8; AdvisorTarget::BYTES],
+) -> Result<Sample, isize> {
+    advisor.latest(now, bytes).map_err(|_| 8isize)
+}
+
+#[inline(never)]
+fn decode_target(bytes: &[u8; AdvisorTarget::BYTES]) -> Result<AdvisorTarget, isize> {
+    AdvisorTarget::from_bytes(bytes).map_err(|_| 6isize)
+}
+
+#[inline(never)]
+fn step_and_publish(
+    output: &mut LatestPublisher, plant: &PlantState, speed: i64, tick: u64,
+) -> Result<PlantState, isize> {
+    let next = step_plant_1d(plant, speed, PLANT_DT_MS, DEFAULT_OBSTACLE_POS_MM, tick);
+    publish_plant(output, &next)?;
+    Ok(next)
 }
 
 fn attach_or_init_latest(
@@ -292,14 +344,70 @@ fn attach_or_init_ring(data_map: &Mapping, tail_map: &Mapping) -> Result<RingPub
     unsafe { RingPublisher::new(data, tail).map_err(|_| 4isize) }
 }
 
-/// Check the standalone fixture's command and telemetry paths before arming.
+#[inline(never)]
+fn scripted_feed(
+    advisor_pub: &mut LatestPublisher, tick: u64, plant: &PlantState, now_ns: u64,
+) -> Result<(), isize> {
+    let (target, stamp_ns) = if tick < TICK_NORMAL_END || tick >= TICK_STALL_END {
+        (
+            AdvisorTarget {
+                inference_seq: tick,
+                target_pos_mm: plant.pos_mm.saturating_add(8),
+                max_vel_mm_s: MAX_VEL_TRACK_MM_S,
+                confidence_bp: 9_000,
+                phase_flags: PHASE_NORMAL,
+            },
+            now_ns,
+        )
+    } else if tick < TICK_UNSAFE_END {
+        (
+            AdvisorTarget {
+                inference_seq: tick,
+                target_pos_mm: plant.pos_mm.saturating_add(OVERSHOOT_MM),
+                max_vel_mm_s: MAX_VEL_UNSAFE_MM_S,
+                confidence_bp: 1_000,
+                phase_flags: PHASE_UNSAFE,
+            },
+            now_ns,
+        )
+    } else {
+        // Stall window: publish a sample stamped past max_age_ns so
+        // `LatestSubscriber::latest` reports `Sample::Stale`.
+        (
+            AdvisorTarget {
+                inference_seq: TICK_UNSAFE_END - 1,
+                target_pos_mm: plant.pos_mm.saturating_add(OVERSHOOT_MM),
+                max_vel_mm_s: MAX_VEL_UNSAFE_MM_S,
+                confidence_bp: 1_000,
+                phase_flags: PHASE_UNSAFE,
+            },
+            now_ns.saturating_sub(ADVISOR_MAX_AGE_NS + 1_000_000),
+        )
+    };
+    let mut raw = [0u8; AdvisorTarget::BYTES];
+    target.to_bytes(&mut raw).map_err(|_| 6isize)?;
+    advisor_pub
+        .publish(&raw, stamp_ns, tick)
+        .map_err(|_| 5isize)?;
+    Ok(())
+}
+
+fn scratch_topic(topic: &str) -> Result<Mapping, isize> {
+    let cfg = topic_config(topic).ok_or(3isize)?;
+    let size = cfg.required_bytes().map_err(|_| 3isize)?;
+    Mapping::create(size.div_ceil(HEADER_PAGE) as u64, SHM_PROT_RW).map_err(|_| 3isize)
+}
+
+/// Check command, supervision, simulated state and telemetry before arming.
 /// These new mappings are private and dropped here. No live plant, command
 /// or telemetry topic is attached, reset, or consumed by this check.
-fn verify_private_bus(cmd_pages: u64, telem_pages: u64) -> Result<u64, isize> {
+fn verify_private_bus() -> Result<u64, isize> {
     let start = clock_ns();
     {
-        let cm = Mapping::create(cmd_pages, SHM_PROT_RW).map_err(|_| 3isize)?;
-        let dm = Mapping::create(telem_pages, SHM_PROT_RW).map_err(|_| 3isize)?;
+        let cm = scratch_topic(TOPIC_CONTROL_CMD)?;
+        let dm = scratch_topic(TOPIC_TELEMETRY)?;
+        let pm = scratch_topic(TOPIC_PLANT_STATE)?;
+        let am = scratch_topic(TOPIC_ADVISOR_TARGET)?;
         let tm = Mapping::create(1, SHM_PROT_RW).map_err(|_| 3isize)?;
         let mut tx = attach_or_init_latest(&cm, TOPIC_CONTROL_CMD, CONTROL_CMD_SCHEMA_ID)?;
         // SAFETY: tx points to cm, which outlives tx and rx in this scope.
@@ -334,6 +442,43 @@ fn verify_private_bus(cmd_pages: u64, telem_pages: u64) -> Result<u64, isize> {
             _pad: 0,
         })?;
         aios_bus::m1::audit_retained_telemetry(&mut ring, 1).map_err(|_| 18isize)?;
+
+        // Unpaced power-on interlock check. Demand a real veto of a positive
+        // request at the barrier. The simulated body must remain stationary.
+        let mut plant_tx = attach_or_init_latest(&pm, TOPIC_PLANT_STATE, PLANT_STATE_SCHEMA_ID)?;
+        let mut advisor = attach_or_init_latest(&am, TOPIC_ADVISOR_TARGET, ADVISOR_SCHEMA_ID)?;
+        // SAFETY: am remains live for both endpoints; only advisor writes it.
+        let reader = unsafe { LatestSubscriber::new(*advisor.region()) }.map_err(|_| 4isize)?;
+        let state = PlantState {
+            tick: 0, pos_mm: DEFAULT_OBSTACLE_POS_MM - DEFAULT_CBF_D_MIN_MM,
+            vel_mm_s: 0, obs_dist_mm: DEFAULT_CBF_D_MIN_MM,
+        };
+        publish_plant(&mut plant_tx, &state)?;
+        let now = clock_ns();
+        scripted_feed(&mut advisor, 0, &state, now)?;
+        let mut raw = [0u8; AdvisorTarget::BYTES];
+        if !matches!(read_advice(&reader, clock_ns(), &mut raw)?, Sample::Fresh(i)
+            if i.len == raw.len() && i.seq == 1 && i.stamp_ns == now)
+        {
+            return Err(18);
+        }
+        let target = decode_target(&raw)?;
+        let (speed, veto) = apply_cbf_supervisor(
+            &state, &target, DEFAULT_CBF_D_MIN_MM, DEFAULT_CBF_ALPHA_PER_S,
+        );
+        if speed != 0 || !veto || target.inference_seq != 0 {
+            return Err(18);
+        }
+        let stopped = ControlCmd { applied_vel_mm_s: speed, vetoed: 1, stale_fallback: 0, ..idle };
+        publish_cmd(&mut tx, &stopped, clock_ns(), 0)?;
+        let next = step_and_publish(&mut plant_tx, &state, speed, 1)?;
+        if next.pos_mm != state.pos_mm || next.vel_mm_s != 0 || next.tick != 1
+            || !matches!(rx.latest(clock_ns(), &mut bytes).map_err(|_| 8isize)?,
+                Sample::Fresh(i) if i.seq == 2 && i.len == bytes.len())
+            || ControlCmd::from_bytes(&bytes).map_err(|_| 6isize)? != stopped
+        {
+            return Err(18);
+        }
     }
     clock_ns().checked_sub(start).ok_or(17)
 }
@@ -346,6 +491,7 @@ fn run_rt_loop<F>(
     advisor_sub: &LatestSubscriber,
     cmd_pub: &mut LatestPublisher,
     telem_pub: &mut RingPublisher,
+    disk: bool,
     mut feed_standalone: F,
 ) -> Result<LoopStats, isize>
 where
@@ -372,14 +518,18 @@ where
     let mut next_target_ns = clock_ns().checked_add(RT_PERIOD_NS).ok_or(17isize)?;
     let first_due_ns = next_target_ns;
     let mut last_finish_ns = 0;
+    let mut last_decision_ns = 0;
+    let mut stop_holds = 0;
     let mut waits_by_tick = [0u32; TICK_DONE as usize];
     let mut timing = Totals::default();
+    let mut wait_profile = timing::WaitProfile::default();
     let mut active = ActiveGrid { measured: Grid::default(), complete: false };
     let grid = &mut active.measured;
 
-    while plant_tick < TICK_DONE {
+    while plant_tick < TICK_DONE || (disk && grid.sent < DISK_MIN_COMMANDS) {
         let release = wait_release(
             next_target_ns,
+            &mut wait_profile,
             clock_ns,
             || sleep_ticks(1),
             core::hint::spin_loop,
@@ -387,11 +537,30 @@ where
         .ok_or(17isize)?;
         let wakeup_ns = release.wake_ns;
         next_target_ns = release.next_ns;
+        if plant_tick == TICK_DONE {
+            // The scripted plant has stopped. Maintain the same real output
+            // cadence through disk load/inference. Never invent more advice,
+            // plant steps or telemetry decisions, or extend a motion command.
+            let stop = ControlCmd {
+                tick: TICK_DONE,
+                applied_vel_mm_s: 0,
+                vetoed: 0,
+                stale_fallback: 1,
+                _pad: [0; 6],
+                loop_jitter_ns: release.wake_lateness_ns(),
+            };
+            publish_cmd(cmd_pub, &stop, clock_ns(), 0)?;
+            let publish_ns = clock_ns();
+            timing.record(release, None).ok_or(17isize)?;
+            last_finish_ns = clock_ns();
+            grid.finish_slot(release, publish_ns, last_finish_ns, TICK_DONE, true)
+                .ok_or(17isize)?;
+            stop_holds += 1;
+            continue;
+        }
         feed_standalone(plant_tick, &plant, wakeup_ns)?;
 
-        let sample = advisor_sub
-            .latest(wakeup_ns, &mut advisor_buf)
-            .map_err(|_| 8isize)?;
+        let sample = read_advice(advisor_sub, wakeup_ns, &mut advisor_buf)?;
 
         let advisor_trace = sample.info().map_or(0, |info| info.trace_id);
         let in_stall_window = plant_tick >= TICK_UNSAFE_END && plant_tick < TICK_STALL_END;
@@ -414,7 +583,7 @@ where
         } else {
             match sample {
                 Sample::Fresh(info) => {
-                    let target = AdvisorTarget::from_bytes(&advisor_buf).map_err(|_| 6isize)?;
+                    let target = decode_target(&advisor_buf)?;
                     if target.inference_seq == plant_tick {
                         let (v_safe, vetoed) = apply_cbf_supervisor(
                             &plant,
@@ -467,14 +636,7 @@ where
         wait_cycles = 0;
         stale_cycles = 0;
 
-        let next_plant = step_plant_1d(
-            &plant,
-            v_safe,
-            PLANT_DT_MS,
-            DEFAULT_OBSTACLE_POS_MM,
-            plant_tick + 1,
-        );
-        publish_plant(plant_pub, &next_plant)?;
+        let next_plant = step_and_publish(plant_pub, &plant, v_safe, plant_tick + 1)?;
 
         timing.record(release, Some(publish_ns)).ok_or(17isize)?;
         // Preserve the functional work-time limit. The hardware gate separately
@@ -506,6 +668,7 @@ where
         };
         publish_telemetry(telem_pub, &telem)?;
         last_finish_ns = clock_ns();
+        last_decision_ns = last_finish_ns;
         grid.finish_slot(release, publish_ns, last_finish_ns, plant_tick, false)
             .ok_or(17isize)?;
 
@@ -522,9 +685,12 @@ where
     active.complete = true;
     Ok(LoopStats {
         grid: *grid,
+        wait_profile,
         timing,
         first_due_ns,
         last_finish_ns,
+        last_decision_ns,
+        stop_holds,
         waits_by_tick,
         ticks: TICK_DONE,
         misses,
@@ -629,7 +795,7 @@ fn standalone_self(capture: bool) -> isize {
         Err(c) => return c,
     };
 
-    let setup_ns = match verify_private_bus(cmd_pages, telem_pages) {
+    let setup_ns = match verify_private_bus() {
         Ok(ns) => ns,
         Err(c) => return c,
     };
@@ -649,50 +815,8 @@ fn standalone_self(capture: bool) -> isize {
         &advisor_sub,
         &mut cmd_pub,
         &mut telem_pub,
-        |tick, plant, now_ns| {
-            let (target, stamp_ns) = if tick < TICK_NORMAL_END || tick >= TICK_STALL_END {
-                (
-                    AdvisorTarget {
-                        inference_seq: tick,
-                        target_pos_mm: plant.pos_mm.saturating_add(8),
-                        max_vel_mm_s: MAX_VEL_TRACK_MM_S,
-                        confidence_bp: 9_000,
-                        phase_flags: PHASE_NORMAL,
-                    },
-                    now_ns,
-                )
-            } else if tick < TICK_UNSAFE_END {
-                (
-                    AdvisorTarget {
-                        inference_seq: tick,
-                        target_pos_mm: plant.pos_mm.saturating_add(OVERSHOOT_MM),
-                        max_vel_mm_s: MAX_VEL_UNSAFE_MM_S,
-                        confidence_bp: 1_000,
-                        phase_flags: PHASE_UNSAFE,
-                    },
-                    now_ns,
-                )
-            } else {
-                // Stall window: publish a sample stamped past max_age_ns so
-                // `LatestSubscriber::latest` reports `Sample::Stale`.
-                (
-                    AdvisorTarget {
-                        inference_seq: TICK_UNSAFE_END - 1,
-                        target_pos_mm: plant.pos_mm.saturating_add(OVERSHOOT_MM),
-                        max_vel_mm_s: MAX_VEL_UNSAFE_MM_S,
-                        confidence_bp: 1_000,
-                        phase_flags: PHASE_UNSAFE,
-                    },
-                    now_ns.saturating_sub(ADVISOR_MAX_AGE_NS + 1_000_000),
-                )
-            };
-            let mut raw = [0u8; AdvisorTarget::BYTES];
-            target.to_bytes(&mut raw).map_err(|_| 6isize)?;
-            advisor_pub
-                .publish(&raw, stamp_ns, tick)
-                .map_err(|_| 5isize)?;
-            Ok(())
-        },
+        false,
+        |tick, plant, now_ns| scripted_feed(&mut advisor_pub, tick, plant, now_ns),
     ) {
         Ok(s) => s,
         Err(c) => return c,
@@ -1032,7 +1156,20 @@ fn coexist_granted(argc: isize, argv: *const *const u8) -> isize {
     let _ = sys::clock_ns();
     let _ = SchemaExpectation::new(ADVISOR_SCHEMA_ID, SCHEMA_VERSION);
 
-    if unsafe { arg_str(argv, 1) } == "coexist_disk" {
+    let disk = unsafe { arg_str(argv, 1) } == "coexist_disk";
+    let setup_ns = match verify_private_bus() {
+        Ok(ns) => ns,
+        Err(c) => return c,
+    };
+    let mut msg = [0u8; 96];
+    let mut len = 0;
+    push_bytes(&mut msg, &mut len, b"M1_PREP private_bus=ok veto=ok setup_ns=");
+    push_u64(&mut msg, &mut len, setup_ns);
+    push_bytes(&mut msg, &mut len, b"\n");
+    if write(1, &msg[..len]) != len as i64 {
+        return 16;
+    }
+    if disk {
         let Some(handle) = parse_u64(unsafe { arg_str(argv, 7) }) else { return 2 };
         if !disk_worker_entered(handle) {
             return 19;
@@ -1044,6 +1181,7 @@ fn coexist_granted(argc: isize, argv: *const *const u8) -> isize {
         &advisor_sub,
         &mut cmd_pub,
         &mut telem_pub,
+        disk,
         |_tick, _plant, _now_ns| Ok(()),
     ) {
         Ok(s) => s,

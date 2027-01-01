@@ -836,7 +836,7 @@ fn test_gguf_inference_under_rt_load() -> Outcome {
     let worker_pid = match proc::spawn_with_grants_quotas_and_class(
         "m2_llm_worker",
         &[
-            "disk_live", "$0", "$1", "$2", "$3", "$4", "$5", "$6", "1", "$7",
+            "disk_run", "$0", "$1", "$2", "$3", "$4", "$5", "$6", "1", "$7", "live",
         ],
         &worker_grants,
         split.then_some(1u32),

@@ -599,7 +599,7 @@ fn run(
         Err(_) => return 5,
     };
     // Only the gated projector can write this new, initially empty topic.
-    // Defer disk_live's check until after its weight-loading timestamp.
+    // For disk_run with a live observer, timestamp the weight load first.
     let mut ctx_ns = 0;
     if live && !from_disk {
         let Some(stamp) = projected_stamp(&now) else { return 12 };
@@ -2737,19 +2737,30 @@ pub extern "C" fn prog_main(argc: isize, argv: *const *const u8) -> isize {
             0,
             mode == "live_run",
         ),
-        "disk_run" | "disk_live" if argc >= 8 && (mode == "disk_run" || argc == 11) => run(
-            parse_u64(unsafe { arg_str(argv, 2) }, 0),
-            parse_u64(unsafe { arg_str(argv, 3) }, 0),
-            parse_u64(unsafe { arg_str(argv, 4) }, 0),
-            parse_u64(unsafe { arg_str(argv, 5) }, 0),
-            parse_u64(unsafe { arg_str(argv, 6) }, 0),
-            parse_u64(unsafe { arg_str(argv, 7) }, 0),
-            parse_u64(unsafe { arg_str(argv, 8) }, 0),
-            parse_u64(unsafe { arg_str(argv, 9) }, 1),
-            true,
-            parse_u64(unsafe { arg_str(argv, 10) }, 0),
-            mode == "disk_live",
-        ),
+        "disk_run" if argc >= 8 => {
+            // Seven region handles, then optional count, metrics and "live".
+            // Only the concurrent disk test supplies the final flag.
+            if argc < 9 || argc > 12 {
+                return 2;
+            }
+            let arg = |i: usize, default| {
+                if i < argc as usize {
+                    parse_u64(unsafe { arg_str(argv, i) }, default)
+                } else {
+                    default
+                }
+            };
+            let metric = arg(10, 0);
+            let live = argc == 12;
+            if live && (metric == 0 || unsafe { arg_str(argv, 11) } != "live") {
+                return 2;
+            }
+            run(
+                arg(2, 0), arg(3, 0), arg(4, 0), arg(5, 0),
+                arg(6, 0), arg(7, 0), arg(8, 0), arg(9, 1),
+                true, metric, live,
+            )
+        }
         "verify" if argc >= 6 => verify(
             parse_u64(unsafe { arg_str(argv, 2) }, 0),
             parse_u64(unsafe { arg_str(argv, 3) }, 0),

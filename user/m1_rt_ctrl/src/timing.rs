@@ -6,12 +6,25 @@ pub const PERIOD_NS: u64 = 1_000_000;
 // A MEOW timer tick is 200 us. Park only while a full tick plus dispatch
 // margin fits. The final check uses the same monotonic clock as publication,
 // even when the scheduler or the virtual CPU returns after the target.
-const POLL_WINDOW_NS: u64 = 450_000;
+// Reserve a further 200 us (one timer interrupt) for the contested-core
+// case. A full 1 ms period still parks, allowing lower priorities to run.
+const POLL_WINDOW_NS: u64 = 650_000;
 const MAX_POLLS: u32 = 8_192;
 const MAX_PARKS: u32 = 64;
 
+/// Intervals between consecutive clock samples, including any intervening
+/// descheduling. A long poll gap can occur without calling the scheduler.
+#[derive(Clone, Copy, Default)]
+pub struct WaitProfile {
+    pub parks: u64,
+    pub polls: u64,
+    pub max_park_ns: u64,
+    pub max_poll_ns: u64,
+}
+
 pub fn wait_release(
     due: u64,
+    profile: &mut WaitProfile,
     mut clock: impl FnMut() -> u64,
     mut park: impl FnMut(),
     mut relax: impl FnMut(),
@@ -20,7 +33,8 @@ pub fn wait_release(
     let mut polls = 0;
     let mut parks = 0;
     while now < due {
-        if due - now > POLL_WINDOW_NS || polls == MAX_POLLS {
+        let parked = due - now > POLL_WINDOW_NS || polls == MAX_POLLS;
+        if parked {
             if parks == MAX_PARKS {
                 return None;
             }
@@ -31,8 +45,13 @@ pub fn wait_release(
             relax();
         }
         let observed = clock();
-        if observed < now {
-            return None;
+        let elapsed = observed.checked_sub(now)?;
+        if parked {
+            profile.parks += 1;
+            profile.max_park_ns = profile.max_park_ns.max(elapsed);
+        } else {
+            profile.polls += 1;
+            profile.max_poll_ns = profile.max_poll_ns.max(elapsed);
         }
         now = observed;
     }
@@ -84,6 +103,7 @@ impl Totals {
     /// None means the consumer woke but had no publishable decision.
     /// A skipped slot and a late response in the serviced slot are distinct.
     /// Completion exactly at the deadline satisfies the timing contract.
+    #[inline(never)]
     pub fn record(&mut self, release: Release, published_ns: Option<u64>) -> Option<()> {
         let mut next = *self;
         next.skipped = next.skipped.checked_add(release.skipped)?;
@@ -131,6 +151,7 @@ pub struct Overrun {
 
 impl Grid {
     /// Call only after the command bus confirms publication.
+    #[inline(never)]
     pub fn finish_slot(
         &mut self,
         release: Release,
@@ -200,19 +221,30 @@ mod tests {
     fn coarse_wait_preserves_a_fine_tail_and_never_returns_an_early_release() {
         let mut times = [100_000, 290_000, 550_000, 930_000, 999_999, 1_000_007].into_iter();
         let (mut parks, mut spins) = (0, 0);
-        let r = wait_release(PERIOD_NS, || times.next().unwrap(), || parks += 1, || spins += 1);
+        let mut profile = WaitProfile::default();
+        let r = wait_release(PERIOD_NS, &mut profile, || times.next().unwrap(), || parks += 1, || spins += 1);
         assert_eq!((parks, spins), (2, 3));
+        assert_eq!((profile.parks, profile.polls), (2, 3));
+        assert_eq!((profile.max_park_ns, profile.max_poll_ns), (260_000, 380_000));
         assert_eq!(r, Release::at(PERIOD_NS, 1_000_007));
-        let r = wait_release(PERIOD_NS, || PERIOD_NS, || panic!(), || panic!());
+        let r = wait_release(PERIOD_NS, &mut profile, || PERIOD_NS, || panic!(), || panic!());
         assert_eq!(r, Release::at(PERIOD_NS, PERIOD_NS));
+        let mut boundary = [349_999, 350_000, PERIOD_NS].into_iter();
+        let r = wait_release(PERIOD_NS, &mut profile, || boundary.next().unwrap(), || parks += 1, || spins += 1);
+        assert_eq!(r, Release::at(PERIOD_NS, PERIOD_NS));
+        assert_eq!((parks, spins), (3, 4));
+        assert_eq!((profile.parks, profile.polls), (3, 4));
+        assert_eq!((profile.max_park_ns, profile.max_poll_ns), (260_000, 650_000));
     }
 
     #[test]
     fn a_descheduled_waiter_cannot_rebase_its_deadline_or_hide_skips() {
         let mut clock = [0, 3_400_000].into_iter();
-        let r = wait_release(PERIOD_NS, || clock.next().unwrap(), || {}, || panic!()).unwrap();
+        let mut profile = WaitProfile::default();
+        let r = wait_release(PERIOD_NS, &mut profile, || clock.next().unwrap(), || {}, || panic!()).unwrap();
+        assert_eq!((profile.max_park_ns, profile.max_poll_ns), (3_400_000, 0));
         assert_eq!((r.skipped, r.next_ns, r.wake_lateness_ns()), (2, 4_000_000, 2_400_000));
-        let r = wait_release(PERIOD_NS, || 2_000_000, || panic!(), || panic!()).unwrap();
+        let r = wait_release(PERIOD_NS, &mut profile, || 2_000_000, || panic!(), || panic!()).unwrap();
         assert_eq!((r.skipped, r.next_ns), (1, 3_000_000));
     }
 
@@ -220,13 +252,13 @@ mod tests {
     fn nonadvancing_clocks_bound_both_polling_and_parking() {
         for start in [0, PERIOD_NS - 1] {
             let (mut parks, mut polls) = (0, 0);
-            let r = wait_release(PERIOD_NS, || start, || parks += 1, || polls += 1);
+            let r = wait_release(PERIOD_NS, &mut WaitProfile::default(), || start, || parks += 1, || polls += 1);
             assert_eq!(r, None);
             assert_eq!(parks, MAX_PARKS);
             assert_eq!(polls, if start == 0 { 0 } else { MAX_POLLS });
         }
         let mut backwards = [900_000, 899_999].into_iter();
-        assert_eq!(wait_release(PERIOD_NS, || backwards.next().unwrap(), || panic!(), || {}), None);
+        assert_eq!(wait_release(PERIOD_NS, &mut WaitProfile::default(), || backwards.next().unwrap(), || panic!(), || {}), None);
     }
 
     #[test]

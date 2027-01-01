@@ -109,6 +109,12 @@ fn exercise(at: u64, absent: u32) -> Outcome {
 fn exercise_with_tap(
     at: u64, absent: u32, tap: Option<&mut dyn FnMut(&[u8])>,
 ) -> Outcome {
+    exercise_mode(at, absent, tap, false)
+}
+
+fn exercise_mode(
+    at: u64, absent: u32, tap: Option<&mut dyn FnMut(&[u8])>, disk: bool,
+) -> Outcome {
     NOW.with(|now| now.set(BASE));
     DIAGNOSTICS.with(|out| out.borrow_mut().clear());
     let mut state = LatestPublisher::default();
@@ -117,7 +123,7 @@ fn exercise_with_tap(
     let advisor = LatestSubscriber::default();
     let mut attempts = [0; TICK_DONE as usize];
     let result = run_rt_loop(
-        &mut state, &advisor, &mut commands, &mut ring,
+        &mut state, &advisor, &mut commands, &mut ring, disk,
         |tick, plant, now| {
             let count = &mut attempts[tick as usize];
             *count += 1;
@@ -153,7 +159,9 @@ fn exercise_with_tap(
     let mut decisions = Vec::new();
     let mut slot = 0usize;
     let mut last_target = 0;
-    assert_eq!(commands.writes.len(), attempts.iter().map(|&n| n as usize).sum::<usize>());
+    let active_slots = attempts.iter().map(|&n| n as usize).sum::<usize>();
+    let expected = if disk && result.is_ok() { active_slots.max(1_000) } else { active_slots };
+    assert_eq!(commands.writes.len(), expected);
     for (tick, &attempt_count) in attempts.iter().enumerate() {
         for attempt in 1..=attempt_count {
             let publication = &commands.writes[slot];
@@ -175,12 +183,25 @@ fn exercise_with_tap(
             slot += 1;
         }
     }
+    assert_eq!(slot, active_slots);
+    for entry in &commands.writes[active_slots..] {
+        let cmd = ControlCmd::from_bytes(&entry.data).unwrap();
+        assert_eq!(entry.stamp, BASE + (slot as u64 + 1) * 1_000_000);
+        assert_eq!((cmd.tick, cmd.loop_jitter_ns, entry.trace_id), (16, 0, 0));
+        assert_eq!((cmd.applied_vel_mm_s, cmd.vetoed, cmd.stale_fallback), (0, 0, 1));
+        slot += 1;
+    }
     assert_eq!(slot, commands.writes.len());
     assert_eq!(decisions.len(), ring.writes.len());
     let holds = slot - decisions.len();
     let output = DIAGNOSTICS.with(|out| out.take());
     if let Ok(stats) = &result {
         assert!(output.is_empty());
+        assert_eq!(stats.stop_holds, (expected - active_slots) as u64);
+        assert_eq!(stats.last_decision_ns, BASE + active_slots as u64 * 1_000_000);
+        assert_eq!(stats.last_finish_ns, BASE + slot as u64 * 1_000_000);
+        assert_eq!((stats.wait_profile.parks, stats.wait_profile.polls), (slot as u64, 0));
+        assert_eq!((stats.wait_profile.max_park_ns, stats.wait_profile.max_poll_ns), (1_000_000, 0));
         assert_eq!((stats.grid.sent, stats.grid.holds), (slot as u64, holds as u64));
         assert_eq!(stats.timing.waits, holds as u64);
         assert_eq!((stats.grid.all.skipped, stats.grid.all.late_outputs), (0, 0));
@@ -305,6 +326,21 @@ mod boundary {
     #[test]
     fn normal_phases_and_recovery() {
         complete(2, 0);
+    }
+
+    #[test]
+    fn disk_stop_keeps_the_grid_without_replaying_decisions() {
+        for delay in [0, 871, 872, 873] {
+            let run = exercise_mode(2, delay, None, true);
+            let stats = run.result.unwrap();
+            assert_eq!(run.records.len(), 16);
+            assert_eq!((stats.ticks, stats.vetoes, stats.stale_fallbacks), (16, 4, 4));
+            assert_eq!(stats.grid.sent, (128 + u64::from(delay)).max(1_000));
+            assert_eq!(stats.stop_holds, 872u64.saturating_sub(u64::from(delay)));
+        }
+        let timed_out = exercise_mode(0, u32::MAX, None, true);
+        assert!(matches!(timed_out.result, Err(7)));
+        assert!(timed_out.records.is_empty());
     }
 
     #[test]
