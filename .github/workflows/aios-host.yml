@@ -2049,6 +2049,61 @@ jobs:
                   res["diag_external"]=ext
               except Exception as exc:
                   res["diag_error"]=type(exc).__name__+": "+str(exc)[:160]
+              # Print-only (probestack): the real bytes at every call to __rust_probestack
+              # and its own body, from this image. Own error key; never gated.
+              try:
+                  probe_a={a for a in starts if a in body and any(n.endswith("17___rust_probestack") or n=="__rust_probestack" for n in names_at[a])}
+                  psites=[]
+                  for a in starts:
+                      if a in probe_a or a not in body:
+                          continue
+                      seq=body[a]
+                      for i,(ad,tx) in enumerate(seq):
+                          pp=re.sub(r"\s*<[^>]*>","",tx.split("#")[0]).split(None,1)
+                          if pp and pp[0].lower()=="call" and len(pp)>1 and target_of(pp[1]) in probe_a:
+                              pre=[" ".join(x.lower().split()) for _,x in seq[:i]]
+                              pushes=8*sum(1 for x in pre if x.startswith("push"))
+                              movs=[x for x in pre if re.fullmatch(r"mov (?:eax|rax),(0x[0-9a-f]+|\d+)",x)]
+                              n_imm=int(movs[-1].split(",")[1],0) if movs else None
+                              nxt=" ".join(seq[i+1][1].lower().split()) if i+1<len(seq) else ""
+                              psites.append((nm[a],G[a]["frame"],hex(ad),[" ".join(x.split()) for _,x in seq[max(0,i-3):i]],[" ".join(x.split()) for _,x in seq[i+1:i+3]],
+                                             pushes,n_imm,int(nxt=="sub rsp,rax")))
+                  res["diag_probe_sites"]=psites
+                  res["diag_probe_disasm"]=[(nm[a],G[a]["frame"],[hex(ad)+": "+" ".join(x.split()) for ad,x in body[a][:64]]) for a in sorted(probe_a)]
+                  pbytes=[]
+                  for a in sorted(probe_a):
+                      seq=body[a]
+                      r=next((k for k,(_,x) in enumerate(seq) if x.split()[:1]==["ret"]),None)
+                      end=(seq[r+1][0] if r is not None and r+1<len(seq) else bounds[a])
+                      dump=sp.run(["objdump","-s","--start-address="+hex(a),"--stop-address="+hex(end),str(uplift)],capture_output=True,timeout=300)
+                      hx=""
+                      for line in dump.stdout.decode("utf-8","replace").splitlines():
+                          m=re.match(r"^ ([0-9a-fA-F]+) (.*)$",line)
+                          if m:
+                              hx+=m.group(2)[:35].split("  ")[0].replace(" ","")
+                      raw=bytes.fromhex(hx)[:end-a]
+                      pbytes.append((nm[a],hex(a),end-a,hashlib.sha256(raw).hexdigest(),raw.hex()))
+                  res["diag_probe_bytes"]=pbytes
+                  maplines=[l.strip() for l in read(smap).decode("utf-8","replace").splitlines() if "12DiagSpinLock" in l and "4lock" in l][:24]
+                  dsl={}
+                  for a,ns in names_at.items():
+                      for n in ns:
+                          if "12DiagSpinLock" in n and "4lock" in n:
+                              dsl.setdefault(hex(a),[]).append(n)
+                  res["diag_dsl"]=(maplines,dsl)
+                  pc={comp[a] for a in probe_a if a in comp}
+                  saved={c:base[c] for c in pc}
+                  try:
+                      for c in pc:
+                          base[c]=8
+                      d16,_,_,_=levels(T_rta,K)
+                  finally:
+                      for c,v in saved.items():
+                          base[c]=v
+                  se=[a for a in starts if any(n=="syscall_entry" for n in names_at[a])]
+                  res["diag_probe16_graph"]=(prefix+d16[K][rc],[(nm[a],deep[K][comp[a]],d16[K][comp[a]]) for a in se if a in comp])
+              except Exception as exc:
+                  res["diag_probe_error"]=type(exc).__name__+": "+str(exc)[:160]
               return res
           try:
               panic_gate=panic_measure()
@@ -2160,6 +2215,70 @@ jobs:
                   print("E1_MAIN_WITH_EXTERNAL main="+str(total),"nodyn="+str(e1_with(lambda t:xdeep[t][0] if t in xdeep else 0)),
                         "dyn6="+str(e1_with(lambda t:xdeep[t][1] if t in xdeep else 0)),"externals="+str(len(pg["diag_external"])),"missing="+str(miss),
                         "bound="+str(limit),"gated=0",flush=True)
+              except Exception as exc:
+                  print("E1_DIAG_ERROR "+type(exc).__name__+": "+str(exc)[:160]+" (print-only; no verdict changed)",flush=True)
+              # Print-only (probestack): E1 main with __rust_probestack charged at its
+              # real 16 (return address + pushed rbp), and each external's worst call site.
+              try:
+                  probe=[t for t,_ in pg["diag_external"] if t.endswith("17___rust_probestack") or t=="__rust_probestack"]
+                  p16=lambda pick:(lambda t:8 if t in probe else pick(t))
+                  print("E1_MAIN_WITH_EXTERNAL_PROBE16 main="+str(total),"nodyn="+str(e1_with(p16(lambda t:xdeep[t][0] if t in xdeep else 0))),
+                        "dyn6="+str(e1_with(p16(lambda t:xdeep[t][1] if t in xdeep else 0))),"probe="+(probe[0][-60:] if probe else "absent"),
+                        "probe_charge=16","bound="+str(limit),"gated=0",flush=True)
+                  order,seen=[],{root_c}
+                  stk=[(root_c,iter(sorted(succ(root_c))))]
+                  while stk:
+                      c,it=stk[-1]
+                      for d in it:
+                          if d not in seen:
+                              seen.add(d)
+                              stk.append((d,iter(sorted(succ(d)))))
+                              break
+                      else:
+                          stk.pop()
+                          order.append(c)
+                  dn={root_c:entry_bytes+shim_bytes+lead+cost(root_c)}
+                  for c in reversed(order):
+                      if c in dn:
+                          for d in succ(c):
+                              dn[d]=max(dn.get(d,-1),dn[c]+8+cost(d))
+                  for t,_ in pg["diag_external"]:
+                      w=max(((dn[c],min(sccs[c])) for c in dn for n in sccs[c] if t in funcs[n]["calls"]),default=None)
+                      if w is None:
+                          print("E1_EXTERNAL_WORST callee="+t[-70:],"caller=none",flush=True)
+                          continue
+                      d0=xdeep[t][0] if t in xdeep else None
+                      print("E1_EXTERNAL_WORST callee="+t[-70:],"caller="+w[1][-70:],"caller_bottom="+str(w[0]),
+                            "total="+(str(w[0]+8+d0) if d0 is not None else "unknown"),
+                            *(["total_probe16="+str(w[0]+16)] if t in probe else []),flush=True)
+              except Exception as exc:
+                  print("E1_DIAG_ERROR "+type(exc).__name__+": "+str(exc)[:160]+" (print-only; no verdict changed)",flush=True)
+              try:
+                  if pg.get("diag_probe_error"):
+                      raise RuntimeError(pg["diag_probe_error"])
+                  for pfn,pfr,pat,pbefore,pafter,ppush,pn,psub in pg["diag_probe_sites"]:
+                      print("E1_PROBE_SITE fn="+pfn[-70:],"frame="+str(pfr),"at="+pat,"push_bytes="+str(ppush),"mov_eax="+(str(pn) if pn is not None else "none"),
+                            "push_plus_n="+(str(ppush+pn) if pn is not None else "unknown"),"sub_rsp_rax_next="+str(psub),
+                            "before="+" | ".join(pbefore),"after="+" | ".join(pafter),flush=True)
+                  print("E1_PROBE_SITE_COUNT sites="+str(len(pg["diag_probe_sites"])),flush=True)
+                  for pfn,pfr,plines in pg["diag_probe_disasm"]:
+                      print("E1_PROBESTACK_DISASM fn="+pfn[-70:],"frame_charged="+str(pfr),"insns="+str(len(plines)),"| "+" | ".join(plines),flush=True)
+                  if not pg["diag_probe_disasm"]:
+                      print("E1_PROBESTACK_DISASM none",flush=True)
+                  for pfn,paddr,plen,psha,phex in pg["diag_probe_bytes"]:
+                      print("E1_PROBESTACK_BYTES fn="+pfn[-70:],"addr="+paddr,"len="+str(plen),"sha256="+psha,"hex="+phex,flush=True)
+                  pml,pdsl=pg["diag_dsl"]
+                  for pl in pml:
+                      print("E1_LINKMAP_DIAGSPINLOCK "+pl[:300],flush=True)
+                  for padr,pns in sorted(pdsl.items()):
+                      print("E1_LINKMAP_DIAGSPINLOCK_ADDR addr="+padr,"names="+str(len(pns)),"u="+str(int(any("12DiagSpinLocku" in n for n in pns))),
+                            "h="+str(int(any("12DiagSpinLockh" in n for n in pns))),flush=True)
+                  pall,pse=pg["diag_probe16_graph"]
+                  print("E1_ALL_PATHS_PROBE16 all_paths="+str(pg["all_paths"]),"all_paths_probe16="+str(pall),"gated=0",flush=True)
+                  for pfn,praw,p16 in pse:
+                      print("E1_PANIC_EXCLUDED_PROBE16 fn="+pfn[-70:],"depth="+str(praw),"depth_probe16="+str(p16),"gated=0",flush=True)
+                  if not pse:
+                      print("E1_PANIC_EXCLUDED_PROBE16 fn=syscall_entry missing gated=0",flush=True)
               except Exception as exc:
                   print("E1_DIAG_ERROR "+type(exc).__name__+": "+str(exc)[:160]+" (print-only; no verdict changed)",flush=True)
           else:
