@@ -421,36 +421,18 @@ fn test_rogue_ai_write_contained() -> Outcome {
         return Outcome::fail(name, reason);
     }
 
-    let rt_grants = regions.rt_grants();
-    let rt_pid = match proc::spawn_with_grants_affinity_and_class(
-        "m1_rt_ctrl",
-        &["coexist", "$0", "$1", "$2", "$3", "$4"],
-        &rt_grants,
-        Some(iso_bit),
-        proc::SchedClass::Rt,
-    ) {
-        Ok((pid, _)) => pid,
-        Err(e) => {
-            drop(regions);
-            if isolated {
-                let _ = proc::set_rt_isolated_cpus(0);
-            }
-            return Outcome::fail(name, e);
-        }
-    };
-
+    // Preload both peers on CPU0. The negative test waits for a command on
+    // this fixture's fresh channel before attempting the forbidden write.
     let ai_grants = regions.ai_grants();
     let ai_pid = match proc::spawn_with_grants_affinity_and_class(
         "m1_ai_worker",
         &["coexist", "$0", "$1"],
         &ai_grants,
-        None,
+        Some(1u32),
         proc::SchedClass::BestEffort,
     ) {
         Ok((pid, _)) => pid,
         Err(e) => {
-            let _ = proc::terminate(rt_pid, -9);
-            let _ = proc::wait(rt_pid);
             drop(regions);
             if isolated {
                 let _ = proc::set_rt_isolated_cpus(0);
@@ -462,16 +444,36 @@ fn test_rogue_ai_write_contained() -> Outcome {
     let rogue_grants = regions.cmd_ro_grant();
     let rogue_pid = match proc::spawn_with_grants_affinity_and_class(
         "m1_ai_worker",
-        &["rogue_write", "$0"],
+        &["rogue_live", "$0"],
         &rogue_grants,
-        None,
+        Some(1u32),
         proc::SchedClass::BestEffort,
     ) {
         Ok((pid, _)) => pid,
         Err(e) => {
-            let _ = proc::terminate(rt_pid, -9);
             let _ = proc::terminate(ai_pid, -9);
-            let _ = proc::wait(rt_pid);
+            let _ = proc::wait(ai_pid);
+            drop(regions);
+            if isolated {
+                let _ = proc::set_rt_isolated_cpus(0);
+            }
+            return Outcome::fail(name, e);
+        }
+    };
+
+    let rt_grants = regions.rt_grants();
+    let rt_pid = match proc::spawn_with_grants_affinity_and_class(
+        "m1_rt_ctrl",
+        &["coexist", "$0", "$1", "$2", "$3", "$4"],
+        &rt_grants,
+        Some(iso_bit),
+        proc::SchedClass::Rt,
+    ) {
+        Ok((pid, _)) => pid,
+        Err(e) => {
+            let _ = proc::terminate(rogue_pid, -9);
+            let _ = proc::terminate(ai_pid, -9);
+            let _ = proc::wait(rogue_pid);
             let _ = proc::wait(ai_pid);
             drop(regions);
             if isolated {
@@ -483,6 +485,7 @@ fn test_rogue_ai_write_contained() -> Outcome {
 
     regions.release_kernel_refs();
     let rogue_rc = proc::wait(rogue_pid);
+    let fault_reaped_ns = crate::syscall::clock_ns_now();
     let rt_rc = proc::wait(rt_pid);
     let ai_rc = proc::wait(ai_pid);
     let iso_cleared = !isolated || proc::set_rt_isolated_cpus(0);
@@ -493,6 +496,9 @@ fn test_rogue_ai_write_contained() -> Outcome {
          iso_cleared={iso_cleared} active=({active0}->{active1})"
     );
 
+    // An upper bound on the fault time. Compare with the preceding span;
+    // a retained latest command alone does not prove overlap.
+    crate::kprintln!("M1_FAULT reaped_ns={fault_reaped_ns}");
     if rogue_rc.is_some_and(|c| c < 0)
         && rt_rc == Some(0)
         && ai_rc == Some(0)

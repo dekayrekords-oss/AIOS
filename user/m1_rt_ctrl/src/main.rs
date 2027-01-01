@@ -96,6 +96,7 @@ struct LoopStats {
     grid: Grid,
     timing: Totals,
     first_due_ns: u64,
+    last_finish_ns: u64,
     waits_by_tick: [u32; TICK_DONE as usize],
     ticks: u64,
     misses: u64,
@@ -172,6 +173,15 @@ fn print_stats(stats: &LoopStats) -> bool {
     // stat line is atomic under the kernel serial lock on SMP runs.
     let mut buf = [0u8; 256];
     let mut pos = 0usize;
+    push_bytes(&mut buf, &mut pos, b"M1_SPAN first_ns=");
+    push_u64(&mut buf, &mut pos, stats.first_due_ns);
+    push_bytes(&mut buf, &mut pos, b" end_ns=");
+    push_u64(&mut buf, &mut pos, stats.last_finish_ns);
+    push_bytes(&mut buf, &mut pos, b"\n");
+    if write(1, &buf[..pos]) != pos as i64 {
+        return false;
+    }
+    pos = 0;
     push_bytes(&mut buf, &mut pos, b"m1: rt_ctrl ticks=");
     push_u64(&mut buf, &mut pos, stats.ticks);
     push_bytes(&mut buf, &mut pos, b" min_jitter_ns=");
@@ -217,6 +227,7 @@ fn publish_plant(publisher: &mut LatestPublisher, plant: &PlantState) -> Result<
     Ok(())
 }
 
+#[inline(never)]
 fn publish_cmd(
     publisher: &mut LatestPublisher,
     cmd: &ControlCmd,
@@ -231,6 +242,7 @@ fn publish_cmd(
     Ok(())
 }
 
+#[inline(never)]
 fn publish_telemetry(publisher: &mut RingPublisher, rec: &M1TelemetryRecord) -> Result<(), isize> {
     let mut raw = [0u8; M1TelemetryRecord::BYTES];
     rec.to_bytes(&mut raw).map_err(|_| 6isize)?;
@@ -280,6 +292,52 @@ fn attach_or_init_ring(data_map: &Mapping, tail_map: &Mapping) -> Result<RingPub
     unsafe { RingPublisher::new(data, tail).map_err(|_| 4isize) }
 }
 
+/// Check the standalone fixture's command and telemetry paths before arming.
+/// These new mappings are private and dropped here. No live plant, command
+/// or telemetry topic is attached, reset, or consumed by this check.
+fn verify_private_bus(cmd_pages: u64, telem_pages: u64) -> Result<u64, isize> {
+    let start = clock_ns();
+    {
+        let cm = Mapping::create(cmd_pages, SHM_PROT_RW).map_err(|_| 3isize)?;
+        let dm = Mapping::create(telem_pages, SHM_PROT_RW).map_err(|_| 3isize)?;
+        let tm = Mapping::create(1, SHM_PROT_RW).map_err(|_| 3isize)?;
+        let mut tx = attach_or_init_latest(&cm, TOPIC_CONTROL_CMD, CONTROL_CMD_SCHEMA_ID)?;
+        // SAFETY: tx points to cm, which outlives tx and rx in this scope.
+        let rx = unsafe { LatestSubscriber::new(*tx.region()) }.map_err(|_| 4isize)?;
+        let mut ring = attach_or_init_ring(&dm, &tm)?;
+        let idle = ControlCmd {
+            tick: 0,
+            applied_vel_mm_s: 0,
+            vetoed: 0,
+            stale_fallback: 1,
+            _pad: [0; 6],
+            loop_jitter_ns: 0,
+        };
+        let stamp = clock_ns();
+        publish_cmd(&mut tx, &idle, stamp, 0)?;
+        let published = clock_ns();
+        let mut bytes = [0; ControlCmd::BYTES];
+        let sample = rx.latest(published, &mut bytes).map_err(|_| 8isize)?;
+        if !matches!(sample, Sample::Fresh(i) if i.seq == 1 && i.stamp_ns == stamp
+            && i.trace_id == 0 && i.len == bytes.len())
+            || ControlCmd::from_bytes(&bytes).map_err(|_| 6isize)? != idle
+        {
+            return Err(18);
+        }
+        publish_telemetry(&mut ring, &M1TelemetryRecord {
+            tick: 0,
+            wakeup_ns: stamp,
+            publish_ns: published,
+            jitter_ns: 0,
+            trace_id: 0,
+            flags: TELEM_FLAG_STALE_FALLBACK,
+            _pad: 0,
+        })?;
+        aios_bus::m1::audit_retained_telemetry(&mut ring, 1).map_err(|_| 18isize)?;
+    }
+    clock_ns().checked_sub(start).ok_or(17)
+}
+
 /// Core periodic RT control loop shared by standalone and coexist modes.
 ///
 /// Zero heap allocations and zero IPC calls occur inside this function.
@@ -313,6 +371,7 @@ where
     let mut advisor_buf = [0u8; AdvisorTarget::BYTES];
     let mut next_target_ns = clock_ns().checked_add(RT_PERIOD_NS).ok_or(17isize)?;
     let first_due_ns = next_target_ns;
+    let mut last_finish_ns = 0;
     let mut waits_by_tick = [0u32; TICK_DONE as usize];
     let mut timing = Totals::default();
     let mut active = ActiveGrid { measured: Grid::default(), complete: false };
@@ -446,7 +505,8 @@ where
             _pad: 0,
         };
         publish_telemetry(telem_pub, &telem)?;
-        grid.finish_slot(release, publish_ns, clock_ns(), plant_tick, false)
+        last_finish_ns = clock_ns();
+        grid.finish_slot(release, publish_ns, last_finish_ns, plant_tick, false)
             .ok_or(17isize)?;
 
         jitter_samples[plant_tick as usize] = jitter_ns;
@@ -464,6 +524,7 @@ where
         grid: *grid,
         timing,
         first_due_ns,
+        last_finish_ns,
         waits_by_tick,
         ticks: TICK_DONE,
         misses,
@@ -568,7 +629,19 @@ fn standalone_self(capture: bool) -> isize {
         Err(c) => return c,
     };
 
+    let setup_ns = match verify_private_bus(cmd_pages, telem_pages) {
+        Ok(ns) => ns,
+        Err(c) => return c,
+    };
     if !capture {
+        let mut msg = [0u8; 96];
+        let mut len = 0;
+        push_bytes(&mut msg, &mut len, b"M1_READY mode=standalone private_bus=ok setup_ns=");
+        push_u64(&mut msg, &mut len, setup_ns);
+        push_bytes(&mut msg, &mut len, b"\n");
+        if write(1, &msg[..len]) != len as i64 {
+            return 16;
+        }
         out("m1: rt_ctrl mode=standalone\n");
     }
     let stats = match run_rt_loop(
@@ -807,6 +880,29 @@ fn init_granted(argc: isize, argv: *const *const u8) -> isize {
     0
 }
 
+/// The disk benchmark measures worker spawn, disk reads and inference. Its
+/// test-only latch is set at worker entry, before reading any weights. Never
+/// wait for a model response here or consult the latch once control starts.
+fn disk_worker_entered(handle: u64) -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    let Ok(metrics) = Mapping::map(handle, SHM_PROT_READ) else { return false };
+    if metrics.mapped_len() < 17 * 8 || metrics.base() as usize % 8 != 0 {
+        return false;
+    }
+    // SAFETY: this fresh page is held for the entire poll, word 16 is
+    // aligned and accessed only atomically. Words 0..16 belong to the model.
+    let flag = unsafe { &*metrics.base().cast::<AtomicU64>().add(16) };
+    let deadline = clock_ns().saturating_add(5_000_000_000);
+    for _ in 0..50_000 {
+        match flag.load(Ordering::Acquire) {
+            1 => return true,
+            0 if clock_ns() < deadline => sleep_ticks(1),
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Coexistence mode with granted handles:
 /// `coexist <plant_rw> <advisor_rd> [<cmd_rw> [<telem_data_rw> <telem_tail_rw>]]`
 fn coexist_granted(argc: isize, argv: *const *const u8) -> isize {
@@ -936,6 +1032,12 @@ fn coexist_granted(argc: isize, argv: *const *const u8) -> isize {
     let _ = sys::clock_ns();
     let _ = SchemaExpectation::new(ADVISOR_SCHEMA_ID, SCHEMA_VERSION);
 
+    if unsafe { arg_str(argv, 1) } == "coexist_disk" {
+        let Some(handle) = parse_u64(unsafe { arg_str(argv, 7) }) else { return 2 };
+        if !disk_worker_entered(handle) {
+            return 19;
+        }
+    }
     out("m1: rt_ctrl mode=coexist\n");
     let stats = match run_rt_loop(
         &mut plant_pub,
@@ -988,6 +1090,7 @@ pub extern "C" fn prog_main(argc: isize, argv: *const *const u8) -> isize {
         "trace" if argc == 2 => standalone_self(true),
         "init" => init_granted(argc, argv),
         "coexist" if argc >= 4 => coexist_granted(argc, argv),
+        "coexist_disk" if argc == 8 => coexist_granted(argc, argv),
         "coexist" => standalone_self(false),
         _ => 2,
     }

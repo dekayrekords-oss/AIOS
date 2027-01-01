@@ -124,6 +124,20 @@ fn emit_delta(
     pub_.publish(&raw, stamp, seq).is_ok()
 }
 
+fn wait_for_command(cmd: &LatestSubscriber) -> bool {
+    let deadline = clock_ns().saturating_add(5_000_000_000);
+    for _ in 0..50_000 {
+        if cmd.latest_seq() != 0 {
+            return true;
+        }
+        if clock_ns() >= deadline {
+            return false;
+        }
+        userlib::sleep_ticks(1);
+    }
+    false
+}
+
 fn run(
     plant_h: u64,
     cmd_h: u64,
@@ -133,6 +147,7 @@ fn run(
     delta_data_h: u64,
     delta_tail_h: u64,
     cycles: u64,
+    live: bool,
 ) -> isize {
     let plant = match unsafe {
         LatestSubscriber::open(
@@ -201,6 +216,12 @@ fn run(
     let mut stale_recoveries = 0u64;
     let mut telem_samples = 0u64;
 
+    // The coexecution fixture allocates a fresh, initially empty command
+    // channel. Do not emit any snapshots until the first measured output.
+    // Waiting is strictly on the observer side, never in the controller.
+    if live && !wait_for_command(&cmd) {
+        return 12;
+    }
     for cycle in 0..cycles {
         let stamp = clock_ns();
         let mut plant_raw = [0u8; PlantState::BYTES];
@@ -474,6 +495,7 @@ fn serve_two_turns(
     req_data_h: u64,
     req_tail_h: u64,
     metric_h: u64,
+    cmd_h: Option<u64>,
 ) -> isize {
     let delta_cfg = match topic_config(TOPIC_CONTEXT_DELTAS) {
         Some(c) => c,
@@ -505,6 +527,18 @@ fn serve_two_turns(
     };
     let turns_done = metric_va as *const u64;
 
+    // Open both stimulus rings before waiting so the worker can subscribe
+    // during preload. Only the coexecution test supplies the command grant.
+    if let Some(handle) = cmd_h {
+        let expected = SchemaExpectation::new(CONTROL_CMD_SCHEMA_ID, M1_VERSION);
+        let cmd = match unsafe { LatestSubscriber::open(handle, Some(expected)) } {
+            Ok(sub) => sub,
+            Err(_) => return 13,
+        };
+        if !wait_for_command(&cmd) {
+            return 13;
+        }
+    }
     if !emit_delta(&mut delta_pub, 101, clock_ns(), DELTA_GOAL, 0, 0, 0, b"m3-live-1") {
         return 10;
     }
@@ -554,7 +588,7 @@ pub extern "C" fn prog_main(argc: isize, argv: *const *const u8) -> isize {
             parse_u64(unsafe { arg_str(argv, 3) }, 0),
             parse_u64(unsafe { arg_str(argv, 4) }, 0),
         ),
-        "run" if argc >= 9 => run(
+        "run" | "live_run" if argc >= 9 && (mode == "run" || argc == 10) => run(
             parse_u64(unsafe { arg_str(argv, 2) }, 0),
             parse_u64(unsafe { arg_str(argv, 3) }, 0),
             parse_u64(unsafe { arg_str(argv, 4) }, 0),
@@ -563,18 +597,27 @@ pub extern "C" fn prog_main(argc: isize, argv: *const *const u8) -> isize {
             parse_u64(unsafe { arg_str(argv, 7) }, 0),
             parse_u64(unsafe { arg_str(argv, 8) }, 0),
             parse_u64(unsafe { arg_str(argv, 9) }, 8),
+            mode == "live_run",
         ),
         "check" if argc >= 5 => check(
             parse_u64(unsafe { arg_str(argv, 2) }, 0),
             parse_u64(unsafe { arg_str(argv, 3) }, 0),
             parse_u64(unsafe { arg_str(argv, 4) }, 0),
         ),
-        "serve2" if argc >= 7 => serve_two_turns(
+        "serve2" | "serve2_live" if argc >= 7 => serve_two_turns(
             parse_u64(unsafe { arg_str(argv, 2) }, 0),
             parse_u64(unsafe { arg_str(argv, 3) }, 0),
             parse_u64(unsafe { arg_str(argv, 4) }, 0),
             parse_u64(unsafe { arg_str(argv, 5) }, 0),
             parse_u64(unsafe { arg_str(argv, 6) }, 0),
+            if mode == "serve2_live" {
+                if argc < 8 {
+                    return 2;
+                }
+                Some(parse_u64(unsafe { arg_str(argv, 7) }, 0))
+            } else {
+                None
+            },
         ),
         "rogue_write" if argc >= 3 => rogue_write(parse_u64(unsafe { arg_str(argv, 2) }, 0)),
         _ => 2,

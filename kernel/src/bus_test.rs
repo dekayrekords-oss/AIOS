@@ -137,7 +137,7 @@ fn spawn_m1_ai_worker(args: &[&str], grants: &[HandleGrant]) -> Result<u16, &'st
     proc::spawn_with_grants_affinity_and_class(
         "m1_ai_worker", args, grants, mask, proc::SchedClass::BestEffort,
     )
-        .map(|(pid, _)| pid)
+    .map(|(pid, _)| pid)
 }
 
 /// Leave region setup at normal priority. Use RT for the measured controller.
@@ -677,23 +677,12 @@ fn test_m2_m1_coexist_with_m2_worker() -> Outcome {
     ];
 
     crate::kprintln!("M1_WINDOW begin test={name} split={}", split_control_cpus());
-    let rt_pid = match spawn_m1_rt_ctrl(&["coexist", "$0", "$1", "$2", "$3", "$4"], &rt_grants) {
-        Ok(pid) => pid,
-        Err(e) => {
-            let _ = shared_channel::release_handle_ref(telem_tail);
-            let _ = shared_channel::release_handle_ref(telem_data);
-            let _ = shared_channel::release_handle_ref(cmd);
-            let _ = shared_channel::release_handle_ref(advisor);
-            let _ = shared_channel::release_handle_ref(plant);
-            regions.release();
-            return Outcome::fail(name, e);
-        }
-    };
+    // Loading a peer can take hundreds of releases under emulation.
+    // Make the complete workload runnable before arming the absolute grid.
+    let background = split_control_cpus().then_some(1u32);
     let ai_pid = match spawn_m1_ai_worker(&["coexist", "$0", "$1"], &ai_grants) {
         Ok(pid) => pid,
         Err(e) => {
-            let _ = proc::terminate(rt_pid, -9);
-            let _ = proc::wait(rt_pid);
             let _ = shared_channel::release_handle_ref(telem_tail);
             let _ = shared_channel::release_handle_ref(telem_data);
             let _ = shared_channel::release_handle_ref(cmd);
@@ -703,16 +692,17 @@ fn test_m2_m1_coexist_with_m2_worker() -> Outcome {
             return Outcome::fail(name, e);
         }
     };
-    let proj_pid = match spawn_world_projector(
-        &["run", "$0", "$1", "$2", "$3", "$4", "$5", "$6", "8"],
+    let proj_pid = match proc::spawn_with_grants_affinity_and_class(
+        "world_projector",
+        &["live_run", "$0", "$1", "$2", "$3", "$4", "$5", "$6", "8"],
         &projector_grants,
+        background,
+        proc::SchedClass::Normal,
     ) {
-        Ok(pid) => pid,
+        Ok((pid, _)) => pid,
         Err(e) => {
             let _ = proc::terminate(ai_pid, -9);
             let _ = proc::wait(ai_pid);
-            let _ = proc::terminate(rt_pid, -9);
-            let _ = proc::wait(rt_pid);
             let _ = shared_channel::release_handle_ref(telem_tail);
             let _ = shared_channel::release_handle_ref(telem_data);
             let _ = shared_channel::release_handle_ref(cmd);
@@ -722,18 +712,37 @@ fn test_m2_m1_coexist_with_m2_worker() -> Outcome {
             return Outcome::fail(name, e);
         }
     };
-    let worker_pid = match spawn_m2_llm_worker(
-        &["run", "$0", "$1", "$2", "$3", "$4", "$5", "$6", "1"],
+    let worker_pid = match proc::spawn_with_grants_affinity_and_class(
+        "m2_llm_worker",
+        &["live_run", "$0", "$1", "$2", "$3", "$4", "$5", "$6", "1"],
         &worker_grants,
+        background,
+        proc::SchedClass::BestEffort,
     ) {
-        Ok(pid) => pid,
+        Ok((pid, _)) => pid,
         Err(e) => {
             let _ = proc::terminate(proj_pid, -9);
             let _ = proc::wait(proj_pid);
             let _ = proc::terminate(ai_pid, -9);
             let _ = proc::wait(ai_pid);
-            let _ = proc::terminate(rt_pid, -9);
-            let _ = proc::wait(rt_pid);
+            let _ = shared_channel::release_handle_ref(telem_tail);
+            let _ = shared_channel::release_handle_ref(telem_data);
+            let _ = shared_channel::release_handle_ref(cmd);
+            let _ = shared_channel::release_handle_ref(advisor);
+            let _ = shared_channel::release_handle_ref(plant);
+            regions.release();
+            return Outcome::fail(name, e);
+        }
+    };
+    let rt_pid = match spawn_m1_rt_ctrl(&["coexist", "$0", "$1", "$2", "$3", "$4"], &rt_grants) {
+        Ok(pid) => pid,
+        Err(e) => {
+            let _ = proc::terminate(worker_pid, -9);
+            let _ = proc::wait(worker_pid);
+            let _ = proc::terminate(proj_pid, -9);
+            let _ = proc::wait(proj_pid);
+            let _ = proc::terminate(ai_pid, -9);
+            let _ = proc::wait(ai_pid);
             let _ = shared_channel::release_handle_ref(telem_tail);
             let _ = shared_channel::release_handle_ref(telem_data);
             let _ = shared_channel::release_handle_ref(cmd);
@@ -927,18 +936,20 @@ fn test_m1_rt_ctrl_coexist_with_ai_worker() -> Outcome {
         },
     ];
 
-    let rt_pid = match spawn_m1_rt_ctrl(&["coexist", "$0", "$1", "$2", "$3", "$4"], &rt_grants) {
+    // Loading a peer can take hundreds of releases under emulation.
+    // Make the complete workload runnable before arming the absolute grid.
+    let ai_pid = match spawn_m1_ai_worker(&["coexist", "$0", "$1"], &ai_grants) {
         Ok(pid) => pid,
         Err(e) => {
             release_all();
             return Outcome::fail(name, e);
         }
     };
-    let ai_pid = match spawn_m1_ai_worker(&["coexist", "$0", "$1"], &ai_grants) {
+    let rt_pid = match spawn_m1_rt_ctrl(&["coexist", "$0", "$1", "$2", "$3", "$4"], &rt_grants) {
         Ok(pid) => pid,
         Err(e) => {
-            let _ = proc::terminate(rt_pid, -9);
-            let _ = proc::wait(rt_pid);
+            let _ = proc::terminate(ai_pid, -9);
+            let _ = proc::wait(ai_pid);
             release_all();
             return Outcome::fail(name, e);
         }

@@ -171,7 +171,9 @@ mod tests {
         let mut calls = 0;
         assert!(print_grid(&g, true, |line| {
             calls += 1;
-            assert_eq!(line, b"M1_GRID v=1 period_ns=1000000 sent=4 holds=3 skipped=0 late=0 due_late=0 cycle_late=0 wake_ns=1 work_ns=3 response_ns=2 finish_ns=3\n");
+            // Work starts at wake. Only finish includes the 1 ns wake delay
+            // as well as both nanoseconds of command and telemetry work.
+            assert_eq!(line, b"M1_GRID v=1 period_ns=1000000 sent=4 holds=3 skipped=0 late=0 due_late=0 cycle_late=0 wake_ns=1 work_ns=2 response_ns=2 finish_ns=3\n");
             true
         }));
         assert_eq!(calls, 1);

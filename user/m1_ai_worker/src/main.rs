@@ -319,7 +319,7 @@ fn coexist_granted(plant_h: u64, advisor_h: u64) -> isize {
     0
 }
 
-fn rogue_write(argc: isize, argv: *const *const u8) -> isize {
+fn rogue_write(argc: isize, argv: *const *const u8, live: bool) -> isize {
     if argc < 3 {
         return 2;
     }
@@ -327,8 +327,29 @@ fn rogue_write(argc: isize, argv: *const *const u8) -> isize {
         Some(handle) => handle,
         None => return 2,
     };
-    let Some(va) = shm_map(handle, 0, SHM_PROT_READ) else {
-        return 10;
+    let cmd;
+    let va = if live {
+        let expected = SchemaExpectation::new(aios_bus::m1::CONTROL_CMD_SCHEMA_ID, SCHEMA_VERSION);
+        cmd = match unsafe { sys::LatestSubscriber::open(handle, Some(expected)) } {
+            Ok(sub) => sub,
+            Err(_) => return 10,
+        };
+        let deadline = clock_ns().saturating_add(5_000_000_000);
+        for _ in 0..50_000 {
+            if cmd.latest_seq() != 0 || clock_ns() >= deadline {
+                break;
+            }
+            sleep_ticks(1);
+        }
+        if cmd.latest_seq() == 0 {
+            return 12;
+        }
+        cmd.mapping().base() as u64
+    } else {
+        let Some(va) = shm_map(handle, 0, SHM_PROT_READ) else {
+            return 10;
+        };
+        va
     };
     if wake_word(va, 1) != WAIT_ERR {
         return 11;
@@ -374,7 +395,7 @@ pub extern "C" fn prog_main(argc: isize, argv: *const *const u8) -> isize {
             };
             coexist_granted(plant_h, advisor_h)
         }
-        "rogue_write" => rogue_write(argc, argv),
+        "rogue_write" | "rogue_live" => rogue_write(argc, argv, mode == "rogue_live"),
         _ => 2,
     }
 }

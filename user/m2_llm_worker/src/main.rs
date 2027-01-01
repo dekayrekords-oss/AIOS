@@ -485,6 +485,52 @@ fn generate(
     ))
 }
 
+// Emit a single record only after generating the response. Decimal u64s
+// require at most 20 bytes each, so this also fits at u64::MAX.
+fn report_live_model(disk: bool, snapshot: u64, start: u64, end: u64) -> bool {
+    let mut line = [0u8; 112];
+    let mut n = 0;
+    for (label, mut v) in [
+        (if disk { "M1_DISK ctx_ns=" } else { "M1_MODEL ctx_ns=" }, snapshot),
+        (" start_ns=", start),
+        (" end_ns=", end),
+    ] {
+        line[n..n + label.len()].copy_from_slice(label.as_bytes());
+        n += label.len();
+        let first = n;
+        loop {
+            line[n] = b'0' + (v % 10) as u8;
+            n += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        line[first..n].reverse();
+    }
+    line[n] = b'\n';
+    userlib::write(1, &line[..=n]) == (n + 1) as i64
+}
+
+fn projected_stamp(now: &LatestSubscriber) -> Option<u64> {
+    let deadline = clock_ns().saturating_add(5_000_000_000);
+    let mut raw = [0u8; ContextSnapshot::BYTES];
+    for _ in 0..50_000 {
+        if clock_ns() >= deadline {
+            break;
+        }
+        if now.latest_seq() != 0 {
+            let info = now.latest(clock_ns(), &mut raw).ok()?.info()?;
+            let ctx = ContextSnapshot::from_bytes(&raw).ok()?;
+            return (info.len == raw.len() && ctx.seq != 0 && ctx.seq == info.trace_id
+                && ctx.stamp_ns != 0 && ctx.stamp_ns == info.stamp_ns)
+                .then_some(ctx.stamp_ns);
+        }
+        sleep_ticks(1);
+    }
+    None
+}
+
 fn run(
     now_h: u64,
     delta_data_h: u64,
@@ -496,7 +542,26 @@ fn run(
     requests: u64,
     from_disk: bool,
     metric_h: u64,
+    live: bool,
 ) -> isize {
+    // The disk fixture starts its clock just before spawning this ELF.
+    // Announce entry before any disk I/O, not after successful inference.
+    let launch_map = if live && from_disk {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        let Ok(m) = Mapping::map(metric_h, SHM_PROT_RW) else { return 9 };
+        if m.mapped_len() < (KV_METRIC_WORDS + 1) * 8 || m.base() as usize % 8 != 0 {
+            return 9;
+        }
+        // SAFETY: word 16 is aligned in the mapped page and disjoint from
+        // all 16 ordinary metrics. The controller only does atomic loads.
+        let ready = unsafe { &*m.base().cast::<AtomicU64>().add(KV_METRIC_WORDS) };
+        if ready.compare_exchange(0, 1, Ordering::Release, Ordering::Relaxed).is_err() {
+            return 9;
+        }
+        Some(m)
+    } else {
+        None
+    };
     let now_cfg = match topic_config(TOPIC_CONTEXT_NOW) {
         Some(c) => c,
         None => return 3,
@@ -533,6 +598,13 @@ fn run(
         Ok(s) => s,
         Err(_) => return 5,
     };
+    // Only the gated projector can write this new, initially empty topic.
+    // Defer disk_live's check until after its weight-loading timestamp.
+    let mut ctx_ns = 0;
+    if live && !from_disk {
+        let Some(stamp) = projected_stamp(&now) else { return 12 };
+        ctx_ns = stamp;
+    }
     let mut delta_raw = [0u8; ContextDelta::BYTES];
     let mut delta_tokens = 0usize;
     while let Ok(read) = deltas.read(&mut delta_raw) {
@@ -614,7 +686,11 @@ fn run(
     // Map the metric region ONCE for the whole run: Mapping::drop closes
     // the granted handle, so re-mapping per request would fail from the
     // second request on ("handle not allocated").
-    let metric_map = if metric_h != 0 {
+    let metric_map = if let Some(m) = launch_map {
+        let Some(stamp) = projected_stamp(&now) else { return 12 };
+        ctx_ns = stamp;
+        Some(m)
+    } else if metric_h != 0 {
         match Mapping::map(metric_h, SHM_PROT_RW) {
             Ok(m) => Some(m),
             Err(_) => return 9,
@@ -654,6 +730,7 @@ fn run(
         let Some(req) = req else {
             break;
         };
+        let inference_start = if live { clock_ns() } else { 0 };
         let (
             resp,
             promotions,
@@ -716,6 +793,9 @@ fn run(
                 Err(_) => return 9,
             }
         };
+        if live && !report_live_model(from_disk, ctx_ns, inference_start, clock_ns()) {
+            return 12;
+        }
         if let Some(map) = &metric_map {
             let metrics = unsafe {
                 core::slice::from_raw_parts_mut(map.base() as *mut u64, KV_METRIC_WORDS)
@@ -2644,7 +2724,7 @@ pub extern "C" fn prog_main(argc: isize, argv: *const *const u8) -> isize {
                 1
             },
         ),
-        "run" if argc >= 8 => run(
+        "run" | "live_run" if argc >= 8 && (mode == "run" || argc == 10) => run(
             parse_u64(unsafe { arg_str(argv, 2) }, 0),
             parse_u64(unsafe { arg_str(argv, 3) }, 0),
             parse_u64(unsafe { arg_str(argv, 4) }, 0),
@@ -2655,8 +2735,9 @@ pub extern "C" fn prog_main(argc: isize, argv: *const *const u8) -> isize {
             parse_u64(unsafe { arg_str(argv, 9) }, 1),
             false,
             0,
+            mode == "live_run",
         ),
-        "disk_run" if argc >= 8 => run(
+        "disk_run" | "disk_live" if argc >= 8 && (mode == "disk_run" || argc == 11) => run(
             parse_u64(unsafe { arg_str(argv, 2) }, 0),
             parse_u64(unsafe { arg_str(argv, 3) }, 0),
             parse_u64(unsafe { arg_str(argv, 4) }, 0),
@@ -2667,6 +2748,7 @@ pub extern "C" fn prog_main(argc: isize, argv: *const *const u8) -> isize {
             parse_u64(unsafe { arg_str(argv, 9) }, 1),
             true,
             parse_u64(unsafe { arg_str(argv, 10) }, 0),
+            mode == "disk_live",
         ),
         "verify" if argc >= 6 => verify(
             parse_u64(unsafe { arg_str(argv, 2) }, 0),

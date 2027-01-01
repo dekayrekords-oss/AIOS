@@ -310,15 +310,8 @@ fn seed_requests(regions: &Regions, count: &str) -> Result<(), &'static str> {
     }
 }
 
-/// RT coexistence stack (same posture as the M2 battery): init the M1
-/// regions, start the RT loop, then its advisor publisher. Returns
-/// (rt_pid, ai_pid). CPU lanes keep the pair off the measured CPUs when
-/// the caller supplies them.
-fn spawn_rt_stack(
-    regions: &Regions,
-    rt_cpu: Option<u32>,
-    ai_cpu: Option<u32>,
-) -> Result<(u16, u16), &'static str> {
+/// Finish setup before any of the live turn producers are made runnable.
+fn init_rt_regions(regions: &Regions) -> Result<(), &'static str> {
     let init_grants = [
         regions.grant(7, Rights::READ | Rights::WRITE),
         regions.grant(8, Rights::READ | Rights::WRITE),
@@ -334,6 +327,23 @@ fn spawn_rt_stack(
     if reap(init_pid) != Some(0) {
         return Err("m1_rt_ctrl init failed");
     }
+    Ok(())
+}
+
+/// The model is loaded as a process before control starts. The advisor and
+/// model still have to do the actual work alongside the armed controller.
+fn spawn_rt_stack(regions: &Regions, split: bool) -> Result<(u16, u16), &'static str> {
+    let ai_grants = [
+        regions.grant(7, Rights::READ),
+        regions.grant(8, Rights::READ | Rights::WRITE),
+    ];
+    let (ai_pid, _) = proc::spawn_with_grants_affinity_and_class(
+        "m1_ai_worker",
+        &["coexist", "$0", "$1"],
+        &ai_grants,
+        split.then_some(1u32),
+        proc::SchedClass::BestEffort,
+    )?;
     let rt_grants = [
         regions.grant(7, Rights::READ | Rights::WRITE),
         regions.grant(8, Rights::READ),
@@ -341,36 +351,20 @@ fn spawn_rt_stack(
         regions.grant(10, Rights::READ | Rights::WRITE),
         regions.grant(11, Rights::READ | Rights::WRITE),
     ];
-    let (rt_pid, _) = proc::spawn_with_grants_quotas_and_class(
+    let rt_pid = match proc::spawn_with_grants_quotas_and_class(
         "m1_rt_ctrl",
         &["coexist", "$0", "$1", "$2", "$3", "$4"],
         &rt_grants,
-        None,
+        split.then_some(1u32 << 1),
         proc::SchedClass::Rt,
         ResourceQuotas::normal_default(),
-    )?;
-    if let Some(cpu) = rt_cpu {
-        let _ = proc::set_affinity(rt_pid, 1u32 << cpu);
-    }
-    let ai_grants = [
-        regions.grant(7, Rights::READ),
-        regions.grant(8, Rights::READ | Rights::WRITE),
-    ];
-    let ai_pid = match proc::spawn_with_grants_and_class(
-        "m1_ai_worker",
-        &["coexist", "$0", "$1"],
-        &ai_grants,
-        proc::SchedClass::BestEffort,
     ) {
         Ok((pid, _)) => pid,
         Err(e) => {
-            kill_and_reap(rt_pid);
+            kill_and_reap(ai_pid);
             return Err(e);
         }
     };
-    if let Some(cpu) = ai_cpu {
-        let _ = proc::set_affinity(ai_pid, 1u32 << cpu);
-    }
     Ok((rt_pid, ai_pid))
 }
 
@@ -413,36 +407,28 @@ fn live_inner() -> Result<LiveEvidence, &'static str> {
         if reap(init_pid) != Some(0) {
             return Err("world_projector init failed");
         }
+        init_rt_regions(&regions)?;
+        let split = crate::scheduler::active_cpus() >= 2
+            && crate::percpu::online_count() >= 2
+            && crate::percpu::cpu_slot(1).is_scheduling();
         // One projector process owns both stimulus rings for the whole
-        // test: delta#1 + request#1 now, delta#2 + request#2 only after
+        // test: delta#1 + request#1 after a command, delta#2 + request#2 after
         // the worker's turn-1 metric lands (see serve_two_turns).
-        serve_pid = spawn(
+        serve_pid = proc::spawn_with_grants_affinity_and_class(
             "world_projector",
-            &["serve2", "$0", "$1", "$2", "$3", "$4"],
+            &["serve2_live", "$0", "$1", "$2", "$3", "$4", "$5"],
             &[
                 regions.grant(1, Rights::READ | Rights::WRITE),
                 regions.grant(2, Rights::READ | Rights::WRITE),
                 regions.grant(3, Rights::READ | Rights::WRITE),
                 regions.grant(4, Rights::READ | Rights::WRITE),
                 regions.grant(12, Rights::READ),
+                regions.grant(9, Rights::READ),
             ],
-        )?;
-
-        // RT control loop + advisor on their isolated cores (same posture
-        // as the M2 battery): it exits nonzero iff it misses a deadline.
-        let rt_cpu = if crate::scheduler::active_cpus() >= 3 {
-            Some(1)
-        } else {
-            None
-        };
-        let ai_cpu = if crate::scheduler::active_cpus() >= 2 {
-            Some(0)
-        } else {
-            None
-        };
-        let (rt, ai) = spawn_rt_stack(&regions, rt_cpu, ai_cpu)?;
-        rt_pid = rt;
-        ai_pid = ai;
+            split.then_some(1u32),
+            proc::SchedClass::Normal,
+        )
+        .map(|(pid, _)| pid)?;
 
         let worker_grants = [
             regions.grant(0, Rights::READ),
@@ -458,11 +444,15 @@ fn live_inner() -> Result<LiveEvidence, &'static str> {
             "m2_llm_worker",
             &["live", "$0", "$1", "$2", "$3", "$4", "$5", "$6", "$7"],
             &worker_grants,
-            None,
+            split.then_some(1u32),
             proc::SchedClass::BestEffort,
             ResourceQuotas::best_effort_default(),
         )
         .map(|(pid, _)| pid)?;
+
+        let (rt, ai) = spawn_rt_stack(&regions, split)?;
+        rt_pid = rt;
+        ai_pid = ai;
 
         let base = crate::mm::shared_channel::phys_base(regions.id(12))
             .ok_or("live-context metrics region has no phys base")? as *const u64;

@@ -730,11 +730,16 @@ fn test_gguf_inference_under_rt_load() -> Outcome {
         object_id: request_port,
         rights: proc::RIGHT_RECV,
     }];
+    // On split systems keep the registry, advisor, projector and model on
+    // CPU0. Only the disk worker itself is launched inside its timing window.
+    let split = scheduler::active_cpus() >= 2
+        && crate::percpu::online_count() >= 2
+        && crate::percpu::cpu_slot(1).is_scheduling();
     let registry_pid = match proc::spawn_with_grants_quotas_and_class(
         "bus_registry",
         &[port_s.as_str(), "-"],
         &registry_grants,
-        None,
+        split.then_some(1u32),
         proc::SchedClass::Normal,
         shm_model::ResourceQuotas::normal_default(),
     ) {
@@ -751,28 +756,8 @@ fn test_gguf_inference_under_rt_load() -> Outcome {
         regions.grant(9, Rights::READ | Rights::WRITE),
         regions.grant(10, Rights::READ | Rights::WRITE),
         regions.grant(11, Rights::READ | Rights::WRITE),
+        regions.grant(12, Rights::READ),
     ];
-    // Set both affinities before either child can run. A second configured
-    // CPU is usable only after its scheduler has actually started. This is
-    // placement, not isolation: the projector and LLM still share the CPUs.
-    let split = scheduler::active_cpus() >= 2
-        && crate::percpu::online_count() >= 2
-        && crate::percpu::cpu_slot(1).is_scheduling();
-    let rt_pid = match proc::spawn_with_grants_quotas_and_class(
-        "m1_rt_ctrl",
-        &["coexist", "$0", "$1", "$2", "$3", "$4"],
-        &rt_grants,
-        split.then_some(1u32 << 1),
-        proc::SchedClass::Rt,
-        shm_model::ResourceQuotas::normal_default(),
-    ) {
-        Ok((pid, _)) => pid,
-        Err(e) => {
-            kill_and_reap(registry_pid);
-            let _ = ipc::port_close(request_port);
-            return Outcome::fail(name, e);
-        }
-    };
     // The RT loop needs an advisor publisher to drive its CBF decisions; keep
     // it off the RT core while the LLM worker loads from disk.
     let ai_grants = [
@@ -788,7 +773,6 @@ fn test_gguf_inference_under_rt_load() -> Outcome {
     ) {
         Ok((pid, _)) => pid,
         Err(e) => {
-            kill_and_reap(rt_pid);
             kill_and_reap(registry_pid);
             let _ = ipc::port_close(request_port);
             return Outcome::fail(name, e);
@@ -805,16 +789,15 @@ fn test_gguf_inference_under_rt_load() -> Outcome {
     ];
     let proj_pid = match proc::spawn_with_grants_quotas_and_class(
         "world_projector",
-        &["run", "$0", "$1", "$2", "$3", "$4", "$5", "$6", "8"],
+        &["live_run", "$0", "$1", "$2", "$3", "$4", "$5", "$6", "8"],
         &projector_grants,
-        None,
+        split.then_some(1u32),
         proc::SchedClass::Normal,
         shm_model::ResourceQuotas::normal_default(),
     ) {
         Ok((pid, _)) => pid,
         Err(e) => {
             kill_and_reap(ai_pid);
-            kill_and_reap(rt_pid);
             kill_and_reap(registry_pid);
             let _ = ipc::port_close(request_port);
             return Outcome::fail(name, e);
@@ -831,23 +814,40 @@ fn test_gguf_inference_under_rt_load() -> Outcome {
         regions.grant(6, Rights::READ | Rights::WRITE),
         regions.grant(12, Rights::READ | Rights::WRITE),
     ];
-    crate::kprintln!("m2: {name} model={MODEL_FILE} class=BestEffort");
-    let started = crate::syscall::clock_ns_now();
-    let worker_pid = match proc::spawn_with_grants_quotas_and_class(
-        "m2_llm_worker",
-        &[
-            "disk_run", "$0", "$1", "$2", "$3", "$4", "$5", "$6", "1", "$7",
-        ],
-        &worker_grants,
-        None,
-        proc::SchedClass::BestEffort,
-        shm_model::ResourceQuotas::best_effort_default(),
+    let rt_pid = match proc::spawn_with_grants_quotas_and_class(
+        "m1_rt_ctrl",
+        &["coexist_disk", "$0", "$1", "$2", "$3", "$4", "$5"],
+        &rt_grants,
+        split.then_some(1u32 << 1),
+        proc::SchedClass::Rt,
+        shm_model::ResourceQuotas::normal_default(),
     ) {
         Ok((pid, _)) => pid,
         Err(e) => {
             kill_and_reap(proj_pid);
             kill_and_reap(ai_pid);
+            kill_and_reap(registry_pid);
+            let _ = ipc::port_close(request_port);
+            return Outcome::fail(name, e);
+        }
+    };
+    crate::kprintln!("m2: {name} model={MODEL_FILE} class=BestEffort");
+    let started = crate::syscall::clock_ns_now();
+    let worker_pid = match proc::spawn_with_grants_quotas_and_class(
+        "m2_llm_worker",
+        &[
+            "disk_live", "$0", "$1", "$2", "$3", "$4", "$5", "$6", "1", "$7",
+        ],
+        &worker_grants,
+        split.then_some(1u32),
+        proc::SchedClass::BestEffort,
+        shm_model::ResourceQuotas::best_effort_default(),
+    ) {
+        Ok((pid, _)) => pid,
+        Err(e) => {
             kill_and_reap(rt_pid);
+            kill_and_reap(proj_pid);
+            kill_and_reap(ai_pid);
             kill_and_reap(registry_pid);
             let _ = ipc::port_close(request_port);
             return Outcome::fail(name, e);
