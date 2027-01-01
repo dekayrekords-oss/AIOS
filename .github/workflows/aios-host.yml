@@ -1,5 +1,5 @@
 name: AIOS public host checks
-run-name: B141G · Recheck the camera age fix and cross build the controller
+run-name: B147 - Stage E6b - QEMU guest proof that spawned sibling threads run (8 guest cases x smp1+smp2; host gates unchanged)
 'on':
   workflow_dispatch:
 permissions:
@@ -10,26 +10,26 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/robot-b141g-clock-20261227'
-    name: B141G host / ${{ matrix.check }}
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/servo-147-stagee6b'
+    name: B147 host / ${{ matrix.check }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        check: [host-tests, bridge-worker-kernel, physical-ranges, reservations]
+        check: [stagee6b]
     env:
       CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '3'
+      CARGO_BUILD_JOBS: '1'
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
-      REVISION: desktop-boot
+      SOURCE_SHA: 'b02a314b525e6f01eb04f1be6854a5da23678422'
+      RUST_BACKTRACE: "0"
     steps:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
+          ref: 'b02a314b525e6f01eb04f1be6854a5da23678422'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -41,36 +41,2210 @@ jobs:
           rustup show active-toolchain
           rustc -Vv
           test "$(rustc -V | cut -d' ' -f2)" = 1.98.0
-          echo "B141G portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Exercise 3024 timing traces and all 97 controller, vision and desktop tests
-        if: matrix.check == 'host-tests'
+          echo "B147 portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Verify and run the selected isolated check
         shell: bash
         run: |
           set -euo pipefail
-          for part in receipt-age host-tests; do
-            bash tests/robot-stability/run.sh "$part"
+          umask 077
+          test "$(id -u)" != 0
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          for var in RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS RUSTDOCFLAGS; do
+            test -z "${!var:-}"
           done
-      - name: Compile 33 programs, link UEFI and verify all 34 embeddings
-        if: matrix.check == 'bridge-worker-kernel'
+          proof="$(mktemp -d "$RUNNER_TEMP/check-XXXXXXXX")"
+          test "$(stat -c %a "$proof")" = 700
+          export CARGO_TARGET_DIR="$proof/target"
+          export CARGO_INCREMENTAL=0
+          export PROOF="$proof"
+          mkdir -m 700 "$CARGO_TARGET_DIR"
+          cat > "$proof/before.sha256" <<'BINDING'
+          43fe72589a197b86faab8b9c0c09435f57b5d18ceeb2443d37d6abfc1ed79599  .cargo/config.toml
+          e75d5b584650d5601f72df3fdd4fbdbb6bcdc2b73eaf9718bb5120088a9620a6  Cargo.lock
+          ad3d9ab12ecfcbd41980188389b22252db4367c797b940199e1bc7f823b36335  Cargo.toml
+          c49ad4dd6d7912683b9fd04f9955972bd7db1e89f9171296f06653fd7e7f00d6  rust-toolchain.toml
+          de2aa1ed97d93a7c815a0ea34ed899400fc19b9e732fbe110e00298423daa564  kernel/Cargo.toml
+          9ed530c7fa73bff1d12d0b9fb867f89aa9f51b48a35890e5eec6f7f3d4b278c1  kernel/build.rs
+          7640485c9690d88cf04e50e6d956691cc5bc3459b7760e2c01e7ce437f831239  kernel/src/main.rs
+          db448fb3fec825ada30b4d91cd97b86c95633efba56e7c06f8faf42f8011bfb1  kernel/src/proc.rs
+          b5ec7debdd01e7657d367950767fe3b6a3cebf0fede1f189cf691313bbf820e5  kernel/src/thread_model.rs
+          b9900fe14f0d938c4cca824501cacb43a2200f5856ce031c2502e97b6cf5227d  kernel/src/thread_group.rs
+          88326d21ab707f632b19d971fabcf48344848a7ba160b99badfe034d7c3d2173  kernel/src/thread_proc.rs
+          679b70af03178bddbaf717c37fc7c6c5718d287bd2b39d10e037ddca8daab5e3  kernel/src/thread_entry.rs
+          302082ebde15605017b7e8d2c0035127ffe891b78f5614a93153e875714bff07  kernel/src/thread_adapter.rs
+          3c0692ca67c8e222584286bcb70d6871cdab9652dc60242223ccd4a11c849d9a  kernel/src/thread_kernel.rs
+          a23c21164d71d88546e1276749eb28bf9da2b4bd61f41c8a2b92cf11d2299734  kernel/src/waitq.rs
+          217b4fac219528f2e6da3849d2f1c1a6ab0bf4cb4fbe256b4f52fabbf1cf72b8  kernel/src/mm/vmm.rs
+          4de10085837f93fbef65f80b9a9297a4d593eeb4edba8bd262518c810460de53  kernel/src/mm/shared_channel.rs
+          17b02a281da222f0c512b813e82b64362da54b601e4f458f33c92f92876e7c07  kernel/src/mm/stack.rs
+          7d40b1333d44fa93af659e91a28da7d55f41b1f1ff5149718f5022d050796ece  kernel/src/mm/shootdown_rt.rs
+          12eb340fec8234ed79f7c7daf5ed4225b2a6432b6f66099e36f72214b8f3d9b6  kernel/src/multicore_test.rs
+          fe820a9110afae955891ebfef42544f25c06ca5566aa00c26423cc0ff7dcfabb  sdk/thread_v1.rs
+          56bca490c04aff49d6f422a0632571b217a8a2752c89866074b0470b587a59df  tests/robot-stability/thread_entry.rs
+          26e633536eb9140d64caa016fd9506f9957d3f3c71d40a10d09e8d2e513232fa  tests/robot-stability/thread_adapter.rs
+          70ad097ffdeefc022d1b7f3a0b6dfa14a2a897e33953ea100266b9d392e4d626  tests/robot-stability/thread_kernel.rs
+          c7ffb71742e0af9fc63fa71bbc5de57a257bbbc66f99f0fbf0a9feacbc1cac5e  tests/robot-stability/thread_glue_guards.rs
+          d2bfb211a1dfcd0939fa17d988bb1a97cd50e56d03c6bfecc007cc75fc7fbde9  tests/robot-stability/thread_dispatch.rs
+          9c3cca6b6fd09073d2f18dae68379d4267cf422dc5757c5257db28697b86ddf6  tests/robot-stability/thread_dispatch_host.rs
+          d977d468ef8740d30bc91a85615022bea501a4160ed5e4c6c6930d9beec49d41  tests/robot-stability/thread_dispatch_live.rs
+          fecf6bcc3cdee2ac32f4df7f69cde6e7a93280f58a7f2bf0a90ac3f72a751209  tests/robot-stability/thread_stagee0.rs
+          4a60e84bbfd519eebb2ba742d944787fe4bb50e3f2e0632fed0d94dff86935a4  tests/robot-stability/thread_tls_guards.rs
+          95ced0f2811a332f8590d7d569c3288f806c5bdbf0680d3d9c86421c31acdfd1  tests/robot-stability/thread_e1_s1.rs
+          f32abfb86ab70cc37be7a63ec4bc177d63028552ea273af5237a8bf0274a7f6b  tests/robot-stability/thread_e2_adapter.rs
+          b62c8b775e7abf79eb813c6c354b56d93d3dd688809ad52fda8c4833669fbc2e  tests/robot-stability/thread_e4a_proc_model.rs
+          c3ff065e79ae7349d16a20acfb6af631abff27fdb067038bc9963eed3679ec28  tests/robot-stability/thread_e4b_proc_guards.rs
+          e0f0638b344761f127fc4a372ee60072932614b31a93300bc92adb2eb0c4959b  tests/robot-stability/thread_e4c1_additions.rs
+          7d5d229024c33951dae44e0c6d836734b44ccc54dcefa9d089351c89dd8118fb  tests/robot-stability/thread_e4c2_teardown.rs
+          6177e6f1eb2ed102034e8628d5b6cd4eeddcf77fec2443c9ca8bc4e40899a00e  tests/robot-stability/thread_e5a_alloc_rollback.rs
+          dd9213ef132a602ecd0f5cde5a76eecc5d153f0a0f858bcfe62b1a7f8c5d0b06  tests/robot-stability/thread_e5b_commit.rs
+          de00f86f4b92e4b8279cddc84bdad180cc449811888a9b8f86daa5b9876e4169  tests/robot-stability/thread_e6_prep.rs
+          11c778b4ba3c2fa927c678ea3b57f8bb8177a4f55450ee594077a5bd4736f7a5  tests/robot-stability/assignment_history.py
+          1c7c75bd67703bd335e2ba2c6f401ce71f02693e6515767459dfbe475c3786f6  tests/robot-stability/desktop_host.py
+          dcd3a5586d2c6b74915ba8e6c4dcae2c8232924b80295830f24a30561adb659d  tests/robot-stability/desktop_receipt.py
+          182ce5179bc5e3fa1ea1a2d27d7e5864abefb6078617493e189b994c098dd1f3  tests/robot-stability/idle_fence.py
+          cb8490ebebe2396fb8684a966031605d53684d31c1a8669a0e532986d76becce  tests/robot-stability/inputs.sha256
+          2415773237c748a24f1faa946f451a053f4207ee603390425b53d428d4d0d6f5  xtask/src/main.rs
+          d880d05c0cbac98d87a4f5d97777e05b748d4239621b0c7d2b95f8d9eb889537  xtask/src/sched_model_tests.rs
+          b7d4ca192af05bf610a1a43d7d41bfa71e230bb9907c9eb50513d550e88af361  xtask/src/source_guards.rs
+          cea742ad745fa714e8ac5e37aa56f36fa36ff95bfce99e497d6f02595baf46ee  xtask/src/thread_model_tests.rs
+          77cd64f8bb2a8ca5e5b5766e4fd3d79fcbcb0858a3a9f0eff33d18c9a551c940  xtask/src/thread_tree_guards.rs
+          aa39bb224edb4cf7a11e12be7cbf58e95d76d14d1dfb47d0adaf104663166829  xtask/src/waitq_tests.rs
+          BINDING
+          sha256sum --check "$proof/before.sha256"
+          git ls-files --stage -z | sha256sum | tee "$proof/index"
+          git ls-files -z | xargs -0 sha256sum > "$proof/source"
+          python3 -I -B - <<'PY'
+          import ast, hashlib, json, os, re, shutil, stat, subprocess as sp, sys
+          from pathlib import Path
+
+          root = Path.cwd()
+          proof = Path(os.environ["PROOF"])
+          target = Path(os.environ["CARGO_TARGET_DIR"])
+          source = root / "tests/robot-stability/desktop_host.py"
+          contents = source.read_bytes()
+          if hashlib.sha256(contents).hexdigest() != "1c7c75bd67703bd335e2ba2c6f401ce71f02693e6515767459dfbe475c3786f6":
+              raise RuntimeError("wrong guard")
+          program = ast.parse(contents)
+          allow = {"need", "conflict", "census", "identity", "read", "sha", "git", "selection", "policy"}
+          functions = [d for d in program.body if isinstance(d, ast.FunctionDef) and d.name in allow]
+          if {d.name for d in functions} != allow or len(functions) != len(allow):
+              raise RuntimeError("missing guard")
+          exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"))
+          policy("host")
+          ids = identity(proof), identity(target)
+          need(not any(target.iterdir()) and target == proof / "target", "occupied target")
+          source_list = read(proof / "source")
+
+          def bound():
+              policy("host")
+              need(ids == (identity(proof), identity(target)), "target changed")
+              need(git("rev-parse", "HEAD").strip().decode() == os.environ["SOURCE_SHA"], "revision drift")
+              need(not git("status", "--porcelain", "--untracked-files=all"), "dirty source")
+              need(len(source_list.splitlines()) == 1171 and source_list == read(proof / "source"), "inventory")
+              sp.run(["sha256sum", "--check", "--quiet", "-"], input=source_list, check=True)
+
+          def run(label, argv, binary=None, invalid=None):
+              bound()
+              census(label, proof, 4096)
+              log = proof / (label + ".log")
+              if binary:
+                  need(binary == sha(read(Path(argv[0]))), "binary drift")
+              with log.open("xb") as stream:
+                  need(stat.S_IMODE(os.fstat(stream.fileno()).st_mode) == 0o600, "log mode")
+                  child = sp.run(argv, cwd=root, stdin=sp.DEVNULL if not invalid else None,
+                                 input=invalid[0].encode() if invalid else None, stdout=stream, stderr=sp.STDOUT)
+              bound()
+              if binary:
+                  need(binary == sha(read(Path(argv[0]))), "binary drift")
+              data = read(log)
+              print("PROOF_STEP", label, child.returncode, sha(data), flush=True)
+              if invalid:
+                  need(child.returncode == 1 and not Path(argv[-1]).exists(), "unexpected compiler outcome")
+                  errors = [json.loads(l) for l in data.splitlines()]
+                  reasons = [(z["code"]["code"],z["message"]) for z in errors if z.get("level")=="error" and z.get("code")]
+                  need(len(reasons)==1 and reasons[0][0]==invalid[1] and invalid[2] in reasons[0][1], "wrong rejection " + repr(reasons))
+                  print("REFUSAL", label, invalid[1], flush=True)
+                  return
+              if data:
+                  print(data.decode(), flush=True)
+              need(child.returncode == 0, "failed " + label)
+              return data.decode()
+
+          def names(text, prefix, count):
+              cases = re.findall(r"#\[test\]\s+fn (\w+)\(", text)
+              need(text.count("#[test]")==count and "#[ignore" not in text,"suite attributes")
+              selection(cases, count)
+              return [prefix + k for k in cases]
+
+          def tests(label, src, flags, expected):
+              count = len(expected)
+              selection(expected, count)
+              out = target / label
+              need(not out.exists(), "test target exists")
+              run("compile-"+label, ["rustc", "--edition=2021", "--test", *flags, str(src), "-o", str(out)])
+              pin = sha(read(out))
+              data = run("test-"+label, [str(out), "--test-threads=1"], pin)
+              cases = re.findall(r"^test (\S+) \.\.\. ok$", data, re.M)
+              need(sorted(cases)==sorted(expected), "test mismatch")
+              need(data.count(f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;")==1, "test verdict")
+              print("SUITE_OK", label, count, pin, flush=True)
+
+          modes = [("checked", ["-Copt-level=0", "-Coverflow-checks=yes"]), ("optimized", ["-Copt-level=3", "-Coverflow-checks=no"])]
+          def logged(group, src, flags, expected, ignore=()):
+              out = target / group
+              need(not out.exists(), "occupied test")
+              selection(expected,len(expected))
+              run("compile-"+group, ["rustc","--edition=2021","--test",*flags,str(src),"-o",str(out)])
+              pin = sha(read(out))
+              log = run("test-"+group,[str(out),"--test-threads=1","--show-output"],pin)
+              cases = re.findall(r"^test (\S+) \.\.\. ok$", log, re.M)
+              ignored = re.findall(r"^test (\S+) \.\.\. ignored.*$", log, re.M)
+              need(sorted(cases)==sorted(expected) and sorted(ignored)==sorted(ignore),"case selection")
+              result = f"test result: ok. {len(expected)} passed; 0 failed; {len(ignore)} ignored; 0 measured; 0 filtered out;"
+              need(log.count(result)==1,"verdict "+group)
+              print("SUITE_OK",group,len(expected),pin)
+              return log
+          pins={"kernel/src/syscall.rs":"664584e012c20b474ad70706ec9ea8972a90ceca60bd39062d6bea5e5f69550b","user/userlib/src/lib.rs":"a19b6a9e7ed6cd21f206e0d7970b9c1b4f5c1ae109c97dc7afadc6645f47dee6","kernel/src/waitq_model.rs":"b0671628b65d8eebfc00caf32d86fd7ddee6bcac58bbe5ea6036bb8a20b2bfea","tests/robot-stability/thread_group.rs":"59a6b9d1f6c6e54de37874a4582031ab0eeb17c65539d55c48c021de7ff4ae4e","storage/vfs/src/lib.rs":"5556f584453e73e3f10fd274e22d765f20854224775b1b30fceaf738cede4c89","kernel/src/sched_model.rs":"77d2298a67377b81cbddcecd9ff9da69adc17a303ea8e5b1ee7c7333567b4a35","kernel/src/arch/x86_64/mod.rs":"e27f3b3169f48f09269e2e9a860e89d6efabaabe07650a4ac7c8b560ba0e5933"}
+          need(all(sha(read(root/k))==v for k,v in pins.items()),"arch caller and prior sources")
+          architecture=read(root/"kernel/src/arch/x86_64/mod.rs").decode()
+          user=read(root/"user/userlib/src/lib.rs").decode()
+          need('mov rsp, r9' in architecture and user.count('in("r9") user_rsp')==2,"saved stack")
+          raw=read(root/"kernel/src/syscall.rs").splitlines(keepends=True)
+          fields=b"".join(raw[189:228])
+          need(fields.startswith(b"#[repr(C)]\npub struct SyscallFrame {") and fields.endswith(b"};\n")
+               and fields.count(b"core::mem::offset_of!") == 15,"frame shape")
+          print("FRAME_V1",sha(fields),"count=15 saved=r9")
+          # Stage D: the one new dispatch arm, found by exact markers. Without it
+          # the file is the Stage A-C bytes (4b2c0687), so nothing else moved.
+          sys_text=read(root/"kernel/src/syscall.rs").decode()
+          sys_lines=sys_text.splitlines(keepends=True)
+          arm_first="        // Thread syscalls 43-46 (spawn, exit, self, set TLS). The whole saved\n"
+          arm_at=[i for i,l in enumerate(sys_lines) if l==arm_first]
+          other_at=[i for i,l in enumerate(sys_lines) if l=="        other => {\n"]
+          need(len(arm_at)==1 and len(other_at)==1 and arm_at[0]>=228 and other_at[0]-arm_at[0]==8,"thread arm position")
+          arm_at,other_at=arm_at[0],other_at[0]
+          arm="".join(sys_lines[arm_at:other_at])
+          need(sha(arm.encode())=="be57ccea316ffc66bbef98bf97757058b7ee70af1266a7fe4b9f9b444fb580d2","thread arm bytes")
+          base=sha("".join(sys_lines[:arm_at]+sys_lines[other_at:]).encode())
+          need(base=="4b2c06874ea45263d15e786ec5c2d1ad5547b528ed30dc6507620136ad7972da","reviewed syscall.rs")
+          old_arm="".join(sys_lines[other_at:other_at+4])
+          need(old_arm=='        other => {\n            deny(other, "unknown op");\n            u64::MAX\n        }\n',"other arm")
+          need(sys_lines[other_at+4:other_at+6]==["    }\n","}\n"],"other arm is last")
+          head_at=[i for i,l in enumerate(sys_lines) if l=="pub fn dispatch_syscall(frame: &SyscallFrame) -> u64 {\n"]
+          need(len(head_at)==1 and head_at[0]<arm_at,"dispatch head")
+          head_at=head_at[0]
+          locals_="".join(sys_lines[head_at+1:head_at+10])
+          need(locals_=="    let op = frame.rax;\n    let a0 = frame.rdi;\n    let a1 = frame.rsi;\n    let a2 = frame.rdx;\n    let a3 = frame.r10;\n    let _a4 = frame.r8;\n    let _a5 = frame.r9;\n\n    match op {\n","dispatch locals")
+          arms=[]
+          for l in sys_lines[head_at+10:arm_at]:
+              if re.match(r"        [^ /}]",l):
+                  hit=re.fullmatch(r"        (SYS_[A-Z0-9_]+) =>.*\n",l)
+                  need(hit is not None,"older arm head "+repr(l))
+                  arms.append(hit.group(1))
+          consts=[l for l in sys_lines if l.startswith("pub const SYS_")]
+          defined={re.fullmatch(r"pub const (SYS_\w+): u64 = .+;\n",l).group(1) for l in consts}
+          need(len(consts)==len(defined)==35 and len(arms)==len(set(arms))==34 and set(arms)==defined-{"SYS_IPC_RECV_TIMED_OUT"},"older arms")
+          arm_code="".join(l for l in sys_lines[arm_at:other_at] if not l.lstrip().startswith("//"))
+          need(not re.search(r"\b_?a[0-5]\b|frame\.|\br9\b",arm_code) and arm_code.count("(frame)")==1,"arm passes only the frame")
+          dispatch=sys_text.count("crate::thread_kernel::live::thread_syscall(")
+          need(dispatch==1 and arm.count("crate::thread_kernel::live::thread_syscall(frame),")==1,"one thread route")
+          print("DISPATCH_ARM",sha(arm.encode()),"line="+str(arm_at+1),"lines="+str(other_at-arm_at),"older="+str(len(arms)),"base="+base)
+          units={"thread_v1":"sdk/thread_v1.rs"}
+          for name in ("sched_model","thread_model","waitq_model","thread_group","thread_adapter","thread_proc"):
+              units[name]="kernel/src/"+name+".rs"
+          def module(name,rel):
+              return "#[path="+json.dumps(str(root/rel))+"] pub mod "+name+";\n"
+          header="#![no_std]\npub mod syscall {\n"+fields.decode()+"}\n"+"".join(module(n,f) for n,f in units.items())
+          bridge=target/"entry_lib.rs"
+          with bridge.open("xb") as out:
+              out.write(header.encode())
+          suite=root/"tests/robot-stability/thread_group.rs"
+          new=root/"tests/robot-stability/thread_entry.rs"
+          vfs=root/"storage/vfs/src/lib.rs"
+          legacy=names(read(suite).decode(),"traces::",12)
+          changed=names(read(new).decode(),"",8)
+          def make(label,name,src,flags):
+              need(read(bridge)==header.encode(),"changed frame")
+              out=target/("lib"+name+"_"+label+".rlib")
+              need(not out.exists(),"occupied output")
+              run("lib-"+label,["rustc","--edition=2021","--crate-type=rlib","--crate-name",name,"-Dwarnings",*flags,str(src),"-o",str(out)])
+              need(read(out).startswith(b"!<arch>\n"),"archive")
+              return out
+          options=["--cfg","thread_words"]
+          for mode,flags in modes:
+              flags=flags+["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              lib=make("groups-"+mode,"groups",bridge,flags+options)
+              platform=make("vfs-"+mode,"aios_vfs",vfs,flags)
+              checksums={p:sha(read(p))for p in [platform,lib,bridge]}
+              deps=["-Dwarnings","--extern","groups="+str(lib),"--extern","aios_vfs="+str(platform)]
+              log=logged("lifecycle-"+mode,suite,flags+deps,legacy)
+              for line in ("THREAD_CHURN cycles=4096 published=8192 wakes=4096 consumed=8192","WAIT_ORDERS total=120 duplicate=0 stale=0"):
+                  need(log.splitlines().count(line)==1,"old assertions")
+              log=logged("entry-"+mode,new,flags+deps,changed)
+              for line in ("THREAD_ENTRY offsets=512 stacks=3 crossings=18 creates=1536 unique_consumptions=1536",
+                           "THREAD_WORDS bits=1024 foreign_ops=7 caller_intact=1",
+                           "THREAD_UNWIND allocation_failures=3 replay=3 teardown=1 starts_after_exit=0"):
+                  need(log.splitlines().count(line)==1,"wire controls")
+              need(all(sha(read(p))==v for p,v in checksums.items()),"output drift")
+
+          for name,case,code,reason in [
+              ("id","pub fn forge(id: &mut Id) { id.0=1; }","E0616","is private"),
+              ("borrow","pub fn lost(o:Id,p:Page)->entry::Borrowed<'static> { let data=[0;4096]; entry::Borrowed::new(o,p,&data) }","E0515","cannot return value referencing local variable")]:
+              p=target/("reject_"+name+".rs")
+              with p.open("x") as out:
+                  out.write("use groups::thread_group::*;\n"+case+"\n")
+              run("reject-"+name,["rustc","--edition=2021","--crate-type=rlib","--error-format=json","--extern","groups="+str(lib),str(p),"-o",str(p.with_suffix(".rlib"))],invalid=("",code,reason))
+          make("efi","groups",bridge,options+["--target","x86_64-unknown-uefi","-Cpanic=abort"])
+          need(read(bridge)==header.encode(),"generated source drift")
+          print("THREAD_ABI_PASS executions=40 profiles=2 refusals=2 efi=1 dispatch="+str(dispatch)+" guest=0 hardware=0")
+          policy_src=root/"xtask/src/thread_model_tests.rs"
+          wake=root/"xtask/src/waitq_tests.rs"
+          sched=root/"xtask/src/sched_model_tests.rs"
+          old=names(read(policy_src).decode(),"",12)
+          wakes=names(read(wake).decode(),"",5)
+          pre,cap=read(sched).decode().split("mod cpu_budget_cases {")
+          before=len(re.findall(r"#\[test\]",pre))
+          budget=names(pre,"",before)+names(cap,"cpu_budget_cases::",54-before)
+          for mode,flags in modes:
+              flags=flags+["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              logged("policy-"+mode,policy_src,flags,old)
+              logged("scheduler-"+mode,sched,flags,budget)
+              logged("waitq-"+mode,wake,flags,wakes)
+          print("GROUPS_PASS policy=12 budget=54 waits=5 modes=2 executions=142 guest=0 hardware=0")
+          script=root/"tests/robot-stability/assignment_history.py"
+          parsed=ast.parse(read(script))
+          expected=sorted(f.name for c in parsed.body if isinstance(c,ast.ClassDef) for f in c.body if isinstance(f,ast.FunctionDef) and f.name.startswith("test_"))
+          need(len(expected)==len(set(expected))==12,"test census")
+          traces=[]
+          for mode,opt in [("normal",[]),("optimized",["-O"])]:
+              key="assignment-"+mode
+              log=run(key,[sys.executable,"-I","-B","-W","error",*opt,str(script)])
+              done=re.findall(r"^(test_\w+) \([^\n]*\) \.\.\. ok$",log,re.M)
+              need(sorted(done)==expected and log.splitlines().count("OK")==1 and log.count("Ran 12 tests in ")==1,"results")
+              for pattern in ["REORDER orders=120 events=600 duplicates=600","ROLLBACK prefixes=14 reopened=14",
+                              "LIMITS per_task=64 per_space=1024 gap_closure=66 independent_space=1",
+                              "SHAPE refused=73 indexed=0"]:
+                  need(log.splitlines().count(pattern)==1,"missing history control")
+              trace=[line[6:].split() for line in log.splitlines() if line.startswith("TRACE ")]
+              need([q[0] for q in trace]==[str(k) for k in range(1,17)] and all(len(q)==4 for q in trace),"trace count")
+              need([q[2] for q in trace]=="received dispatched asleep waiting active held acknowledged delivered dispatched dispatched received acknowledged acknowledged acknowledged active delivered".split(),"wrong projection")
+              traces.append(trace)
+              print("SUITE_OK",key,12,sha(read(script)))
+          need(traces[0]==traces[1],"profile disagreement")
+          print("HISTORY_PASS traces=16 executions=24 profiles=2 live=0 guest=0 hardware=0")
+          script=root/"tests/robot-stability/idle_fence.py"
+          parsed=ast.parse(read(script))
+          expected=sorted(f.name for c in parsed.body if isinstance(c,ast.ClassDef) for f in c.body if isinstance(f,ast.FunctionDef) and f.name.startswith("test_"))
+          need(len(expected)==len(set(expected))==10,"fence census")
+          for mode,opt in [("normal",[]),("optimized",["-O"])]:
+              key="fence-"+mode
+              log=run(key,[sys.executable,"-I","-B","-W","error",*opt,str(script)])
+              done=re.findall(r"^(test_\w+) \([^\n]*\) \.\.\. ok$",log,re.M)
+              need(sorted(done)==expected and log.splitlines().count("OK")==1 and log.count("Ran 10 tests in ")==1,"fence results")
+              for pattern in ["LAST_READ old_would_stop=1 admitted_stops=0 exact_receipt=1",
+                              "ORDER permutations=6 claim_first=2 stale_claims=4 duplicate_receipts=0",
+                              "RESTART stops=1 starts=1 auto_deliveries=0 explicit_revisions=1",
+                              "VETO gates=9 boundaries=3 checks=81 invalid_time_or_shape=15"]:
+                  need(log.splitlines().count(pattern)==1,"reservation control")
+              outcomes=re.findall(r"^CONTEND pairs=32 claim_first=(\d+) assignment_first=(\d+) unsafe=0$",log,re.M)
+              need(len(outcomes)==1 and sum(int(x)for x in outcomes[0])==32,"race count")
+              print("SUITE_OK",key,10,sha(read(script)))
+          print("IDLE_PASS history=24 fence=20 profiles=2 live=0 guest=0 hardware=0")
+          guards=root/"xtask/src/thread_tree_guards.rs"
+          tree=["test_kernel_root_declares_thread_model_and_group","test_kernel_root_never_names_thread_words","test_thread_entry_not_compiled_without_cfg"]
+          need(sorted(names(read(guards).decode(),"",3))==sorted(tree),"tree guard census")
+          for mode,flags in modes:
+              flags=flags+["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              logged("tree-"+mode,guards,flags,tree)
+          xtask=["thread_tree_guards::"+k for k in tree]+["source_guards::"+k for k in (
+              "boot_battery_returns_to_the_console","m2_7_end_to_end_gate_guards","memory_db_lives_in_a_kernel_static_not_on_the_boot_stack")]
+          source_guards=read(root/"xtask/src/source_guards.rs").decode()
+          need(all(source_guards.count("#[test]\nfn "+k.split("::")[1]+"(")==1 for k in xtask[3:]),"source guard names")
+          need(read(root/"xtask/src/main.rs").decode().count("#[cfg(test)]\nmod thread_tree_guards;\n")==1,"xtask module")
+          run("cargo-fetch",["cargo","fetch","--locked"])
+          log=run("xtask-guards",["cargo","test","--frozen","-p","xtask","--bin","xtask","--","--exact","--test-threads=1",*xtask])
+          cases=re.findall(r"^test (\S+) \.\.\. ok$",log,re.M)
+          need(sorted(cases)==sorted(xtask),"xtask guard selection")
+          need(len(re.findall(r"^test result: ok\. 6 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out;",log,re.M))==1,"xtask guard verdict")
+          print("SUITE_OK xtask-guards",len(xtask))
+          triple=target/"x86_64-unknown-uefi"/"release"
+          need(not triple.exists(),"occupied kernel output")
+          log=run("kernel-build",["cargo","build","--frozen","--release","-p","aios-kernel","--target","x86_64-unknown-uefi"])
+          need("unexpected `cfg` condition" not in log,"undeclared cfg")
+          need("unreachable pattern" not in log,"unreachable dispatch arm")
+          uplift=triple/"aios-kernel.efi"
+          linked=sorted((triple/"deps").glob("aios_kernel-*.efi"))
+          need(len(linked)==1,"kernel deps image")
+          a,b=uplift.lstat(),linked[0].lstat()
+          need(uplift.resolve()==uplift and linked[0].resolve()==linked[0] and stat.S_ISREG(a.st_mode) and a.st_nlink==2 and (a.st_dev,a.st_ino)==(b.st_dev,b.st_ino),"kernel image link")
+          efi=uplift.read_bytes()
+          need(efi.startswith(b"MZ"),"kernel image")
+          info=sorted((triple/"deps").glob("aios_kernel-*.d"))
+          need(len(info)==1,"kernel dep-info")
+          deps=set()
+          for word in read(info[0]).decode().split():
+              word=word.rstrip(":")
+              deps.add(word[len(str(root))+1:] if word.startswith(str(root)+"/") else word)
+          seen={k:("kernel/src/"+k+".rs") in deps for k in ("main","sched_model","waitq_model","thread_model","thread_group","thread_entry","thread_adapter","thread_kernel","syscall","thread_proc")}
+          need(seen=={"main":True,"sched_model":True,"waitq_model":True,"thread_model":True,"thread_group":True,"thread_entry":True,"thread_adapter":True,"thread_kernel":True,"syscall":True,"thread_proc":True},"kernel module tree "+repr(seen))
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("KERNEL_TREE thread_model=1 thread_group=1 thread_entry=1 thread_adapter=1 thread_kernel=1 efi="+sha(efi))
+          print("STAGEA_PASS tree=6 xtask=6 kernel_build=1 dispatch="+str(dispatch)+" guest=0 hardware=0")
+          kernel_main=read(root/"kernel/src/main.rs").decode()
+          need(kernel_main.count("#[allow(dead_code)]\nmod thread_adapter;\n")==1 and "thread_words" not in kernel_main,"adapter declaration")
+          pure=read(root/"kernel/src/thread_adapter.rs").decode()
+          uses=[l for l in pure.splitlines() if l.startswith("use ")]
+          need(uses==["use crate::syscall::SyscallFrame;","use crate::thread_group::entry::{Borrowed, Fault};","use crate::thread_group::{","use crate::thread_model as policy;"],"adapter imports")
+          need(pure.count("crate::")==4 and pure.count("#![cfg(thread_words)]")==1 and "unsafe" not in pure and "alloc::" not in pure and "extern crate" not in pure,"adapter purity")
+          adapter=root/"tests/robot-stability/thread_adapter.rs"
+          staged=names(read(adapter).decode(),"",21)
+          need(sorted(staged)==sorted(["test_adapter_caller_from_scheduler_not_registers","test_adapter_stale_process_generation_is_stale","test_adapter_views_one_and_two_pages","test_adapter_single_user_fetch","test_adapter_no_memory_touch_before_register_gate","test_adapter_foreign_or_executable_page_denied","test_adapter_mirror_full_is_exhausted","test_adapter_r9_never_read","test_route_terminate_sealed_is_process_exit","test_route_terminate_unsealed_refused_after_kill","test_route_allocate_noframe_rolls_back_budget_intact","test_table_maps_pid_generation_to_group","test_table_maps_kernel_thread_to_group_id","test_table_unknown_pid_is_stale","test_table_stale_generation_waits_for_drain","test_table_full_is_exhausted","test_table_reuse_after_release","test_adapter_remapped_page_denied","test_adapter_set_tls_mirrors_named_page","test_adapter_spawn_refuses_page_gone_after_mirror","test_adapter_set_tls_refuses_page_gone_after_mirror"]),"adapter census")
+          for mode,flags in modes:
+              flags=flags+["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              lib=make("stageb-"+mode,"groups",bridge,flags+options)
+              pin=sha(read(lib))
+              log=logged("adapter-"+mode,adapter,flags+["-Dwarnings","--extern","groups="+str(lib)],staged)
+              need(log.splitlines().count("ADAPTER_GATE refused=23 copies=0 accepted=3")==1,"adapter gate control")
+              for line in ("ADAPTER_STALE spawn_refused=8 pages=4 copies=10","ADAPTER_STALE_TLS refused=4 copies=0"):
+                  need(log.splitlines().count(line)==1,"adapter stale control")
+              need(sha(read(lib))==pin,"adapter output drift")
+          need(read(bridge)==header.encode(),"generated source drift")
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEB2_PASS adapter=21 executions=42 profiles=2 dispatch="+str(dispatch)+" guest=0 hardware=0")
+          kernel_main=read(root/"kernel/src/main.rs").decode()
+          need(kernel_main.count("#[allow(dead_code)]\nmod thread_kernel;\n")==1 and "thread_words" not in kernel_main and "thread_entry" not in kernel_main,"glue declaration")
+          script=read(root/"kernel/build.rs").decode()
+          need(script.count("cargo:rustc-cfg=thread_words")==1 and script.count("cargo:rustc-check-cfg=cfg(thread_words)")==1 and script.count("println!")==6,"build script")
+          kernel_glue=read(root/"kernel/src/thread_kernel.rs").decode()
+          need(kernel_glue.count("#![cfg(thread_words)]")==1 and kernel_glue.count('#[cfg(target_os = "uefi")]\npub(crate) mod live {')==1 and "alloc::" not in kernel_glue and "extern crate" not in kernel_glue,"glue gates")
+          need(read(root/"kernel/src/proc.rs").decode().count("pub(crate) fn current_identity_locked(sg: &mut SchedGuard)")==1,"identity accessor")
+          model=root/"tests/robot-stability/thread_kernel.rs"
+          fences=root/"tests/robot-stability/thread_glue_guards.rs"
+          glue_cases=names(read(model).decode(),"",9)
+          need(sorted(glue_cases)==sorted(['test_glue_spawn_commits_noframe_and_rolls_back', 'test_glue_length_is_exactly_56', 'test_glue_invalid_registers_touch_nothing', 'test_glue_caller_unknown_or_changed_is_stale', 'test_glue_pages_not_in_the_walk_are_denied', 'test_glue_full_table_is_exhausted', 'test_glue_group_refused_is_unavailable', 'test_glue_self_and_tls_success', 'test_glue_exit_releases_guard_and_pin_first']),"glue census")
+          guard_cases=names(read(fences).decode(),"",4)
+          need(sorted(guard_cases)==sorted(['test_glue_copies_before_guard_and_walks_under_guard', 'test_glue_releases_guard_before_exit_current', 'test_glue_commits_mapped_only_after_checked_alloc', 'test_syscall_rs_unchanged_hash']),"glue guard census")
+          glue=target/"glue_lib.rs"
+          glue_header=header+"#[path="+json.dumps(str(root/"kernel/src/thread_kernel.rs"))+"] pub mod thread_kernel;\n"
+          with glue.open("xb") as out:
+              out.write(glue_header.encode())
+          for mode,flags in modes:
+              flags=flags+["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              lib=make("stagec-"+mode,"groups",glue,flags+options)
+              pin=sha(read(lib))
+              log=logged("glue-"+mode,model,flags+["-Dwarnings","--extern","groups="+str(lib)],glue_cases)
+              need(log.splitlines().count("GLUE_NOFRAME spawns=4 rollbacks=4 locks=12 copies=4 pins=4")==1,"noframe control")
+              logged("glue-guards-"+mode,fences,flags+["-Dwarnings"],guard_cases)
+              need(sha(read(lib))==pin,"glue output drift")
+          need(read(glue)==glue_header.encode() and read(bridge)==header.encode(),"glue source drift")
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEC_PASS glue=9 guards=4 executions=26 profiles=2 kernel_glue=1 dispatch="+str(dispatch)+" guest=0 hardware=0")
+          # Stage D: the real arm, compiled on the host. The syscall module holds
+          # FRAME_V1, the SYS_* lines, the real locals, the extracted thread arm and
+          # the old `other =>` arm verbatim; each older arm becomes a marker under its
+          # own SYS_* pattern. thread_kernel is the real glue file plus a host `live`.
+          kernel_glue=read(root/"kernel/src/thread_kernel.rs").decode()
+          need(kernel_glue.count("    pub fn thread_syscall(frame: &SyscallFrame) -> u64 {\n        call(&mut Live, frame)\n    }\n")==1,"live route body")
+          host_src=root/"tests/robot-stability/thread_dispatch_host.rs"
+          live_src=root/"tests/robot-stability/thread_dispatch_live.rs"
+          suite_d=root/"tests/robot-stability/thread_dispatch.rs"
+          d_cases=names(read(suite_d).decode(),"",9)
+          need(sorted(d_cases)==sorted(["test_dispatch_43_happy_path_rdi_rsi_only","test_dispatch_43_refuses_nonzero_rdx_r10_r8","test_dispatch_43_r9_ignored","test_dispatch_44_45_46_unchanged","test_dispatch_bad_length_and_pointer","test_dispatch_foreign_pages_denied","test_dispatch_unknown_numbers_refused","test_dispatch_existing_numbers_route_as_before","test_dispatch_fault_classes_reach_user_as_u64_max"]),"dispatch census")
+          host_code="".join(l for l in read(host_src).decode().splitlines(keepends=True) if not l.lstrip().startswith("//"))
+          live_code="".join(l for l in read(live_src).decode().splitlines(keepends=True) if not l.lstrip().startswith("//"))
+          need("crate::" not in host_code and live_code.count("crate::")==1 and live_code.count("use crate::syscall::SyscallFrame;\n")==1
+               and "unsafe" not in host_code+live_code and "thread_kernel" not in live_code,"host stand-ins")
+          arm_table="pub const ARMS: &[(&str, u64)] = &["+"".join('("'+n+'", '+n+"), " for n in arms)+"];\n"
+          host_fn=("#[allow(unused_variables)]\npub fn dispatch_syscall(frame: &SyscallFrame) -> u64 {\n"+locals_
+                   +"".join("        "+n+" => existing("+n+', "'+n+'"),\n' for n in arms)+arm+old_arm+"    }\n}\n")
+          d_header=("#![no_std]\npub mod syscall {\n"+fields.decode()+"".join(consts)
+                    +"#[path="+json.dumps(str(host_src))+"] pub mod host;\nuse self::host::{deny, existing};\n"+arm_table+host_fn+"}\n"
+                    +"".join(module(n,f) for n,f in units.items())
+                    +"pub mod thread_kernel {\n#[path="+json.dumps(str(root/"kernel/src/thread_kernel.rs"))+"] mod glue;\npub use self::glue::*;\n"
+                    +"#[path="+json.dumps(str(live_src))+"] pub mod live;\n}\n")
+          need(d_header.count(arm)==1 and d_header.count(old_arm)==1 and d_header.count(locals_)==1 and d_header.count(fields.decode())==1,"extracted dispatch")
+          d_lib=target/"dispatch_lib.rs"
+          with d_lib.open("xb") as out:
+              out.write(d_header.encode())
+          print("DISPATCH_HOST_SOURCE",sha(d_header.encode()),"arm="+sha(arm.encode()),"older="+str(len(arms)))
+          d_lines=["DISPATCH_SPAWN calls=55 commits=55 rollbacks=55 registers=9 values=6",
+                   "DISPATCH_RESERVED calls=4 registers=3 values=6 refused=72 copies=0 walks=0",
+                   "DISPATCH_R9 calls=4 values=6 identical=24 r9_descriptor_copies=0",
+                   "DISPATCH_DIRECT calls=3 frames=25 identical=25 accepted=4 refused=21",
+                   "DISPATCH_SHAPE lengths=21 pointers=6 refused=27 copies=0 walks=0",
+                   "DISPATCH_DENIED cases=8 legacy=8 commits=0",
+                   "DISPATCH_UNKNOWN numbers=9 other_arm=9 hook=0 locks=0 set_budget=1",
+                   "DISPATCH_EXISTING arms=34 own_arm=34 hook=0 denied=0",
+                   "DISPATCH_FAULTS classes=5 legacy=5"]
+          seen_d=[]
+          for mode,flags in modes:
+              flags=flags+["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              lib=make("staged-"+mode,"groups",d_lib,flags+options)
+              pin=sha(read(lib))
+              log=logged("dispatch-"+mode,suite_d,flags+["-Dwarnings","--extern","groups="+str(lib)],d_cases)
+              got=sorted(l for l in log.splitlines() if l.startswith("DISPATCH_"))
+              need(got==sorted(d_lines),"dispatch controls "+repr(got))
+              seen_d.append(got)
+              need(sha(read(lib))==pin,"dispatch output drift")
+          need(seen_d[0]==seen_d[1] and read(d_lib)==d_header.encode() and read(bridge)==header.encode(),"dispatch source drift")
+          vals={l.split()[0]:dict(kv.split("=") for kv in l.split()[1:]) for l in seen_d[0]}
+          calls=vals["DISPATCH_R9"]["calls"]
+          need(calls==vals["DISPATCH_RESERVED"]["calls"]=="4" and vals["DISPATCH_FAULTS"]["classes"]==vals["DISPATCH_FAULTS"]["legacy"]=="5","dispatch counts")
+          need(all(vals[k][f]=="0" for k,f in [("DISPATCH_RESERVED","copies"),("DISPATCH_RESERVED","walks"),("DISPATCH_SHAPE","copies"),("DISPATCH_SHAPE","walks"),("DISPATCH_R9","r9_descriptor_copies"),("DISPATCH_DENIED","commits"),("DISPATCH_UNKNOWN","hook"),("DISPATCH_UNKNOWN","locks"),("DISPATCH_EXISTING","hook"),("DISPATCH_EXISTING","denied")]),"dispatch zero controls")
+          refusals=sum(int(vals[k][f]) for k,f in [("DISPATCH_RESERVED","refused"),("DISPATCH_SHAPE","refused"),("DISPATCH_DIRECT","refused"),("DISPATCH_DENIED","legacy"),("DISPATCH_UNKNOWN","other_arm")])
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("DISPATCH_PASS calls="+calls,"tests="+str(len(d_cases)),"executions="+str(sum(len(g)>0 for g in seen_d)*len(d_cases)),"profiles="+str(len(seen_d)),
+                "existing="+vals["DISPATCH_EXISTING"]["own_arm"],"unknown="+vals["DISPATCH_UNKNOWN"]["other_arm"],"faults="+vals["DISPATCH_FAULTS"]["classes"],
+                "refusals="+str(refusals),"dispatch="+str(dispatch),"guest=0 hardware=0")
+          # Stage E0. S3: the walk behind 43-46 checks every level (PML4, PDPT, PD,
+          # PT, huge leaves). S2: an accepted set-TLS installs the FS base under G1;
+          # proc saves it per thread and loads it at every switch-in.
+          kernel_glue=read(root/"kernel/src/thread_kernel.rs").decode()
+          proc_src=read(root/"kernel/src/proc.rs").decode()
+          live_split=kernel_glue.split('#[cfg(target_os = "uefi")]\npub(crate) mod live {\n')
+          need(len(live_split)==2,"live module")
+          need(live_split[1].count("        fn leaf(&self, pin: &AspacePin, page: u64) -> Option<Leaf> {\n            super::walk_user_page(pin.pml4(), page, crate::mm::vmm::read_entry)\n        }\n")==1
+               and live_split[0].count("pub fn walk_user_page(pml4: u64, page: u64, read: impl Fn(u64, usize) -> u64) -> Option<Leaf> {\n")==1
+               and kernel_glue.count("walk_user_page(")==2 and kernel_glue.count("vmm::read_entry")==1 and "vmm::walk(" not in kernel_glue,"every-level walk wired")
+          need(live_split[1].count("        fn install_tls(guard: &mut SchedGuard, base: u64) -> bool {\n            proc::set_current_fs_base_locked(guard, base)\n        }\n")==1
+               and kernel_glue.count("    fn install_tls(guard: &mut Self::Guard, base: u64) -> bool;\n")==1 and kernel_glue.count("install_tls(")==3,"set-TLS install wired")
+          run_body=kernel_glue.split("pub fn run<K: Kernel>")[1].split("\npub fn call<")[0]
+          need(run_body.count("if policy::tls_base_valid(frame.rdi) && K::install_tls(&mut g1, frame.rdi) {")==1
+               and run_body.index("let mut g1 = k.lock();")<run_body.index("table.settle(")<run_body.index("K::install_tls(&mut g1, frame.rdi)")<run_body.index("drop(g1);"),"install under G1")
+          need(proc_src.count("pub(crate) fn set_current_fs_base_locked(sg: &mut SchedGuard, base: u64) -> bool {\n    if !canonical_user(base) {\n        return false;\n    }\n")==1
+               and proc_src.count("set_current_fs_base_locked(")==1 and proc_src.count("const IA32_FS_BASE: u32 = 0xC000_0100;\n")==1
+               and proc_src.count('"wrmsr"')==1 and proc_src.count("write_fs_base(")==3 and proc_src.count(".fs_base = ")==4
+               and proc_src.count("        t.fs_base = start.tls;\n")==1
+               and proc_src.count("fn canonical_user(addr: u64) -> bool {\n    addr >> 47 == 0\n}\n")==1,"fs base checked and saved")
+          switch_in=proc_src.split("\nfn run_thread(tid: u16) {")[1].split("\nfn finish_thread(")[0]
+          need(switch_in.count("    write_fs_base(fs_base);\n")==1
+               and switch_in.index("t.fs_base,")<switch_in.index("    write_fs_base(fs_base);\n")<switch_in.index("arch::x86_64::resume_user(")<switch_in.index("arch::jump_user("),"fs base loaded before user entry")
+          need(proc_src.count("    t.fpu.init_clean();\n    t.fs_base = 0;\n")==1 and proc_src.count("    t.fpu.sanitize_zero();\n    t.fs_base = 0;\n")==1,"fs base reset")
+          fsgs=[str(q.relative_to(root)) for q in sorted((root/"kernel/src").rglob("*.rs")) if re.search(r"wrfsbase|rdfsbase|CR4_FSGSBASE",read(q).decode("utf-8","replace"))]
+          need(fsgs==[] and "kernel/src/proc.rs" in deps and "kernel/src/thread_kernel.rs" in deps,"kernel FS base path "+repr(fsgs))
+          print("STAGEE0_WIRED walk=live_leaf levels=4 install=g1 msr=0xC0000100 switch_in=1 resets=2")
+          suite_e=root/"tests/robot-stability/thread_stagee0.rs"
+          guards_e=root/"tests/robot-stability/thread_tls_guards.rs"
+          e_cases=names(read(suite_e).decode(),"",5)
+          need(sorted(e_cases)==sorted(["test_walk_checks_every_level_4k","test_walk_huge_pages_check_every_level","test_glue_upper_level_bad_refuses_leaf_good","test_set_tls_refuses_non_canonical_and_kernel_half","test_set_tls_accepted_value_reaches_fs_base_write"]),"stage e0 census")
+          g_cases=names(read(guards_e).decode(),"",6)
+          need(sorted(g_cases)==sorted(["test_live_leaf_is_the_every_level_walk","test_set_tls_installs_under_g1","test_proc_saves_fs_base_per_thread","test_proc_loads_fs_base_at_every_switch_in","test_proc_fs_base_write_is_checked","test_fs_base_model_per_task"]),"stage e0 guard census")
+          e_lines=["STAGEE0_WALK4K levels=4 cases=16 absent=4 not_user=4 not_writable=4 no_exec=4",
+                   "STAGEE0_HUGE gib=8 mib=12 pat_masked=2 pml4_large_refused=1 reads_gib=2 reads_mib=3 reads_4k=4",
+                   "STAGEE0_GLUE spawn_denied=24 absent=9 not_user=9 not_writable=3 no_exec=3 leaf_good=24 commits=0 tls_denied=6 accepted=3",
+                   "STAGEE0_TLS_REFUSED values=10 invalid=10 installs=0 walks=0",
+                   "STAGEE0_TLS_INSTALL accepted=4 installs=4 exact=4 other_calls=3 other_installs=0 install_refused=2"]
+          g_lines=["STAGEE0_SWITCH tasks=2 switches=5 restored=5 refused=3 reset=1"]
+          seen_e=[]
+          for mode,flags in modes:
+              flags=flags+["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              lib=make("stagee0-"+mode,"groups",glue,flags+options)
+              pin=sha(read(lib))
+              log=logged("stagee0-"+mode,suite_e,flags+["-Dwarnings","--extern","groups="+str(lib)],e_cases)
+              got=sorted(l for l in log.splitlines() if l.startswith("STAGEE0_"))
+              need(got==sorted(e_lines),"stage e0 controls "+repr(got))
+              glog=logged("stagee0-guards-"+mode,guards_e,flags+["-Dwarnings"],g_cases)
+              ggot=[l for l in glog.splitlines() if l.startswith("STAGEE0_")]
+              need(ggot==g_lines,"stage e0 switch model "+repr(ggot))
+              seen_e.append(got+ggot)
+              need(sha(read(lib))==pin,"stage e0 output drift")
+          need(seen_e[0]==seen_e[1] and read(glue)==glue_header.encode() and read(bridge)==header.encode() and read(d_lib)==d_header.encode(),"stage e0 source drift")
+          ve={l.split()[0]:dict(kv.split("=") for kv in l.split()[1:]) for l in seen_e[0]}
+          need(all(ve[k][f]=="0" for k,f in [("STAGEE0_GLUE","commits"),("STAGEE0_TLS_REFUSED","installs"),("STAGEE0_TLS_REFUSED","walks"),("STAGEE0_TLS_INSTALL","other_installs")]),"stage e0 zero controls")
+          need(ve["STAGEE0_GLUE"]["spawn_denied"]==ve["STAGEE0_GLUE"]["leaf_good"] and ve["STAGEE0_TLS_INSTALL"]["accepted"]==ve["STAGEE0_TLS_INSTALL"]["installs"]==ve["STAGEE0_TLS_INSTALL"]["exact"]
+               and ve["STAGEE0_TLS_REFUSED"]["values"]==ve["STAGEE0_TLS_REFUSED"]["invalid"],"stage e0 counts")
+          walk_cases=sum(int(ve[k][f]) for k,f in [("STAGEE0_WALK4K","cases"),("STAGEE0_HUGE","gib"),("STAGEE0_HUGE","mib"),("STAGEE0_HUGE","pat_masked"),("STAGEE0_HUGE","pml4_large_refused")])
+          refusals_e=sum(int(ve[k][f]) for k,f in [("STAGEE0_GLUE","spawn_denied"),("STAGEE0_GLUE","tls_denied"),("STAGEE0_TLS_REFUSED","invalid"),("STAGEE0_TLS_INSTALL","install_refused")])
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE0_PASS tests="+str(len(e_cases)),"guards="+str(len(g_cases)),"executions="+str(len(seen_e)*(len(e_cases)+len(g_cases))),"profiles="+str(len(seen_e)),
+                "walk_cases="+str(walk_cases),"refusals="+str(refusals_e),"installs="+ve["STAGEE0_TLS_INSTALL"]["installs"],"dispatch="+str(dispatch),"guest=0 hardware=0")
+          # Stage E1. Copy before pin: in run the one user copy comes after G0 and
+          # before the address-space pin, so a copy that faults leaves nothing pinned.
+          # S1: fetch zeroes the scratch in place, the glue carries size ceilings, and
+          # the compiled frames on the 43-46 path are bounded (below).
+          kernel_glue=read(root/"kernel/src/thread_kernel.rs").decode()
+          adapter_src=read(root/"kernel/src/thread_adapter.rs").decode()
+          glue_code="".join(l for l in kernel_glue.splitlines(keepends=True) if not l.lstrip().startswith("//"))
+          run_e1=glue_code.split("pub fn run<K: Kernel>")[1].split("\npub fn call<")[0]
+          steps_e1=["K::identity(&mut g0)\n    };","let copied = fetch(frame, &mut Copier(&mut *k), &mut scratch);",
+                    "let pin = if walks { k.pin(who.pid) } else { None };","let fetched = if pin.is_some() { copied } else { Fetch::Refused };",
+                    "let mut g1 = k.lock();","table.trap(who, frame, fetched, &scratch, &walk)"]
+          need(all(run_e1.count(x)==1 for x in steps_e1),"copy before pin steps")
+          at_e1=[run_e1.index(x) for x in steps_e1]
+          need(at_e1==sorted(at_e1) and run_e1[at_e1[0]:at_e1[4]].count("k.lock()")==0 and run_e1.count("fetch(")==1 and run_e1.count("k.pin(")==1
+               and glue_code.count("copy_from_user(")==1 and run_e1[:at_e1[1]].count("k.pin(")==0,"copy before pin")
+          adapter_code="".join(l for l in adapter_src.splitlines(keepends=True) if not l.lstrip().startswith("//"))
+          fetch_e1=adapter_code.split("pub fn fetch(")[1].split("\n}\n")[0]
+          need(adapter_code.count("pub fn fetch(")==1 and fetch_e1.count("    scratch.as_flattened_mut().fill(0);\n")==1 and "*scratch = [[0;" not in adapter_code
+               and fetch_e1.index("gate(frame)")<fetch_e1.index(".fill(0)")<fetch_e1.index("user.copy("),"scratch zeroed in place")
+          ceilings=["pub const SCRATCH_BYTES: usize = 8192;\n","pub const GROUP_MAX_BYTES: usize = 5120;\n","pub const THREADS_MAX_BYTES: usize = 196_608;\n",
+                    "const _: () = assert!(core::mem::size_of::<Scratch>() == SCRATCH_BYTES);\n","const _: () = assert!(SCRATCH_BYTES == 2 * PAGE_BYTES);\n",
+                    "const _: () = assert!(core::mem::size_of::<Group<ProcessService>>() <= GROUP_MAX_BYTES);\n",
+                    "const _: () = assert!(core::mem::size_of::<Threads>() <= THREADS_MAX_BYTES);\n"]
+          live_at=glue_code.index('#[cfg(target_os = "uefi")]\npub(crate) mod live {')
+          need(all(glue_code.count(c)==1 and glue_code.index(c)<live_at for c in ceilings),"size ceilings outside live")
+          root_text="    #[inline(never)]\n    pub fn thread_syscall(frame: &SyscallFrame) -> u64 {\n        call(&mut Live, frame)\n    }\n"
+          need(glue_code.count(root_text)==1 and kernel_glue.count("#[inline(never)]")==2 and glue_code.count("#[inline(never)]\nfn open_group(table: &mut Threads, who: Caller, policy: Option<GroupCpuPolicy>) -> Result<Id, Fault> {\n    table.open(who, || make_group(policy))\n}\n")==1
+               and glue_code.index(root_text)>live_at,"stack root")
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE1_WIRED copy_before_pin=1 fill_in_place=1 ceilings=4 root=thread_syscall inline_never=1")
+          suite_e1=root/"tests/robot-stability/thread_e1_s1.rs"
+          e1_cases=names(read(suite_e1).decode(),"",4)
+          need(sorted(e1_cases)==sorted(["test_e1_type_sizes_within_budget","test_e1_copy_runs_without_aspace_pin_held","test_e1_fetch_zeroes_scratch_in_place_guard","test_e1_glue_copy_before_pin_order_guard"]),"stage e1 census")
+          e1_lines=["STAGEE1_SIZES scratch=8192 group_max=5120 threads_max=196608 group_within=1 threads_within=1 const_asserts=4",
+                    "STAGEE1_S1 scratch=8192 group_max=5120 threads_max=196608 copy_pins_live=0 abort_pins_live=0",
+                    "STAGEE1_COPY_FIRST spawns=4 copies=7 faults=1 leaked=0 unpinned_copies=1 unpinned_pins=0 unpinned_walks=0",
+                    "STAGEE1_FILL in_place=1 rhs_temporaries=0 dirty=0 window=56 refused_untouched=1",
+                    "STAGEE1_ORDER copy_before_pin=1 locks_between=0 copies=1 pins=1 root_inline_never=1"]
+          seen_e1=[]
+          for mode,flags in modes:
+              flags=flags+["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              lib=make("stagee1-"+mode,"groups",glue,flags+options)
+              pin=sha(read(lib))
+              log=logged("stagee1-"+mode,suite_e1,flags+["-Dwarnings","--extern","groups="+str(lib)],e1_cases)
+              got=sorted(l for l in log.splitlines() if l.startswith("STAGEE1_"))
+              need(got==sorted(e1_lines),"stage e1 controls "+repr(got))
+              need(sum(l.startswith("E1_MEASURED_SIZES group=") for l in log.splitlines())==1,"stage e1 measured sizes")
+              seen_e1.append(got)
+              need(sha(read(lib))==pin,"stage e1 output drift")
+          need(seen_e1[0]==seen_e1[1] and read(glue)==glue_header.encode() and read(bridge)==header.encode() and read(d_lib)==d_header.encode(),"stage e1 source drift")
+          ve1={l.split()[0]:dict(kv.split("=") for kv in l.split()[1:]) for l in seen_e1[0]}
+          need(ve1["STAGEE1_S1"]["copy_pins_live"]==ve1["STAGEE1_S1"]["abort_pins_live"]==ve1["STAGEE1_COPY_FIRST"]["leaked"]=="0"
+               and ve1["STAGEE1_COPY_FIRST"]["unpinned_pins"]==ve1["STAGEE1_COPY_FIRST"]["unpinned_walks"]=="0","stage e1 zero controls")
+          # S1: compiled stack frames on the 43-46 path. The kernel is compiled a
+          # second time in its own target directory (the kernel-build checks above stay
+          # exact), keeping LLVM's assembly of every codegen unit. -Ccodegen-units=16 is
+          # the release default; it is given because --emit=asm without it forces one
+          # unit and turns local ThinLTO off. Frames: pushes, sub/add/lea/and of rsp,
+          # and probe sizes (mov eax|rax, N; call __chkstk; sub rsp, rax). The bound is
+          # the entry frame from the pinned syscall_entry source plus the deepest
+          # direct-call path from aios_syscall_dispatch through thread_syscall. Calls
+          # leaving the kernel crate, indirect calls and recursion outside the thread
+          # glue are not followed: each is counted and costs its return address. In
+          # the glue (thread_kernel, thread_adapter, thread_group, thread_entry,
+          # thread_model) any of them fails the check.
+          arch_src=read(root/"kernel/src/arch/x86_64/mod.rs").decode()
+          need(sha(arch_src.encode())==pins["kernel/src/arch/x86_64/mod.rs"],"arch drift")
+          entry_asm=arch_src.split("\nsyscall_entry:\n")[1].split("    call aios_syscall_dispatch\n")[0]
+          entry_lines=[l.split("#")[0].strip() for l in entry_asm.splitlines()]
+          entry_bytes=8*sum(1 for l in entry_lines if re.fullmatch(r"push r(1[0-5]|[89]|[a-d]x|[sb]p|[sd]i)",l))
+          shim_subs=[int(m.group(1)) for l in entry_lines for m in [re.fullmatch(r"sub rsp, (\d+)",l)] if m]
+          need(arch_src.count("\nsyscall_entry:\n")==1 and entry_bytes==120 and shim_subs==[40],"syscall entry frame")
+          shim_bytes=shim_subs[0]+8
+          s1=proof/"s1"
+          s1.mkdir(mode=0o700)
+          need(identity(s1) and not any(s1.iterdir()),"s1 target")
+          log=run("kernel-s1",["cargo","rustc","--frozen","--release","-p","aios-kernel","--bin","aios-kernel","--target","x86_64-unknown-uefi","--target-dir",str(s1),"--","--emit=asm","-Ccodegen-units=16"])
+          need("unexpected `cfg` condition" not in log,"undeclared cfg (s1)")
+          sdeps=s1/"x86_64-unknown-uefi"/"release"/"deps"
+          asm_units=sorted(sdeps.glob("aios_kernel-*.s"))
+          s1_images=sorted(sdeps.glob("aios_kernel-*.efi"))
+          need(len(asm_units)>=1 and len(s1_images)==1,"s1 outputs "+str(len(asm_units)))
+          same_image=int(sha(s1_images[0].read_bytes())==sha(uplift.read_bytes()))
+          REGS={"rax","rbx","rcx","rdx","rsi","rdi","rbp","rsp","r8","r9","r10","r11","r12","r13","r14","r15",
+                "eax","ebx","ecx","edx","esi","edi","ebp","esp"}
+          NUM=r"-?(?:0x[0-9a-fA-F]+|[1-9][0-9]*|0)"
+          def operands(text):
+              out,depth,cur=[],0,""
+              for ch in text:
+                  if ch in "([":
+                      depth+=1
+                  elif ch in ")]":
+                      depth-=1
+                  if ch=="," and depth==0:
+                      out.append(cur.strip())
+                      cur=""
+                  else:
+                      cur+=ch
+              if cur.strip():
+                  out.append(cur.strip())
+              return out
+          def local(name):
+              return name.startswith(".") or re.fullmatch(r"\d+[bfBF]?",name) is not None
+          def parse_unit(text,funcs):
+              section,stack,intel,cur,rax,copy=True,[],False,None,None,None
+              def section_of(rest):
+                  name=rest.strip().split(",")[0].split()[0].strip('"') if rest.strip() else ""
+                  return name.startswith(".text")
+              for raw in text.splitlines():
+                  tail="TAILCALL" in raw
+                  line=raw.split("#")[0].rstrip()
+                  s=line.strip()
+                  if not s:
+                      continue
+                  m=re.match(r'\s*("[^"]+"|[A-Za-z_.$?@][\w.$?@]*):(?!:)\s*(.*)$',line)
+                  if m:
+                      name=m.group(1).strip('"')
+                      if not local(name):
+                          cur=None
+                          if section:
+                              cur=funcs.setdefault(name,{"frame":0,"calls":set(),"indirect":0,"dynamic":0,"defs":0})
+                              cur["defs"]+=1
+                              cur["_frame"]=0
+                              rax=copy=None
+                      s=m.group(2).strip()
+                      if not s:
+                          continue
+                  low=s.lower()
+                  if low.startswith(".intel_syntax"):
+                      intel=True
+                      continue
+                  if low.startswith(".att_syntax"):
+                      intel=False
+                      continue
+                  if low.startswith(".pushsection"):
+                      stack.append(section)
+                      section=section_of(s[len(".pushsection"):])
+                      continue
+                  if low.startswith(".popsection"):
+                      section=stack.pop() if stack else True
+                      continue
+                  if low.startswith(".section"):
+                      section=section_of(s[len(".section"):])
+                      continue
+                  if low==".text" or low.startswith(".text "):
+                      section=True
+                      continue
+                  if low.startswith((".data",".bss",".rodata",".rdata")):
+                      section=False
+                      continue
+                  if s.startswith(".") or cur is None:
+                      continue
+                  for stmt in s.split(";"):
+                      parts=stmt.strip().split(None,1)
+                      if not parts:
+                          continue
+                      mn=parts[0].lower()
+                      rest=parts[1] if len(parts)>1 else ""
+                      while mn in ("rep","repe","repz","repne","repnz","lock","notrack") and rest:
+                          parts=rest.split(None,1)
+                          mn=parts[0].lower()
+                          rest=parts[1] if len(parts)>1 else ""
+                      ops=operands(rest)
+                      if intel:
+                          dst,src=(ops+["",""])[:2]
+                      else:
+                          src,dst=(ops[0] if ops else ""),(ops[-1] if ops else "")
+                      dst=dst.strip().lstrip("%")
+                      def imm(t):
+                          t=t.strip()
+                          t=t[1:] if t.startswith("$") else t
+                          return int(t,0) if re.fullmatch(NUM,t) else None
+                      if mn.startswith("push"):
+                          cur["_frame"]+=8
+                      elif mn in ("sub","subq") and copy is not None and dst==copy and imm(src) is not None:
+                          # An inline probe loop: rsp is lowered in steps until it
+                          # meets this copy, so the whole distance is frame.
+                          cur["_frame"]+=max(imm(src),0)
+                      elif mn in ("mov","movq") and src.strip().lstrip("%")=="rsp" and dst!="rsp":
+                          copy=dst
+                      elif mn in ("sub","subq") and dst=="rsp":
+                          v=imm(src)
+                          if v is not None:
+                              cur["_frame"]+=max(v,0)
+                          elif src.lstrip("%") in ("rax","eax"):
+                              if rax is None:
+                                  cur["dynamic"]+=1
+                              else:
+                                  cur["_frame"]+=rax
+                          else:
+                              cur["dynamic"]+=1
+                      elif mn in ("add","addq","and","andq") and dst=="rsp":
+                          v=imm(src)
+                          if v is not None and v<0:
+                              cur["_frame"]+=-v
+                      elif mn in ("lea","leaq") and dst=="rsp":
+                          at=re.fullmatch(r"\[\s*rsp\s*-\s*("+NUM+r")\s*\]",src) if intel else re.fullmatch(r"(-"+NUM.lstrip("-")+r")\(%rsp\)",src)
+                          if at:
+                              v=int(at.group(1),0)
+                              cur["_frame"]+=abs(v)
+                      elif mn in ("mov","movl","movq","movabs","movabsq") and dst in ("rax","eax"):
+                          rax=imm(src)
+                      elif mn in ("call","callq") or (mn.startswith("j") and ops):
+                          t=(ops[0] if ops else "").strip()
+                          indirect=t.startswith("*") or "[" in t or "ptr" in t.lower() or t.lower().lstrip("%") in REGS
+                          if indirect:
+                              if mn.startswith("call") or tail:
+                                  cur["indirect"]+=1
+                              continue
+                          t=t.strip('"').split("@")[0]
+                          if t and not local(t):
+                              cur["calls"].add(t)
+                      cur["frame"]=max(cur["frame"],cur["_frame"])
+              return funcs
+          funcs={}
+          for unit in asm_units:
+              parse_unit(read(unit).decode("utf-8","replace"),funcs)
+          roots=[n for n in funcs if "13thread_kernel4live14thread_syscall" in n]
+          need(len(roots)==1 and "aios_syscall_dispatch" in funcs,"stack roots "+repr(roots))
+          root_fn,top_fn=roots[0],"aios_syscall_dispatch"
+          GLUE_MARKS=[p+str(len(m))+m for m in ("thread_kernel","thread_adapter","thread_group","thread_entry","thread_model") for p in ("11aios_kernel",)]+["aios_kernel.."+m for m in ("thread_kernel","thread_adapter","thread_group","thread_entry","thread_model")]
+          def glue_fn(n):
+              return any(g in n for g in GLUE_MARKS)
+          # Tarjan over every defined function, iteratively.
+          index,low,on,stk,comp,order=dict(),dict(),set(),[],dict(),[0]
+          for start in sorted(funcs):
+              if start in index:
+                  continue
+              work=[(start,iter(sorted(c for c in funcs[start]["calls"] if c in funcs)))]
+              index[start]=low[start]=order[0]
+              order[0]+=1
+              stk.append(start)
+              on.add(start)
+              while work:
+                  v,it=work[-1]
+                  advanced=False
+                  for w in it:
+                      if w not in index:
+                          index[w]=low[w]=order[0]
+                          order[0]+=1
+                          stk.append(w)
+                          on.add(w)
+                          work.append((w,iter(sorted(c for c in funcs[w]["calls"] if c in funcs))))
+                          advanced=True
+                          break
+                      if w in on:
+                          low[v]=min(low[v],index[w])
+                  if advanced:
+                      continue
+                  work.pop()
+                  if work:
+                      low[work[-1][0]]=min(low[work[-1][0]],low[v])
+                  if low[v]==index[v]:
+                      members=[]
+                      while True:
+                          w=stk.pop()
+                          on.discard(w)
+                          comp[w]=v
+                          members.append(w)
+                          if w==v:
+                              break
+                      cyclic=len(members)>1 or v in funcs[v]["calls"]
+                      for w in members:
+                          funcs[w]["cyclic"]=cyclic
+          sccs={}
+          for n,c in comp.items():
+              sccs.setdefault(c,[]).append(n)
+          def succ(c):
+              out=set()
+              for n in sccs[c]:
+                  out|={comp[t] for t in funcs[n]["calls"] if t in funcs}
+              out.discard(c)
+              return out
+          def cost(c):
+              return max(funcs[n]["frame"] for n in sccs[c])
+          def opaque(c):
+              return any(t not in funcs for n in sccs[c] for t in funcs[n]["calls"]) or any(funcs[n]["indirect"] for n in sccs[c]) or any(funcs[n]["cyclic"] for n in sccs[c])
+          deep,best={},{}
+          def deepest(c0):
+              work=[c0]
+              while work:
+                  c=work[-1]
+                  if c in deep:
+                      work.pop()
+                      continue
+                  pending=[d for d in sorted(succ(c)) if d not in deep]
+                  if pending:
+                      work.extend(pending)
+                      continue
+                  work.pop()
+                  tail,pick=(8 if opaque(c) else 0),None
+                  for d in sorted(succ(c)):
+                      if 8+deep[d]>tail:
+                          tail,pick=8+deep[d],d
+                  deep[c]=cost(c)+tail
+                  best[c]=pick
+              return deep[c0]
+          reach_from_root=set()
+          work=[comp[root_fn]]
+          while work:
+              c=work.pop()
+              if c in reach_from_root:
+                  continue
+              reach_from_root.add(c)
+              work.extend(succ(c))
+          root_c,top_c=comp[root_fn],comp[top_fn]
+          need(top_c!=root_c,"dispatch and glue merged")
+          prefix={root_c:0}
+          def to_root(c0):
+              work=[c0]
+              while work:
+                  c=work[-1]
+                  if c in prefix:
+                      work.pop()
+                      continue
+                  pending=[d for d in sorted(succ(c)) if d not in prefix]
+                  if pending:
+                      work.extend(pending)
+                      continue
+                  work.pop()
+                  ways=[cost(c)+8+prefix[d] for d in succ(c) if prefix[d] is not None]
+                  prefix[c]=max(ways) if ways else None
+              return prefix[c0]
+          lead=to_root(top_c)
+          need(lead is not None,"no call path from aios_syscall_dispatch to thread_syscall")
+          below=deepest(root_c)
+          total=entry_bytes+shim_bytes+lead+below
+          reached=[n for c in reach_from_root for n in sccs[c]]
+          glue_fns=[n for n in reached if glue_fn(n)]
+          glue_indirect=sum(funcs[n]["indirect"] for n in glue_fns)
+          glue_dynamic=sum(funcs[n]["dynamic"] for n in glue_fns)
+          glue_recursive=sum(1 for n in glue_fns if funcs[n]["cyclic"])
+          external=sorted({t for n in reached for t in funcs[n]["calls"] if t not in funcs})
+          indirect=sum(funcs[n]["indirect"] for n in reached)
+          recursive=sum(1 for n in reached if funcs[n]["cyclic"])
+          dynamic=sum(funcs[n]["dynamic"] for n in reached)
+          limit=24576
+          within=int(total<=limit)
+          scratch_seen=int(below>=8192)
+          path,c=[],root_c
+          while c is not None:
+              path.append(c)
+              c=best.get(c)
+          print("E1_MEASURED_STACK total="+str(total),"entry="+str(entry_bytes),"shim="+str(shim_bytes),"to_root="+str(lead),"from_root="+str(below),
+                "units="+str(len(asm_units)),"functions="+str(len(funcs)),"reachable="+str(len(reached)),"glue="+str(len(glue_fns)),"external="+str(len(external)),
+                "indirect="+str(indirect),"recursive="+str(recursive),"dynamic="+str(dynamic),"same_image="+str(same_image),
+                "entry_asm_frame="+str(funcs.get("syscall_entry",{}).get("frame",-1)),flush=True)
+          print("E1_MEASURED_PATH "+" > ".join(min(sccs[c])[-60:]+":"+str(cost(c)) for c in path),flush=True)
+          need(glue_fns and glue_indirect==0 and glue_dynamic==0 and glue_recursive==0,"glue frames not closed")
+          need(scratch_seen==1,"the scratch frame was not found below thread_syscall")
+          need(within==1,"syscall 43-46 stack "+str(total)+" > "+str(limit))
+          print("STAGEE1_STACK root=thread_syscall entry="+str(entry_bytes),"shim="+str(shim_bytes),"limit="+str(limit),"within="+str(within),
+                "scratch_seen="+str(scratch_seen),"glue_indirect="+str(glue_indirect),"glue_dynamic="+str(glue_dynamic),"glue_recursive="+str(glue_recursive))
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE1_PASS tests="+str(len(e1_cases)),"executions="+str(len(seen_e1)*len(e1_cases)),"profiles="+str(len(seen_e1)),
+                "stack_limit="+str(limit),"stack_within="+str(within),"dispatch="+str(dispatch),"guest=0 hardware=0")
+          # Stage E6a-1, report-only (never gates this job): the deepest path from
+          # thread_syscall when panic paths are followed into the linked libcore.
+          # libcore is precompiled, so its functions come from a disassembly of the
+          # linked image: the release image if it carries symbols (disasm_graph), else
+          # a twin build in its own target directory that only adds a link argument
+          # for a COFF symbol table (derived_from_sym_build), else nothing is
+          # measured (report_only). Kernel functions keep their S1 frames. Added
+          # edges: every core::panicking node -> the panic handler, and
+          # core::fmt::write plus every Formatter method with an indirect call -> all
+          # four kernel fmt::Write::write_str impls. Opaque calls cost 8 B; a cycle
+          # costs its largest member. Nothing here is a need().
+          def panic_stack():
+              FMT_TARGETS=[("serial",lambda n:"SerialWriter" in n),("logger",lambda n:"FixedFmt" in n),
+                           ("refusal",lambda n:"SliceWriter" in n),("boot_refusal",lambda n:"boot_refusal" in n and "Writer" in n)]
+              def disasm(image):
+                  out=sp.run(["objdump","-d","-w","--no-show-raw-insn","-M","intel",str(image)],capture_output=True,timeout=600)
+                  if out.returncode!=0:
+                      return {}
+                  graph,cur,name,rax,cum={},None,None,None,0
+                  for raw in out.stdout.decode("utf-8","replace").splitlines():
+                      h=re.match(r"^[0-9a-fA-F]+ <(.+)>:$",raw)
+                      if h:
+                          name=h.group(1)
+                          cur=graph.setdefault(name,{"frame":0,"calls":set(),"indirect":0})
+                          rax,cum=None,0
+                          continue
+                      if cur is None or "\t" not in raw:
+                          continue
+                      ins=raw.split("\t",1)[1].split("#")[0].strip()
+                      parts=ins.split(None,1)
+                      if not parts:
+                          continue
+                      mn,rest=parts[0].lower(),(parts[1] if len(parts)>1 else "")
+                      if mn in ("bnd","notrack","rex.w") and rest:
+                          parts=rest.split(None,1)
+                          mn,rest=parts[0].lower(),(parts[1] if len(parts)>1 else "")
+                      ops=[o.strip() for o in rest.split(",")]
+                      if mn.startswith("push"):
+                          cum+=8
+                      elif mn=="sub" and ops[0]=="rsp" and len(ops)>1:
+                          if re.fullmatch(r"0x[0-9a-fA-F]+|\d+",ops[1]):
+                              cum+=int(ops[1],0)
+                          elif ops[1] in ("rax","eax") and rax is not None:
+                              cum+=rax
+                      elif mn=="mov" and ops[0] in ("eax","rax") and len(ops)>1 and re.fullmatch(r"0x[0-9a-fA-F]+|\d+",ops[1]):
+                          rax=int(ops[1],0)
+                      elif mn=="call" or mn.startswith("j"):
+                          t=re.search(r"<([^>+]+)(\+0x[0-9a-fA-F]+)?>",rest)
+                          if t:
+                              if t.group(2) is None and t.group(1)!=name:
+                                  cur["calls"].add(t.group(1))
+                          elif mn=="call":
+                              cur["indirect"]+=1
+                      cur["frame"]=max(cur["frame"],cum)
+                  return graph
+              def resolved(graph):
+                  return sum(1 for n in graph if "4core9panicking" in n)
+              method,graph,missing="report_only",{},"no_core_panicking_symbols"
+              try:
+                  graph=disasm(uplift)
+                  if resolved(graph):
+                      method="disasm_graph"
+                  else:
+                      syms=proof/"s1syms"
+                      syms.mkdir(mode=0o700)
+                      run("kernel-s1-syms",["cargo","rustc","--frozen","--release","-p","aios-kernel","--bin","aios-kernel","--target","x86_64-unknown-uefi",
+                                            "--target-dir",str(syms),"--","-Ccodegen-units=16","-Cstrip=none","-Clink-arg=/DEBUG:SYMTAB"])
+                      twins=sorted((syms/"x86_64-unknown-uefi"/"release"/"deps").glob("aios_kernel-*.efi"))
+                      graph=disasm(twins[0]) if len(twins)==1 else {}
+                      if resolved(graph):
+                          method="derived_from_sym_build"
+                      else:
+                          missing="twin_symbols="+str(len(graph))
+              except Exception as exc:
+                  missing="error_"+re.sub(r"[^A-Za-z0-9_.-]","_",type(exc).__name__+"_"+str(exc))[:80]
+              fmt_found=[(label,[n for n in funcs if test(n) and "write_str" in n]) for label,test in FMT_TARGETS]
+              targets=",".join(label for label,ns in fmt_found if ns)
+              if method=="report_only":
+                  print("E1_PANIC_STACK method=report_only base_total="+str(total),"panic_total=0 panic_path_depth=0 panic_edges=0",
+                        "fmt_write_edges="+str(sum(1 for _,ns in fmt_found if ns)),"fmt_write_targets="+(targets or "none"),
+                        "libcore_deepest=0 limit="+str(limit),"within=0 missing="+missing,flush=True)
+                  print("E1_PANIC_PATH none",flush=True)
+                  return
+              G={}
+              for n,v in graph.items():
+                  G[n]={"frame":v["frame"],"calls":set(v["calls"]),"indirect":v["indirect"],"kernel":False}
+              for n,v in funcs.items():
+                  G[n]={"frame":v["frame"],"calls":set(v["calls"]),"indirect":v["indirect"],"kernel":True}
+              handler=[n for n in G if G[n]["kernel"] and n=="rust_begin_unwind"] or [n for n in G if G[n]["kernel"] and "5panic5panic" in n]
+              panic_edges=0
+              for n in list(G):
+                  if not G[n]["kernel"] and ("4core9panicking" in n or n=="rust_begin_unwind"):
+                      for t in handler:
+                          if t!=n and t not in G[n]["calls"]:
+                              G[n]["calls"].add(t)
+                              panic_edges+=1
+              fmt_sources=[n for n in G if not G[n]["kernel"] and ("4core3fmt5write" in n or ("4core3fmt" in n and "9Formatter" in n and G[n]["indirect"]))]
+              fmt_edges=0
+              for n in fmt_sources:
+                  for _,ns in fmt_found:
+                      for t in ns:
+                          if t not in G[n]["calls"]:
+                              G[n]["calls"].add(t)
+                              fmt_edges+=1
+              index,low,on,stk,comp,order={},{},set(),[],{},[0]
+              for start in sorted(G):
+                  if start in index:
+                      continue
+                  index[start]=low[start]=order[0]
+                  order[0]+=1
+                  stk.append(start)
+                  on.add(start)
+                  work=[(start,iter(sorted(c for c in G[start]["calls"] if c in G)))]
+                  while work:
+                      v,it=work[-1]
+                      advanced=False
+                      for w in it:
+                          if w not in index:
+                              index[w]=low[w]=order[0]
+                              order[0]+=1
+                              stk.append(w)
+                              on.add(w)
+                              work.append((w,iter(sorted(c for c in G[w]["calls"] if c in G))))
+                              advanced=True
+                              break
+                          if w in on:
+                              low[v]=min(low[v],index[w])
+                      if advanced:
+                          continue
+                      work.pop()
+                      if work:
+                          low[work[-1][0]]=min(low[work[-1][0]],low[v])
+                      if low[v]==index[v]:
+                          while True:
+                              w=stk.pop()
+                              on.discard(w)
+                              comp[w]=v
+                              if w==v:
+                                  break
+              members={}
+              for n,c in comp.items():
+                  members.setdefault(c,[]).append(n)
+              def nxt(c):
+                  out={comp[t] for n in members[c] for t in G[n]["calls"] if t in G}
+                  out.discard(c)
+                  return out
+              def opaque(c):
+                  return any(t not in G for n in members[c] for t in G[n]["calls"]) or any(G[n]["indirect"] for n in members[c]) or len(members[c])>1
+              deep,pick={},{}
+              work=[comp[root_fn]]
+              while work:
+                  c=work[-1]
+                  if c in deep:
+                      work.pop()
+                      continue
+                  pending=[d for d in sorted(nxt(c)) if d not in deep]
+                  if pending:
+                      work.extend(pending)
+                      continue
+                  work.pop()
+                  best_tail,best=(8 if opaque(c) else 0),None
+                  for d in sorted(nxt(c)):
+                      if 8+deep[d]>best_tail:
+                          best_tail,best=8+deep[d],d
+                  deep[c]=max(G[n]["frame"] for n in members[c])+best_tail
+                  pick[c]=best
+              path,c=[],comp[root_fn]
+              while c is not None:
+                  path.append(c)
+                  c=pick.get(c)
+              reached=set(deep)
+              core_deep=[deep[c] for c in reached if not any(G[n]["kernel"] for n in members[c])]
+              unclassified=sum(G[n]["indirect"] for c in reached for n in members[c] if not G[n]["kernel"] and n not in fmt_sources)
+              cyclic=sum(1 for c in reached if len(members[c])>1)
+              panic_total=entry_bytes+shim_bytes+lead+deep[comp[root_fn]]
+              checked=[n for n in funcs if n in graph and (n==root_fn or "10open_group" in n or ("13thread_kernel4call" in n and "4Live" in n))]
+              same=sum(1 for n in checked if graph[n]["frame"]==funcs[n]["frame"])
+              print("E1_PANIC_STACK method="+method,"base_total="+str(total),"panic_total="+str(panic_total),"panic_path_depth="+str(len(path)),
+                    "panic_edges="+str(panic_edges),"fmt_write_edges="+str(sum(1 for _,ns in fmt_found if ns)),"fmt_write_targets="+(targets or "none"),
+                    "libcore_deepest="+str(max(core_deep) if core_deep else 0),"limit="+str(limit),"within="+str(int(panic_total<=limit)),
+                    "fmt_write_sources="+str(len(fmt_sources)),"fmt_added="+str(fmt_edges),"panic_unclassified_indirect="+str(unclassified),
+                    "panic_cyclic="+str(cyclic),"kernel_frame_check="+str(same)+"/"+str(len(checked)),flush=True)
+              print("E1_PANIC_PATH "+" -> ".join(min(members[c])[-60:]+":"+str(max(G[n]["frame"] for n in members[c])) for c in path),flush=True)
+          try:
+              panic_stack()
+          except Exception as exc:
+              print("E1_PANIC_STACK method=report_only base_total="+str(total),"panic_total=0 panic_path_depth=0 panic_edges=0 fmt_write_edges=0 fmt_write_targets=none libcore_deepest=0",
+                    "limit="+str(limit),"within=0 missing=error_"+re.sub(r"[^A-Za-z0-9_.-]","_",type(exc).__name__)[:40],flush=True)
+              print("E1_PANIC_PATH none",flush=True)
+          bound()
+          # Stage E2. OQ1: the group's mirror is cleared at the start and end of every
+          # Table::trap (stack-local dedupe of one call's pages; no adapter copy).
+          # OQ2: the group's CPU policy comes from the process through the pure
+          # thread_proc::group_cpu_policy. A thread exit that leaves other members
+          # live is refused in its own G2 after Done::Exit (until Stage E5b).
+          kernel_main=read(root/"kernel/src/main.rs").decode()
+          kernel_glue=read(root/"kernel/src/thread_kernel.rs").decode()
+          adapter_src=read(root/"kernel/src/thread_adapter.rs").decode()
+          group_src=read(root/"kernel/src/thread_group.rs").decode()
+          rules_src=read(root/"kernel/src/thread_proc.rs").decode()
+          proc_src=read(root/"kernel/src/proc.rs").decode()
+          need(kernel_main.count("#[allow(dead_code)]\nmod thread_proc;\n")==1 and kernel_main.count("mod thread_proc;")==1
+               and "#![" not in rules_src and rules_src.count("crate::")==1 and "unsafe" not in rules_src
+               and "kernel/src/thread_proc.rs" in deps,"thread_proc module")
+          need("shadow" not in adapter_src and adapter_src.count("e.group.clear_mirror();")==2 and adapter_src.count("crate::")==4
+               and group_src.count("    pub fn clear_mirror(&mut self) { self.memory.fill(None); }\n")==1,"per-call mirror")
+          glue_code="".join(l for l in kernel_glue.splitlines(keepends=True) if not l.lstrip().startswith("//"))
+          run_e2=glue_code.split("pub fn run<K: Kernel>")[1].split("\npub fn call<")[0]
+          need(glue_code.count("fn cpu_policy(")==2 and "fn group(" not in glue_code and "K::group" not in glue_code
+               and glue_code.count("Limit::new(")==1 and glue_code.count("proc::group_cpu_policy_locked(guard, who.pid, who.tid)")==1
+               and proc_src.count("crate::thread_proc::group_cpu_policy(")==1,"cpu policy hook")
+          arm_e2=run_e2.split("Route::ThreadExit(code) => {")[1].split("Route::Refuse => {")[0] if run_e2.count("Route::ThreadExit(code) => {")==1 else ""
+          need(run_e2.count("Route::ThreadExit(code) => {")==1 and run_e2.index("Done::Exit(code)")<run_e2.index("Route::ThreadExit(code) => {")
+               and run_e2.index("let policy = K::cpu_policy(&mut g1, who);")<run_e2.index("let table = K::threads(&mut g1);")
+               and run_e2.index("exit_op = table.retain_exit(who, frame);")<run_e2.index("table.trap(who, frame, fetched, &scratch, &walk)")
+               and run_e2.count("Ok(id) => K::stash_thread_exit(&mut g1, who.tid, exit_op.take(), id),")==1
+               and run_e2.index("if let Ok(Route::ThreadExit(code)) = step {")<run_e2.index("K::stash_thread_exit(&mut g1, who.tid, exit_op.take(), id)")<run_e2.index("drop(g1);")
+               and "table.kill_process(" not in run_e2 and "k.lock()" not in arm_e2 and "return" not in arm_e2
+               and arm_e2.index("drop(pin);")<arm_e2.index("k.wake_control_key(phys);")<arm_e2.index("Done::ThreadExit(code)")
+               and glue_code.count("Done::ThreadExit(code) => k.leave_thread(code),")==1
+               and all(b not in glue_code for b in ("todo!","unreachable!","unimplemented!")),"thread exit stashed under G1, then left")
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE2_WIRED mirror=per_call shadow=0 thread_proc=1 cpu_policy=proc thread_exit=stashed_then_left")
+          suite_e2=root/"tests/robot-stability/thread_e2_adapter.rs"
+          e2_cases=names(read(suite_e2).decode(),"",11)
+          need(sorted(e2_cases)==sorted(["test_e2_colocated_packet_control_tls_on_one_page_accepted","test_e2_clear_mirror_accepts_remapped_frame_and_survives_32_pages",
+               "test_e2_reserved_returns_plan_and_control_phys_rejects_live_or_stale","test_e2_sealed_exit_with_exited_joinable_sibling_drains_group",
+               "test_e2_unsealed_exit_retains_slot_until_finish_exited_member_incl_detached_and_sealed","test_e2_joinable_churn_16_cycles_reuses_slots_and_control_va",
+               "test_e2_cpu_policy_accepts_rt_parent_and_refuses_zero_budget_mask","test_e2_adapter_shadow_removed_guard",
+               "test_e2_live_thread_exit_stashed_then_left_guard","test_e2_proc_group_cpu_policy_guard","test_e2_main_rs_thread_proc_module_guard"]),"stage e2 census")
+          e2_lines=["STAGEE2_COLOCATED colocated=3 alias_denied=2",
+                    "STAGEE2_REMAP remaps=4 pages=32",
+                    "STAGEE2_RESERVED joinable=2 detached=1 rolled_back_refused=1 live_refused=1 foreign_refused=2",
+                    "STAGEE2_SEALED exited_sibling=1 retained=1 sealed_drain=1",
+                    "STAGEE2_EXIT_RETAIN retained=4 joinable_ack=1 detached_ack=2 sealed_ack=1",
+                    "STAGEE2_CHURN joinable_cycles=16 early_reuse_busy=1 slot_reused=16 self_ids=16",
+                    "STAGEE2_OQ2 rt_parent_ok=1 budgeted_ok=2 zero_mask_refused=2",
+                    "STAGEE2_ADAPTER shadow=0 clear_mirror=2 crate_paths=4 seen_slots=5 group_methods=4",
+                    "STAGEE2_THREAD_EXIT after_process_exit=1 stash_g1=1 op_released_g1=2 guard_in_arm=0 wake_after_pin=1 todo=0 unreachable=0",
+                    "STAGEE2_POLICY delegates=1 live_hook=1 limit_sites=1 placeholder=0",
+                    "STAGEE2_MAIN thread_proc=1 thread_kernel=1 thread_entry=0 crate_attrs=0"]
+          seen_e2=[]
+          for mode,flags in modes:
+              flags=flags+["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              lib=make("stagee2-"+mode,"groups",glue,flags+options)
+              pin=sha(read(lib))
+              log=logged("stagee2-"+mode,suite_e2,flags+["-Dwarnings","--extern","groups="+str(lib)],e2_cases)
+              got=sorted(l for l in log.splitlines() if l.startswith("STAGEE2_"))
+              need(got==sorted(e2_lines),"stage e2 controls "+repr(got))
+              seen_e2.append(got)
+              need(sha(read(lib))==pin,"stage e2 output drift")
+          need(seen_e2[0]==seen_e2[1] and read(glue)==glue_header.encode() and read(bridge)==header.encode() and read(d_lib)==d_header.encode(),"stage e2 source drift")
+          ve2={l.split()[0]:dict(kv.split("=") for kv in l.split()[1:]) for l in seen_e2[0]}
+          oq1=("STAGEE2_OQ1 colocated="+ve2["STAGEE2_COLOCATED"]["colocated"]+" remaps="+ve2["STAGEE2_REMAP"]["remaps"]+" pages="+ve2["STAGEE2_REMAP"]["pages"]
+               +" alias_denied="+ve2["STAGEE2_COLOCATED"]["alias_denied"]+" joinable_cycles="+ve2["STAGEE2_CHURN"]["joinable_cycles"]
+               +" detached_ack="+ve2["STAGEE2_EXIT_RETAIN"]["detached_ack"]+" sealed_ack="+ve2["STAGEE2_EXIT_RETAIN"]["sealed_ack"]
+               +" early_reuse_busy="+ve2["STAGEE2_CHURN"]["early_reuse_busy"]+" sealed_drain="+ve2["STAGEE2_SEALED"]["sealed_drain"])
+          need(oq1=="STAGEE2_OQ1 colocated=3 remaps=4 pages=32 alias_denied=2 joinable_cycles=16 detached_ack=2 sealed_ack=1 early_reuse_busy=1 sealed_drain=1","stage e2 oq1 "+oq1)
+          print(oq1)
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE2_PASS tests="+str(len(e2_cases)),"executions="+str(len(seen_e2)*len(e2_cases)),"profiles="+str(len(seen_e2)),"dispatch="+str(dispatch),"guest=0 hardware=0")
+          # Stage E4a. Pure per-process rules in thread_proc (process-state mirrors,
+          # the first-entry frame, spawned-stack ownership, exit/kill decisions,
+          # reader selections) with compile-time equality checks in proc.rs; the
+          # vmm.pt lock around every SHM user page-table write; SHM hints refused
+          # inside the thread-stack window. Stage E2 binding: with no CPU policy a
+          # thread exit, thread-self or set-TLS opens the budget-less group (E1
+          # parity), a spawn is refused.
+          rules_src=read(root/"kernel/src/thread_proc.rs").decode()
+          proc_src=read(root/"kernel/src/proc.rs").decode()
+          vmm_src=read(root/"kernel/src/mm/vmm.rs").decode()
+          shm_src=read(root/"kernel/src/mm/shared_channel.rs").decode()
+          kernel_glue=read(root/"kernel/src/thread_kernel.rs").decode()
+          def code_of(text):
+              return "".join(l for l in text.splitlines(keepends=True) if not l.lstrip().startswith("//"))
+          proc_code,shm_code,vmm_code,glue_code=code_of(proc_src),code_of(shm_src),code_of(vmm_src),code_of(kernel_glue)
+          frame_fields="rax rcx r11 rdi rsi rdx r10 r8 r9 rbx rbp r12 r13 r14 r15 rip cs rflags user_rsp user_ss".split()
+          need("#![" not in rules_src and rules_src.count("crate::")==1 and "unsafe" not in rules_src
+               and [l for l in rules_src.splitlines() if l.startswith("use ")]==["use crate::thread_model as policy;"],"thread_proc purity")
+          need(proc_code.count("use crate::thread_proc as rules;\n")==1 and proc_code.count("thread_proc::")==2
+               and all(proc_code.count("    assert!(core::mem::offset_of!(rules::InitialFrame, "+f+") == core::mem::offset_of!(ThreadFrame, "+f+"));\n")==1 for f in frame_fields)
+               and all(proc_code.count("    assert!(rules::"+k+" == "+k+");\n")==1 for k in ("S_EMPTY","S_RUNNING","S_ZOMBIE","S_KILLED"))
+               and proc_code.count("    assert!(rules::USER_CS == arch::x86_64::gdt::USER_CS as u64);\n")==1
+               and proc_code.count("    assert!(rules::USER_DS == arch::x86_64::gdt::USER_DS as u64);\n")==1
+               and proc_code.count("    assert!(rules::USER_RFLAGS == 0x202);\n")==1
+               and proc_code.count("pub(crate) const fn from_initial(f: rules::InitialFrame) -> Self {")==1,"proc mirrors")
+          need(vmm_code.count('DiagSpinLock::new_named("vmm.pt", ())')==1 and vmm_code.count("pub(crate) fn lock_pt()")==1
+               and shm_code.count("vmm::lock_pt()")==4
+               and all(shm_code.count(w)==1 for w in ("vmm::map_page(","vmm::map_huge_page(","vmm::unmap_page(","vmm::unmap_huge_page("))
+               and shm_code.count("crate::thread_model::overlaps_stack_window(hint, pages)")==1
+               and "kernel/src/mm/vmm.rs" in deps and "kernel/src/mm/shared_channel.rs" in deps,"vmm.pt and SHM window")
+          run_e4a=glue_code.split("pub fn run<K: Kernel>")[1].split("\npub fn call<")[0]
+          steps_e4a=["let policy = K::cpu_policy(&mut g1, who);","let policy = call_group_policy(policy, matches!(frame.rax, THREAD_EXIT | THREAD_SELF | SET_TLS));",
+                     "open_group(table, who, policy)","Ok(_) if policy.is_none() && frame.rax == THREAD_SPAWN => Err(Fault::Unavailable),",
+                     "table.trap(who, frame, fetched, &scratch, &walk)"]
+          need(all(run_e4a.count(x)==1 for x in steps_e4a) and [run_e4a.index(x) for x in steps_e4a]==sorted(run_e4a.index(x) for x in steps_e4a)
+               and glue_code.count("call_group_policy(")==1 and kernel_glue.count("#[inline(never)]")==2 and "table.open(" not in run_e4a,"empty policy rule")
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE4A_WIRED rules=thread_proc states=4 offsets=20 selectors=2 vmm_pt=1 shm_lock_pt=4 shm_window=1 empty_policy=exit_self_tls")
+          suite_e4a=root/"tests/robot-stability/thread_e4a_proc_model.rs"
+          e4a_cases=names(read(suite_e4a).decode(),"",11)
+          need(sorted(e4a_cases)==sorted(["test_e4a_initial_thread_frame_sets_abi_and_zeroes_other_gprs","test_e4a_initial_thread_frame_rejects_noncanonical_misaligned_or_kernel",
+               "test_e4a_owns_child_stack_accepts_live_usable_refuses_guard_and_retired","test_e4a_single_thread_non_racing_equivalence_decisions",
+               "test_e4a_exit_vs_kill_race_single_decrement_and_exit_wins_precedence","test_e4a_service_status_and_stack_pages_multi_thread",
+               "test_e4a_reader_selection_main_exited_and_single_thread_equiv","test_e4a_proc_frame_and_state_const_asserts_guard",
+               "test_e4a_shm_window_and_vmm_pt_lock_guard","test_e4a_thread_proc_no_crate_no_std_guard",
+               "test_e4a_empty_cpu_policy_exit_self_and_set_tls_work_spawn_refused"]),"stage e4a census")
+          e4a_lines=["STAGEE4A_FRAME_OK frame_ok=4 gprs_zero=14",
+                     "STAGEE4A_FRAME_BAD frame_bad=12",
+                     "STAGEE4A_OWNS owns_cases=28 owned=10",
+                     "STAGEE4A_SINGLE single_equiv=6",
+                     "STAGEE4A_RACES exit_kill_races=10 noop=2 double_decrement=0",
+                     "STAGEE4A_STATUS status=10 stack_pages=3 total=843",
+                     "STAGEE4A_READERS reader_cases=15",
+                     "STAGEE4A_CONST offsets=20 states=4 selectors=2 rflags=1 size=1 align=1 from_initial=1",
+                     "STAGEE4A_SHM window=1 lock_pt=4 writers=8 raw_vmm_writes=0 vmm_pt=1",
+                     "STAGEE4A_RULES crate_attrs=0 crate_paths=1 unsafe=0 uses=1",
+                     "STAGEE4A_EMPTY_POLICY spawn_refused=2 self_ok=2 tls_ok=2 exit_ok=2 opened_first=3 installs=2 no_budget_group=1"]
+          seen_e4a=[]
+          for mode,flags in modes:
+              flags=flags+["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              lib=make("stagee4a-"+mode,"groups",glue,flags+options)
+              pin=sha(read(lib))
+              log=logged("stagee4a-"+mode,suite_e4a,flags+["-Dwarnings","--extern","groups="+str(lib)],e4a_cases)
+              got=sorted(l for l in log.splitlines() if l.startswith("STAGEE4A_"))
+              need(got==sorted(e4a_lines),"stage e4a controls "+repr(got))
+              seen_e4a.append(got)
+              need(sha(read(lib))==pin,"stage e4a output drift")
+          need(seen_e4a[0]==seen_e4a[1] and read(glue)==glue_header.encode() and read(bridge)==header.encode() and read(d_lib)==d_header.encode(),"stage e4a source drift")
+          v4={l.split()[0]:dict(kv.split("=") for kv in l.split()[1:]) for l in seen_e4a[0]}
+          proc_line=("STAGEE4A_PROC frame_ok="+v4["STAGEE4A_FRAME_OK"]["frame_ok"]+" frame_bad="+v4["STAGEE4A_FRAME_BAD"]["frame_bad"]
+                     +" owns_cases="+v4["STAGEE4A_OWNS"]["owns_cases"]+" single_equiv="+v4["STAGEE4A_SINGLE"]["single_equiv"]
+                     +" exit_kill_races="+v4["STAGEE4A_RACES"]["exit_kill_races"]+" reader_cases="+v4["STAGEE4A_READERS"]["reader_cases"])
+          need(proc_line=="STAGEE4A_PROC frame_ok=4 frame_bad=12 owns_cases=28 single_equiv=6 exit_kill_races=10 reader_cases=15","stage e4a proc "+proc_line)
+          print(proc_line)
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE4A_PASS tests="+str(len(e4a_cases)),"executions="+str(len(seen_e4a)*len(e4a_cases)),"profiles="+str(len(seen_e4a)),"dispatch="+str(dispatch),"guest=0 hardware=0")
+          # Stage E4b. Proc gains live_threads/thread_stacks and Thread gains
+          # exit_group_op/exit_group_id, set only where a slot is created. The
+          # readers (owns_range, resource_counts, service_status, set_affinity,
+          # set_resident_hold, thread_of, ps, budget_sample) decide through
+          # thread_proc via the rules alias. The teardown functions were the
+          # Stage E0 bytes through Stage E4c1; from Stage E4c2 they are pinned
+          # to the rewritten bytes (the list below). Stage E4a review items: ps shows the process exit
+          # code once every thread of a process that spawned is dead; RFLAGS
+          # are checked against both sanitize masks.
+          proc_src=read(root/"kernel/src/proc.rs").decode()
+          rules_src=read(root/"kernel/src/thread_proc.rs").decode()
+          proc_code,rules_code=code_of(proc_src),code_of(rules_src)
+          teardown=[("\npub fn exit_current(code: i64) -> ! {","4ce2ef97582598bfa6ac5a041e7dcc6b227a4da0ed91df03834fa186fbe04072"),
+                    ("\nfn terminate_checked(pid: u16, code: i64, owner: Option<u64>, local_budget: bool) -> bool {","3a8f80f7eac634055677e985d865634aa958ae81b1a8891275ebe7f295950ad5"),
+                    ("\npub fn kill(pid: u16) -> bool {","a36ef626eccf2a028d9baff895532c142ab2efd74736b1358bf97aedfaca3348"),
+                    ("\nfn finish_thread(tid: u16) {","82e5084e6556318919b5aab08f1bd109ed4e7fd0df42a19da3527fa005af1269"),
+                    ("\npub fn join(pid: u16) -> Option<i64> {","48e70f926ec018392bb55a43793fda5984043a3427c0017c8f9e27c3c1e18301"),
+                    ("\nfn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {","6bc65cc1025b038bd50c30a711cbab8f718be990c380a762ef1619b7adb5f012")]
+          same=0
+          for head,want in teardown:
+              need(proc_src.count(head)==1,"teardown head "+head.strip())
+              at=proc_src.index(head)+1
+              need(sha(proc_src[at:proc_src.index("\n}\n",at)+3].encode())==want,"teardown changed "+head.strip())
+              same+=1
+          bound_e4b=["if child_stack_owns(&p.thread_stacks, addr, len) {",
+                     "#[inline(never)]\nfn child_stack_owns(stacks: &rules::ThreadStacks, addr: u64, len: u64) -> bool {\n    rules::owns_child_stack(stacks, addr, len)\n}\n",
+                     "stack_pages = stack_pages.saturating_add(rules::total_stack_run_pages(p.stack_run_pages, &p.thread_stacks));",
+                     "match rules::service_status_decision(main_tid, &views) {","rules::select_primary_tid(main_tid, &views)",
+                     "Some((p.pid, p.thread, p.name, p.exit_code, p.thread_stacks.iter().any(Option::is_some)))",
+                     "match rules::select_ps_row_with_exit(main_tid, exit_code, spawned, &views) {","rules::PsRow::LastExit { tid, code } => {",
+                     "let tid = rules::select_budget_sample_tid(main_tid, &views)? as usize;",
+                     "for tid in 1..MAX_THREADS as u16 {","t.resident_hold_cpu = hold;","fn thread_views(sg: &mut SchedGuard, pid: u16) -> [rules::ThreadView; MAX_THREADS] {",
+                     "        p.thread = tid;\n        p.live_threads = 1;\n        p.thread_stacks = NO_THREAD_STACKS;\n",
+                     "    t.kill_code = 0;\n    t.exit_group_op = None;\n    t.exit_group_id = None;\n",
+                     "const NO_THREAD_STACKS: rules::ThreadStacks = [None; 7];\n",
+                     "    assert!((rules::USER_RFLAGS & RFLAGS_SANITIZE_MASK) == rules::USER_RFLAGS);\n",
+                     "    assert!((rules::USER_RFLAGS & sched_model::RFLAGS_SANITIZE_MASK) == rules::USER_RFLAGS);\n"]
+          need(all(proc_code.count(x)==1 for x in bound_e4b) and proc_code.count("thread_views(&mut sg, pid)")==4
+               and proc_code.count("thread_proc::")==2 and proc_code.count("use crate::thread_proc as rules;\n")==1
+               and all(proc_code.count(k)==n for k,n in (("live_threads",20),("thread_stacks",22),("exit_group_op",6),("exit_group_id",6),("NO_THREAD_STACKS",4)))
+               and rules_code.count("pub fn select_ps_row_with_exit(main_tid: u16, proc_exit_code: i64, spawned: bool, threads: &[ThreadView]) -> PsRow {")==1
+               and rules_code.count("PsRow::Thread(tid) if spawned && first_live(main_tid, threads).is_none() => {")==1,"stage e4b readers bound")
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE4B_WIRED fields=4 readers=8 view_sites=4 owns_helper=1 rules_alias=1 ps_exit=process rflags_masks=2 teardown_unchanged="+str(same))
+          suite_e4b=root/"tests/robot-stability/thread_e4b_proc_guards.rs"
+          e4b_cases=names(read(suite_e4b).decode(),"",6)
+          need(sorted(e4b_cases)==sorted(["test_e4b_proc_fields_and_spawn_inits_guard","test_e4b_owns_range_and_readers_bound_to_thread_proc_guard",
+               "test_e4b_teardown_functions_unchanged_hash_guard","test_e4b_model_owns_range_single_and_multi",
+               "test_e4b_model_readers_and_service_status","test_e4b_ps_row_shows_process_exit_code_after_main_exits_first"]),"stage e4b census")
+          e4b_lines=["STAGEE4B_FIELDS proc_fields=2 thread_fields=2 inits=3 reap_edits=4 rflags_masks=2",
+                     "STAGEE4B_BOUND readers=8 view_sites=4 owns_helper=1 main_stack_accessors=2",
+                     "STAGEE4B_TEARDOWN unchanged=6 base=e5b",
+                     "STAGEE4B_OWNS owns=16 single=8 multi=8 child_owned=3 single_equiv=8",
+                     "STAGEE4B_MODEL readers=15 status=12 single_equiv=6 status_equiv=11",
+                     "STAGEE4B_PS_EXIT cases=6 last_exit=2 unspawned_equiv=10",
+                     "STAGEE4B_PS_E2E main_code=3 last_code=42 shown=42 before=3 spawned=1"]
+          seen_e4b=[]
+          for mode,flags in modes:
+              flags=flags+["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              lib=make("stagee4b-"+mode,"groups",glue,flags+options)
+              pin=sha(read(lib))
+              log=logged("stagee4b-"+mode,suite_e4b,flags+["-Dwarnings","--extern","groups="+str(lib)],e4b_cases)
+              got=sorted(l for l in log.splitlines() if l.startswith("STAGEE4B_"))
+              need(got==sorted(e4b_lines),"stage e4b controls "+repr(got))
+              seen_e4b.append(got)
+              need(sha(read(lib))==pin,"stage e4b output drift")
+          need(seen_e4b[0]==seen_e4b[1] and read(glue)==glue_header.encode() and read(bridge)==header.encode() and read(d_lib)==d_header.encode(),"stage e4b source drift")
+          v4b={l.split()[0]:dict(kv.split("=") for kv in l.split()[1:]) for l in seen_e4b[0]}
+          readers_line=("STAGEE4B_READERS owns="+v4b["STAGEE4B_OWNS"]["owns"]+" readers="+v4b["STAGEE4B_MODEL"]["readers"]
+                        +" status="+v4b["STAGEE4B_MODEL"]["status"]+" teardown_unchanged="+v4b["STAGEE4B_TEARDOWN"]["unchanged"])
+          need(readers_line=="STAGEE4B_READERS owns=16 readers=15 status=12 teardown_unchanged=6" and str(same)==v4b["STAGEE4B_TEARDOWN"]["unchanged"],"stage e4b readers "+readers_line)
+          print(readers_line)
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE4B_PASS tests="+str(len(e4b_cases)),"executions="+str(len(seen_e4b)*len(e4b_cases)),"profiles="+str(len(seen_e4b)),"dispatch="+str(dispatch),"guest=0 hardware=0")
+          # Stage E4c1. Unreachable additions: proc::init_thread_slot_locked (the
+          # thread half of the spawn init, the one init_clean + fs_base reset),
+          # proc::exit_thread_current (kill cleared, one exit_thread_decision, only
+          # the last live thread zombifies and seals via live::kill_process_locked,
+          # waitq cleanup after the lock), the live group-table hooks and
+          # waitq::wake_key. Nothing calls them yet. Stage E4c2: the six teardown
+          # functions are the rewritten bytes (shared list), and proc.rs seals in
+          # four places.
+          proc_src=read(root/"kernel/src/proc.rs").decode()
+          kernel_glue=read(root/"kernel/src/thread_kernel.rs").decode()
+          waitq_src=read(root/"kernel/src/waitq.rs").decode()
+          proc_code,glue_code,waitq_code=code_of(proc_src),code_of(kernel_glue),code_of(waitq_src)
+          same4c1=0
+          for head,want in teardown:
+              need(proc_src.count(head)==1,"e4c1 teardown head "+head.strip())
+              at=proc_src.index(head)+1
+              need(sha(proc_src[at:proc_src.index("\n}\n",at)+3].encode())==want,"e4c1 teardown changed "+head.strip())
+              same4c1+=1
+          slot_head="fn init_thread_slot_locked(t: &mut Thread, tid: u16, pid: u16, name: &str, cr3: u64, entry: u64) {\n"
+          need(proc_code.count(slot_head)==1,"thread init helper")
+          slot=proc_code.split(slot_head)[1].split("\n}\n")[0]
+          spawn=proc_code.split("fn spawn_profile(\n")[1].split("\n}\n")[0]
+          call_init="        let mut sg = lock_sched();\n        init_thread_slot_locked(&mut threads(&mut sg)[tid as usize], tid, pid, name, cr3, entry);\n        let procs = table(&mut sg);\n"
+          need(slot.count("    t.fpu.init_clean();\n    t.fs_base = 0;\n")==1 and len(slot.splitlines())==49
+               and all(l.startswith("    t.") for l in slot.splitlines())
+               and spawn.count(call_init)==1 and proc_code.count("init_thread_slot_locked(")==3
+               and "t.fpu.init_clean();" not in spawn and "t.kill_code = 0;" not in spawn
+               and proc_src.count("            t.fpu.init_clean();\n            t.fs_base = 0;\n")==0 and proc_src.count(".fs_base = ")==4,"thread init factored")
+          exit_head="\npub(crate) fn exit_thread_current(code: i64) -> ! {"
+          need(proc_code.count(exit_head)==1 and proc_code.count("exit_thread_current(")==1 and "#[allow(dead_code)]"+exit_head not in proc_code
+               and glue_code.count("proc::exit_thread_current(code)")==1,"thread exit called from leave_thread")
+          ex=proc_code.split(exit_head)[1].split("\n}\n")[0]
+          steps_4c1=["prepare_current_for_nonreturning_exit();","let mut sg = lock_sched();","t.kill_requested = false;","t.state = ThreadState::Terminated;",
+                     "let generation = p.generation;","match rules::exit_thread_decision(p.live_threads, p.state, code) {",
+                     "rules::ProcUpdate::Last { state, code } => {\n                p.live_threads = 0;\n                p.exit_code = code;\n                p.state = state;",
+                     "rules::ProcUpdate::Decrement { live_after } => {\n                p.live_threads = live_after;",
+                     "if seal {\n            crate::thread_kernel::live::kill_process_locked(&mut sg, pid, generation);\n        }",
+                     "(wq, invariant)\n    };","crate::waitq::remove_entry(b, tid, g);","return_to_scheduler();"]
+          need(all(ex.count(x)==1 for x in steps_4c1) and [ex.index(x) for x in steps_4c1]==sorted(ex.index(x) for x in steps_4c1)
+               and ex.count("lock_sched()")==1 and ex.count("p.state = ")==1 and ex.count("p.live_threads = ")==2
+               and not any(b in ex for b in ("S_ZOMBIE","S_KILLED","fs_base","exit_current(","ThreadState::Faulted"))
+               and proc_code.count("kill_process_locked(")==4 and proc_code.count("thread_proc::")==2,"thread exit bound to the decision")
+          hooks_4c1=["    pub(crate) fn kill_process_locked(guard: &mut SchedGuard, pid: u16, generation: u32) -> bool {\n        Live::threads(guard).kill_process(pid, generation)\n    }\n",
+                     "    pub(crate) fn finish_exited_member_locked(guard: &mut SchedGuard, pid: u16, op: Option<Op>, id: Id) -> bool {\n        Live::threads(guard).finish_exited_member(pid, op, id)\n    }\n",
+                     "    pub(crate) fn release_process_locked(guard: &mut SchedGuard, pid: u16, generation: u32) -> bool {\n        Live::threads(guard).release(pid, generation)\n    }\n"]
+          live_4c1=glue_code.split('#[cfg(target_os = "uefi")]\npub(crate) mod live {\n')[1]
+          need(all(live_4c1.count(h)==1 for h in hooks_4c1) and live_4c1.count("    use crate::thread_group::{Id, Op, Start};\n")==1 and "#[allow(dead_code)]" not in live_4c1
+               and all(glue_code.count(n)==1 for n in ("kill_process_locked(","finish_exited_member_locked(","release_process_locked("))
+               and kernel_glue.count("#[inline(never)]")==2 and "alloc::" not in kernel_glue,"live group hooks")
+          wake_head="\npub(crate) fn wake_key(key: WaitKey, count: u64) -> u64 {"
+          need(waitq_code.count(wake_head)==1 and waitq_code.count("wake_key(")==1 and "#[allow(dead_code)]"+wake_head not in waitq_code
+               and glue_code.count("crate::waitq::wake_key(")==1 and "wake_key(" not in proc_code,"wake_key called once, from the glue")
+          wk=waitq_code.split(wake_head)[1].split("\n}\n")[0]
+          steps_wk=["let mut bucket = BUCKETS[bucket_idx].lock();","bucket.pop_matching(key, count, |entry| {",
+                    "crate::proc::resolve_waitq_wake(entry.tid, entry.gen, WAIT_WOKEN)","    };\n    if ipi_mask != 0 {\n        crate::proc::send_waitq_ipis(ipi_mask);"]
+          need(all(wk.count(x)==1 for x in steps_wk) and [wk.index(x) for x in steps_wk]==sorted(wk.index(x) for x in steps_wk)
+               and wk.count(".lock()")==1 and not any(b in wk for b in ("lock_sched","resolve_key(","vmm::walk(","unsafe")),"wake_key lock order")
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          aff=proc_code.split("pub fn set_affinity(pid: u16, mask: u32) -> bool {")[1].split("\n}\n")[0]
+          need(aff.count("        const _: () = assert!(percpu::MAX_CPUS <= u32::BITS as usize);\n        let mut owners = 0u32;\n")==1,"set_affinity nudge mask bound")
+          print("STAGEE4C1_WIRED init_site=1 resets="+str(len(slot.splitlines())),"exit_thread=1 seal_sites=1 live_hooks="+str(len(hooks_4c1)),"wake_key=1 fs_base_writes=4 cpu_mask_bound=1 teardown_unchanged="+str(same4c1))
+          suite_e4c1=root/"tests/robot-stability/thread_e4c1_additions.rs"
+          e4c1_cases=names(read(suite_e4c1).decode(),"",5)
+          need(sorted(e4c1_cases)==sorted(["test_e4c1_exit_thread_current_bound_to_decision_and_clears_kill_guard","test_e4c1_spawn_profile_uses_factored_thread_init_guard",
+               "test_e4c1_waitq_wake_key_lock_order_guard","test_e4c1_existing_teardown_bodies_still_unchanged_guard",
+               "test_e4c1_model_exit_thread_current_and_kill_race"]),"stage e4c1 census")
+          e4c1_lines=["STAGEE4C1_EXIT_GUARD steps=16 sched_sections=1 waitq_outside=1 seal_sites=1 live_hooks=3 callers=1",
+                      "STAGEE4C1_INIT resets=49 sites=1 spawn_calls=1 fs_base_writes=4 old_sites=0",
+                      "STAGEE4C1_WAKE_KEY steps=7 bucket_locks=1 order=bucket_sched_ipi callers=1",
+                      "STAGEE4C1_TEARDOWN unchanged=6 base=e5b",
+                      "STAGEE4C1_MODEL exit_thread_cases=8 last=4 decrements=4 invariant=1 seals=4 kill_cleared=2 finish_noop=3 double_decrement=0 restamped=0"]
+          seen_e4c1=[]
+          for mode,flags in modes:
+              flags=flags+["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              lib=make("stagee4c1-"+mode,"groups",glue,flags+options)
+              pin=sha(read(lib))
+              log=logged("stagee4c1-"+mode,suite_e4c1,flags+["-Dwarnings","--extern","groups="+str(lib)],e4c1_cases)
+              got=sorted(l for l in log.splitlines() if l.startswith("STAGEE4C1_"))
+              need(got==sorted(e4c1_lines),"stage e4c1 controls "+repr(got))
+              seen_e4c1.append(got)
+              need(sha(read(lib))==pin,"stage e4c1 output drift")
+          need(seen_e4c1[0]==seen_e4c1[1] and read(glue)==glue_header.encode() and read(bridge)==header.encode() and read(d_lib)==d_header.encode(),"stage e4c1 source drift")
+          v4c={l.split()[0]:dict(kv.split("=") for kv in l.split()[1:]) for l in seen_e4c1[0]}
+          additions_line=("STAGEE4C1_ADDITIONS teardown_unchanged="+v4c["STAGEE4C1_TEARDOWN"]["unchanged"]+" exit_thread_cases="+v4c["STAGEE4C1_MODEL"]["exit_thread_cases"])
+          need(additions_line=="STAGEE4C1_ADDITIONS teardown_unchanged=6 exit_thread_cases=8" and str(same4c1)==v4c["STAGEE4C1_TEARDOWN"]["unchanged"],"stage e4c1 additions "+additions_line)
+          print(additions_line)
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE4C1_PASS tests="+str(len(e4c1_cases)),"executions="+str(len(seen_e4c1)*len(e4c1_cases)),"profiles="+str(len(seen_e4c1)),"dispatch="+str(dispatch),"guest=0 hardware=0")
+          # Stage E4c2. The six teardown functions handle more than one thread:
+          # every process death seals the thread group under sched.runq
+          # (exit_current, terminate_checked, finish_thread, exit_thread_current),
+          # no waitq entry is removed under it, exit_current clears a deposited
+          # kill and finish_thread applies one only to a thread that was alive,
+          # terminate refuses when any thread of the process is the caller, kill
+          # stamps only through kill_fallback_decision, join waits for every
+          # thread, reap reclaims every thread and stack record, and
+          # clear_thread_slot_locked holds the one sanitize_zero + fs_base reset.
+          # Stage E4c1 review: exit_thread_current writes the thread's own code.
+          proc_src=read(root/"kernel/src/proc.rs").decode()
+          proc_code=code_of(proc_src)
+          def fn_of(head):
+              need(proc_code.count(head)==1,"e4c2 head "+head.strip())
+              return proc_code.split(head)[1].split("\n}\n")[0]
+          def ordered(text,steps,label):
+              need(all(text.count(x)==1 for x in steps) and [text.index(x) for x in steps]==sorted(text.index(x) for x in steps),label)
+          ex_head="pub fn exit_current(code: i64) -> ! {"
+          term_head="fn terminate_checked(pid: u16, code: i64, owner: Option<u64>, local_budget: bool) -> bool {"
+          fin_head="\nfn finish_thread(tid: u16) {"
+          thr_head="pub(crate) fn exit_thread_current(code: i64) -> ! {"
+          sections=[(ex_head,"    let (waitq_cleanup, siblings) = {\n        let mut sg = lock_sched();","        (wq, siblings)\n    };","            p.generation\n        };"),
+                    (term_head,"    let invariant = {\n        let mut sg = lock_sched();","        invariant\n    };","let generation = table(&mut sg)[pid as usize].generation;"),
+                    (fin_head,"    let (waitq_cleanup, invariant) = {\n        let mut sg = lock_sched();","        (wq_cleanup, invariant)\n    };","let generation = p.generation;"),
+                    (thr_head,"    let (waitq_cleanup, invariant) = {\n        let mut sg = lock_sched();","        (wq, invariant)\n    };","let generation = p.generation;")]
+          seal_sites=waitq_outside=0
+          for head,start,end,gen in sections:
+              f=fn_of(head)
+              need(f.count(start)==1 and f.count(end)==1 and f.index(start)<f.index(end),"e4c2 section "+head.strip())
+              sec=f[f.index(start):f.index(end)]
+              need(sec.count("kill_process_locked(&mut sg, pid, generation);")==1 and f.count("kill_process_locked(")==1
+                   and sec.count(gen)==1 and sec.index(gen)<sec.index("kill_process_locked("),"e4c2 seal "+head.strip())
+              seal_sites+=1
+              need("waitq::remove_entry" not in sec and "return_to_scheduler" not in sec
+                   and "crate::waitq::remove_entry(" in f[f.index(end):],"e4c2 waitq outside "+head.strip())
+              waitq_outside+=1
+          need(proc_code.count("kill_process_locked(")==4,"e4c2 seal sites")
+          thr=fn_of(thr_head)
+          need(thr.count("            t.exit_code = code;\n")==1,"exit_thread_current writes the thread code")
+          ordered(thr,["t.kill_requested = false;","            t.exit_code = code;\n            t.state = ThreadState::Terminated;\n","match rules::exit_thread_decision(p.live_threads, p.state, code) {"],"exit_thread_current code before the decision")
+          ex=fn_of(ex_head)
+          ordered(ex,["let mut sg = lock_sched();","t.kill_requested = false;","t.exit_code = code;","p.live_threads = p.live_threads.saturating_sub(1);",
+                      "if p.state == S_RUNNING {\n                p.exit_code = code;\n                p.state = S_ZOMBIE;\n            }",
+                      "crate::thread_kernel::live::kill_process_locked(&mut sg, pid, generation);","let siblings = end_siblings_locked(&mut sg, pid, tid, code);",
+                      "crate::waitq::remove_entry(b, tid, g);","siblings.finish();","return_to_scheduler();"],"exit_current steps")
+          need(ex.count("p.live_threads = ")==1,"exit_current counts the caller out once")
+          for head in ("fn end_siblings_locked(sg: &mut SchedGuard, pid: u16, tid: u16, code: i64) -> SiblingEnd {","fn kill_thread_now_locked(t: &mut Thread, code: i64) -> Option<(u8, u64)> {"):
+              h=fn_of(head)
+              need(not any(b in h for b in ("lock_sched","remove_entry",".lock()","smp::reschedule(")),"e4c2 helper lock free")
+          fin=fn_of(fin_head)
+          ordered(fin,["let was_alive = !t.state.is_dead();","t.kill_requested = false;","kill_update = Some((pid, kill_code, was_alive));",
+                       "if let Some((_, kill_code, true)) = kill_update {","t.run_cpu = NO_CPU;",
+                       "match rules::finish_kill_decision(was_alive, p.live_threads, p.state, kill_code) {",
+                       "crate::thread_kernel::live::finish_exited_member_locked(&mut sg, pid, op, id);",
+                       "r.state = rules::StackSlotState::RetiredMapped;","clear_thread_slot_locked(&mut threads(&mut sg)[tid as usize]);","set_current_idle();"],"finish_thread steps")
+          need(fin.count("p.live_threads = ")==2 and "S_KILLED" not in fin and "S_ZOMBIE" not in fin,"finish_thread stamps from the decision")
+          term=fn_of(term_head)
+          ordered(term,["if c.present && c.pid == pid {\n                return false;\n            }","if all_threads_dead_locked(&mut sg, pid) {",
+                        "t.kill_requested = true;","let wq = kill_thread_now_locked(t, code);","match rules::finish_kill_decision(true, p.live_threads, p.state, code) {",
+                        "crate::waitq::remove_entry(b, s, g);","for &(s, _, g) in &resident[..deposits] {","if wait_kill_finalized(s, g) {",
+                        "for &(r, _, g) in &resident[..deposits] {","if t.present && t.pid == pid && t.generation == g && !t.state.is_dead() {",
+                        "t.kill_requested = false;\n                t.kill_code = 0;"],"terminate steps")
+          need("S_KILLED" not in term,"terminate stamps from the decision")
+          kl=fn_of("pub fn kill(pid: u16) -> bool {")
+          ordered(kl,["if terminate(pid, -1) {","if !rules::kill_fallback_decision(p.live_threads, any_non_dead) {\n            return false;\n        }","p.state = S_KILLED;"],"kill fallback")
+          jn=fn_of("pub fn join(pid: u16) -> Option<i64> {")
+          need(jn.count("if !drive_until_all_dead(pid) {")==1 and "drive_until_dead(tid)" not in jn,"join waits for every thread")
+          rp=fn_of("\nfn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {")
+          ordered(rp,["|| !all_threads_dead_locked(&mut sg, pid) {","if !wait_not_resident(tid, main_generation) {","if !wait_not_resident(s, g) {","shootdown_rt::unmap_reclaim(pid, lo, r.stack_pages, usable_phys)",
+                      "shootdown_rt::flush_before_destroy(pid)","if r.state != rules::StackSlotState::RetiredUnmappedPendingFlush {",
+                      "p.thread_stacks = NO_THREAD_STACKS;\n            p.live_threads = 0;","crate::thread_kernel::live::release_process_locked(&mut sg, pid, generation)",
+                      "clear_thread_slot_locked(t);","runs.commit();"],"reap steps")
+          clear=fn_of("fn clear_thread_slot_locked(t: &mut Thread) {")
+          clear_lines=clear.splitlines()[1:]
+          need(clear.count("    t.fpu.sanitize_zero();\n    t.fs_base = 0;\n")==1 and len(clear_lines)==11 and all(l.startswith("    t.") for l in clear_lines),"slot clear helper")
+          clear_callers=proc_code.count("clear_thread_slot_locked(")-1
+          need(clear_callers==2 and proc_src.count("            t.fpu.sanitize_zero();\n            t.fs_base = 0;\n")==0 and proc_src.count(".fs_base = ")==4
+               and proc_code.count("thread_proc::")==2 and proc_code.count("use crate::thread_proc as rules;\n")==1,"e4c2 reset and alias")
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE4C2_WIRED seal_sites="+str(seal_sites),"waitq_outside="+str(waitq_outside),"clear_slot_callers="+str(clear_callers),"exit_thread_code=1 teardown_pinned="+str(same),"fs_base_writes=4")
+          suite_e4c2=root/"tests/robot-stability/thread_e4c2_teardown.rs"
+          e4c2_cases=names(read(suite_e4c2).decode(),"",6)
+          need(sorted(e4c2_cases)==sorted(["test_e4c2_every_process_death_seals_group_under_sched_guard","test_e4c2_exit_and_terminate_waitq_cleanup_outside_sched_guard",
+               "test_e4c2_exit_current_clears_kill_and_finish_checks_was_alive_guard","test_e4c2_terminate_kill_join_reap_multi_thread_guard",
+               "test_e4c2_model_single_thread_non_racing_teardown_equiv","test_e4c2_model_multi_thread_exit_kill_race_and_slot_recycle"]),"stage e4c2 census")
+          e4c2_lines=["STAGEE4C2_SEAL seal_sites=4 sections=4 generation_bound=4 exit_thread_code=1",
+                      "STAGEE4C2_WAITQ waitq_outside=4 helpers_lock_free=2 sibling_finish_after=1",
+                      "STAGEE4C2_KILL_GUARD exit_clears=1 was_alive=1 finish_steps=11 finish_live_writes=2 direct_stamp=0",
+                      "STAGEE4C2_MT_GUARD current_scan=1 fallback_refuses=1 join_all=1 reap_steps=17 finish_steps=6 clear_slot_callers=2",
+                      "STAGEE4C2_SINGLE single_equiv=6 exit_wins=1 self_kill_refused=1",
+                      "STAGEE4C2_RACES mt_races=10 double_decrement=0 restamped=0 stale_waitq_hits=0 slots_freed=3"]
+          seen_e4c2=[]
+          for mode,flags in modes:
+              flags=flags+["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              lib=make("stagee4c2-"+mode,"groups",glue,flags+options)
+              pin=sha(read(lib))
+              log=logged("stagee4c2-"+mode,suite_e4c2,flags+["-Dwarnings","--extern","groups="+str(lib)],e4c2_cases)
+              got=sorted(l for l in log.splitlines() if l.startswith("STAGEE4C2_"))
+              need(got==sorted(e4c2_lines),"stage e4c2 controls "+repr(got))
+              seen_e4c2.append(got)
+              need(sha(read(lib))==pin,"stage e4c2 output drift")
+          need(seen_e4c2[0]==seen_e4c2[1] and read(glue)==glue_header.encode() and read(bridge)==header.encode() and read(d_lib)==d_header.encode(),"stage e4c2 source drift")
+          v4d={l.split()[0]:dict(kv.split("=") for kv in l.split()[1:]) for l in seen_e4c2[0]}
+          teardown_line=("STAGEE4C2_TEARDOWN seal_sites="+v4d["STAGEE4C2_SEAL"]["seal_sites"]+" waitq_outside="+v4d["STAGEE4C2_WAITQ"]["waitq_outside"]
+                         +" clear_slot_callers="+v4d["STAGEE4C2_MT_GUARD"]["clear_slot_callers"]+" single_equiv="+v4d["STAGEE4C2_SINGLE"]["single_equiv"]
+                         +" mt_races="+v4d["STAGEE4C2_RACES"]["mt_races"])
+          need(teardown_line=="STAGEE4C2_TEARDOWN seal_sites=4 waitq_outside=4 clear_slot_callers=2 single_equiv=6 mt_races=10"
+               and str(seal_sites)==v4d["STAGEE4C2_SEAL"]["seal_sites"] and str(waitq_outside)==v4d["STAGEE4C2_WAITQ"]["waitq_outside"]
+               and str(clear_callers)==v4d["STAGEE4C2_MT_GUARD"]["clear_slot_callers"],"stage e4c2 teardown "+teardown_line)
+          print(teardown_line)
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE4C2_PASS tests="+str(len(e4c2_cases)),"executions="+str(len(seen_e4c2)*len(e4c2_cases)),"profiles="+str(len(seen_e4c2)),"dispatch="+str(dispatch),"guest=0 hardware=0")
+          # Stage E5a. Live 43 builds the child stack and still rolls back: the
+          # retired record of the slot is taken under G1, Phase 1.5 (no guard,
+          # the pin held) reuses, reclaims or allocates+zeroes+maps through
+          # mm::stack::ThreadStack, G2 hands the stack back and commits NoFrame.
+          # Also: shm maps refuse the stack window and mapped pages (E4a
+          # SHOULD-1), unmap_original_leaves runs under vmm.pt, the E4c2
+          # teardown helpers are pinned by hash (E4c2 review 2 SHOULD-1).
+          # r2: a spawn reclaims a retired stack itself (unmap, shootdown,
+          # free; never unmap_reclaim's record table), and a refused hand-back
+          # is released after G2 or its frames counted (review 1 MUST-1/SHOULD-1).
+          proc_src=read(root/"kernel/src/proc.rs").decode()
+          kernel_glue=read(root/"kernel/src/thread_kernel.rs").decode()
+          stack_src=read(root/"kernel/src/mm/stack.rs").decode()
+          rt_src=read(root/"kernel/src/mm/shootdown_rt.rs").decode()
+          shm_src=read(root/"kernel/src/mm/shared_channel.rs").decode()
+          mc_src=read(root/"kernel/src/multicore_test.rs").decode()
+          proc_code,glue_code,stack_code,rt_code,shm_code,mc_code=(code_of(x) for x in (proc_src,kernel_glue,stack_src,rt_src,shm_src,mc_src))
+          def body5(text,head,end="\n}\n"):
+              need(text.count(head)==1,"e5a head "+head.strip())
+              return text.split(head)[1].split(end)[0]
+          def ordered5(text,steps,label):
+              need(all(text.count(x)==1 for x in steps) and [text.index(x) for x in steps]==sorted(text.index(x) for x in steps),label)
+          need(kernel_glue.count(".commit(")==1 and kernel_glue.count(".commit(who.pid, reservation, allocation)")==1
+               and kernel_glue.count("Allocation::")==3 and kernel_glue.count("Allocation::NoFrame")==1 and not any(b in kernel_glue for b in ("pmm","alloc_frame","UserStack",".r9","vmm::walk("))
+               and not any(b in glue_code for b in ("vmm::map_page","vmm::unmap_page","shootdown","lock_pt","free_run(","fa.free("))
+               and glue_code.count("crate::mm::")==3 and kernel_glue.count("#[inline(never)]")==2 and "alloc::" not in kernel_glue,"e5a glue names no frame or page-table write")
+          run_e5a=glue_code.split("pub fn run<K: Kernel>")[1].split("\npub fn call<")[0]
+          ordered5(run_e5a,["let mut g1 = k.lock();","retired: K::take_retired_stack(&mut g1, who.pid, slot_tid),","drop(g1);","Route::Commit(reservation) => {"],"e5a take under G1")
+          arm5=run_e5a.split("Route::Commit(reservation) => {")[1].split("Route::ProcessExit(code) => {")[0]
+          ordered5(arm5,["let stack = match (plan, pin.as_ref()) {","prepare_stack(k, p, who.pid, plan.slot_tid, plan.start.pages, plan.retired, &mut evict)","let mut g2 = k.lock();","let (done, orphan) = {",
+                         ".commit(who.pid, reservation, allocation)","if K::put_retired_stack(&mut g2, who.pid, plan.slot_tid, record, stack.fresh()) { None } else { Some(record) }",
+                         "(None, Some(_), _, _, _) => Done::Refused(Fault::Stale),","(done, orphan)\n            };\n            drop(g2);\n",
+                         "for record in evict.into_iter().chain(core::iter::once(orphan)).flatten() {\n                k.release_orphan_stack(pin.as_ref(), who.pid, record);\n            }\n            drop(pin);\n            done\n"],"e5a commit arm")
+          after5=arm5.split("drop(g2);")[1].split("drop(pin);")[0]
+          need(arm5.count("k.lock()")==1 and arm5.count("drop(g2);")==1 and arm5.count("drop(pin);")==1 and "return" not in arm5 and "Err(Fault::Invalid)" not in arm5
+               and "k.lock()" not in after5 and "K::" not in after5 and glue_code.count("release_orphan_stack(")==3
+               and run_e5a.count("Err(Fault::Invalid)")==1 and run_e5a.count("drop(g1);")==1,"e5a one G2, no early return, orphan after G2")
+          prep5=body5(glue_code,"fn prepare_stack<K: Kernel>(")
+          phase15=[("alloc_stack_frames(",1),("zero_stack_frames(",2),("map_stack_pages(",1),("unmap_and_free_stack(",1),("reclaim_retired_stack(",1)]
+          need(all(prep5.count(n)==c and glue_code.count(n)==2+c and n not in run_e5a for n,c in phase15)
+               and not any(b in prep5 for b in ("k.lock()","K::threads","drop(","take_retired_stack","put_retired_stack"))
+               and glue_code.count("take_retired_stack(")==3 and glue_code.count("put_retired_stack(")==4,"e5a phase 1.5 outside guards")
+          live5=glue_code.split('#[cfg(target_os = "uefi")]\npub(crate) mod live {\n')[1]
+          hooks5=["        fn take_retired_stack(guard: &mut SchedGuard, pid: u16, slot_tid: u16) -> TakeRetired {\n            proc::take_retired_stack_locked(guard, pid, slot_tid)\n        }\n",
+                  "        fn put_retired_stack(guard: &mut SchedGuard, pid: u16, slot_tid: u16, record: ThreadStackRecord, fresh: bool) -> bool {\n            proc::put_retired_stack_locked(guard, pid, slot_tid, record, fresh)\n        }\n",
+                  "        fn alloc_stack_frames(&mut self, pages: u64) -> Option<u64> {\n            ThreadStack::allocate(pages)\n        }\n",
+                  "        fn zero_stack_frames(&mut self, run_base: u64, pages: u64) {\n            ThreadStack::zero_frames(run_base, pages)\n        }\n",
+                  "        fn map_stack_pages(&mut self, pin: &AspacePin, slot_tid: u16, run_base: u64, pages: u64) -> Result<(), u64> {\n            ThreadStack::map_pages(pin.pml4(), slot_tid, run_base, pages)\n        }\n",
+                  "        fn unmap_and_free_stack(&mut self, pin: &AspacePin, pid: u16, slot_tid: u16, run_base: u64, pages: u64,\n                                mapped: u64) -> Option<ThreadStackRecord> {\n            ThreadStack::unmap_and_free(pid, pin.pml4(), slot_tid, run_base, pages, mapped)\n        }\n",
+                  "        fn reclaim_retired_stack(&mut self, pin: &AspacePin, pid: u16, record: ThreadStackRecord)\n            -> Result<(), ThreadStackRecord> {\n            ThreadStack::reclaim_retired(pid, pin.pml4(), record)\n        }\n",
+                  "        fn release_orphan_stack(&mut self, pin: Option<&AspacePin>, pid: u16, record: ThreadStackRecord) -> bool {\n            ThreadStack::release_orphan(pid, pin.map(|p| p.pml4()), record)\n        }\n"]
+          need(all(live5.count(h)==1 for h in hooks5) and live5.count("    use super::TakeRetired;\n    use crate::mm::stack::ThreadStack;\n")==1
+               and live5.count("    use crate::thread_group::{Id, Op, Start};\n")==1,"e5a live hooks")
+          um5=body5(stack_code,"    pub fn unmap_and_free(pid: u16, pml4: u64, slot_tid: u16, run_base: u64, pages: u64, mapped: u64)","\n    }\n")
+          ordered5(um5,["let _pt = vmm::lock_pt();","stuck |= vmm::unmap_page(pml4, lo + i * mm::PAGE_SIZE).is_err();",
+                        "if stuck {\n            return Some(crate::thread_proc::ThreadStackRecord {\n                owner_tid: NOT_REUSABLE,\n                ..record(crate::thread_proc::StackSlotState::RetiredMapped, USER_GUARD_PAGES + pages)\n            });",
+                        "if mapped == 0 {\n            free_run(run_base, USER_GUARD_PAGES + pages);\n            return None;",
+                        "Some(r) => crate::mm::shootdown_rt::shootdown(pid, crate::mm::shootdown::Op::Unmap, r),",
+                        "if outcome.is_complete() {\n            free_run(run_base, USER_GUARD_PAGES + pages);\n            None\n        } else {",
+                        "free_run(run_base + owed * mm::PAGE_SIZE, pages - mapped);",
+                        "Some(record(crate::thread_proc::StackSlotState::RetiredUnmappedPendingFlush, owed))"],"e5a unmap_and_free shootdown before free")
+          need(um5.count("free_run(")==3 and um5.count("vmm::lock_pt()")==1,"e5a unmap_and_free frees")
+          rc5=body5(stack_code,"    pub fn reclaim_retired(pid: u16, pml4: u64, record: crate::thread_proc::ThreadStackRecord)","\n    }\n")
+          ordered5(rc5,["if record.run_pages != USER_GUARD_PAGES + record.stack_pages {\n                    return Err(record);",
+                        "let _pt = vmm::lock_pt();",
+                        "Some(m) if (m.phys & !(mm::PAGE_SIZE - 1)) == pa => {}\n                            _ => return Err(not_reusable(record)),",
+                        "stuck |= vmm::unmap_page(pml4, lo + i * mm::PAGE_SIZE).is_err();",
+                        "if stuck {\n                    return Err(not_reusable(record));",
+                        "state: StackSlotState::RetiredUnmappedPendingFlush,\n                    ..record",
+                        "Some(r) => crate::mm::shootdown_rt::shootdown(pid, crate::mm::shootdown::Op::Unmap, r).is_complete(),\n                    None => false,",
+                        "if complete {\n                    free_run(record.run_base, record.run_pages);\n                    Ok(())\n                } else {\n                    Err(pending)",
+                        "Some(r) => crate::mm::shootdown_rt::shootdown(pid, crate::mm::shootdown::Op::Unmap, r).is_complete(),\n                    None => mapped == 0,",
+                        "if complete {\n                    free_run(record.run_base, record.run_pages);\n                    Ok(())\n                } else {\n                    Err(record)",
+                        "StackSlotState::Live => Err(record),"],"e5a reclaim_retired shootdown before free")
+          need(rc5.count("free_run(")==2 and rc5.count("vmm::lock_pt()")==1,"e5a reclaim frees")
+          need("unmap_reclaim" not in stack_code and proc_code.count("shootdown_rt::unmap_reclaim(")==1,"e5a spawn takes no reclaim record")
+          ro5=body5(stack_code,"    pub fn release_orphan(pid: u16, pml4: Option<u64>, record: crate::thread_proc::ThreadStackRecord) -> bool {","\n    }\n")
+          ordered5(ro5,["let reclaimed = match pml4 {","Some(pml4) => Self::reclaim_retired(pid, pml4, record),","None => Err(record),","Ok(()) => true,",
+                        "ORPHANED_STACK_FRAMES.fetch_add(still.run_pages, core::sync::atomic::Ordering::SeqCst);","crate::kprintln!("],"e5a orphan reclaimed or counted")
+          need("free_run(" not in ro5 and "vmm::" not in ro5,"e5a orphan freed only through reclaim")
+          mp5=body5(stack_code,"    pub fn map_pages(pml4: u64, slot_tid: u16, run_base: u64, pages: u64) -> Result<(), u64> {","\n    }\n")
+          ordered5(mp5,["let _pt = vmm::lock_pt();","if vmm::walk(pml4, va).is_some() {\n                return Err(0);",
+                        "if vmm::map_page(pml4, lo + i * mm::PAGE_SIZE, pa, flags::USER_RW).is_err() {\n                return Err(i);",
+                        "if guard_state(pml4, Range::new(lo, pages)) != GuardState::Unmapped {\n            return Err(pages);"],"e5a map_pages under vmm.pt")
+          lv5=body5(rt_code,"fn unmap_original_leaves(")
+          ordered5(lv5,["let Some(pml4) = crate::proc::pml4_of(pid) else {","let _pt = crate::mm::vmm::lock_pt();","for i in 0..pages {",
+                        "if crate::mm::vmm::unmap_page(pml4, va).is_err() {"],"e5a leaves under vmm.pt")
+          need(rt_code.count("lock_pt()")==1,"e5a one vmm.pt in shootdown_rt")
+          mi5=body5(shm_code,"pub unsafe fn map_into_cr3(region_id: RegionId, cr3: u64, vaddr: u64) -> Result<(), &'static str> {")
+          ordered5(mi5,["let span = s.regions[i].frames.pages;",
+                        "if overlaps_user_stack_guard(vaddr, span) {\n            return Err(\"shared: vaddr overlaps user stack guard\");",
+                        "if crate::thread_model::overlaps_stack_window(vaddr, span) {\n            return Err(\"shared: vaddr overlaps thread stack window\");",
+                        "if slot_claimed(&s, cr3, vaddr, span) {\n            return Err(\"shared: target range already mapped\");",
+                        "for p in 0..span {\n            if vmm::walk(cr3, vaddr.saturating_add(p * PAGE_SIZE)).is_some() {\n                return Err(\"shared: target range already mapped in page table\");",
+                        "region.frames.add_ref();","pt_map(cr3, v, p, flags::USER_RW)"],"e5a shm map refusals")
+          need(shm_code.count("overlaps_stack_window(")==2 and shm_code.count("crate::thread_model::overlaps_stack_window(hint, pages)")==1
+               and shm_code.count("vmm::lock_pt()")==4 and body5(shm_code,"pub fn map_into(region_id: RegionId, pid: u16, vaddr: u64) -> Result<(), &'static str> {").count("unsafe { map_into_cr3(region_id, pin.pml4(), vaddr) }")==1
+               and mc_code.count("let v = 0x1_0010_0000u64;\n            let mapped = crate::mm::shared_channel::map_into(id, pid, v);")==1 and "0x00B0_0000" not in mc_code,"e5a shm window and guest page")
+          tk5=body5(proc_code,"pub(crate) fn take_retired_stack_locked(sg: &mut SchedGuard, pid: u16, slot_tid: u16)")
+          pt5=body5(proc_code,"pub(crate) fn put_retired_stack_locked(")
+          ordered5(tk5,["if !p.present {","Some(r) if r.state == rules::StackSlotState::Live => {","THREAD_STACK_INVARIANTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);",
+                        "TakeRetired::LiveInvariant","Some(r) => {\n            p.thread_stacks[i] = None;\n            TakeRetired::Record(r)"],"e5a take only retired")
+          ordered5(pt5,["p.thread_stacks[i].is_none()","record.state != rules::StackSlotState::Live","THREAD_STACK_INVARIANTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);",
+                        "p.thread_stacks[i] = Some(record);"],"e5a put into an empty slot")
+          need(proc_code.count("take_retired_stack_locked(")==1 and proc_code.count("put_retired_stack_locked(")==1
+               and proc_code.count("thread_stacks")==22 and proc_code.count("thread_stacks = ")==2 and proc_code.count("thread_stacks[")==9
+               and proc_code.count("drop_stack_record(")==3 and proc_code.count("thread_proc::")==2 and proc_code.count("use crate::thread_proc as rules;\n")==1
+               and proc_src.count(".fs_base = ")==4,"e5a stack records leave only at spawn or reap")
+          need(proc_src.count("//! (`rip`, `cs`, `rflags`, `user_rsp`, `ss`). It is 160 bytes — the IRQ\n")==1 and "It is 168 bytes" not in proc_src,"e5a ThreadFrame doc")
+          helpers5=[("STAGEE5A_PIN_KILL_THREAD_NOW",["fn kill_thread_now_locked(t: &mut Thread, code: i64) -> Option<(u8, u64)> {"],"9c13bce4842b4e7c3efe24a3c50a5c9bcf6130a3cd0c2bc035e0e3741709f114"),
+                    ("STAGEE5A_PIN_END_SIBLINGS",["fn end_siblings_locked(sg: &mut SchedGuard, pid: u16, tid: u16, code: i64) -> SiblingEnd {"],"2cf0bc0c1e8258c7d2d71159bc1de441a0cb4a309a66c2c0daae050b3fc5ddfb"),
+                    ("STAGEE5A_PIN_SIBLING_END",["struct SiblingEnd {","impl SiblingEnd {"],"b9bb0bd161335d944d6849a6cdbeb602ac6958ff1c212131d71d484c92b56183"),
+                    ("STAGEE5A_PIN_CLEAR_THREAD_SLOT",["fn clear_thread_slot_locked(t: &mut Thread) {"],"cd0692e094e2565487ada7c238847cb79aea01f6565c0f18192d52e7f22ee528"),
+                    ("STAGEE5A_PIN_ALL_THREADS_DEAD",["fn all_threads_dead_locked(sg: &mut SchedGuard, pid: u16) -> bool {"],"461bb414f9e5f73d48d4888be635902484fcc83ac1f3c2913de1275628c5ebc2"),
+                    ("STAGEE5A_PIN_DROP_STACK_RECORD",["fn drop_stack_record(pid: u16, generation: u32, i: usize) {"],"42da87755a81070614f32eba3726e66c387b6c0808d845c7fd3165222cc410ae")]
+          def item5(head):
+              need(proc_src.count("\n"+head)==1,"e5a helper head "+head)
+              at=proc_src.index("\n"+head)+1
+              return proc_src[at:proc_src.index("\n}\n",at)+3]
+          helpers_pinned=0
+          for marker,heads,want in helpers5:
+              need(sha("".join(item5(h) for h in heads).encode())==want,"e5a e4c2 helper changed "+marker)
+              helpers_pinned+=1
+          mutations5=[(0,"    t.kill_requested = false;\n    wq\n","    wq\n"),(0,"        crate::ipc::port_release_waiter(was_blocked_on);\n",""),
+                      (1,"        runq_take(sg, s);\n",""),(3,"    t.cr3 = 0;\n","    t.cr3 = 1;\n"),(3,"    t.present = false;\n","    t.present = true;\n"),
+                      (4,"    !threads(sg).iter().skip(1).any(|t| rules::is_live_thread(t.present, t.pid == pid, t.state.is_dead()))\n","    true\n")]
+          caught5=0
+          for i,old,new in mutations5:
+              text5="".join(item5(h) for h in helpers5[i][1])
+              need(text5.count(old)==1 and sha(text5.replace(old,new,1).encode())!=helpers5[i][2],"e5a mutation not caught "+old.strip())
+              caught5+=1
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE5A_WIRED commits=1 noframe=1 take_g1=1 put_g2=1 phase15_hooks=5 live_hooks="+str(len(hooks5)),"shm_window=2 leaves_lock_pt=1 helpers_pinned="+str(helpers_pinned),"mutations_caught="+str(caught5))
+          suite_e5a=root/"tests/robot-stability/thread_e5a_alloc_rollback.rs"
+          e5a_cases=names(read(suite_e5a).decode(),"",15)
+          need(sorted(e5a_cases)==sorted(["test_e5a_dry_run_alloc_zero_map_and_g2_retired_handoff_accounting","test_e5a_f1_pmm_oom_zero_maps_zero_shootdowns",
+               "test_e5a_f2_all_four_triggers_accounting","test_e5a_f2_shootdown_busy_and_incomplete_retains_in_g2_no_g3",
+               "test_e5a_retired_stack_reuse_and_reclaim_busy_refusal","test_e5a_all_pre_phase15_refusals_touch_zero_memory",
+               "test_e5a_live_hooks_and_thread_stack_shootdown_before_free_guard","test_e5a_glue_has_no_vmm_walk_or_banned_substrings_guard",
+               "test_e5a_glue_single_noframe_commit_guard","test_e5a_shm_map_into_refuses_stack_window_and_mapped_pages_guard",
+               "test_e5a_stack_records_leave_only_at_spawn_or_reap_guard","test_e5a_e4c2_helpers_pinned_and_frame_doc_guard",
+               "test_e5a_spawn_reclaim_keeps_reclaim_table_bounded_and_reap_succeeds","test_e5a_refused_handback_is_released_or_counted_never_leaked",
+               "test_e5a_f2_unmap_stuck_keeps_the_whole_run_accounted"]),"stage e5a census")
+          e5a_lines=["STAGEE5A_DRY fresh=2 handoff=1 reused=1 reclaimed=1 g3=0 shootdowns=1 frames_out=0",
+                     "STAGEE5A_F1 f1=1 maps=0 shootdowns=0 puts=0 frames_out=0",
+                     "STAGEE5A_F2 f2_k0=2 f2_kgt0=2 shootdowns=2 puts=0 frames_out=0",
+                     "STAGEE5A_F2_BUSY f2_busy=2 pending=2 tail_freed=1 g3=0 frames_out=0",
+                     "STAGEE5A_RETIRED take_g1=5 put_g2=3 reclaim_busy=1 reinstalled=1 reclaimed=1 live_invariant=2 live_untouched=1 frames_out=0",
+                     "STAGEE5A_PRE15 pre15_refusals=14 zero_touch=14",
+                     "STAGEE5A_LIVE_HOOKS live_hooks=8 take_in_g1=1 put_in_g2=1 phase15_outside_guards=1 shootdown_before_free=2 unmap_reclaim_lock_pt=1 spawn_unmap_reclaim=0 orphan_after_g2=1",
+                     "STAGEE5A_BANNED vmm_walk=0 pmm=0 alloc_frame=0 user_stack=0 r9=0",
+                     "STAGEE5A_G2_SHAPE commits=1 noframe=1 g2_locks=1 g2_drops=1 early_returns=0",
+                     "STAGEE5A_SHM_MAP window_refused=1 guard_refused=1 mapped_refused=1 map_into_wrapped=1 slot_cases=93 guest_page_moved=1",
+                     "STAGEE5A_RECORDS writers=7 removals=spawn_take,reap drop_sites=2 resets=2 flips=1 glue_handback=1 handback_checked=1",
+                     "STAGEE5A_RECLAIM_TABLE spawns=72 branch_b=71 spawn_table_max=0 reap_entries=1 table_after_reap=0 table_cap=64 busy_pending=1 reap_ok=1 frames_out=0 r1_control_full_at=65",
+                     "STAGEE5A_HANDBACK refused=4 released=3 kept_counted=1 kept_frames=3 fault=stale leaked=0",
+                     "STAGEE5A_F2_STUCK stuck=1 kept_pages=17 shootdowns=0 frees=0 reused_dry=1 reclaimed=1 frames_out=0",
+                     "STAGEE5A_E4C2_HELPERS pinned=6 mutations_caught=6 frame_doc=160"]+[m+" sha="+h for m,_,h in helpers5]
+          seen_e5a=[]
+          for mode,flags in modes:
+              flags=flags+["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              lib=make("stagee5a-"+mode,"groups",glue,flags+options)
+              pin=sha(read(lib))
+              log=logged("stagee5a-"+mode,suite_e5a,flags+["-Dwarnings","--extern","groups="+str(lib)],e5a_cases)
+              got=sorted(l for l in log.splitlines() if l.startswith("STAGEE5A_"))
+              need(got==sorted(e5a_lines),"stage e5a controls "+repr(got))
+              seen_e5a.append(got)
+              need(sha(read(lib))==pin,"stage e5a output drift")
+          need(seen_e5a[0]==seen_e5a[1] and read(glue)==glue_header.encode() and read(bridge)==header.encode() and read(d_lib)==d_header.encode(),"stage e5a source drift")
+          v5={l.split()[0]:dict(kv.split("=") for kv in l.split()[1:]) for l in seen_e5a[0]}
+          frames_out=sum(int(v[k]) for v in v5.values() for k in v if k=="frames_out")
+          rollback_line=("STAGEE5A_ROLLBACK f1="+v5["STAGEE5A_F1"]["f1"]+" f2_k0="+v5["STAGEE5A_F2"]["f2_k0"]+" f2_kgt0="+v5["STAGEE5A_F2"]["f2_kgt0"]
+                         +" f2_busy="+v5["STAGEE5A_F2_BUSY"]["f2_busy"]+" f3_dry_handoff="+v5["STAGEE5A_DRY"]["handoff"]+" retired_reuse="+v5["STAGEE5A_DRY"]["reused"]
+                         +" retired_reclaim="+str(int(v5["STAGEE5A_DRY"]["reclaimed"])+int(v5["STAGEE5A_RETIRED"]["reclaimed"]))
+                         +" pre15_refusals="+v5["STAGEE5A_PRE15"]["pre15_refusals"]+" zero_touch="+v5["STAGEE5A_PRE15"]["zero_touch"]
+                         +" live_hooks="+v5["STAGEE5A_LIVE_HOOKS"]["live_hooks"]+" spawn_table_max="+v5["STAGEE5A_RECLAIM_TABLE"]["spawn_table_max"]
+                         +" handback_leaked="+v5["STAGEE5A_HANDBACK"]["leaked"]+" f2_stuck="+v5["STAGEE5A_F2_STUCK"]["stuck"]+" frames_out="+str(frames_out))
+          need(rollback_line=="STAGEE5A_ROLLBACK f1=1 f2_k0=2 f2_kgt0=2 f2_busy=2 f3_dry_handoff=1 retired_reuse=1 retired_reclaim=2 pre15_refusals=14 zero_touch=14 live_hooks=8 spawn_table_max=0 handback_leaked=0 f2_stuck=1 frames_out=0"
+               and v5["STAGEE5A_LIVE_HOOKS"]["live_hooks"]==str(len(hooks5)) and v5["STAGEE5A_E4C2_HELPERS"]["pinned"]==str(helpers_pinned)
+               and v5["STAGEE5A_E4C2_HELPERS"]["mutations_caught"]==str(caught5),"stage e5a rollback "+rollback_line)
+          print(rollback_line)
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE5A_PASS tests="+str(len(e5a_cases)),"executions="+str(len(seen_e5a)*len(e5a_cases)),"profiles="+str(len(seen_e5a)),"dispatch="+str(dispatch),"guest=0 hardware=0")
+          # Stage E5b. Live 43 commits a runnable sibling thread: after a mapped
+          # stack, G2 walks the control word again and checks the process
+          # (g2_prepare_spawn), commits Mapped, binds the child and makes it
+          # runnable (spawn_child); every refusal after Phase 1.5 hands the
+          # stack back in the same G2. A thread exit that leaves members live is
+          # stashed under G1 and left through leave_thread; joiners are woken
+          # after G1 and the pin (wake_key has one caller, none in proc.rs).
+          proc_src=read(root/"kernel/src/proc.rs").decode()
+          kernel_glue=read(root/"kernel/src/thread_kernel.rs").decode()
+          adapter_src=read(root/"kernel/src/thread_adapter.rs").decode()
+          waitq_src=read(root/"kernel/src/waitq.rs").decode()
+          proc_code,glue_code,adapter_code,waitq_code=(code_of(x) for x in (proc_src,kernel_glue,adapter_src,waitq_src))
+          run_e5b=glue_code.split("pub fn run<K: Kernel>")[1].split("\npub fn call<")[0]
+          arm5b=run_e5b.split("Route::Commit(reservation) => {")[1].split("Route::ProcessExit(code) => {")[0]
+          ordered5(arm5b,["let mut g2 = k.lock();","K::g2_prepare_spawn(&mut g2, who, plan.start, control_ok)","(Some(_), _) => Allocation::Mapped,",
+                          ".commit(who.pid, reservation, allocation)","K::threads(&mut g2).bind_control(child, start.id, plan.control)",
+                          "if K::spawn_child(&mut g2, who.pid, tid, record, start, mask) {",
+                          "K::write_control_record(&mut g2, phys, policy::CONTROL_STATE_RUNNING, 0, words);","drop(g2);"],"e5b commit arm")
+          need(arm5b.count("k.lock()")==1 and arm5b.count("return ")==0 and arm5b.count("K::threads(&mut g2).abandon(who.pid, start.id);")==2,"e5b one G2, no return")
+          exit5b=run_e5b.split("Route::ThreadExit(code) => {")[1].split("Route::Refuse => {")[0]
+          ordered5(exit5b,["drop(pin);","k.wake_control_key(phys);","Done::ThreadExit(code)"],"e5b wake after the pin")
+          need("k.lock()" not in exit5b and "K::" not in exit5b and run_e5b.count("wake = Some(phys);")==1
+               and run_e5b.index("K::stash_thread_exit(&mut g1, who.tid, exit_op.take(), id)")<run_e5b.index("drop(g1);"),"e5b exit stashed under G1")
+          wake_callers=glue_code.count("crate::waitq::wake_key(")
+          need(wake_callers==1 and proc_code.count("wake_key(")==0 and waitq_code.count("wake_key(")==1
+               and glue_code.count("Done::ThreadExit(code) => k.leave_thread(code),")==1,"e5b wake_key callers")
+          cold5b=sum(proc_code.count("#[inline(never)]\npub(crate) fn "+f+"(") for f in ("spawn_user_thread_locked","g2_process_ready_locked"))
+          ready5b=body5(proc_code,"pub(crate) fn g2_process_ready_locked(")
+          spawn5b=body5(proc_code,"pub(crate) fn spawn_user_thread_locked(")
+          need(cold5b==2 and "alloc_tid" not in ready5b and "lock_sched" not in ready5b and "lock_sched" not in spawn5b
+               and spawn5b.count("t.has_ctx = true;")==1 and "jump_user" not in spawn5b and spawn5b.count("t.fs_base = start.tls;")==1
+               and kernel_glue.count("#[inline(never)]")==2 and proc_code.count("thread_proc::")==2,"e5b cold paths in proc.rs")
+          abandon5b=body5(adapter_code,"    pub fn abandon(&mut self, pid: u16, id: Id) -> bool {","\n    }\n")
+          need("kill" not in abandon5b and abandon5b.count("let _ = e.group.exit(id, 0);")==1,"e5b F5 never seals")
+          # E5b-r2 (review 1 SHOULD-1): the quota charges only a fresh run.
+          put5b=body5(proc_code,"pub(crate) fn put_retired_stack_locked(")
+          ordered5(put5b,["fresh: bool) -> bool {","if fresh {","if retained.saturating_add(record.run_pages) > RETAINED_STACK_FRAMES_MAX {","p.thread_stacks[i] = Some(record);"],"e5b-r2 quota charges fresh runs only")
+          need(arm5b.count("if K::put_retired_stack(&mut g2, who.pid, plan.slot_tid, record, stack.fresh()) { None } else { Some(record) }")==1
+               and glue_code.count("    fn fresh(self) -> bool {\n        matches!(self, Stack::FreshMapped(_))\n    }\n")==1,"e5b-r2 glue charges fresh runs only")
+          # E5b-r3 (S1 stack): the group is built in open_group, never inlined, so
+          # the scratch pages and a new group never share the frame of call.
+          need(glue_code.count("#[inline(never)]\nfn open_group(table: &mut Threads, who: Caller, policy: Option<GroupCpuPolicy>) -> Result<Id, Fault> {\n    table.open(who, || make_group(policy))\n}\n")==1 and glue_code.count("open_group(")==2
+               and run_e5b.count("match open_group(table, who, policy) {")==1 and "table.open(" not in run_e5b
+               and kernel_glue.count("#[inline(never)]")==2,"e5b-r3 group opened out of line")
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE5B_WIRED commits=1 mapped=1 g2_locks=1 spawn_child=1 abandon_sites=2 wake_key_callers="+str(wake_callers),"cold="+str(cold5b),"quota=fresh_only","open=out_of_line")
+          suite_e5b=root/"tests/robot-stability/thread_e5b_commit.rs"
+          e5b_cases=names(read(suite_e5b).decode(),"",20)
+          need(sorted(e5b_cases)==sorted(["test_e5b_spawn_allocates_outside_locks_commits_mapped_and_enqueues","test_e5b_f3_all_four_triggers_and_retired_reuse_accounting",
+               "test_e5b_f4_parent_killed_or_sealed_in_gap_fresh_and_reused","test_e5b_f5_defensive_bind_failure_rolls_back_without_sealing",
+               "test_e5b_child_self_set_tls_and_thread_exit_without_killing_parent","test_e5b_joinable_exit_publishes_after_trap_and_wakes_outside_sched",
+               "test_e5b_joinable_churn_16_cycles_and_detached_churn_16_cycles","test_e5b_last_thread_exit_seals_drains_and_exits_process",
+               "test_e5b_pre_phase15_refusals_and_invalid_regs_touch_zero_memory","test_e5b_call_real_spawn_returns_child_id_not_u64_max",
+               "test_e5b_live_spawn_exit_hooks_exact_body_guard","test_e5b_spawn_user_thread_uses_resume_user_and_initial_frame_guard",
+               "test_e5b_thread_exit_live_wake_outside_sched_guard","test_e5b_model_full_spawn_run_exit_reap_lifecycle",
+               "test_e5b_no_budget_group_then_policy_set_spawns_with_live_mask","test_e5b_slot_reuse_generation_guard",
+               "test_e5b_d6_unmap_stuck_record_never_reused_for_a_live_child","test_e5b_parent_killed_with_live_children_drains_group",
+               "test_e5b_retained_quota_and_counters_readable_guard","test_e5b_quota_charges_only_fresh_runs_and_never_orphans_a_held_stack"]),"stage e5b census")
+          e5b_lines=["STAGEE5B_SPAWN spawns=2 locks=3 child_tids=1,2 generation=1 mask=3 tls=1 frame_abi=1 runq=2 live_threads=3 control_running=2 frames_out=0",
+                     "STAGEE5B_F3 f3=8 slots_full=2 mask_empty=2 not_running=2 control_moved=2 fresh=4 reused=4 handed_back=8 shootdowns=3 g3=0 reuse_spawn=1 frames_out=0",
+                     "STAGEE5B_F4 f4=2 fresh=1 reused=1 fault=stale handed_back=2 released=2 g3=0 frames_out=0",
+                     "STAGEE5B_F5 joinable=1 detached=1 spawn_fail=1 fault=invalid bind_invariants=2 stack_invariants=1 sealed=0 occupied=1 handed_back=3 frames_out=0",
+                     "STAGEE5B_CHILD self=1 set_tls=1 child_fs_base=1 parent_fs_base=0 thread_exit=1 parent_live=1 sealed=0 respawn=1",
+                     "STAGEE5B_JOIN_EXIT control_writes=3 exited=1 code=42 wakes=1 wake_no_guard=1 retained=1 published=1 pin_fail_exit=1 pin_fail_walks=0 pin_fail_wakes=0",
+                     "STAGEE5B_CHURN joinable_cycles=16 detached_cycles=16 early_reuse_busy=1 slot_reused=32 self_ids=32 retained=32 generation=32 allocs=1 control_writes=32 wakes=16 frames_out=0",
+                     "STAGEE5B_LAST main_thread_exit=1 last_exit=process sealed=1 drained=1 released=1 frames_out=0",
+                     "STAGEE5B_PRE15 pre15_refusals=18 zero_touch=18 exit_register_cases=4",
+                     "STAGEE5B_CALL dispatch_ok=2 refused_max=1 distinct=1",
+                     "STAGEE5B_LIVE_HOOKS live_hooks=7 leaf_sites=2 exit_pins=1 f5_exit_ack=1 leaf_doc_g1_only=0",
+                     "STAGEE5B_SPAWN_GUARD steps=17 ready_steps=9 has_ctx_true=1 jump_user=0 rules_alias=2",
+                     "STAGEE5B_WAKE_GUARD after_g1=1 after_pin=1 before_leave=1 wake_key_callers=1 proc_wake_key=0",
+                     "STAGEE5B_LIFECYCLE spawned=2 f3=1 f4=1 exits=1 finished=1 released=1 frames_out=0 maps_out=0 pins_out=0",
+                     "STAGEE5B_POLICY_LATER no_budget_group=1 spawn_refused_without_policy=1 child_mask=3 rt_excluded=1 narrowed_mask=8 zero_refused=1 frames_out=0",
+                     "STAGEE5B_GENERATION reused_tid=1 generations=1,2 stale_self=stale stale_exit=stale live_untouched=1 s1_waits=3",
+                     "STAGEE5B_D6 stuck=1 tainted_owner=65535 reused=0 reclaimed=1 child_fresh=1 frames_out=0",
+                     "STAGEE5B_KILL_TREE children=2 sealed=1 members_released=3 drained=1 released=1 frames_out=0",
+                     "STAGEE5B_QUOTA max_frames=1024 refusal_counted=1 counters_readable=4 ps_prints=1",
+                     "STAGEE5B_R2_QUOTA children=7 retained=1792 reclaim_failed_back=1 reused_back=1 held_orphans=0 fresh_refused=1 fresh_reclaimed=1 leaked=0 frames_out=0"]
+          need(len(e5b_lines)==len(e5b_cases),"stage e5b one marker a test")
+          seen_e5b=[]
+          for mode,flags in modes:
+              flags=flags+["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              lib=make("stagee5b-"+mode,"groups",glue,flags+options)
+              pin=sha(read(lib))
+              log=logged("stagee5b-"+mode,suite_e5b,flags+["-Dwarnings","--extern","groups="+str(lib)],e5b_cases)
+              got=sorted(l for l in log.splitlines() if l.startswith("STAGEE5B_"))
+              need(got==sorted(e5b_lines),"stage e5b controls "+repr(got))
+              seen_e5b.append(got)
+              need(sha(read(lib))==pin,"stage e5b output drift")
+          need(seen_e5b[0]==seen_e5b[1] and read(glue)==glue_header.encode() and read(bridge)==header.encode() and read(d_lib)==d_header.encode(),"stage e5b source drift")
+          v5b={l.split()[0]:dict(kv.split("=") for kv in l.split()[1:]) for l in seen_e5b[0]}
+          frames_out5b=sum(int(v[k]) for v in v5b.values() for k in v if k=="frames_out")
+          commit_line=("STAGEE5B_COMMIT spawns="+v5b["STAGEE5B_SPAWN"]["spawns"]+" f3="+v5b["STAGEE5B_F3"]["f3"]+" f4="+v5b["STAGEE5B_F4"]["f4"]
+                       +" f5_bind="+v5b["STAGEE5B_F5"]["bind_invariants"]+" f5_spawn="+v5b["STAGEE5B_F5"]["spawn_fail"]
+                       +" churn="+str(int(v5b["STAGEE5B_CHURN"]["joinable_cycles"])+int(v5b["STAGEE5B_CHURN"]["detached_cycles"]))
+                       +" pre15="+v5b["STAGEE5B_PRE15"]["pre15_refusals"]+" live_hooks="+v5b["STAGEE5B_LIVE_HOOKS"]["live_hooks"]
+                       +" wake_key_callers="+v5b["STAGEE5B_WAKE_GUARD"]["wake_key_callers"]+" d6_reused="+v5b["STAGEE5B_D6"]["reused"]
+                       +" members_released="+v5b["STAGEE5B_KILL_TREE"]["members_released"]+" held_orphans="+v5b["STAGEE5B_R2_QUOTA"]["held_orphans"]+" frames_out="+str(frames_out5b))
+          need(commit_line=="STAGEE5B_COMMIT spawns=2 f3=8 f4=2 f5_bind=2 f5_spawn=1 churn=32 pre15=18 live_hooks=7 wake_key_callers=1 d6_reused=0 members_released=3 held_orphans=0 frames_out=0"
+               and v5b["STAGEE5B_WAKE_GUARD"]["wake_key_callers"]==str(wake_callers),"stage e5b commit "+commit_line)
+          print(commit_line)
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE5B_PASS tests="+str(len(e5b_cases)),"executions="+str(len(seen_e5b)*len(e5b_cases)),"profiles="+str(len(seen_e5b)),"dispatch="+str(dispatch),"guest=0 hardware=0")
+          # W1-r2 warning budget & svcmgr unit-test execution: exact warning counts
+          # (xtask == 0, kernel == 6 GPU-6 shm_model.rs reminders), compile-step
+          # Compiling + Finished guards so skipped compiles cannot pass vacuously,
+          # plus execution of the 2 new svcmgr_tests unit tests.
+          warn_summary=re.compile(r"warning: `[^`]+` \(.+\) generated (\d+) warnings?(?: \(.*\))?")
+          def warn_count(log_text):
+              lines=[l for l in log_text.splitlines() if l.startswith("warning: ")]
+              indiv=[l for l in lines if not warn_summary.fullmatch(l)]
+              reported=sum(int(m.group(1)) for l in lines for m in [warn_summary.fullmatch(l)] if m)
+              return max(len(indiv),reported)
+          def check_compile(label,crate,profile,want):
+              text=read(proof/(label+".log")).decode()
+              need(len(re.findall(r"^\s*Compiling "+re.escape(crate)+r" v",text,re.M))==1,label+" did not compile "+crate)
+              need(len(re.findall(r"^\s*Finished `"+profile+r"` profile \[[^\]]+\] target\(s\) in ",text,re.M))==1,label+" missing Finished line")
+              got=warn_count(text)
+              need(got==want,label+" warnings "+str(got)+" != "+str(want))
+              return got
+          xtask_w=check_compile("xtask-guards","xtask","test",0)
+          kernel_w=check_compile("kernel-build","aios-kernel","release",6)
+          kernel_s1_w=check_compile("kernel-s1","aios-kernel","release",6)
+          print("W1_WARNINGS xtask="+str(xtask_w),"kernel="+str(kernel_w),"kernel_s1="+str(kernel_s1_w),"kernel_exact=6 xtask_exact=0 compiled=3 finished=3")
+          svcmgr_w1=["svcmgr_tests::service_status_variants_are_distinct","svcmgr_tests::reply_window_validates_key_nonce_and_cancel"]
+          svcmgr_src=read(root/"xtask/src/svcmgr_tests.rs").decode()
+          need(all(svcmgr_src.count("#[test]\nfn "+k.split("::")[1]+"(")==1 for k in svcmgr_w1),"w1 svcmgr test names")
+          need(read(root/"xtask/src/main.rs").decode().count("#[cfg(test)]\nmod svcmgr_tests;\n")==1,"w1 svcmgr module")
+          slog=run("w1-svcmgr-tests",["cargo","test","--frozen","-p","xtask","--bin","xtask","--","--exact","--test-threads=1",*svcmgr_w1])
+          need(len(re.findall(r"^\s*Finished `test` profile \[[^\]]+\] target\(s\) in ",slog,re.M))==1,"w1-svcmgr-tests missing Finished line")
+          scases=re.findall(r"^test (\S+) \.\.\. ok$",slog,re.M)
+          need(sorted(scases)==sorted(svcmgr_w1),"w1 svcmgr selection "+repr(scases))
+          need(len(re.findall(r"^test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out;",slog,re.M))==1,"w1 svcmgr verdict")
+          need(warn_count(slog)==0,"w1 svcmgr warnings "+str(warn_count(slog)))
+          print("SUITE_OK w1-svcmgr-tests",len(svcmgr_w1))
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("W1_PASS warnings_xtask=0 warnings_kernel=6 svcmgr_tests=2")
+          # Stage E6a-1: NOTE-B evict-before-alloc (the spawn's quota never wedges or
+          # orphans) and the proc waits as pure thread_proc decisions, 4 tests in
+          # both profiles against the same glue library.
+          suite_e6a=root/"tests/robot-stability/thread_e6_prep.rs"
+          e6a_cases=names(read(suite_e6a).decode(),"",4)
+          need(sorted(e6a_cases)==sorted(["test_e6_quota_evicts_before_alloc_never_wedges_or_orphans","test_e6_quota_evict_and_g2_cap_guard",
+               "test_e6_proc_wait_spin_model_slot_reuse_and_timeout","test_e6_proc_wait_spin_model_bound_guard"]),"stage e6a census")
+          e6a_lines=["STAGEE6A_QUOTA_EVICT wedge_ok=1 evicted=1 fresh_ok=1 f3_orphans=0 busy_back=1 gap_cap=1 reused_ok=1 frames_out=0",
+                     "STAGEE6A_QUOTA_GUARD evict_hook=1 evicting_mask=1 reusable_shared=1 g2_fresh_cap=1 live_hooks=1",
+                     "STAGEE6A_PROC_WAIT_MODEL gone_cases=6 nonres_cases=6 poll_cases=5 all_dead_cases=4 reuse_no_hang=1 timeout_refused=1",
+                     "STAGEE6A_PROC_WAIT_GUARD bound_helpers=4 teardown_unchanged=6"]
+          need(len(e6a_lines)==len(e6a_cases),"stage e6a one marker a test")
+          seen_e6a=[]
+          for mode,flags in modes:
+              flags=flags+["-Cdebug-assertions="+("yes" if mode=="checked" else "no")]
+              lib=make("stagee6a-"+mode,"groups",glue,flags+options)
+              pin=sha(read(lib))
+              log=logged("stagee6a-"+mode,suite_e6a,flags+["-Dwarnings","--extern","groups="+str(lib)],e6a_cases)
+              got=sorted(l for l in log.splitlines() if l.startswith("STAGEE6A_"))
+              need(got==sorted(e6a_lines),"stage e6a controls "+repr(got))
+              seen_e6a.append(got)
+              need(sha(read(lib))==pin,"stage e6a output drift")
+          need(seen_e6a[0]==seen_e6a[1] and read(glue)==glue_header.encode() and read(bridge)==header.encode() and read(d_lib)==d_header.encode(),"stage e6a source drift")
+          v6a={l.split()[0]:dict(kv.split("=") for kv in l.split()[1:]) for l in seen_e6a[0]}
+          w6a=v6a["STAGEE6A_PROC_WAIT_MODEL"]
+          summary6a=("STAGEE6A_SUMMARY evict_ok="+str(int(v6a["STAGEE6A_QUOTA_EVICT"]["evicted"]=="1" and v6a["STAGEE6A_QUOTA_GUARD"]["evict_hook"]=="1"))
+                     +" wedge_ok="+v6a["STAGEE6A_QUOTA_EVICT"]["wedge_ok"]
+                     +" wait_cases="+str(sum(int(w6a[k]) for k in ("gone_cases","nonres_cases","poll_cases","all_dead_cases")))
+                     +" teardown_unchanged="+v6a["STAGEE6A_PROC_WAIT_GUARD"]["teardown_unchanged"]
+                     +" frames_out="+v6a["STAGEE6A_QUOTA_EVICT"]["frames_out"])
+          need(summary6a=="STAGEE6A_SUMMARY evict_ok=1 wedge_ok=1 wait_cases=21 teardown_unchanged=6 frames_out=0","stage e6a summary "+summary6a)
+          print(summary6a)
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          print("STAGEE6A_PASS tests="+str(len(e6a_cases)),"executions="+str(len(seen_e6a)*len(e6a_cases)),"profiles="+str(len(seen_e6a)),"dispatch="+str(dispatch),"guest=0 hardware=0")
+          # Stage E6a-1, non-gating: the 33 embedded user ELFs rebuilt with the
+          # flags of scripts/build-user.sh, given as a Cargo --config value (no
+          # *RUSTFLAGS variable), in their own target directory; compared, never
+          # copied. One rustc command line of the build is logged.
+          user_pkgs=["bad_kernel_read","bad_kernel_write","bad_pointer","bad_pointer_write","bad_syscall","badcap","bus_pub","bus_registry","bus_sub",
+                     "m1_ai_worker","m1_rt_ctrl","m2_llm_worker","llm_bridge","world_projector","aios-bus","aios-gguf","divide_by_zero","echo","entry_gprs",
+                     "hello","invalid_opcode","irq_probe","noncanonical_pointer","nx_execution","primes","imgfilter","privileged_instruction","ro_text_write",
+                     "schedtask","syscall_bad_rsp","syscall_null","syscall_ro_write","syscall_safe","syscall_second_page","syscall_unmapped","userlib"]
+          user_elfs=["hello","irq_probe","primes","echo","entry_gprs","badcap","bus_pub","bus_registry","bus_sub","m1_ai_worker","m1_rt_ctrl","m2_llm_worker",
+                     "llm_bridge","world_projector","bad_kernel_read","bad_kernel_write","bad_pointer","bad_pointer_write","bad_syscall","privileged_instruction",
+                     "divide_by_zero","invalid_opcode","noncanonical_pointer","nx_execution","ro_text_write","syscall_safe","syscall_null","syscall_unmapped",
+                     "syscall_second_page","syscall_ro_write","syscall_bad_rsp","schedtask","imgfilter"]
+          matched,repro_note=0,"built"
+          try:
+              need(len(user_elfs)==len(set(user_elfs))==33,"user elf list")
+              user_flags=["-C","panic=abort","-C","relocation-model=static","-C","opt-level=3","--remap-path-prefix="+str(root)+"=/aios"]
+              repro=proof/"user-repro"
+              repro.mkdir(mode=0o700)
+              ulog=run("userspace-repro",["cargo","build","-v","--frozen","--config","build.rustflags="+json.dumps(user_flags),
+                                          *[a for p in user_pkgs for a in ("-p",p)],"--target","x86_64-unknown-none","--release","--target-dir",str(repro)])
+              cmd=[m.group(1)+" "+m.group(2) for l in ulog.splitlines() for m in [re.search(r"(?:^|[ /])(rustc) (--crate-name hello .*?)`?$",l.strip())] if m and l.strip().startswith("Running `")]
+              print("USERSPACE_REPRO_RUSTC "+(cmd[0][:2000] if cmd else "none"),flush=True)
+              out=repro/"x86_64-unknown-none"/"release"
+              for e in user_elfs:
+                  built,kept=out/e,root/"kernel/embedded"/e
+                  if built.is_file() and kept.is_file() and built.read_bytes()==kept.read_bytes():
+                      matched+=1
+          except Exception as exc:
+              repro_note="error_"+re.sub(r"[^A-Za-z0-9_.-]","_",type(exc).__name__+"_"+str(exc))[:80]
+          print("USERSPACE_REPRO matched="+str(matched)+"/33","note="+repro_note,flush=True)
+          bound()
+          need(sha(read(root/"kernel/src/syscall.rs"))==pins["kernel/src/syscall.rs"],"syscall drift")
+          PY
+          sha256sum --check --quiet "$proof/source"
+          git ls-files --stage -z | sha256sum | cmp - "$proof/index"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          echo "HOST_ONLY_COMPLETE base=$SOURCE_SHA sources=$(wc -l < "$proof/source") virtual=0 hardware=0"
+
+  guest:
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/servo-147-stagee6b'
+    name: B147 guest / stagee6b (QEMU smp1 + smp2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '1'
+      CARGO_TERM_COLOR: never
+      SOURCE_SHA: 'b02a314b525e6f01eb04f1be6854a5da23678422'
+      RUST_BACKTRACE: "0"
+    steps:
+      - name: Fetch the selected public source revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 'b02a314b525e6f01eb04f1be6854a5da23678422'
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify the source and compiler
         shell: bash
         run: |
           set -euo pipefail
-          for part in bridge-worker-kernel; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Train on procedural images and test 3480 obstruction sequences
-        if: matrix.check == 'physical-ranges'
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(uname -m)" = x86_64
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" != 0
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test "$(git ls-files | wc -l)" = 1171
+          test ! -e kernel/embedded/thread_smoke
+          rustup show active-toolchain
+          rustc -Vv
+          test "$(rustc -V | cut -d' ' -f2)" = 1.98.0
+          echo "B147 guest evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Install QEMU and OVMF from the runner's apt archive
         shell: bash
         run: |
           set -euo pipefail
-          for part in physical-ranges; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Exercise concurrent inference and ROS plus two simulated hours
-        if: matrix.check == 'reservations'
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
+          qemu-system-x86_64 --version
+          dpkg-query -W -f='${Package}=${Version}\n' qemu-system-x86 ovmf
+          test -f /usr/share/OVMF/OVMF_CODE_4M.fd
+          test -f /usr/share/OVMF/OVMF_VARS_4M.fd
+          mkdir -p "$RUNNER_TEMP/ovmf"
+          cp /usr/share/OVMF/OVMF_CODE_4M.fd "$RUNNER_TEMP/ovmf/code.fd"
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd "$RUNNER_TEMP/ovmf/vars.fd"
+          sha256sum "$RUNNER_TEMP/ovmf/code.fd" "$RUNNER_TEMP/ovmf/vars.fd"
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then accel=kvm; else accel=tcg; fi
+          echo "ACCEL=$accel" | tee -a "$GITHUB_ENV"
+      - name: Build the user programs, run the guest suite on smp1 and smp2, verify the serial logs
         shell: bash
         run: |
           set -euo pipefail
-          for part in concurrent endurance; do
-            bash tests/robot-stability/run.sh "$part"
+          umask 077
+          for var in RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS RUSTDOCFLAGS KBD_TELEMETRY AIOS_QEMU_DEBUG AIOS_ACCEL QEMU QEMU_BIOS_DIR QEMU_FALLBACK AIOS_TOOLS AIOS_KVM_CPU AIOS_USER_SSE2 AIOS_MAX_GUESTS AIOS_HARNESS_TMPDIR AIOS_EXPECTED_TESTS AIOS_THREAD_SMOKE; do
+            test -z "${!var:-}"
           done
+          test "$ACCEL" = kvm || test "$ACCEL" = tcg
+          export OVMF_DIR="$RUNNER_TEMP/ovmf"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          export TMPDIR="$RUNNER_TEMP/harness-tmp"
+          # thread_smoke is built and installed only on request; exported, so
+          # the harness's own build-user.sh runs (build_all) install it too.
+          export AIOS_THREAD_SMOKE=1
+          mkdir -m 700 "$TMPDIR" "$RUNNER_TEMP/guest"
+          ./scripts/build-user.sh 2>&1 | tee "$RUNNER_TEMP/guest/build-user.log"
+          test -f kernel/embedded/thread_smoke
+          # thread_smoke is compiled for the first time on this runner: its
+          # build must be warning-free (other packages' warnings are not gated).
+          grep -q 'Compiling thread_smoke ' "$RUNNER_TEMP/guest/build-user.log"
+          if grep -nE -- '--> user/thread_smoke/|`thread_smoke` \(bin "thread_smoke"\) generated' "$RUNNER_TEMP/guest/build-user.log"; then exit 1; fi
+          echo "GUEST_THREAD_SMOKE_WARNINGS 0"
+          # build-user.sh installs thread_smoke (not committed) and replaces any
+          # committed blob this runner's build does not reproduce; nothing else
+          # in the tree may change. The guest runs these runner-built bytes.
+          git status --porcelain=v1 --untracked-files=all > "$RUNNER_TEMP/guest/status"
+          grep -qx '?? kernel/embedded/thread_smoke' "$RUNNER_TEMP/guest/status"
+          if grep -vE '^( M kernel/embedded/[A-Za-z0-9_.-]+|\?\? kernel/embedded/thread_smoke)$' "$RUNNER_TEMP/guest/status"; then exit 1; fi
+          echo "GUEST_BLOBS installed=thread_smoke replaced=$(grep -c '^ M ' "$RUNNER_TEMP/guest/status" || true)"
+          cat "$RUNNER_TEMP/guest/status"
+          echo "GUEST_EMBEDDED_BLOBS $(find kernel/embedded -maxdepth 1 -type f | wc -l)"
+          sha256sum kernel/embedded/*
+          diagnose() {
+            echo "GUEST_DIAG machine=$1: harness report tail"
+            tail -n 60 "$2"
+            log="$(sed -n 's/^Serial log: //p' "$2" | grep -vx TRUNCATED | head -n 1 || true)"
+            if [ -n "$log" ] && [ -f "$log" ] && [ ! -L "$log" ]; then
+              echo "GUEST_DIAG machine=$1: FAIL and fatal lines (first 50)"
+              grep -nE '\[TEST:FAIL\]|KERNEL PANIC|DOUBLE FAULT|TRIPLE FAULT|GENERAL PROTECTION FAULT|unexpected reboot|USER PANIC' "$log" | head -n 50 || true
+              first="$(grep -nE -m 1 '\[TEST:FAIL\]|KERNEL PANIC|DOUBLE FAULT|TRIPLE FAULT|GENERAL PROTECTION FAULT|unexpected reboot|USER PANIC' "$log" | cut -d: -f1 || true)"
+              if [ -n "$first" ]; then
+                echo "GUEST_DIAG machine=$1: serial lines around line $first"
+                sed -n "$(( first > 20 ? first - 20 : 1 )),$(( first + 20 ))p" "$log"
+              fi
+              echo "GUEST_DIAG machine=$1: last 200 serial lines"
+              tail -n 200 "$log"
+            fi
+          }
+          extra=()
+          if [ "$ACCEL" = kvm ]; then extra=(--accel kvm); fi
+          cat > "$RUNNER_TEMP/guest/verify.py" <<'PY'
+          import os, re, sys
+          from pathlib import Path
+
+          out_path, machine, accel, harness_tmp = Path(sys.argv[1]), sys.argv[2], sys.argv[3], Path(sys.argv[4]).resolve()
+          problems = []
+          def need(cond, msg):
+              if not cond:
+                  problems.append(msg)
+              return cond
+
+          # 1. The harness report (stdout). Only its summary lines are read here; every
+          #    marker below comes from the guest serial log it names.
+          report = out_path.read_text(errors="replace").splitlines()
+          logs = [l[len("Serial log: "):].strip() for l in report if l.startswith("Serial log: ")]
+          need(len(logs) == 1 and logs[0] != "TRUNCATED", "serial log line " + repr(logs))
+          dirs = [l[len("Artifacts: "):].strip() for l in report if l.startswith("Artifacts: ")]
+          need(len(dirs) == 1, "artifacts line " + repr(dirs))
+          validation = [l for l in report if l.startswith("VALIDATION: ")]
+          need(len(validation) == 1, "validation line " + repr(validation))
+          validation = validation[0] if validation else ""
+          # Strict: the harness's own verdict must be PASS. A FAIL anywhere in the suite,
+          # thread.* or not, fails the job.
+          need(validation == "VALIDATION: PASS", "harness validation " + repr(validation))
+          need("Boot: PASS" in report, "harness boot")
+          need("Suite complete: YES" in report, "harness suite complete")
+          need("Serial log: TRUNCATED" not in report, "truncated serial log")
+          need(not any(l.startswith("Firmware: STALLED") for l in report), "firmware stall")
+          need(any(l.startswith("Lock order: 0 unexpected") for l in report), "lock order")
+          tot = [re.fullmatch(r"Totals: reported (\d+) passed/(\d+) failed/(\d+|n/a) skipped, observed (\d+) passed/(\d+) failed/(\d+) skipped", l) for l in report if l.startswith("Totals: ")]
+          need(len(tot) == 1 and tot[0] is not None and tot[0].groups()[:3] == tot[0].groups()[3:], "harness totals " + repr([t.group(0) if t else None for t in tot]))
+          summ = [re.fullmatch(r"Summary: (\d+) total, (\d+) passed, (\d+) skipped, (\d+) incomplete", l) for l in report if l.startswith("Summary: ")]
+          need(len(summ) == 1 and summ[0] is not None and summ[0].group(4) == "0", "harness summary")
+          if problems:
+              for p in problems:
+                  print("GUEST_PROBLEM machine=" + machine + " " + p)
+              raise SystemExit(1)
+          log_path = Path(logs[0])
+          need(log_path.is_absolute() and log_path.is_file() and not log_path.is_symlink(), "serial log file")
+          run_dir = Path(dirs[0]).resolve()
+          need(log_path.resolve().parent == run_dir and run_dir.parent == harness_tmp / "aios-harness"
+               and log_path.resolve() != out_path.resolve(), "serial log is the guest run's own file, not the host report: " + str(log_path))
+          if problems:
+              for p in problems:
+                  print("GUEST_PROBLEM machine=" + machine + " " + p)
+              raise SystemExit(1)
+          text = log_path.read_bytes().decode("utf-8", errors="replace").replace("\r", "")
+          lines = text.split("\n")
+
+          # 2. One boot, no fatal line, one suite-complete whose totals match the markers.
+          FATAL = ("KERNEL PANIC", "DOUBLE FAULT", "TRIPLE FAULT", "GENERAL PROTECTION FAULT", "unexpected reboot", "[BLK:FAIL]", "[FS:FAIL]")
+          fatal = [l for l in lines if any(p in l for p in FATAL)]
+          need(not fatal, "fatal lines " + repr(fatal[:3]))
+          boots = [l for l in lines if l.strip() == "[TEST:BEGIN] boot"]
+          need(len(boots) == 1, "boot count " + str(len(boots)))
+          markers = []
+          for i, raw in enumerate(lines):
+              l = raw.strip()
+              for kind in ("BEGIN", "PASS", "FAIL", "SKIP", "SUITE_COMPLETE"):
+                  if l.startswith("[TEST:" + kind + "]"):
+                      rest = l[len("[TEST:" + kind + "]"):].strip()
+                      name = rest.split(" ", 1)[0] if kind != "SUITE_COMPLETE" else ""
+                      markers.append((i, kind, name, rest))
+          suite = [m for m in markers if m[1] == "SUITE_COMPLETE"]
+          need(len(suite) == 1 and suite and suite[0] == markers[-1], "suite complete once, last")
+          totals = dict(re.findall(r"(passed|failed|skipped)=(\d+)", suite[0][3])) if suite else {}
+          count = {k: sum(1 for m in markers if m[1] == k) for k in ("PASS", "FAIL", "SKIP")}
+          # The kernel's totals must reconcile with the markers, as the harness requires
+          # of a valid run (checked here again: its FAIL reason stops at the first one).
+          print("GUEST_TOTALS machine=" + machine, "kernel=" + repr(totals), "markers=" + repr(count), flush=True)
+          need(totals == {"passed": str(count["PASS"]), "failed": str(count["FAIL"]), "skipped": str(count["SKIP"])}, "suite totals do not reconcile")
+          begins = {}
+          ends = {}
+          for i, kind, name, rest in markers:
+              if kind == "BEGIN":
+                  begins[name] = begins.get(name, 0) + 1
+              elif kind in ("PASS", "FAIL", "SKIP"):
+                  ends.setdefault(name, []).append((i, kind, rest))
+          unfinished = sorted(n for n, c in begins.items() if len(ends.get(n, [])) < c)
+          need(not unfinished, "unfinished tests " + repr(unfinished))
+
+          # 3. The thread cases: each once, in order, inside its own window.
+          CASES = [("thread.spawn_join_exit_basic", "basic", 0x6E61, 2),
+                   ("thread.detached_spawn_and_exit", "detached", 0x6E62, 1),
+                   ("thread.main_exits_first_child_sets_proc_code", "main_first", 0x6E63, 1),
+                   ("thread.joinable_churn_stack_reuse_and_reap", "churn", 0x6E64, 4),
+                   ("thread.cross_cpu_spawn_and_tls_isolation", "tls_smp", 0x6E65, 2),
+                   ("thread.terminate_sleeping_siblings_reclaims_all", "sleep_kill", 0x6E66, 2),
+                   ("thread.hostile_refusals_zero_leak", "hostile", 0x6E67, 1),
+                   ("thread.quota_evict_real_glue", "evict", 0x6E68, 7)]
+          M64 = (1 << 64) - 1
+          def rotl(x, r):
+              return ((x << r) | (x >> (64 - r))) & M64
+          def mix(nonce, tid, rsp):
+              x = nonce ^ ((tid * 0x9E3779B97F4A7C15) & M64) ^ rotl(rsp, 29)
+              return rotl(x, 17) ^ 0x746872647769746e
+          def kv(line):
+              return {k: v for k, v in re.findall(r"(\w+)=(\S+)", line)}
+          def num(v):
+              return int(v, 16) if v.startswith("0x") else int(v)
+          WINDOW = (0x7FFFFD000000, 0x7FFFFF000000)
+          thread_begins = [m for m in markers if m[1] == "BEGIN" and m[2].startswith("thread.")]
+          need([m[2] for m in thread_begins] == [c[0] for c in CASES], "thread case order " + repr([m[2] for m in thread_begins]))
+          begin_at = {m[2]: m[0] for m in thread_begins}
+          passed = skipped = 0
+          used = set()
+          for name, mode, code, children in CASES:
+              if name not in begin_at or len(ends.get(name, [])) != 1:
+                  need(False, "case markers " + name)
+                  continue
+              b = begin_at[name]
+              e, kind, rest = ends[name][0]
+              window = lines[b + 1:e]
+              used.update(range(b + 1, e))
+              if mode == "tls_smp" and machine == "smp1":
+                  need(kind == "SKIP" and "single scheduling cpu" in rest, name + " must skip on smp1: " + rest)
+                  need(not any("STAGEE6_USER" in l or "STAGEE6_CHILD" in l for l in window), name + " printed on smp1")
+                  skipped += 1
+                  continue
+              if not need(kind == "PASS", name + " " + kind + " " + rest[:300]):
+                  continue
+              d = kv(rest)
+              nonce = num(d.get("nonce", "0x0"))
+              need(nonce != 0 and d.get("code") == hex(code), name + " code/nonce " + rest)
+              for k in ("frames_delta", "stack_inv_delta", "bind_inv_delta", "refusals_delta", "orphans_delta"):
+                  need(d.get(k) == "0", name + " " + k + "=" + str(d.get(k)))
+              if mode == "churn":
+                  need(int(d.get("reuses", "0")) >= 3, name + " reuses " + str(d.get("reuses")))
+              if mode == "evict":
+                  need(int(d.get("evicts", "0")) >= 1, name + " evicts " + str(d.get("evicts")))
+              if mode == "sleep_kill":
+                  # Measured by the kernel when it armed the terminate, and the path the
+                  # terminate took: all three killed in place, so none by deposit.
+                  need(d.get("threads") == "3" and d.get("sleeping") == "3" and d.get("children") == "2" and d.get("dispatched") == "2",
+                       name + " kill shape " + rest)
+                  need(d.get("killed_in_place") == "3", name + " kill path " + rest)
+              if mode == "tls_smp":
+                  # The scheduler's dispatch record: some sibling ran on a CPU other than 0.
+                  need(num(d.get("child_cpus_seen", "0x0")) & ~1 != 0, name + " child_cpus_seen " + rest)
+              users = [kv(l[l.index("STAGEE6_USER"):]) for l in window if "STAGEE6_USER" in l]
+              kids = [kv(l[l.index("STAGEE6_CHILD"):]) for l in window if "STAGEE6_CHILD" in l]
+              need(len(users) == 1 and users[0].get("mode") == mode and num(users[0].get("nonce", "0x0")) == nonce, name + " user line " + repr(users))
+              need(len(kids) == children, name + " child lines " + str(len(kids)))
+              seen = {}
+              for c in kids:
+                  tid, rsp, w = num(c.get("tid", "0x0")), num(c.get("rsp", "0x0")), num(c.get("witness", "0x0"))
+                  need(c.get("mode") == mode and num(c.get("nonce", "0x0")) == nonce, name + " child nonce/mode " + repr(c))
+                  need(2 <= (tid & 0xFFFFFFFF) <= 8 and (tid >> 32) != 0, name + " child id " + hex(tid))
+                  need(rsp % 16 == 0 and WINDOW[0] < rsp <= WINDOW[1], name + " child rsp " + hex(rsp))
+                  need(w == mix(nonce, tid, rsp), name + " witness " + hex(w) + " != " + hex(mix(nonce, tid, rsp)))
+                  seen[tid] = (rsp, w)
+              need(len(seen) == children or mode == "churn", name + " distinct child ids")
+              if users:
+                  u = users[0]
+                  for key in u:
+                      m = re.fullmatch(r"child(\d)", key)
+                      if m:
+                          tid = num(u[key])
+                          need(tid in seen, name + " " + key + " has no child line")
+                          if tid in seen and ("rsp" + m.group(1)) in u:
+                              need(num(u["rsp" + m.group(1)]) == seen[tid][0] and num(u["witness" + m.group(1)]) == seen[tid][1], name + " " + key + " record")
+                  if mode == "basic":
+                      need(u.get("wait2") == "0x0" and num(u.get("parent", "0x0")) & 0xFFFFFFFF == 1 and num(u["parent"]) not in seen, name + " parent/wait " + repr(u))
+                  if mode == "churn":
+                      ids = [num(u.get("id" + str(i), "0x0")) for i in range(1, 5)]
+                      need(sorted(ids) == sorted(seen) and all((ids[i] >> 32) < (ids[i + 1] >> 32) for i in range(3)), name + " churn ids")
+                  if mode == "tls_smp":
+                      bsp = int(d.get("bsp_apic", "-1"))
+                      mask = num(u.get("child_apic_mask", "0x0"))
+                      need(u.get("saw_ap") == "1" and num(u.get("bsp_apic", "0x0")) == bsp and mask & ~(1 << bsp) != 0, name + " AP witness " + repr(u))
+                  if mode == "hostile":
+                      need(u.get("refused") == "4" and u.get("canary_zero") == "1", name + " refusals")
+              bad = [l for l in window if "USER PANIC" in l or "no live thread counted" in l or "sched: BUG" in l]
+              need(not bad, name + " bad lines " + repr(bad[:2]))
+              passed += 1
+          stray = [i for i, l in enumerate(lines) if ("STAGEE6_USER" in l or "STAGEE6_CHILD" in l) and i not in used]
+          need(not stray, "thread lines outside their case " + repr(stray[:3]))
+          guest = [kv(l[l.index("STAGEE6_GUEST"):]) for l in lines if "STAGEE6_GUEST" in l]
+          need(len(guest) == 1, "STAGEE6_GUEST lines " + str(len(guest)))
+          if guest:
+              g = guest[0]
+              want_passed, want_skipped = (7, 1) if machine == "smp1" else (8, 0)
+              need(g.get("cases") == "8" and g.get("passed") == str(want_passed) and g.get("failed") == "0" and g.get("skipped") == str(want_skipped),
+                   "STAGEE6_GUEST totals " + repr(g))
+              need(all(g.get(k) == "0" for k in ("frames_delta", "stack_inv_delta", "bind_inv_delta", "refusals_delta", "orphans_delta")), "STAGEE6_GUEST deltas " + repr(g))
+              need(int(g.get("reuses", "0")) >= 3 and int(g.get("evicts", "0")) >= 1, "STAGEE6_GUEST counters " + repr(g))
+              need(g.get("cpus") == ("1" if machine == "smp1" else "2"), "STAGEE6_GUEST cpus " + repr(g.get("cpus")))
+              seen = num(g.get("child_cpus_seen", "0x0"))
+              need(seen == 0 if machine == "smp1" else seen & ~1 != 0, "STAGEE6_GUEST child_cpus_seen " + repr(g.get("child_cpus_seen")))
+          need(passed + skipped == 8, "thread cases " + str(passed) + "+" + str(skipped))
+
+          # 4. No FAIL marker anywhere in the guest log, whatever battery printed it.
+          failed_names = sorted(n for n, v in ends.items() if any(k == "FAIL" for _, k, _ in v))
+          need(not failed_names and count["FAIL"] == 0, "FAIL markers " + ",".join(failed_names[:20]))
+          for l in lines:
+              if "STAGEE6_" in l or "[TEST:" in l and "thread." in l:
+                  print("GUEST_LOG " + machine + " " + l.strip()[:400])
+          for p in problems:
+              print("GUEST_PROBLEM machine=" + machine + " " + p, flush=True)
+          if problems:
+              raise SystemExit(1)
+          print("STAGEE6_GUEST_VERIFIED machine=" + machine, "accel=" + accel, "thread_cases=8", "passed=" + str(passed), "skipped=" + str(skipped),
+                "failed=0", "boots=1 suite_complete=1 total_tests=" + str(sum(count.values())), flush=True)
+          PY
+          for machine in smp1 smp2; do
+            out="$RUNNER_TEMP/guest/$machine.out"
+            set +e
+            cargo run --frozen --release -p xtask -- test --machine "$machine" --keep-artifacts "${extra[@]}" > "$out" 2>&1
+            status=$?
+            set -e
+            echo "XTASK_EXIT machine=$machine status=$status"
+            grep -E '^(Run id|Artifacts|Totals|Boot|Suite complete|Serial log|Firmware|Lock order|Summary|VALIDATION): ' "$out" || true
+            echo "GUEST_IMAGE machine=$machine"
+            cat "$CARGO_TARGET_DIR/disk.img.provenance" || true
+            sha256sum "$CARGO_TARGET_DIR/disk.img" "$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/aios-kernel.efi" kernel/embedded/thread_smoke || true
+            set +e
+            python3 -I -B "$RUNNER_TEMP/guest/verify.py" "$out" "$machine" "$ACCEL" "$TMPDIR"
+            verified=$?
+            set -e
+            if [ "$status" -ne 0 ] || [ "$verified" -ne 0 ]; then
+              diagnose "$machine" "$out"
+              echo "GUEST_FAILED machine=$machine xtask_exit=$status verifier_exit=$verified"
+              exit 1
+            fi
+          done
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git status --porcelain=v1 --untracked-files=all | cmp - "$RUNNER_TEMP/guest/status"
+          echo "GUEST_COMPLETE base=$SOURCE_SHA accel=$ACCEL profiles=smp1,smp2 thread_tests=8 guest=1 hardware=0"
