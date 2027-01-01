@@ -66,6 +66,7 @@ mod mm;
 #[allow(dead_code)]
 mod multicore_test;
 mod panic;
+mod panic_line;
 mod percpu;
 mod proc;
 mod ring3_test;
@@ -277,12 +278,13 @@ fn firmware_console_chunk(text: &[u16]) -> bool {
     }
 }
 
-/// The existing panic serial message is unchanged; add its reason to ConOut.
+/// The panic line, already on the UART, also goes to ConOut (no formatting).
 /// All post-exit calls return before any firmware-table access.
-pub(crate) fn pre_exit_panic(info: &core::panic::PanicInfo<'_>) {
+pub(crate) fn pre_exit_panic(line: &[u8]) {
     if CONOUT_PANIC_SEEN.swap(true, core::sync::atomic::Ordering::AcqRel) { return; }
     if console_services_live() {
-        boot_refusal::console_format(format_args!("!! KERNEL PANIC: {info}\n"), firmware_console_chunk);
+        let _ = boot_refusal::console_bytes(line, firmware_console_chunk)
+            && boot_refusal::console_bytes(b"\n", firmware_console_chunk);
     }
 }
 

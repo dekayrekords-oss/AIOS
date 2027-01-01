@@ -56,6 +56,9 @@ fn console_units(
 }
 
 /// Format a panic reason directly to firmware text, without a heap string.
+/// Since Stage E6a-2 the kernel panic path formats nothing and sends
+/// pre-rendered bytes through `console_bytes`; this stays for the host tests.
+#[allow(dead_code)]
 pub fn console_format(args: core::fmt::Arguments<'_>, mut output: impl FnMut(&[u16]) -> bool) {
     struct Writer<'a, F> { output: &'a mut F, previous_cr: bool }
     impl<F: FnMut(&[u16]) -> bool> core::fmt::Write for Writer<'_, F> {

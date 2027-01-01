@@ -24,6 +24,12 @@
 //! runs below the frame that holds a new `Group`. The [REAL + GUARD] test runs
 //! the real `open` through each branch and pins the split, the adapter's
 //! purity and the one out-of-line firmware console call.
+//!
+//! Stage E6a-2 (panic path): the panic handler formats nothing. It renders one
+//! fixed line (`panic_line.rs`, included here and run for real) and sends the
+//! bytes to the UART without the formatted refusal notice, to ConOut and to the
+//! screen; a nested panic prints one static line and halts. The [REAL + GUARD]
+//! test runs the renderer and pins that no formatting is left on that path.
 use groups::syscall::SyscallFrame;
 use groups::thread_adapter::{Caller, Leaf, Table};
 use groups::thread_group::entry::Fault;
@@ -44,6 +50,14 @@ const PROC: &str = include_str!("../../kernel/src/proc.rs");
 const ADAPTER: &str = include_str!("../../kernel/src/thread_adapter.rs");
 const RULES: &str = include_str!("../../kernel/src/thread_proc.rs");
 const MAIN_RS: &str = include_str!("../../kernel/src/main.rs");
+const PANIC_RS: &str = include_str!("../../kernel/src/panic.rs");
+const PANIC_LINE_RS: &str = include_str!("../../kernel/src/panic_line.rs");
+const LOGGER_RS: &str = include_str!("../../kernel/src/logger.rs");
+const SERIAL_RS: &str = include_str!("../../kernel/src/arch/x86_64/serial.rs");
+const GROUP_RS: &str = include_str!("../../kernel/src/thread_group.rs");
+
+#[path = "../../kernel/src/panic_line.rs"]
+mod panic_line;
 
 const TEXT: u64 = 0x20_000;
 const TLS: u64 = 0x70_000;
@@ -1109,3 +1123,88 @@ fn test_e6_stack_panic_and_open_group_bound_guard() {
     assert_eq!((main.matches("AIOS_EBS_COMMITTED.store(").count(), main.matches("AIOS_EBS_COMMITTED.store(true,").count()), (1, 1));
     println!("STAGEE6A_STACK_HARDEN single_group=1 stale_kill_apart=1 inline_never={inline_never} conout_cut_guard=1 open_cases={cases}");
 }
+
+
+/// [REAL + GUARD] Stage E6a-2 (panic path). The real panic-line renderer:
+/// location and plain message exactly as `PanicInfo`'s Display wrote them, a
+/// message with arguments replaced by `[fmt_elided]`, no location, the decimal
+/// edges, and a line longer than the buffer cut at 513 bytes. Pinned: the
+/// handler renders, emits the bytes without formatting, guards a nested panic
+/// first; the fatal UART path leaves the (formatting) refusal notice owed; the
+/// ConOut path sends bytes; the two deep-path panics carry static messages.
+#[test]
+fn test_e6_panic_line_renders_without_fmt_guard() {
+    use panic_line::{render, PanicLine, FMT_ELIDED, PANIC_LINE_BYTES};
+    let text = |location: Option<(&str, u32, u32)>, message: Option<&str>| {
+        let mut line = PanicLine::new();
+        render(&mut line, location, message);
+        String::from_utf8(line.as_bytes().to_vec()).unwrap()
+    };
+    let mut cases = 0;
+    let at = ("kernel/src/thread_group.rs", 438, 21);
+    let msg = "registered waiter has exactly one queue entry";
+    assert_eq!(text(Some(at), Some(msg)), format!("!! KERNEL PANIC: panicked at {}:{}:{}:\n{}", at.0, at.1, at.2, msg));
+    cases += 1;
+    assert_eq!(text(Some(at), None), format!("!! KERNEL PANIC: panicked at {}:{}:{}:\n[fmt_elided]", at.0, at.1, at.2));
+    assert_eq!(FMT_ELIDED, b"[fmt_elided]");
+    cases += 1;
+    assert_eq!(text(None, Some("x")), "!! KERNEL PANIC: panicked:\nx");
+    cases += 1;
+    assert_eq!(text(Some(("f", 0, u32::MAX)), Some("")), format!("!! KERNEL PANIC: panicked at f:0:{}:\n", u32::MAX));
+    cases += 1;
+    let long = "y".repeat(2 * PANIC_LINE_BYTES);
+    let cut = text(Some(at), Some(long.as_str()));
+    assert_eq!(cut.len(), PANIC_LINE_BYTES);
+    assert!(long.starts_with(cut.rsplit('\n').next().unwrap()));
+    cases += 1;
+    assert_eq!((PANIC_LINE_BYTES, cases), (513, 5));
+    // The renderer is pure and formats nothing.
+    let line_code = code_only(PANIC_LINE_RS);
+    for banned in ["core::fmt", "format", "write!", "crate::", "unsafe", "panic!", "unwrap()", "expect("] {
+        assert!(!line_code.contains(banned), "panic_line.rs contains `{banned}`");
+    }
+    // The handler: nested guard first, then render, then bytes to the three sinks.
+    let panic_code = code_only(PANIC_RS);
+    let handler = between(&panic_code, "fn panic(info: &PanicInfo<'_>) -> ! {", "\n}\n");
+    in_order(handler, &["if PANICKING.swap(true, Ordering::AcqRel) {", "nested_panic();", "render(",
+                        "info.message().as_str()", "crate::logger::emit_fatal_bytes(line.as_bytes());",
+                        "crate::pre_exit_panic(line.as_bytes());", "crate::graphics::paint_fatal_refusal_bytes(line.as_bytes());",
+                        "loop {"]);
+    for banned in ["format_args", "{info}", "emit_fatal(", "kprintln", "write!"] {
+        assert!(!panic_code.contains(banned), "panic.rs contains `{banned}`");
+    }
+    let nested = between(&panic_code, "fn nested_panic() -> ! {", "\n}\n");
+    once(nested, "crate::arch::x86_64::serial::write_byte_raw_bounded(byte)");
+    assert!(!nested.contains("logger::") && !nested.contains("graphics::") && !nested.contains("render("));
+    let nested_guard = 1;
+    // The fatal console path: bytes only, the refusal notice left owed.
+    let logger = code_only(LOGGER_RS);
+    let emit = between(&logger, "pub(crate) fn emit_fatal_bytes(line: &[u8]) {", "\n}\n");
+    in_order(emit, &["lock_console(terminal::Admission::Fatal)", "if !guard.silent {",
+                     "serial::pump_fatal(line);", "mirror::write_bytes(line);"]);
+    assert!(!emit.contains("format") && !emit.contains("fmt"));
+    let serial = code_only(SERIAL_RS);
+    let pump = between(&serial, "pub(crate) fn pump_fatal(bytes: &[u8]) {", "\n}\n");
+    assert_eq!(pump.matches("write_byte_fatal(").count(), 2);
+    let byte = between(&serial, "fn write_byte_fatal(byte: u8) {", "\n}\n");
+    in_order(byte, &["record_absent_loss();", "record_refusal();", "out_u8(THR, byte);", "crate::logger::witness_push(byte);"]);
+    assert!(!byte.contains("write_notice_if_owed") && !byte.contains("kprintln"));
+    let fmt_free = 1;
+    // ConOut: the same bytes, before exit only.
+    let main = code_only(MAIN_RS);
+    let conout = between(&main, "pub(crate) fn pre_exit_panic(line: &[u8]) {", "\n}\n");
+    in_order(conout, &["CONOUT_PANIC_SEEN.swap(true", "if console_services_live() {",
+                       "boot_refusal::console_bytes(line, firmware_console_chunk)"]);
+    assert!(!conout.contains("format_args"));
+    // The two deep-path panics below thread_syscall carry static messages.
+    let group = code_only(GROUP_RS);
+    let kill = between(&group, "    pub fn kill(&mut self) {", "\n    }\n");
+    once(kill, "panic!(\"registered waiter has exactly one queue entry\");");
+    assert!(!kill.contains(".expect("));
+    let publish = between(&group, "    fn publish(&mut self, t: Task) {", "\n    }\n");
+    once(publish, "assert!(woke == 1, \"a published waiter wakes exactly once\");");
+    assert!(!publish.contains("assert_eq!"));
+    let static_panics = 2;
+    println!("STAGEE6A_PANIC_LINE render_cases={cases} fmt_free={fmt_free} nested_guard={nested_guard} static_panics={static_panics} line_bytes={PANIC_LINE_BYTES}");
+}
+

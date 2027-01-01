@@ -4090,7 +4090,7 @@ fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
     ]);
     let panic = rust_body_without_comments(main_raw, "pre_exit_panic");
     assert_ordered(&panic, &["CONOUT_PANIC_SEEN.swap(true, core::sync::atomic::Ordering::AcqRel)",
-                            "return;", "if console_services_live()", "boot_refusal::console_format("]);
+                            "return;", "if console_services_live()", "boot_refusal::console_bytes(line, firmware_console_chunk)"]);
     assert_ordered(&boot, &[
         "mm::vmm::load_cr3(ksp)",
         "graphics::arm_fatal_refusal_display(ksp)",
@@ -4107,9 +4107,12 @@ fn ebs_c4_cutover_copies_the_final_map_and_installs_once() {
         "panic",
     );
     assert_ordered(&panic_sink, &[
-        "crate::logger::emit_fatal(format_args!(",
-        "crate::pre_exit_panic(info)",
-        "crate::graphics::paint_fatal_panic(info)",
+        "if PANICKING.swap(true, Ordering::AcqRel)",
+        "nested_panic();",
+        "render(",
+        "crate::logger::emit_fatal_bytes(line.as_bytes())",
+        "crate::pre_exit_panic(line.as_bytes())",
+        "crate::graphics::paint_fatal_refusal_bytes(line.as_bytes())",
         "loop {",
     ]);
 
@@ -5454,7 +5457,9 @@ fn kernel_fatal_exceptions_use_terminal_console_admission_before_the_optional_ra
     assert_ordered(&rust_body_without_comments(terminal, "claim_after_timeout"),
         &["if !matches!(admission, Admission::Fatal)", "return false", "owner.swap(token, Ordering::AcqRel)"]);
     assert_ordered(&rust_body_without_comments(panic, "panic"),
-        &["logger::emit_fatal(format_args!(", "pre_exit_panic(info)", "paint_fatal_panic(info)", "loop {"]);
+        &["logger::emit_fatal_bytes(", "pre_exit_panic(", "paint_fatal_refusal_bytes(", "loop {"]);
+    assert!(rust_body_without_comments(logger, "emit_fatal_bytes")
+        .contains("lock_console(terminal::Admission::Fatal)"));
 }
 
 #[test]
