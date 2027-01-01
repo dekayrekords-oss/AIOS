@@ -480,7 +480,7 @@ fn test_e1_fetch_zeroes_scratch_in_place_guard() {
 #[test]
 fn test_e1_glue_copy_before_pin_order_guard() {
     let code = code_only(GLUE);
-    let run = between(&code, "pub fn run<K: Kernel>", "\npub fn call<");
+    let run = between(&code, "fn stage<K: Kernel>", "\npub fn call<");
     let g0_end = once(run, "K::identity(&mut g0)\n    };");
     let copy = once(run, "let copied = fetch(frame, &mut Copier(&mut *k), &mut scratch);");
     let pin = once(run, "let pin = if walks { k.pin(who.pid) } else { None };");
@@ -499,5 +499,23 @@ fn test_e1_glue_copy_before_pin_order_guard() {
         &code,
         "    #[inline(never)]\n    pub fn thread_syscall(frame: &SyscallFrame) -> u64 {\n        call(&mut Live, frame)\n    }\n",
     );
+    // Stage E6a-2 r4: the scratch lives only in `stage`, never inlined, which
+    // holds G0, the copy, the pin and G1; `run` takes its result apart first
+    // and holds no scratch under Phase 1.5, G2, the orphan release or the exit.
+    once(&code, "#[inline(never)]\nfn stage<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Result<Staged<K>, Done> {\n");
+    let stage = between(&code, "fn stage<K: Kernel>", "\npub fn run<K: Kernel>");
+    let outer = between(&code, "pub fn run<K: Kernel>", "\npub fn call<");
+    once(stage, "let mut scratch: Scratch = [[0; PAGE_BYTES]; 2];");
+    assert_eq!(code.matches("let mut scratch").count(), 1);
+    assert!(!outer.contains("scratch"), "no scratch in the frame of run");
+    assert!(outer.starts_with("pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {\n    \
+        let Staged { who, pin, step, plan, mut evict, wake } = match stage(k, frame) {\n        Ok(staged) => staged,\n        \
+        Err(done) => return done,\n    };\n"));
+    assert!(stage.ends_with("    drop(g1);\n    Ok(Staged { who, pin, step, plan, evict, wake })\n}\n"));
+    assert_eq!(code.matches("stage(k, frame)").count(), 1);
+    assert_eq!((stage.matches("k.lock()").count(), outer.matches("k.lock()").count()), (2, 1), "G0 and G1 in stage, G2 in run");
+    for later in ["prepare_stack(", "k.release_orphan_stack(", "k.wake_control_key(", "drop(pin);", "Done::Exit("] {
+        assert!(!stage.contains(later) && outer.contains(later), "`{later}` runs in run, after stage returned");
+    }
     println!("STAGEE1_ORDER copy_before_pin=1 locks_between=0 copies=1 pins=1 root_inline_never=1");
 }

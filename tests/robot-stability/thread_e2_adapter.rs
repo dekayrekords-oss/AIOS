@@ -547,7 +547,7 @@ fn test_e2_adapter_shadow_removed_guard() {
 #[test]
 fn test_e2_live_thread_exit_stashed_then_left_guard() {
     let code = code_only(GLUE);
-    let run = between(&code, "pub fn run<K: Kernel>", "\npub fn call<");
+    let run = between(&code, "fn stage<K: Kernel>", "\npub fn call<");
     in_order(run, &[
         "let mut g1 = k.lock();",
         "let policy = K::cpu_policy(&mut g1, who);",

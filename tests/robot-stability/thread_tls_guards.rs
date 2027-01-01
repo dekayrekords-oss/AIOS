@@ -69,7 +69,7 @@ fn test_live_leaf_is_the_every_level_walk() {
 
 #[test]
 fn test_set_tls_installs_under_g1() {
-    let run = between(GLUE, "pub fn run<K: Kernel>", "\npub fn call<");
+    let run = between(GLUE, "fn stage<K: Kernel>", "\npub fn call<");
     in_order(run, &[
         "let mut g1 = k.lock();",
         "let route = table.settle(who.pid, frame, result);",

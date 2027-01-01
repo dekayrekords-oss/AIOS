@@ -401,23 +401,42 @@ impl<K: Kernel> Walk for Pinned<'_, K> {
 }
 
 /// Open the caller's group (Stage E5b-r3). Never inlined: a new group is
-/// built in this frame, apart from the scratch pages in the frame of `run`
-/// and `call`, under which the spawn's stack reclaim, shootdown and fatal
-/// paint run (the S1 stack bound).
+/// built in this frame, apart from the scratch pages in the frame of
+/// `stage` (the S1 stack bound).
 #[inline(never)]
 fn open_group(table: &mut Threads, who: Caller, policy: Option<GroupCpuPolicy>) -> Result<Id, Fault> {
     table.open(who, || make_group(policy))
 }
 
-/// One 43-46 call. Registers never name the caller, a frame, an owner or a
+/// What the first half of a 43-46 call hands to the second (Stage E6a-2
+/// r4): the caller, the pin (still held), trap's step, the spawn plan with
+/// the retired record G1 took, the records G1 evicted, and a joinable exit's
+/// control word. `run` takes it apart at once and gives every record and the
+/// pin back exactly where it did before.
+struct Staged<K: Kernel> {
+    who: Caller,
+    pin: Option<K::Pin>,
+    step: Result<Route, Fault>,
+    plan: Option<Plan>,
+    evict: EvictBatch,
+    wake: Option<u64>,
+}
+
+/// The first half of one 43-46 call: G0, the one user copy, the pin, G1
+/// (Stage E6a-2 r4). Never inlined: the scratch pages live only in this
+/// frame, and it has returned before Phase 1.5, G2, the orphan release, the
+/// wake and the exit run in the frame of `run`, so no stack reclaim,
+/// shootdown or panic below them runs under the scratch (the panic-path
+/// stack bound). Registers never name the caller, a frame, an owner or a
 /// pin; r9 is not read.
-pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
+#[inline(never)]
+fn stage<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Result<Staged<K>, Done> {
     // G0: the caller, from the scheduler.
     let who = {
         let mut g0 = k.lock();
         K::identity(&mut g0)
     };
-    let Some(who) = who else { return Done::Refused(Fault::Stale) };
+    let Some(who) = who else { return Err(Done::Refused(Fault::Stale)) };
 
     // No guard and no pin: at most one user copy, after the pre-gate. A copy
     // that faults and never returns holds nothing that must be given back.
@@ -537,6 +556,17 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
         }
     }
     drop(g1);
+    Ok(Staged { who, pin, step, plan, evict, wake })
+}
+
+/// One 43-46 call: `stage`, then the route, with no scratch in this frame.
+/// The lock order is unchanged: G0, the copy, the pin and G1 in `stage`;
+/// Phase 1.5, G2 and the orphan release here, the pin still held.
+pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
+    let Staged { who, pin, step, plan, mut evict, wake } = match stage(k, frame) {
+        Ok(staged) => staged,
+        Err(done) => return done,
+    };
 
     let route = match step {
         Ok(route) => route,

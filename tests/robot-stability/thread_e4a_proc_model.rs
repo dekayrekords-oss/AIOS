@@ -716,7 +716,7 @@ fn test_e4a_empty_cpu_policy_exit_self_and_set_tls_work_spawn_refused() {
 
     // The glue reads the rule right after the policy and refuses a spawn
     // without one even when its group exists.
-    let run_code = between(GLUE, "pub fn run<K: Kernel>", "\npub fn call<");
+    let run_code = between(GLUE, "fn stage<K: Kernel>", "\npub fn call<");
     in_order(run_code, &[
         "let policy = K::cpu_policy(&mut g1, who);",
         "let policy = call_group_policy(policy, matches!(frame.rax, THREAD_EXIT | THREAD_SELF | SET_TLS));",

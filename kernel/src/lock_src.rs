@@ -19,7 +19,7 @@ type DiagLine = PanicLine<192>;
 
 #[inline(never)]
 #[cold]
-fn emit_diag(mut line: DiagLine) {
+fn emit_diag(line: &mut DiagLine) {
     line.seal();
     crate::logger::emit_line_bytes(line.as_bytes());
 }
@@ -50,7 +50,7 @@ fn report_fatal(failure: FatalFailure<'_>) {
             line.push_decimal(capacity as u64);
         }
     }
-    emit_diag(line);
+    emit_diag(&mut line);
 }
 
 #[inline(never)]
@@ -66,7 +66,7 @@ fn report_order(v: OrderViolation<'_>) {
     line.push(b"(");
     line.push_decimal(u64::from(v.held_rank));
     line.push(b")");
-    emit_diag(line);
+    emit_diag(&mut line);
 }
 
 /// Kernel clock/CPU/fatal source for [`crate::sync_diag::DiagSpinLock`].
@@ -139,7 +139,7 @@ pub fn assert_unlocked_for_sleep(site: &'static str) {
         line.push_decimal(u64::from(cpu));
         line.push(b" spinlock depth=");
         line.push_decimal(depth as u64);
-        emit_diag(line);
+        emit_diag(&mut line);
         loop {
             unsafe {
                 core::arch::asm!("cli; hlt", options(nomem, nostack));

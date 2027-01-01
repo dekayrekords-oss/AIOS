@@ -36,7 +36,7 @@ fn once(text: &str, needle: &str) -> usize {
 }
 
 fn run_body() -> &'static str {
-    between(GLUE, "pub fn run<K: Kernel>", "\npub fn call<")
+    between(GLUE, "fn stage<K: Kernel>", "\npub fn call<")
 }
 
 const K: [u32; 64] = [

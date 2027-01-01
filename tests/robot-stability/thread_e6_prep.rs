@@ -56,6 +56,7 @@ const LOGGER_RS: &str = include_str!("../../kernel/src/logger.rs");
 const SERIAL_RS: &str = include_str!("../../kernel/src/arch/x86_64/serial.rs");
 const GROUP_RS: &str = include_str!("../../kernel/src/thread_group.rs");
 const LOCK_SRC_RS: &str = include_str!("../../kernel/src/lock_src.rs");
+const PROTOCOL_RS: &str = include_str!("../../xtask/src/protocol.rs");
 
 #[path = "../../kernel/src/panic_line.rs"]
 mod panic_line;
@@ -847,7 +848,7 @@ fn test_e6_quota_evict_and_g2_cap_guard() {
     assert_eq!(glue.matches("reusable(record, ").count(), 2, "Branch A and the G1 eviction");
     let reusable_shared = 1;
     once(&glue, "pub type EvictBatch = [Option<ThreadStackRecord>; EVICT_MAX];");
-    let run = between(&glue, "pub fn run<K: Kernel>", "\npub fn call<");
+    let run = between(&glue, "fn stage<K: Kernel>", "\npub fn call<");
     in_order(run, &[
         "let mut g1 = k.lock();",
         "Ok(_) if frame.rax == THREAD_SPAWN && table.is_evicting(who.pid, who.pid_generation) => Err(Fault::Unavailable),",
@@ -1220,7 +1221,34 @@ fn test_e6_panic_line_renders_without_fmt_guard() {
     for banned in ["kprintln", "format_args", "write!", "core::fmt"] {
         assert!(!lock_src.contains(banned), "lock_src.rs contains `{banned}`");
     }
-    assert_eq!(lock_src.matches("emit_diag(line);").count(), 3);
+    assert_eq!(lock_src.matches("emit_diag(&mut line);").count(), 3);
+    once(&lock_src, "fn emit_diag(line: &mut DiagLine) {\n");
+    // r4 (N10): `report_order`'s builder, replayed step by step through the
+    // real writer for the negative control's pair, is the harness shape.
+    let probe_at = "pub const LOCK_ORDER_PROBE: &str = \"";
+    let probe = &between(PROTOCOL_RS, probe_at, "\";")[probe_at.len()..];
+    let order = between(&lock_src, "fn report_order(v: OrderViolation<'_>) {\n", "\n}\n");
+    let mut replay = PanicLine::<192>::new();
+    let mut steps = 0;
+    for step in order.lines().skip(1).map(str::trim) {
+        match step {
+            "let mut line = DiagLine::new();" | "emit_diag(&mut line);" => {}
+            "line.push(v.acquiring.as_bytes());" => replay.push(b"ipc.order_probe"),
+            "line.push_decimal(u64::from(v.acquiring_rank));" => replay.push_decimal(0),
+            "line.push(v.held.as_bytes());" => replay.push(b"pmm.order_probe"),
+            "line.push_decimal(u64::from(v.held_rank));" => replay.push_decimal(2),
+            other => {
+                let literal = other.strip_prefix("line.push(b\"").and_then(|r| r.strip_suffix("\");"))
+                    .unwrap_or_else(|| panic!("unknown step in report_order: {other}"));
+                assert!(!literal.contains('\\'), "no escapes in a literal step");
+                replay.push(literal.as_bytes());
+            }
+        }
+        steps += 1;
+    }
+    replay.seal();
+    assert_eq!(steps, 11);
+    assert_eq!(std::str::from_utf8(replay.as_bytes()), Ok(format!("[LOCK:ORDER] {probe}").as_str()));
     in_order(&lock_src, &["line.push(b\"[LOCK:FATAL] recursive lock=\");", "line.push(b\"[LOCK:FATAL] poisoned lock=\");",
                           "line.push(b\"[LOCK:FATAL] timeout lock=\");", "line.push(b\"[LOCK:FATAL] registry overflow capacity=\");",
                           "line.push(b\"[LOCK:ORDER] acquiring=\");", "line.push(b\"[LOCK:SLEEP] \");"]);
