@@ -861,6 +861,18 @@ fn budget_live() -> Result<(u64, u64, u64), &'static str> {
     }
     let w = worker.sample()?;
     let u = w.usage.ok_or("replacement cap absent")?;
+    // Diagnostic only: the inputs of the check below, printed on every run that
+    // reaches it, pass or fail. Not an `m3:` record and not a test marker.
+    crate::kprintln!(
+        "M3_COHORT completed={completed} misses={misses} w_yields={} hits={:?} progress={progress} charges={} dispatches={} periods={} prior_periods={} elapsed_ticks={}",
+        w.yields,
+        u.cap_hits.checked_sub(prior.cap_hits),
+        u.charges,
+        u.dispatches,
+        u.periods,
+        prior.periods,
+        proc::tick_now().wrapping_sub(start)
+    );
     let hits = u.cap_hits.checked_sub(prior.cap_hits).ok_or("lost cap history")?;
     if completed != 8 || w.yields == 0 || hits == 0 || progress == 0
         || u.dispatches != u.charges || u.periods <= prior.periods
