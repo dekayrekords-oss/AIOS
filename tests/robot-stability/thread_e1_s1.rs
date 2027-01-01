@@ -241,6 +241,32 @@ impl Kernel for Model {
     fn release_orphan_stack(&mut self, _pin: Option<&Pin>, _pid: u16, _record: groups::thread_proc::ThreadStackRecord) -> bool {
         panic!("no stack record exists in this model")
     }
+    // Stage E5b: never reached here: allocation fails (F1), so no spawn
+    // commits, and no thread exit leaves other members live.
+    fn g2_prepare_spawn(_guard: &mut Held, _who: Caller, _start: groups::thread_group::Start, _control_ok: bool)
+        -> Option<(u16, u32, u32)> {
+        panic!("no frames in this model")
+    }
+    fn spawn_child(_guard: &mut Held, _pid: u16, _tid: u16, _record: groups::thread_proc::ThreadStackRecord,
+                   _start: groups::thread_group::Start, _mask: u32) -> bool {
+        panic!("no frames in this model")
+    }
+    fn write_control_record(_guard: &mut Held, _phys: u64, _state: u32, _code: i64, _words: Option<(u64, u64)>) {
+        panic!("no live sibling in this model")
+    }
+    fn wake_control_key(&mut self, _phys: u64) {
+        panic!("no live sibling in this model")
+    }
+    fn leave_thread(&mut self, _code: i64) -> ! {
+        panic!("no live sibling in this model")
+    }
+    fn invariant_bind_failed(_guard: &mut Held, _pid: u16) {
+        panic!("no frames in this model")
+    }
+    fn stash_thread_exit(_guard: &mut Held, _tid: u16, _op: Option<groups::thread_group::Op>,
+                         _id: groups::thread_group::Id) {
+        panic!("no live sibling in this model")
+    }
 }
 
 fn leaf(frame: u64, writable: bool, executable: bool) -> Leaf {

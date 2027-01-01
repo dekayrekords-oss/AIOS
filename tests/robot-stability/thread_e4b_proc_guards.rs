@@ -351,8 +351,10 @@ fn test_e4b_proc_fields_and_spawn_inits_guard() {
     // exit_group_op/id 3 -> 4 each, NO_THREAD_STACKS 3 -> 4). Stage E5a:
     // the spawn's take and hand-back (`take_retired_stack_locked` reads and
     // clears, `put_retired_stack_locked` checks and fills: thread_stacks
-    // 11 -> 15).
-    for (name, count) in [("live_threads", 18), ("thread_stacks", 15), ("exit_group_op", 4), ("exit_group_id", 4), ("NO_THREAD_STACKS", 4)] {
+    // 11 -> 15). Stage E5b: the live spawn installs the `Live` record and
+    // counts the child (thread_stacks 15 -> 17, live_threads 18 -> 20), and
+    // the thread exit stashes its operation and member (4 -> 5 each).
+    for (name, count) in [("live_threads", 20), ("thread_stacks", 17), ("exit_group_op", 5), ("exit_group_id", 5), ("NO_THREAD_STACKS", 4)] {
         assert_eq!(code.matches(name).count(), count, "`{name}`");
     }
     let reap = between(PROC, "\nfn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {", "\n}\n");
@@ -494,9 +496,11 @@ fn test_e4b_owns_range_and_readers_bound_to_thread_proc_guard() {
 }
 
 /// [GUARD] The teardown functions are byte-identical to their Stage E4c2
-/// rewrite (they were the Stage E0 63a032a2 bytes through Stage E4c1): each
+/// rewrite (they were the Stage E0 63a032a2 bytes through Stage E4c1), with
+/// the Stage E5b re-pin of `terminate_checked` (slot+generation waits, a
+/// killed member unbound) and `reap_checked` (slot+generation waits): each
 /// body, from its signature to the first closing brace in column 0, raw
-/// (comments included), hashes to the value it has at Stage E4c2. A later
+/// (comments included), hashes to the value it has at Stage E5b. A later
 /// edit to any of them must re-pin here.
 #[test]
 fn test_e4b_teardown_functions_unchanged_hash_guard() {
@@ -508,12 +512,12 @@ fn test_e4b_teardown_functions_unchanged_hash_guard() {
     let bodies = [
         ("\npub fn exit_current(code: i64) -> ! {", "4ce2ef97582598bfa6ac5a041e7dcc6b227a4da0ed91df03834fa186fbe04072"),
         ("\nfn terminate_checked(pid: u16, code: i64, owner: Option<u64>, local_budget: bool) -> bool {",
-         "2a8e93eb5017b30971883835255e57779ff7d04b16c819f903f8dfcbee55e197"),
+         "3a8f80f7eac634055677e985d865634aa958ae81b1a8891275ebe7f295950ad5"),
         ("\npub fn kill(pid: u16) -> bool {", "a36ef626eccf2a028d9baff895532c142ab2efd74736b1358bf97aedfaca3348"),
         ("\nfn finish_thread(tid: u16) {", "82e5084e6556318919b5aab08f1bd109ed4e7fd0df42a19da3527fa005af1269"),
         ("\npub fn join(pid: u16) -> Option<i64> {", "48e70f926ec018392bb55a43793fda5984043a3427c0017c8f9e27c3c1e18301"),
         ("\nfn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {",
-         "96a54989c7bc7ad72b8719f4ab9ec34ca81902b5ebfa6c7856e193f2a6fdfec0"),
+         "6bc65cc1025b038bd50c30a711cbab8f718be990c380a762ef1619b7adb5f012"),
     ];
     let mut unchanged = 0;
     for (head, want) in bodies {
@@ -522,7 +526,7 @@ fn test_e4b_teardown_functions_unchanged_hash_guard() {
         assert_eq!(sha256_hex(PROC[at..at + len].as_bytes()), want, "`{}` changed", head.trim());
         unchanged += 1;
     }
-    println!("STAGEE4B_TEARDOWN unchanged={unchanged} base=e4c2");
+    println!("STAGEE4B_TEARDOWN unchanged={unchanged} base=e5b");
 }
 
 /// [MODEL -> GUARD: test_e4b_owns_range_and_readers_bound_to_thread_proc_guard]

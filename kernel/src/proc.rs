@@ -496,8 +496,8 @@ const _: () = {
 impl ThreadFrame {
     /// The saved frame of a never-run spawned thread, from the frame
     /// `thread_proc::initial_thread_frame` checked (same layout, asserted
-    /// above). Unused until Stage E5b.
-    #[allow(dead_code)]
+    /// above). Stage E5b: `spawn_user_thread_locked` builds a child's first
+    /// frame with it.
     pub(crate) const fn from_initial(f: rules::InitialFrame) -> Self {
         ThreadFrame {
             rax: f.rax,
@@ -4302,6 +4302,7 @@ fn end_siblings_locked(sg: &mut SchedGuard, pid: u16, tid: u16, code: i64) -> Si
         runq_take(sg, s);
         let p = &mut table(sg)[pid as usize];
         p.live_threads = p.live_threads.saturating_sub(1);
+        release_killed_member_locked(sg, pid, s);
         if let Some((b, g)) = wq {
             if out.len < out.waitq.len() {
                 out.waitq[out.len] = (s, b, g);
@@ -4312,6 +4313,18 @@ fn end_siblings_locked(sg: &mut SchedGuard, pid: u16, tid: u16, code: i64) -> Si
         }
     }
     out
+}
+
+/// Stage E5b (E4c2 review N1): a sibling killed where it stands, off every
+/// CPU, never reaches `finish_thread`, so its group member is unbound here,
+/// in the kill's own section. The kill sealed the group first, so nothing
+/// binds the slot again; the group drains and the reap frees its table slot.
+/// Never inlined: a cold path of `exit_current` and `terminate_checked`.
+#[inline(never)]
+fn release_killed_member_locked(sg: &mut SchedGuard, pid: u16, tid: u16) {
+    let tid_generation = threads(sg)[tid as usize].generation;
+    let pid_generation = table(sg)[pid as usize].generation;
+    crate::thread_kernel::live::release_killed_member_locked(sg, pid, pid_generation, tid, tid_generation);
 }
 
 /// Stage E4c2: free a thread-table slot. The one place a finished thread's
@@ -4338,9 +4351,8 @@ fn all_threads_dead_locked(sg: &mut SchedGuard, pid: u16) -> bool {
 }
 
 /// Stage E4c1: the current thread leaves; its process stays unless it was
-/// the last live thread. Not called yet: the live thread exit (syscall 44
-/// with other members live) is wired in Stage E5b, until then `run` refuses
-/// it safely.
+/// the last live thread. Stage E5b: the live thread exit (syscall 44 with
+/// other members live) ends here, through `Live::leave_thread`.
 ///
 /// Under one `sched.runq` section: a kill deposited earlier is cleared (exit
 /// wins, so `finish_thread` cannot decrement a second time), the thread is
@@ -4350,7 +4362,6 @@ fn all_threads_dead_locked(sg: &mut SchedGuard, pid: u16) -> bool {
 /// thread group (`kill_process_locked`, exactly this pid generation) in the
 /// same section; an already zombie or killed process is never re-stamped.
 /// The waitq entry, if any, is removed after the lock is dropped.
-#[allow(dead_code)]
 pub(crate) fn exit_thread_current(code: i64) -> ! {
     prepare_current_for_nonreturning_exit();
     let tid = sched().current;
@@ -4451,13 +4462,12 @@ const TERMINATE_WAIT_PAUSES: usize = 256;
 /// Returns false only if the owning CPU never applied the kill, in which case
 /// the caller reports the kill as refused rather than claiming a kill that did
 /// not happen.
-fn wait_kill_finalized(tid: u16) -> bool {
+fn wait_kill_finalized(tid: u16, generation: u32) -> bool {
     let deadline = tick_now().saturating_add(8 * (SLICE_TICKS + 2));
     loop {
         {
             let mut sg = lock_sched();
-            let t = &threads(&mut sg)[tid as usize];
-            if !t.present || t.state.is_dead() {
+            if thread_gone_locked(&mut sg, tid, generation) {
                 return true;
             }
         }
@@ -4489,12 +4499,15 @@ fn wait_kill_finalized(tid: u16) -> bool {
 /// scheduling point — at most one slice away on any host speed. The budget is
 /// therefore in guest ticks, not host-speed `pause` rounds, which under TCG
 /// can expire inside a single slice before the drop is ever observed.
-fn wait_not_resident(tid: u16) -> bool {
+fn wait_not_resident(tid: u16, generation: u32) -> bool {
     let deadline = tick_now().saturating_add(4 * (SLICE_TICKS + 2));
     loop {
         {
             let mut sg = lock_sched();
-            if threads(&mut sg)[tid as usize].run_cpu == NO_CPU {
+            let t = &threads(&mut sg)[tid as usize];
+            // Stage E5b (E4c2 review S1): a slot reused by another thread
+            // is not the thread this wait was for.
+            if !t.present || t.generation != generation || t.run_cpu == NO_CPU {
                 return true;
             }
         }
@@ -4628,7 +4641,7 @@ fn terminate_checked(pid: u16, code: i64, owner: Option<u64>, local_budget: bool
     // process `S_KILLED`); a resident one gets the deposit.
     let mut waitq_cleanup = [(0u16, 0u8, 0u64); MAX_THREADS];
     let mut cleanups = 0usize;
-    let mut resident = [(0u16, NO_CPU); MAX_THREADS];
+    let mut resident = [(0u16, NO_CPU, 0u32); MAX_THREADS];
     let mut deposits = 0usize;
     let invariant = {
         let mut sg = lock_sched();
@@ -4657,7 +4670,7 @@ fn terminate_checked(pid: u16, code: i64, owner: Option<u64>, local_budget: bool
                 t.kill_requested = true;
                 t.kill_code = code;
                 percpu::cpu_slot(t.run_cpu as usize).request_reschedule();
-                resident[deposits] = (s, t.run_cpu);
+                resident[deposits] = (s, t.run_cpu, t.generation);
                 deposits += 1;
                 continue;
             }
@@ -4676,6 +4689,7 @@ fn terminate_checked(pid: u16, code: i64, owner: Option<u64>, local_budget: bool
             // refuses a duplicate, so that next process would be silently refused a
             // place in the queue and would never run.
             runq_take(&mut sg, s);
+            release_killed_member_locked(&mut sg, pid, s);
             let p = &mut table(&mut sg)[pid as usize];
             match rules::finish_kill_decision(true, p.live_threads, p.state, code) {
                 rules::ProcUpdate::Last { state, code } => {
@@ -4699,11 +4713,11 @@ fn terminate_checked(pid: u16, code: i64, owner: Option<u64>, local_budget: bool
     // A reschedule IPI is a request, not a command: it only shortens the
     // wait. Even without it, the owner's slice expires every SLICE_TICKS,
     // which is where the kill lands.
-    for &(_, cpu) in &resident[..deposits] {
+    for &(_, cpu, _) in &resident[..deposits] {
         crate::arch::x86_64::smp::reschedule(cpu as usize);
     }
-    for &(s, _) in &resident[..deposits] {
-        if wait_kill_finalized(s) {
+    for &(s, _, g) in &resident[..deposits] {
+        if wait_kill_finalized(s, g) {
             continue;
         }
         // Withdraw the deposits that have not landed. `run_thread` refuses to
@@ -4720,9 +4734,9 @@ fn terminate_checked(pid: u16, code: i64, owner: Option<u64>, local_budget: bool
                 return false;
             }
         }
-        for &(r, _) in &resident[..deposits] {
+        for &(r, _, g) in &resident[..deposits] {
             let t = &mut threads(&mut sg)[r as usize];
-            if t.present && t.pid == pid && !t.state.is_dead() {
+            if t.present && t.pid == pid && t.generation == g && !t.state.is_dead() {
                 t.kill_requested = false;
                 t.kill_code = 0;
             }
@@ -4743,6 +4757,17 @@ fn thread_is_dead_locked(sg: &mut SchedGuard, tid: u16) -> bool {
 fn thread_is_dead(tid: u16) -> bool {
     let mut sg = lock_sched();
     thread_is_dead_locked(&mut sg, tid)
+}
+
+/// Stage E5b (E4c2 review S1): the thread that held slot `tid` at
+/// `generation` is dead, or has left the slot (cleared, or reused by
+/// another thread with a newer generation). Under `sched.runq`.
+fn thread_gone_locked(sg: &mut SchedGuard, tid: u16, generation: u32) -> bool {
+    if tid as usize >= MAX_THREADS {
+        return true;
+    }
+    let t = &threads(sg)[tid as usize];
+    !t.present || t.generation != generation || t.state.is_dead()
 }
 
 // ── The scheduler loop ─────────────────────────────────────────────────────
@@ -5636,7 +5661,7 @@ fn scheduler_has_pending_progress() -> bool {
 
 /// Drive the scheduler until `tid` is dead. Returns false if it gave up (the
 /// thread is parked and nothing else will ever wake it).
-fn drive_until_dead(tid: u16) -> bool {
+fn drive_until_dead(tid: u16, generation: u32) -> bool {
     if sched().in_loop {
         // Re-entry would mean a syscall blocked inside a scheduler call.
         crate::kprintln!("sched: BUG - nested scheduler loop");
@@ -5655,7 +5680,11 @@ fn drive_until_dead(tid: u16) -> bool {
     let mut idle_budget = IDLE_SPIN_BUDGET;
     let drive_started = tick_now();
     let done = loop {
-        if thread_is_dead(tid) {
+        let gone = {
+            let mut sg = lock_sched();
+            thread_gone_locked(&mut sg, tid, generation)
+        };
+        if gone {
             break true;
         }
         if !sched_step() {
@@ -6654,10 +6683,10 @@ fn drive_until_all_dead(pid: u16) -> bool {
             (1..MAX_THREADS as u16).find(|&s| {
                 let t = &threads(&mut sg)[s as usize];
                 rules::is_live_thread(t.present, t.pid == pid, t.state.is_dead())
-            })
+            }).map(|s| (s, threads(&mut sg)[s as usize].generation))
         };
-        let Some(s) = next else { return true };
-        if !drive_until_dead(s) {
+        let Some((s, generation)) = next else { return true };
+        if !drive_until_dead(s, generation) {
             return false;
         }
     }
@@ -6772,17 +6801,24 @@ fn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {
     // A remote CPU that faulted this thread may still be unwinding toward
     // `finish_thread`. The lock is not held: `finish_thread` needs it.
     // Stage E4c2: the main thread, then every other slot of the process.
-    if !wait_not_resident(tid) {
+    // Stage E5b: each slot with the generation read under the lock.
+    let main_generation = {
+        let mut sg = lock_sched();
+        threads(&mut sg)[tid as usize].generation
+    };
+    if !wait_not_resident(tid, main_generation) {
         return None;
     }
     for s in 1..MAX_THREADS as u16 {
         let other = {
             let mut sg = lock_sched();
             let t = &threads(&mut sg)[s as usize];
-            s != tid && t.present && t.pid == pid
+            (s != tid && t.present && t.pid == pid).then_some(t.generation)
         };
-        if other && !wait_not_resident(s) {
-            return None;
+        if let Some(g) = other {
+            if !wait_not_resident(s, g) {
+                return None;
+            }
         }
     }
 
@@ -7090,8 +7126,147 @@ pub(crate) fn put_retired_stack_locked(sg: &mut SchedGuard, pid: u16, slot_tid: 
         THREAD_STACK_INVARIANTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return false;
     };
+    // Stage E5b (E5a review 1 SHOULD-2): the retired runs a process keeps
+    // are charged to a quota. Over it the hand-back is refused, and the
+    // glue reclaims the run after G2 (`release_orphan_stack`).
+    let retained = p.thread_stacks.iter().flatten()
+        .filter(|r| r.state != rules::StackSlotState::Live)
+        .fold(0u64, |n, r| n.saturating_add(r.run_pages));
+    if retained.saturating_add(record.run_pages) > RETAINED_STACK_FRAMES_MAX {
+        RETAINED_STACK_REFUSALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
     p.thread_stacks[i] = Some(record);
     true
+}
+
+/// Stage E5b: frames of retired thread stacks one process may keep between
+/// spawns (four full runs of 1 guard + 255 usable pages). Live stacks are
+/// not charged; a thread that exits leaves its stack retired regardless,
+/// bounded by the 7 child slots.
+const RETAINED_STACK_FRAMES_MAX: u64 = 1024;
+
+/// Stage E5b: spawn hand-backs refused by the retained-stack quota.
+static RETAINED_STACK_REFUSALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Stage E5b: committed children that could not be bound (F5). Counted
+/// only; never expected to move.
+static THREAD_BIND_INVARIANTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Stage E5b (F5): a committed child could not be bound to its kernel thread.
+pub(crate) fn note_thread_bind_invariant(pid: u16) {
+    let _ = pid;
+    THREAD_BIND_INVARIANTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Stage E5b: the spawned-stack counters, readable: stack-record invariant
+/// breaches, bind invariants, quota refusals and orphaned frames.
+pub fn thread_stack_counts() -> (u64, u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (THREAD_STACK_INVARIANTS.load(Relaxed), THREAD_BIND_INVARIANTS.load(Relaxed),
+     RETAINED_STACK_REFUSALS.load(Relaxed), mm::stack::orphaned_stack_frames())
+}
+
+/// Stage E5b, under G2 of a spawn (`sched.runq`): may the process take a
+/// child now (F3)? Same generation, present, running, not reaping and its
+/// address space not sealed; the control word checked; the child's first
+/// frame valid; its CPUs,
+/// from the live process policy (`group_cpu_policy_locked`: the budget mask,
+/// the isolated RT CPUs and the ordinary CPUs as they are now) and the
+/// group's `ordinary_mask`, not empty; a thread slot free. Returns that
+/// slot, the generation the child will have in it and the mask. Nothing is
+/// claimed: `spawn_user_thread_locked` takes the slot in the same G2.
+/// Never inlined, like the spawn itself.
+#[inline(never)]
+pub(crate) fn g2_process_ready_locked(sg: &mut SchedGuard, pid: u16, pid_generation: u32, caller_tid: u16,
+                                      start: crate::thread_group::Start, control_ok: bool) -> Option<(u16, u32, u32)> {
+    if !control_ok || pid == 0 || pid as usize >= MAX_PROCS {
+        return None;
+    }
+    rules::initial_thread_frame(start.entry, start.sp, start.arg)?;
+    {
+        let p = &table(sg)[pid as usize];
+        if !p.present || p.reaping || p.aspace_sealed || p.state != S_RUNNING || p.generation != pid_generation {
+            return None;
+        }
+    }
+    if pml4_of(pid).is_none() {
+        return None;
+    }
+    let live = group_cpu_policy_locked(sg, pid, caller_tid)?;
+    let mask = live.affinity & !live.rt_isolated & live.limit_mask & start.ordinary_mask;
+    if mask == 0 {
+        return None;
+    }
+    let slots = threads(sg);
+    let (tid, slot) = slots.iter().enumerate().skip(1).find(|(_, t)| !t.present && t.generation != u32::MAX)?;
+    Some((tid as u16, slot.generation + 1, mask))
+}
+
+/// Stage E5b, under G2 of a spawn (`sched.runq`), after the commit and the
+/// bind: the child becomes a runnable thread of `pid`. Its slot is claimed
+/// (`alloc_tid`, the slot `g2_process_ready_locked` found), initialized
+/// (`init_thread_slot_locked`) and given the first frame
+/// `rules::initial_thread_frame` builds, entered through the saved-frame
+/// resume (`has_ctx = true`); its FS base is the spawn's TLS, its CPUs
+/// `mask`. The stack record becomes `Live`, owned by the child, the process
+/// counts one more live thread, and the child is queued. `false` (an
+/// invariant, counted): the slot found is not the one claimed, or the frame,
+/// the record index or the address space is gone; nothing is left claimed
+/// or installed. Never inlined: its frame (the first frame is built here)
+/// stays off the glue's.
+#[inline(never)]
+pub(crate) fn spawn_user_thread_locked(sg: &mut SchedGuard, pid: u16, tid: u16, record: rules::ThreadStackRecord,
+                                       start: crate::thread_group::Start, mask: u32) -> bool {
+    let first = rules::initial_thread_frame(start.entry, start.sp, start.arg);
+    let index = stack_index(record.slot_tid);
+    let cr3 = pml4_of(pid);
+    let claimed = alloc_tid(sg);
+    let (Ok(claimed), Some(first), Some(i), Some(cr3)) = (claimed, first, index, cr3) else {
+        THREAD_STACK_INVARIANTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if let Ok(claimed) = claimed {
+            release_tid(sg, claimed);
+        }
+        return false;
+    };
+    if claimed != tid {
+        THREAD_STACK_INVARIANTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        release_tid(sg, claimed);
+        return false;
+    }
+    let name = table(sg)[pid as usize].name;
+    {
+        let t = &mut threads(sg)[claimed as usize];
+        init_thread_slot_locked(t, claimed, pid, "", cr3, start.entry);
+        t.name = name;
+        t.frame = ThreadFrame::from_initial(first);
+        t.has_ctx = true;
+        t.fs_base = start.tls;
+        t.affinity = mask;
+        t.state = ThreadState::Runnable;
+    }
+    let p = &mut table(sg)[pid as usize];
+    p.thread_stacks[i] = Some(rules::ThreadStackRecord {
+        state: rules::StackSlotState::Live,
+        owner_tid: claimed,
+        ..record
+    });
+    p.live_threads = p.live_threads.saturating_add(1);
+    place_and_notify(sg, claimed);
+    true
+}
+
+/// Stage E5b, under G1 of a thread exit (`sched.runq`): the exiting thread
+/// keeps its exit operation and group member until it is off its CPU;
+/// `finish_thread` hands both back once.
+pub(crate) fn stash_thread_exit_locked(sg: &mut SchedGuard, tid: u16, op: Option<crate::thread_group::Op>,
+                                       id: crate::thread_group::Id) {
+    if tid == IDLE_TID || tid as usize >= MAX_THREADS {
+        return;
+    }
+    let t = &mut threads(sg)[tid as usize];
+    t.exit_group_op = op;
+    t.exit_group_id = Some(id);
 }
 
 /// Spawn, run to completion, and reap `name`. Returns the exit code.
@@ -7239,6 +7414,14 @@ pub fn ps() {
         idle_ticks,
         idle_sched
     );
+    drop(sg);
+    // Stage E5b: the spawned-stack counters, shown only once one moved.
+    let (invariants, bind, quota, orphaned) = thread_stack_counts();
+    if invariants | bind | quota | orphaned != 0 {
+        crate::kprintln!(
+            "thread stacks: invariants={invariants} bind_invariants={bind} quota_refused={quota} orphaned_frames={orphaned}"
+        );
+    }
 }
 
 /// A snapshot of one thread, for the test battery and the shell.

@@ -196,11 +196,11 @@ pub fn wake_word(addr: u64, count: u64) -> u64 {
 
 /// Stage E4c1: wake up to `count` threads waiting on the word `key` names,
 /// for a kernel writer that already resolved the word to its physical
-/// address (the joinable thread-exit control word, from Stage E5b; nothing
-/// calls this yet). Same order as `wake_word`: the bucket lock (rank 1),
-/// `sched.runq` (rank 3) inside it per woken thread, the bucket lock dropped
-/// before any reschedule IPI. Never called with `sched.runq` held.
-#[allow(dead_code)]
+/// address: the joinable thread-exit control word (Stage E5b,
+/// `thread_kernel::live::Live::wake_control_key`). Same order as
+/// `wake_word`: the bucket lock (rank 1), `sched.runq` (rank 3) inside it
+/// per woken thread, the bucket lock dropped before any reschedule IPI.
+/// Never called with `sched.runq` held.
 pub(crate) fn wake_key(key: WaitKey, count: u64) -> u64 {
     if count == 0 {
         return 0;

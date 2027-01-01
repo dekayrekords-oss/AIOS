@@ -470,6 +470,36 @@ impl Kernel for Model {
             }
         }
     }
+    // Stage E5b: this model keeps the E5a dry run. G2 refuses every child
+    // (F3, as if no thread slot were free), so the stack is handed back
+    // and the reservation commits `NoFrame` exactly as before; the
+    // other E5b hooks are never reached.
+    fn g2_prepare_spawn(guard: &mut Held, who: Caller, _start: groups::thread_group::Start, _control_ok: bool)
+        -> Option<(u16, u32, u32)> {
+        assert!(guard.state.held.get(), "G2 checks outside the scheduler lock");
+        assert_eq!(who, MAIN);
+        None
+    }
+    fn spawn_child(_guard: &mut Held, _pid: u16, _tid: u16, _record: ThreadStackRecord,
+                   _start: groups::thread_group::Start, _mask: u32) -> bool {
+        panic!("the E5a dry run spawns no child")
+    }
+    fn write_control_record(_guard: &mut Held, _phys: u64, _state: u32, _code: i64, _words: Option<(u64, u64)>) {
+        panic!("the E5a dry run spawns no child")
+    }
+    fn wake_control_key(&mut self, _phys: u64) {
+        panic!("the E5a dry run spawns no child")
+    }
+    fn leave_thread(&mut self, _code: i64) -> ! {
+        panic!("the E5a dry run spawns no child")
+    }
+    fn invariant_bind_failed(_guard: &mut Held, _pid: u16) {
+        panic!("the E5a dry run spawns no child")
+    }
+    fn stash_thread_exit(_guard: &mut Held, _tid: u16, _op: Option<groups::thread_group::Op>,
+                         _id: groups::thread_group::Id) {
+        panic!("the E5a dry run spawns no child")
+    }
 }
 
 /// What `ThreadStack::reclaim_retired` does at a spawn (r2): a mapped record
@@ -1020,16 +1050,17 @@ fn test_e5a_live_hooks_and_thread_stack_shootdown_before_free_guard() {
     let g1_end = once(run, "drop(g1);");
     let arm_at = once(run, "Route::Commit(reservation) => {");
     assert!(g1 < take && take < g1_end && g1_end < arm_at, "take in G1");
-    // The commit arm: Phase 1.5 with no guard, then put and commit in G2,
-    // then (r2) a refused hand-back released with no guard, before the pin
-    // goes.
+    // The commit arm: Phase 1.5 with no guard, then the commit and (any
+    // refusal) the hand-back in G2, then (r2) a refused hand-back released
+    // with no guard, before the pin goes. Stage E5b re-pin: the commit is
+    // `Mapped` after the G2 checks, and the hand-back follows it.
     let arm = between(run, "Route::Commit(reservation) => {", "Route::ProcessExit(code) => {");
     in_order(arm, &[
-        "prepare_stack(k, p, who.pid, slot_tid, pages, retired)",
+        "prepare_stack(k, p, who.pid, plan.slot_tid, plan.start.pages, plan.retired)",
         "let mut g2 = k.lock();",
-        "if K::put_retired_stack(&mut g2, who.pid, slot_tid, record) { None } else { Some(record) }",
-        ".commit(who.pid, reservation, Allocation::NoFrame)",
-        "(Some(_), _, _) => Done::Refused(Fault::Stale),",
+        ".commit(who.pid, reservation, allocation)",
+        "if K::put_retired_stack(&mut g2, who.pid, plan.slot_tid, record) { None } else { Some(record) }",
+        "(None, Some(_), _, _, _) => Done::Refused(Fault::Stale),",
         "drop(g2);",
         "if let Some(record) = orphan {\n                k.release_orphan_stack(pin.as_ref(), who.pid, record);\n            }",
         "drop(pin);\n            done",
@@ -1053,7 +1084,7 @@ fn test_e5a_live_hooks_and_thread_stack_shootdown_before_free_guard() {
     in_order(unmap, &[
         "let _pt = vmm::lock_pt();",
         "stuck |= vmm::unmap_page(pml4, lo + i * mm::PAGE_SIZE).is_err();",
-        "if stuck {\n            return Some(record(crate::thread_proc::StackSlotState::RetiredMapped, USER_GUARD_PAGES + pages));",
+        "if stuck {\n            return Some(crate::thread_proc::ThreadStackRecord {\n                owner_tid: NOT_REUSABLE,\n                ..record(crate::thread_proc::StackSlotState::RetiredMapped, USER_GUARD_PAGES + pages)\n            });",
         "if mapped == 0 {\n            free_run(run_base, USER_GUARD_PAGES + pages);\n            return None;",
         "Some(r) => crate::mm::shootdown_rt::shootdown(pid, crate::mm::shootdown::Op::Unmap, r),",
         "if outcome.is_complete() {\n            free_run(run_base, USER_GUARD_PAGES + pages);\n            None\n        } else {",
@@ -1069,9 +1100,9 @@ fn test_e5a_live_hooks_and_thread_stack_shootdown_before_free_guard() {
     in_order(reclaim, &[
         "if record.run_pages != USER_GUARD_PAGES + record.stack_pages {\n                    return Err(record);",
         "let _pt = vmm::lock_pt();",
-        "Some(m) if (m.phys & !(mm::PAGE_SIZE - 1)) == pa => {}\n                            _ => return Err(record),",
+        "Some(m) if (m.phys & !(mm::PAGE_SIZE - 1)) == pa => {}\n                            _ => return Err(not_reusable(record)),",
         "stuck |= vmm::unmap_page(pml4, lo + i * mm::PAGE_SIZE).is_err();",
-        "if stuck {\n                    return Err(record);",
+        "if stuck {\n                    return Err(not_reusable(record));",
         "state: StackSlotState::RetiredUnmappedPendingFlush,\n                    ..record",
         "Some(r) => crate::mm::shootdown_rt::shootdown(pid, crate::mm::shootdown::Op::Unmap, r).is_complete(),\n                    None => false,",
         "if complete {\n                    free_run(record.run_base, record.run_pages);\n                    Ok(())\n                } else {\n                    Err(pending)",
@@ -1124,16 +1155,19 @@ fn test_e5a_glue_has_no_vmm_walk_or_banned_substrings_guard() {
     println!("STAGEE5A_BANNED vmm_walk=0 pmm=0 alloc_frame=0 user_stack=0 r9=0");
 }
 
-/// [GUARD] B-MUST-2. Stage C `test_glue_commits_only_noframe` holds as it is
-/// (one `.commit(`, the `NoFrame` one, one `Allocation::`), and the
+/// [GUARD] B-MUST-2. One `.commit(` in the glue (Stage E5b re-pin: its
+/// allocation is chosen in G2, `NoFrame` named once, beside `Mapped` and
+/// `MapFailed`; Stage C's guard is now
+/// `test_glue_commits_mapped_only_after_checked_alloc`), and the
 /// `Route::Commit` arm holds one guard, one release, and no `return`
 /// inside the guard: `let (done, orphan) = { .. }; drop(g2);` then (r2)
 /// an orphan released with no guard, `drop(pin); done`.
 #[test]
 fn test_e5a_glue_single_noframe_commit_guard() {
     once(GLUE, ".commit(");
-    once(GLUE, ".commit(who.pid, reservation, Allocation::NoFrame)");
-    once(GLUE, "Allocation::");
+    once(GLUE, ".commit(who.pid, reservation, allocation)");
+    once(GLUE, "Allocation::NoFrame");
+    assert_eq!(GLUE.matches("Allocation::").count(), 3);
     let code = code_only(GLUE);
     let run = between(&code, "pub fn run<K: Kernel>", "\npub fn call<");
     let arm = between(run, "Route::Commit(reservation) => {", "Route::ProcessExit(code) => {");
@@ -1211,16 +1245,20 @@ fn test_e5a_shm_map_into_refuses_stack_window_and_mapped_pages_guard() {
 /// writes of `thread_stacks` are: the empty array of a new process slot
 /// (`Proc::empty`, `spawn_profile`), the reap (`reap_checked` and its
 /// `drop_stack_record`), `take_retired_stack_locked`,
-/// `put_retired_stack_locked`, and `finish_thread`'s state flip
-/// (`Live` -> `RetiredMapped`, the record stays). In the glue, a taken record
-/// ends as `Reused`, `ReclaimFailed` (back unchanged) or reclaimed, and G2
-/// hands back every record Phase 1.5 holds.
+/// `put_retired_stack_locked`, `finish_thread`'s state flip
+/// (`Live` -> `RetiredMapped`, the record stays) and (Stage E5b)
+/// `spawn_user_thread_locked`, which installs the `Live` record of a
+/// spawned child. In the glue, a taken record ends as `Reused`,
+/// `ReclaimFailed` (back unchanged) or reclaimed, and G2 hands back every
+/// record Phase 1.5 holds unless the child was spawned on it.
 #[test]
 fn test_e5a_stack_records_leave_only_at_spawn_or_reap_guard() {
     let code = code_only(PROC);
-    assert_eq!(code.matches("thread_stacks").count(), 15);
+    // Stage E5b: the spawn's `Live` record and the quota scan (15 -> 17;
+    // `thread_stacks[` 5 -> 6).
+    assert_eq!(code.matches("thread_stacks").count(), 17);
     assert_eq!(code.matches("thread_stacks = ").count(), 2);
-    assert_eq!(code.matches("thread_stacks[").count(), 5);
+    assert_eq!(code.matches("thread_stacks[").count(), 6);
     assert_eq!(code.matches("thread_stacks.iter_mut()").count(), 1);
     for banned in ["thread_stacks.take", "mem::take(&mut p.thread_stacks", "mem::replace(&mut p.thread_stacks", "thread_stacks.fill("] {
         assert!(!code.contains(banned), "`{banned}`");
@@ -1239,6 +1277,9 @@ fn test_e5a_stack_records_leave_only_at_spawn_or_reap_guard() {
                       "Some(r) => {\n            p.thread_stacks[i] = None;\n            TakeRetired::Record(r)"]);
     let put = body("pub(crate) fn put_retired_stack_locked(");
     in_order(&put, &["p.thread_stacks[i].is_none()", "record.state != rules::StackSlotState::Live", "p.thread_stacks[i] = Some(record);"]);
+    let spawned = body("pub(crate) fn spawn_user_thread_locked(");
+    in_order(&spawned, &["p.thread_stacks[i] = Some(rules::ThreadStackRecord {", "state: rules::StackSlotState::Live,",
+                         "owner_tid: claimed,", "..record"]);
     let finish = body("\nfn finish_thread(tid: u16) {");
     once(&finish, "for r in p.thread_stacks.iter_mut().flatten() {");
     // Strict (review 2 NOTE-2): no indexed write and no whole-array write.
@@ -1257,10 +1298,12 @@ fn test_e5a_stack_records_leave_only_at_spawn_or_reap_guard() {
                         "k.zero_stack_frames(record.run_base, pages);\n            return Stack::Reused(record);",
                         "if let Err(still) = k.reclaim_retired_stack(pin, pid, record) {\n                return Stack::ReclaimFailed(still);"]);
     once(&glue, "Stack::ReclaimFailed(r) | Stack::MapFailed(Some(r)) | Stack::FreshMapped(r) | Stack::Reused(r) => Some(r),");
-    once(&glue, "let orphan = match (plan, stack.retired()) {");
-    once(&glue, "if K::put_retired_stack(&mut g2, who.pid, slot_tid, record) { None } else { Some(record) }");
-    once(&glue, "(Some((_, _, TakeRetired::Record(record))), None) => Stack::ReclaimFailed(record),");
-    println!("STAGEE5A_RECORDS writers=6 removals=spawn_take,reap drop_sites=2 resets=2 flips=1 glue_handback=1 handback_checked=1");
+    once(&glue, "let orphan = match (spawned, plan, stack.retired()) {");
+    once(&glue, "(None, Some(plan), Some(record)) => {");
+    once(&glue, "if K::put_retired_stack(&mut g2, who.pid, plan.slot_tid, record) { None } else { Some(record) }");
+    once(&glue, "(Some(Plan { retired: TakeRetired::Record(record), .. }), None) => Stack::ReclaimFailed(record),");
+    once(&glue, "if K::spawn_child(&mut g2, who.pid, tid, record, start, mask) {");
+    println!("STAGEE5A_RECORDS writers=7 removals=spawn_take,reap drop_sites=2 resets=2 flips=1 glue_handback=1 handback_checked=1");
 }
 
 /// The six E4c2 teardown helpers, one pin each (E4c2 review 2 SHOULD-1):
@@ -1271,8 +1314,10 @@ fn test_e5a_stack_records_leave_only_at_spawn_or_reap_guard() {
 const HELPERS: [(&str, &[&str], &str); 6] = [
     ("STAGEE5A_PIN_KILL_THREAD_NOW", &["fn kill_thread_now_locked(t: &mut Thread, code: i64) -> Option<(u8, u64)> {"],
      "9c13bce4842b4e7c3efe24a3c50a5c9bcf6130a3cd0c2bc035e0e3741709f114"),
+    // Stage E5b re-pin: each killed sibling is unbound from its group
+    // (E4c2 review N1, `release_killed_member_locked`).
     ("STAGEE5A_PIN_END_SIBLINGS", &["fn end_siblings_locked(sg: &mut SchedGuard, pid: u16, tid: u16, code: i64) -> SiblingEnd {"],
-     "4e6bb6d620c6898c1ad1d0ea7712dc35158c2b0d8eafb0272fe5dacbb5a232eb"),
+     "2cf0bc0c1e8258c7d2d71159bc1de441a0cb4a309a66c2c0daae050b3fc5ddfb"),
     ("STAGEE5A_PIN_SIBLING_END", &["struct SiblingEnd {", "impl SiblingEnd {"],
      "b9bb0bd161335d944d6849a6cdbeb602ac6958ff1c212131d71d484c92b56183"),
     ("STAGEE5A_PIN_CLEAR_THREAD_SLOT", &["fn clear_thread_slot_locked(t: &mut Thread) {"],

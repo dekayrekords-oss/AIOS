@@ -537,11 +537,14 @@ fn test_e2_adapter_shadow_removed_guard() {
 }
 
 /// [GUARD] B-MUST-9: in `run`, the exit operation is taken before `trap` and
-/// given back under G1 when the exit was refused or sealed; `Route::ThreadExit`
-/// comes after `Done::Exit(code)` and is refused in its own G2 (operation
-/// released, group sealed), with no `todo!` or `unreachable!`.
+/// given back under G1 when the exit was refused or sealed. Stage E5b (the
+/// E2-era refusal is replaced): an exit that leaves other members live gives
+/// its operation and member to its kernel thread under G1, after `trap`;
+/// `Route::ThreadExit` comes after `Done::Exit(code)`, takes no guard, drops
+/// the pin, then wakes the joiners and reports `Done::ThreadExit`, with no
+/// `todo!` or `unreachable!`.
 #[test]
-fn test_e2_live_thread_exit_safe_refusal_guard() {
+fn test_e2_live_thread_exit_stashed_then_left_guard() {
     let code = code_only(GLUE);
     let run = between(&code, "pub fn run<K: Kernel>", "\npub fn call<");
     in_order(run, &[
@@ -552,37 +555,33 @@ fn test_e2_live_thread_exit_safe_refusal_guard() {
         "exit_op = table.retain_exit(who, frame);",
         "table.trap(who, frame, fetched, &scratch, &walk)",
         "if result.is_err() || table.is_sealed(who.pid) {",
+        "if let Ok(Route::ThreadExit(code)) = step {",
+        "Ok(id) => K::stash_thread_exit(&mut g1, who.tid, exit_op.take(), id),",
         "drop(g1);",
         "Done::Exit(code)",
-        "Route::ThreadExit(_) => {",
-        "table.kill_process(who.pid, who.pid_generation);",
-        "Done::Refused(Fault::Stale)\n        }\n        Route::Refuse => {",
+        "Route::ThreadExit(code) => {",
+        "Done::ThreadExit(code)\n        }\n        Route::Refuse => {",
     ]);
-    assert_eq!(run.matches("table.release_exit_op(who.pid, op);").count(), 2);
+    assert_eq!(run.matches(".release_exit_op(who.pid, op);").count(), 2);
     let g1 = once(run, "if result.is_err() || table.is_sealed(who.pid) {");
     let g1_end = once(run, "drop(g1);");
-    let in_g1 = run[g1..g1_end].find("table.release_exit_op(who.pid, op);").expect("released under G1");
-    assert!(g1 + in_g1 < g1_end);
-    let arm = between(run, "Route::ThreadExit(_) => {", "Route::Refuse => {");
-    in_order(arm, &[
-        "let mut g2 = k.lock();",
-        "let table = K::threads(&mut g2);",
-        "if let Some(op) = exit_op {",
-        "table.release_exit_op(who.pid, op);",
-        "table.kill_process(who.pid, who.pid_generation);",
-        "drop(g2);",
-        "drop(pin);",
-        "Done::Refused(Fault::Stale)",
-    ]);
-    assert!(!arm.contains("k.exit(") && !arm.contains("return"));
+    for at in run.match_indices(".release_exit_op(who.pid, op);").map(|(i, _)| i) {
+        assert!(g1 < at && at < g1_end, "every exit operation is released under G1");
+    }
+    let stash = once(run, "K::stash_thread_exit(&mut g1, who.tid, exit_op.take(), id)");
+    assert!(stash < g1_end);
+    let arm = between(run, "Route::ThreadExit(code) => {", "Route::Refuse => {");
+    in_order(arm, &["drop(pin);", "k.wake_control_key(phys);", "Done::ThreadExit(code)"]);
+    assert!(!arm.contains("k.lock()") && !arm.contains("k.exit(") && !arm.contains("return"));
     for banned in ["todo!", "unreachable!", "unimplemented!"] {
         assert_eq!(code.matches(banned).count(), 0, "`{banned}` in the glue");
     }
+    once(&code, "Done::ThreadExit(code) => k.leave_thread(code),");
     // The pure route: an unsealed exit is a thread exit, never a refusal.
     let adapter = code_only(ADAPTER);
     once(&adapter, "Ok(Effect::Terminate) => Route::ThreadExit(code),");
     once(&adapter, "fn exit_registers(frame: &SyscallFrame) -> bool {");
-    println!("STAGEE2_THREAD_EXIT after_process_exit=1 own_g2=1 op_released=2 sealed=1 refused=stale todo=0 unreachable=0");
+    println!("STAGEE2_THREAD_EXIT after_process_exit=1 stash_g1=1 op_released_g1=2 guard_in_arm=0 wake_after_pin=1 todo=0 unreachable=0");
 }
 
 /// [GUARD] OQ2: `proc::group_cpu_policy_locked` gathers inputs and delegates
@@ -601,7 +600,8 @@ fn test_e2_proc_group_cpu_policy_guard() {
         "crate::thread_proc::group_cpu_policy(parent_affinity, rt_isolated, eligible, budget_mask, budget_clock())",
     ]);
     assert!(!body.contains("Limit::new") && !body.contains("&mut sg") && !body.contains("lock_sched"));
-    assert_eq!(proc_code.matches("group_cpu_policy_locked(").count(), 1);
+    // Stage E5b: the spawn's G2 reads the live policy through it too.
+    assert_eq!(proc_code.matches("group_cpu_policy_locked(").count(), 2);
     assert_eq!(proc_code.matches("thread_proc::").count(), 2, "the return type and the call");
     let glue = code_only(GLUE);
     once(&glue, "        fn cpu_policy(guard: &mut SchedGuard, who: Caller) -> Option<GroupCpuPolicy> {\n            proc::group_cpu_policy_locked(guard, who.pid, who.tid)\n        }\n");

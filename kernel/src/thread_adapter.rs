@@ -98,7 +98,7 @@ pub enum Route {
     Commit(Reservation),
     ProcessExit(i64),
     /// Stage E2: a thread exit that left other members live. The glue
-    /// decides what happens to the thread; until Stage E5b it is refused.
+    /// decides what happens to the thread; Stage E5b: it is stashed and left.
     ThreadExit(i64),
     Refuse,
 }
@@ -141,6 +141,10 @@ struct Member {
     tid: u16,
     generation: u32,
     id: Id,
+    /// Stage E5b: a joinable child's control word, as (user address,
+    /// physical address) checked when it was spawned. `None` for the owner
+    /// and for a detached child.
+    control: Option<(u64, u64)>,
 }
 
 struct Entry<E: Endpoint> {
@@ -259,8 +263,18 @@ impl<E: Endpoint> Entry<E> {
     }
 }
 
+/// Stage E5b: the control address a copied v1 spawn descriptor names (its
+/// word at offset 40), 0 when nothing was copied or the header is not v1.
+/// Read from kernel scratch only, like `descriptor`.
+pub fn spawn_control_va(fetched: Fetch, scratch: &Scratch) -> u64 {
+    let Fetch::Copied(address) = fetched else { return 0 };
+    let at = (address & (PAGE - 1)) as usize;
+    let bytes = &scratch.as_flattened()[at..at + REQUEST as usize];
+    if bytes[..8] == [1, 0, REQUEST as u8, 0, 0, 0, 0, 0] { word(bytes, 40) } else { 0 }
+}
+
 /// A thread exit with valid registers: number 44 and rsi, rdx, r10, r8 zero.
-fn exit_registers(frame: &SyscallFrame) -> bool {
+pub fn exit_registers(frame: &SyscallFrame) -> bool {
     frame.rax == THREAD_EXIT && frame.rsi == 0 && frame.rdx == 0 && frame.r10 == 0 && frame.r8 == 0
 }
 
@@ -328,13 +342,19 @@ impl<E: Endpoint, const N: usize> Table<E, N> {
         let group = make().map_err(Fault::from)?;
         let owner = group.owner();
         let mut members = [None; MEMBERS];
-        members[0] = Some(Member { tid: who.tid, generation: who.tid_generation, id: owner });
+        members[0] = Some(Member { tid: who.tid, generation: who.tid_generation, id: owner, control: None });
         self.slots[i] = Some(Entry { pid: who.pid, generation: who.pid_generation, group, members });
         Ok(owner)
     }
 
     /// Bind a live group member to the kernel thread that runs it.
     pub fn bind(&mut self, who: Caller, child: Id) -> Result<(), Fault> {
+        self.bind_control(who, child, None)
+    }
+
+    /// Stage E5b: `bind`, recording the child's checked control word (user
+    /// address, physical address) for its thread exit.
+    pub fn bind_control(&mut self, who: Caller, child: Id, control: Option<(u64, u64)>) -> Result<(), Fault> {
         let e = self.entry_mut(who.pid)
             .filter(|e| e.generation == who.pid_generation)
             .ok_or(Fault::Stale)?;
@@ -350,7 +370,7 @@ impl<E: Endpoint, const N: usize> Table<E, N> {
         if bound || held {
             return Err(Fault::Invalid);
         }
-        e.members[index] = Some(Member { tid: who.tid, generation: who.tid_generation, id: child });
+        e.members[index] = Some(Member { tid: who.tid, generation: who.tid_generation, id: child, control });
         Ok(())
     }
 
@@ -415,6 +435,33 @@ impl<E: Endpoint, const N: usize> Table<E, N> {
         if let Some(op) = op {
             let _ = e.group.release(op);
         }
+        let acked = matches!(e.group.ack_published(id), Ok(()) | Err(Error::Gone | Error::Invalid));
+        for m in e.members.iter_mut() {
+            if m.is_some_and(|bound| bound.id == id) {
+                *m = None;
+            }
+        }
+        acked
+    }
+
+    /// Stage E5b: the control word `bind_control` recorded for the caller,
+    /// if it is a bound joinable child.
+    pub fn exit_control(&self, who: Caller) -> Option<(u64, u64)> {
+        let e = self.entry(who.pid).filter(|e| e.generation == who.pid_generation)?;
+        e.members.iter().flatten()
+            .find(|m| m.tid == who.tid && m.generation == who.tid_generation)
+            .and_then(|m| m.control)
+    }
+
+    /// Stage E5b (F5): a committed child that could not be bound, or not
+    /// made runnable, leaves the group without sealing it: it exits with
+    /// code 0, its control word, if any, is dropped, and a kernel thread
+    /// bound to it is unbound. Gone or Invalid from the acknowledgement is
+    /// expected (a detached child is swept by its exit). `false` only for
+    /// another refusal.
+    pub fn abandon(&mut self, pid: u16, id: Id) -> bool {
+        let Some(e) = self.entry_mut(pid) else { return false };
+        let _ = e.group.exit(id, 0);
         let acked = matches!(e.group.ack_published(id), Ok(()) | Err(Error::Gone | Error::Invalid));
         for m in e.members.iter_mut() {
             if m.is_some_and(|bound| bound.id == id) {

@@ -155,16 +155,21 @@ fn test_e4c1_exit_thread_current_bound_to_decision_and_clears_kill_guard() {
     assert_eq!(seal_sites, 1);
     // Stage E4c2: exit_current, terminate_checked and finish_thread seal too (1 -> 4).
     assert_eq!(code.matches("kill_process_locked(").count(), 4, "proc.rs seal sites (Stage E4c2)");
-    assert_eq!(code.matches("exit_thread_current(").count(), 1, "defined, not called yet");
-    once(&code, "#[allow(dead_code)]\npub(crate) fn exit_thread_current(code: i64) -> ! {");
+    // Stage E5b: defined here, called once, from the glue's `leave_thread`.
+    assert_eq!(code.matches("exit_thread_current(").count(), 1, "defined in proc.rs");
+    once(&code, "\npub(crate) fn exit_thread_current(code: i64) -> ! {");
+    assert!(!code.contains("#[allow(dead_code)]\npub(crate) fn exit_thread_current("));
     // The live hooks: exact bodies, each forwarding to the adapter table.
     let glue = code_only(GLUE);
+    let callers = glue.matches("proc::exit_thread_current(code)").count();
+    assert_eq!(callers, 1, "Live::leave_thread");
     let live = between(&glue, "#[cfg(target_os = \"uefi\")]\npub(crate) mod live {", "\n}\n");
-    once(live, "    use crate::thread_group::{Id, Op};\n");
+    once(live, "    use crate::thread_group::{Id, Op, Start};\n");
+    // Stage E5b: all three are called, so none carries `allow(dead_code)`.
     let hooks = [
-        "    #[allow(dead_code)]\n    pub(crate) fn kill_process_locked(guard: &mut SchedGuard, pid: u16, generation: u32) -> bool {\n        Live::threads(guard).kill_process(pid, generation)\n    }",
-        "    #[allow(dead_code)]\n    pub(crate) fn finish_exited_member_locked(guard: &mut SchedGuard, pid: u16, op: Option<Op>, id: Id) -> bool {\n        Live::threads(guard).finish_exited_member(pid, op, id)\n    }",
-        "    #[allow(dead_code)]\n    pub(crate) fn release_process_locked(guard: &mut SchedGuard, pid: u16, generation: u32) -> bool {\n        Live::threads(guard).release(pid, generation)\n    }",
+        "    pub(crate) fn kill_process_locked(guard: &mut SchedGuard, pid: u16, generation: u32) -> bool {\n        Live::threads(guard).kill_process(pid, generation)\n    }",
+        "    pub(crate) fn finish_exited_member_locked(guard: &mut SchedGuard, pid: u16, op: Option<Op>, id: Id) -> bool {\n        Live::threads(guard).finish_exited_member(pid, op, id)\n    }",
+        "    pub(crate) fn release_process_locked(guard: &mut SchedGuard, pid: u16, generation: u32) -> bool {\n        Live::threads(guard).release(pid, generation)\n    }",
     ];
     for hook in hooks {
         once(live, hook);
@@ -175,7 +180,7 @@ fn test_e4c1_exit_thread_current_bound_to_decision_and_clears_kill_guard() {
     // The hooks come after the syscall root; the run sequence is untouched.
     assert!(once(live, "pub fn thread_syscall(frame: &SyscallFrame) -> u64 {") < once(live, "pub(crate) fn kill_process_locked("));
     println!(
-        "STAGEE4C1_EXIT_GUARD steps={} sched_sections=1 waitq_outside=1 seal_sites={seal_sites} live_hooks={} callers=0",
+        "STAGEE4C1_EXIT_GUARD steps={} sched_sections=1 waitq_outside=1 seal_sites={seal_sites} live_hooks={} callers={callers}",
         steps.len(),
         hooks.len()
     );
@@ -206,7 +211,8 @@ fn test_e4c1_spawn_profile_uses_factored_thread_init_guard() {
     ]);
     let resets = slot.lines().filter(|l| l.starts_with("    t.")).count();
     assert_eq!(resets, slot.lines().count() - 1, "every line after the signature resets one field");
-    assert_eq!(code.matches("init_thread_slot_locked(").count(), 2, "the definition and spawn_profile");
+    // Stage E5b: and the spawned thread's slot (2 -> 3).
+    assert_eq!(code.matches("init_thread_slot_locked(").count(), 3, "the definition, spawn_profile, spawn_user_thread_locked");
     let spawn = between(&code, "fn spawn_profile(\n", "\n}\n");
     let call = once(
         spawn,
@@ -221,7 +227,7 @@ fn test_e4c1_spawn_profile_uses_factored_thread_init_guard() {
     assert_eq!(old_sites, 0);
     once(PROC, "    t.fpu.init_clean();\n    t.fs_base = 0;\n");
     let fs_base_writes = PROC.matches(".fs_base = ").count();
-    assert_eq!(fs_base_writes, 3, "spawn reset, reap reset, set-TLS");
+    assert_eq!(fs_base_writes, 4, "spawn reset, reap reset, set-TLS, spawned thread (Stage E5b)");
     println!("STAGEE4C1_INIT resets={resets} sites=1 spawn_calls=1 fs_base_writes={fs_base_writes} old_sites={old_sites}");
 }
 
@@ -249,8 +255,14 @@ fn test_e4c1_waitq_wake_key_lock_order_guard() {
     for banned in ["lock_sched", "resolve_key(", "vmm::walk(", "current_owns_range", "unsafe"] {
         assert!(!body.contains(banned), "`{banned}` in wake_key");
     }
-    once(&code, "#[allow(dead_code)]\npub(crate) fn wake_key(key: WaitKey, count: u64) -> u64 {");
-    assert_eq!(code.matches("wake_key(").count(), 1, "defined, not called yet");
+    // Stage E5b: called once, from the glue's `wake_control_key`, with no
+    // guard and no pin held.
+    once(&code, "\npub(crate) fn wake_key(key: WaitKey, count: u64) -> u64 {");
+    assert!(!code.contains("#[allow(dead_code)]\npub(crate) fn wake_key("));
+    assert_eq!(code.matches("wake_key(").count(), 1, "defined in waitq.rs");
+    let glue = code_only(GLUE);
+    let callers = glue.matches("crate::waitq::wake_key(").count();
+    assert_eq!(callers, 1, "Live::wake_control_key");
     // `sched.runq` is the inner lock: taken in resolve_waitq_wake, never in
     // the IPI sender.
     let proc_code = code_only(PROC);
@@ -261,13 +273,14 @@ fn test_e4c1_waitq_wake_key_lock_order_guard() {
     // wake_word keeps its own resolve and its own body.
     let word = between(&code, "pub fn wake_word(addr: u64, count: u64) -> u64 {", "\n}\n");
     once(word, "let Some((key, bucket_idx, _cr3)) = resolve_key(addr, true) else {");
-    println!("STAGEE4C1_WAKE_KEY steps={} bucket_locks={locks} order=bucket_sched_ipi callers=0", steps.len());
+    println!("STAGEE4C1_WAKE_KEY steps={} bucket_locks={locks} order=bucket_sched_ipi callers={callers}", steps.len());
 }
 
 /// [GUARD] The six teardown functions are byte-identical to their Stage
-/// E4c2 rewrite (Stage E4c1 pinned the Stage E0 63a032a2 bytes here): each
+/// E4c2 rewrite (Stage E4c1 pinned the Stage E0 63a032a2 bytes here), with
+/// `terminate_checked` and `reap_checked` re-pinned at Stage E5b: each
 /// body, from its signature to the first closing brace in column 0, raw
-/// (comments included), hashes to the value it has at Stage E4c2.
+/// (comments included), hashes to the value it has at Stage E5b.
 #[test]
 fn test_e4c1_existing_teardown_bodies_still_unchanged_guard() {
     assert_eq!(
@@ -278,12 +291,12 @@ fn test_e4c1_existing_teardown_bodies_still_unchanged_guard() {
     let bodies = [
         ("\npub fn exit_current(code: i64) -> ! {", "4ce2ef97582598bfa6ac5a041e7dcc6b227a4da0ed91df03834fa186fbe04072"),
         ("\nfn terminate_checked(pid: u16, code: i64, owner: Option<u64>, local_budget: bool) -> bool {",
-         "2a8e93eb5017b30971883835255e57779ff7d04b16c819f903f8dfcbee55e197"),
+         "3a8f80f7eac634055677e985d865634aa958ae81b1a8891275ebe7f295950ad5"),
         ("\npub fn kill(pid: u16) -> bool {", "a36ef626eccf2a028d9baff895532c142ab2efd74736b1358bf97aedfaca3348"),
         ("\nfn finish_thread(tid: u16) {", "82e5084e6556318919b5aab08f1bd109ed4e7fd0df42a19da3527fa005af1269"),
         ("\npub fn join(pid: u16) -> Option<i64> {", "48e70f926ec018392bb55a43793fda5984043a3427c0017c8f9e27c3c1e18301"),
         ("\nfn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {",
-         "96a54989c7bc7ad72b8719f4ab9ec34ca81902b5ebfa6c7856e193f2a6fdfec0"),
+         "6bc65cc1025b038bd50c30a711cbab8f718be990c380a762ef1619b7adb5f012"),
     ];
     let mut unchanged = 0;
     for (head, want) in bodies {
@@ -292,7 +305,7 @@ fn test_e4c1_existing_teardown_bodies_still_unchanged_guard() {
         assert_eq!(sha256_hex(PROC[at..at + len].as_bytes()), want, "`{}` changed", head.trim());
         unchanged += 1;
     }
-    println!("STAGEE4C1_TEARDOWN unchanged={unchanged} base=e4c2");
+    println!("STAGEE4C1_TEARDOWN unchanged={unchanged} base=e5b");
 }
 
 // ---- Model of exit_thread_current (the steps test 1 pins) -------------------

@@ -93,8 +93,11 @@ fn test_proc_saves_fs_base_per_thread() {
     once(thread, "    fs_base: u64,\n");
     let empty = between(PROC, "impl Thread {\n", "\n}\n");
     once(empty, "            fs_base: 0,\n");
-    // Every write: spawn and reap reset it, set-TLS sets it.
-    assert_eq!(PROC.matches(".fs_base = ").count(), 3);
+    // Every write: spawn and reap reset it, set-TLS sets it, and (Stage
+    // E5b) a spawned thread starts with the TLS base of its spawn.
+    assert_eq!(PROC.matches(".fs_base = ").count(), 4);
+    let spawned = between(PROC, "pub(crate) fn spawn_user_thread_locked(", "\n}\n");
+    once(spawned, "        t.fs_base = start.tls;\n");
     // Stage E4c1: the spawn reset is factored into `init_thread_slot_locked`.
     once(PROC, "    t.fpu.init_clean();\n    t.fs_base = 0;\n");
     // Stage E4c2: the reap reset is factored into `clear_thread_slot_locked`.

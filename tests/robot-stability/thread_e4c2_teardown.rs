@@ -194,7 +194,7 @@ fn test_e4c2_exit_and_terminate_waitq_cleanup_outside_sched_guard() {
         "        invariant\n    };",
         "for &(s, b, g) in &waitq_cleanup[..cleanups] {\n        crate::waitq::remove_entry(b, s, g);",
         "crate::arch::x86_64::smp::reschedule(cpu as usize);",
-        "if wait_kill_finalized(s) {",
+        "if wait_kill_finalized(s, g) {",
     ]);
     println!("STAGEE4C2_WAITQ waitq_outside={waitq_outside} helpers_lock_free={helpers_lock_free} sibling_finish_after=1");
 }
@@ -270,8 +270,12 @@ fn test_e4c2_terminate_kill_join_reap_multi_thread_guard() {
         "let wq = kill_thread_now_locked(t, code);",
         "runq_take(&mut sg, s);",
         "match rules::finish_kill_decision(true, p.live_threads, p.state, code) {",
-        "if wait_kill_finalized(s) {",
-        "for &(r, _) in &resident[..deposits] {",
+        // Stage E5b (E4c2 review S1): each deposit waits on its slot and
+        // generation, and the withdrawal touches only that generation.
+        "for &(s, _, g) in &resident[..deposits] {",
+        "if wait_kill_finalized(s, g) {",
+        "for &(r, _, g) in &resident[..deposits] {",
+        "if t.present && t.pid == pid && t.generation == g && !t.state.is_dead() {",
         "t.kill_requested = false;\n                t.kill_code = 0;",
     ]);
     assert_eq!(term.matches("S_KILLED").count(), 0, "the process is stamped from the decision");
@@ -292,14 +296,17 @@ fn test_e4c2_terminate_kill_join_reap_multi_thread_guard() {
     in_order(all, &[
         "for _ in 0..2 * MAX_THREADS {",
         "rules::is_live_thread(t.present, t.pid == pid, t.state.is_dead())",
-        "let Some(s) = next else { return true };",
-        "if !drive_until_dead(s) {\n            return false;",
+        "}).map(|s| (s, threads(&mut sg)[s as usize].generation))",
+        "let Some((s, generation)) = next else { return true };",
+        "if !drive_until_dead(s, generation) {\n            return false;",
     ]);
     let reap = body(&code, REAP);
     let reap_steps = [
         "|| !all_threads_dead_locked(&mut sg, pid) {",
-        "if !wait_not_resident(tid) {",
-        "if other && !wait_not_resident(s) {",
+        "threads(&mut sg)[tid as usize].generation",
+        "if !wait_not_resident(tid, main_generation) {",
+        "(s != tid && t.present && t.pid == pid).then_some(t.generation)",
+        "if !wait_not_resident(s, g) {",
         "shootdown_rt::retire_space(pid);",
         "let code = process_exit_code_locked(&mut sg, pid, tid);",
         "shootdown_rt::reap_user_memory(pid, runs.as_slice())",
@@ -332,7 +339,7 @@ fn test_e4c2_terminate_kill_join_reap_multi_thread_guard() {
     let clear_slot_callers = code.matches("clear_thread_slot_locked(").count() - 1;
     assert_eq!(clear_slot_callers, 2, "reap_checked and finish_thread");
     assert_eq!(PROC.matches("            t.fpu.sanitize_zero();\n            t.fs_base = 0;\n").count(), 0);
-    assert_eq!(PROC.matches(".fs_base = ").count(), 3, "spawn reset, slot clear, set-TLS");
+    assert_eq!(PROC.matches(".fs_base = ").count(), 4, "spawn reset, slot clear, set-TLS, spawned thread (Stage E5b)");
     assert_eq!(code.matches("thread_proc::").count(), 2, "the rules alias is used");
     println!(
         "STAGEE4C2_MT_GUARD current_scan=1 fallback_refuses=1 join_all=1 reap_steps={} finish_steps={} clear_slot_callers={clear_slot_callers}",

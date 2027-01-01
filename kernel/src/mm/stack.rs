@@ -517,7 +517,11 @@ impl ThreadStack {
         if stuck {
             // A page that could not be unmapped is still mapped: nothing is
             // freed; the whole run stays a mapped record for the reap.
-            return Some(record(crate::thread_proc::StackSlotState::RetiredMapped, USER_GUARD_PAGES + pages));
+            // Stage E5b (D6): marked not reusable for a live child.
+            return Some(crate::thread_proc::ThreadStackRecord {
+                owner_tid: NOT_REUSABLE,
+                ..record(crate::thread_proc::StackSlotState::RetiredMapped, USER_GUARD_PAGES + pages)
+            });
         }
         if mapped == 0 {
             free_run(run_base, USER_GUARD_PAGES + pages);
@@ -567,7 +571,7 @@ impl ThreadStack {
                         let pa = record.run_base + (USER_GUARD_PAGES + i) * mm::PAGE_SIZE;
                         match vmm::walk(pml4, lo + i * mm::PAGE_SIZE) {
                             Some(m) if (m.phys & !(mm::PAGE_SIZE - 1)) == pa => {}
-                            _ => return Err(record),
+                            _ => return Err(not_reusable(record)),
                         }
                     }
                     for i in 0..record.stack_pages {
@@ -575,7 +579,7 @@ impl ThreadStack {
                     }
                 }
                 if stuck {
-                    return Err(record);
+                    return Err(not_reusable(record));
                 }
                 let pending = crate::thread_proc::ThreadStackRecord {
                     state: StackSlotState::RetiredUnmappedPendingFlush,
@@ -640,6 +644,23 @@ impl ThreadStack {
 /// Stage E5a r2: frames of thread stacks whose hand-back was refused and whose
 /// reclaim was refused too (kept out of use, never freed).
 static ORPHANED_STACK_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Stage E5b: the frames `ORPHANED_STACK_FRAMES` counts, readable
+/// (`proc::thread_stack_counts`). Kept out of use by design: no retry list.
+pub fn orphaned_stack_frames() -> u64 {
+    ORPHANED_STACK_FRAMES.load(core::sync::atomic::Ordering::SeqCst)
+}
+
+/// Stage E5b (D6): the owner a retired mapped record carries when its run is
+/// not known to be whole (an unmap failed, or the pages no longer map its
+/// own frames). The spawn glue reuses only a retired record owned by no
+/// thread (`owner_tid == 0`); this one is reclaimed or left for the reap.
+pub const NOT_REUSABLE: u16 = u16::MAX;
+
+/// `record`, marked not reusable for a live child (D6).
+fn not_reusable(record: crate::thread_proc::ThreadStackRecord) -> crate::thread_proc::ThreadStackRecord {
+    crate::thread_proc::ThreadStackRecord { owner_tid: NOT_REUSABLE, ..record }
+}
 
 /// Free `pages` frames at `base`; a refusal is counted and reported (the
 /// frames leak, as in [`UserStack::release_frames`]). No lock is held.

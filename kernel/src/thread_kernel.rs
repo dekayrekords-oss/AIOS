@@ -17,14 +17,19 @@
 //!   group slot with an operation from before `trap`.
 //! - Stage E5a: under G1 a spawn also takes its slot's retired stack
 //!   record. Phase 1.5, with no guard and the pin held, reuses, reclaims or
-//!   allocates, zeroes and maps the child's stack. G2, only for a spawn:
-//!   the stack goes back to the process as a retired record and the
-//!   reservation commits `NoFrame`, which rolls back. A spawn still never
-//!   succeeds in this stage.
+//!   allocates, zeroes and maps the child's stack.
+//! - Stage E5b, G2, only for a spawn: with a mapped stack the control word
+//!   is walked again and the process checked (F3); the reservation commits
+//!   `Mapped` (F4 if refused), the child is bound to its kernel thread (F5)
+//!   and made runnable. Any refusal hands the stack back to the process as
+//!   a retired record in the same G2 and commits `NoFrame` (`MapFailed` for
+//!   a refused map).
 //! - With no guard held the pin is dropped (its drop takes the lock), and
 //!   only then may a process exit leave the syscall.
-//! - Stage E2: a thread exit that left other members live is refused
-//!   safely: in its own G2 the operation is released and the group sealed.
+//! - Stage E5b: a thread exit that leaves other members live gives its
+//!   operation and member to its kernel thread and writes a joinable
+//!   child's control word under G1; with no guard and no pin it wakes the
+//!   joiners, then leaves the thread (`leave_thread`).
 //! - Stage E4a: with no CPU policy a thread exit (44), thread-self (45) or
 //!   set-TLS (46) opens the group without a budget, as before Stage E2; a
 //!   spawn (43) is refused (Unavailable), group or not.
@@ -33,10 +38,13 @@
 use crate::sched_model::cpu_budget::Limit;
 use crate::syscall::SyscallFrame;
 use crate::thread_adapter::{
-    fetch, gate, Caller, Fetch, Leaf, ProcessService, Route, Scratch, Table, UserCopy, Walk,
+    exit_registers, fetch, gate, spawn_control_va, Caller, Fetch, Leaf, ProcessService, Route, Scratch, Table,
+    UserCopy, Walk,
 };
 use crate::thread_group::entry::Fault;
-use crate::thread_group::{Allocation, Error, Group, SET_TLS, THREAD_EXIT, THREAD_SELF, THREAD_SPAWN};
+use crate::thread_group::{
+    Allocation, Error, Group, Id, Op, Start, SET_TLS, THREAD_EXIT, THREAD_SELF, THREAD_SPAWN,
+};
 use crate::thread_model as policy;
 use crate::thread_proc::{call_group_policy, GroupCpuPolicy, StackSlotState, ThreadStackRecord};
 
@@ -111,7 +119,9 @@ pub trait Kernel {
     fn pin(&mut self, pid: u16) -> Option<Self::Pin>;
     /// The one user copy. Never called with a guard held.
     fn copy(&mut self, address: u64, out: &mut [u8]) -> bool;
-    /// Read-only walk of the pinned tables. Called only under G1.
+    /// Read-only walk of the pinned tables, under a scheduler guard: G1
+    /// (the call's pages, and a thread exit's control word) or G2 (a
+    /// spawn's control word, again before the commit).
     fn leaf(&self, pin: &Self::Pin, page: u64) -> Option<Leaf>;
     /// Make `base` the calling thread's FS base, saved for its next
     /// switch-in. Under G1 only. `false`: refused, nothing changed.
@@ -160,6 +170,39 @@ pub trait Kernel {
     /// hand-back was refused is reclaimed, or its frames are counted as kept
     /// out of use; it is never dropped. `false`: not freed.
     fn release_orphan_stack(&mut self, pin: Option<&Self::Pin>, pid: u16, record: ThreadStackRecord) -> bool;
+
+    // Stage E5b: the live commit and the thread exit.
+
+    /// Under G2 only: may `who`'s process take the child `start` now (F3)?
+    /// The process is the same generation, present, running, not reaping
+    /// and its address space not sealed; `control_ok`; the child's first
+    /// frame is valid; its CPU mask from the live process policy and
+    /// `start.ordinary_mask` is not empty; a thread slot is free. `Some((tid, tid_generation, mask))`: the free slot,
+    /// the generation the child will have there and its mask. Nothing is
+    /// claimed: `spawn_child` takes the slot in the same G2.
+    fn g2_prepare_spawn(guard: &mut Self::Guard, who: Caller, start: Start, control_ok: bool)
+        -> Option<(u16, u32, u32)>;
+    /// Under G2 only, after the commit and the bind: claim `tid`, build the
+    /// child's first frame and slot, install `record` as its live stack,
+    /// count it live and queue it. `false` (an invariant, counted): nothing
+    /// was claimed or installed and the record is still the caller's.
+    fn spawn_child(guard: &mut Self::Guard, pid: u16, tid: u16, record: ThreadStackRecord, start: Start, mask: u32)
+        -> bool;
+    /// Under G1 or G2 only: write a control record at physical `phys` (the
+    /// tid and stack top first when given, then the code, then the state,
+    /// with release ordering).
+    fn write_control_record(guard: &mut Self::Guard, phys: u64, state: u32, code: i64, words: Option<(u64, u64)>);
+    /// No guard, no pin: wake every joiner waiting on the control word at
+    /// physical `phys`.
+    fn wake_control_key(&mut self, phys: u64);
+    /// Leave the syscall window and end the calling thread; its process
+    /// stays unless it was the last live thread. No guard, no pin.
+    fn leave_thread(&mut self, code: i64) -> !;
+    /// Under G2 only (F5): a committed child could not be bound. Counted.
+    fn invariant_bind_failed(guard: &mut Self::Guard, pid: u16);
+    /// Under G1 only: the exiting thread `tid` keeps its exit operation and
+    /// group member until it is off its CPU (`finish_thread`).
+    fn stash_thread_exit(guard: &mut Self::Guard, tid: u16, op: Option<Op>, id: Id);
 }
 
 /// What `Kernel::take_retired_stack` found at a slot (Stage E5a).
@@ -217,7 +260,10 @@ impl Stack {
 fn prepare_stack<K: Kernel>(k: &mut K, pin: &K::Pin, pid: u16, slot_tid: u16, pages: u64, retired: TakeRetired) -> Stack {
     match retired {
         TakeRetired::LiveInvariant => return Stack::LiveInvariant,
-        TakeRetired::Record(record) if record.state == StackSlotState::RetiredMapped && record.stack_pages == pages => {
+        // Stage E5b (D6): only a run known to be whole is reused; a record
+        // left by a failed unmap carries a nonzero owner and is reclaimed.
+        TakeRetired::Record(record) if record.state == StackSlotState::RetiredMapped && record.owner_tid == 0
+            && record.stack_pages == pages => {
             k.zero_stack_frames(record.run_base, pages);
             return Stack::Reused(record);
         }
@@ -249,6 +295,26 @@ pub enum Done {
     Return(u64),
     Refused(Fault),
     Exit(i64),
+    /// Stage E5b: the calling thread leaves; other members stay live.
+    ThreadExit(i64),
+}
+
+/// A spawn as G1 planned it (Stage E5a/E5b): its slot, the reserved child,
+/// the control word (user, physical) of a joinable child, and the retired
+/// stack record taken from the slot.
+#[derive(Clone, Copy)]
+struct Plan {
+    slot_tid: u16,
+    start: Start,
+    control: Option<(u64, u64)>,
+    retired: TakeRetired,
+}
+
+/// Stage E5b: the walk still maps the control word at `va` to `phys`, user
+/// writable and not executable.
+fn control_maps(found: Option<Leaf>, va: u64, phys: u64) -> bool {
+    found.is_some_and(|l| l.user && l.writable && !l.executable
+        && l.frame.checked_add(va & (PAGE_BYTES as u64 - 1)) == Some(phys))
 }
 
 /// The group a process opens, from its CPU policy: a full-share budget
@@ -296,18 +362,18 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
 
     // No guard: pin only for a call that walks. Without the pin the copy is
     // not used: trap sees a refused fetch and no page is walked.
-    let walks = gate(frame).is_some() || frame.rax == SET_TLS;
+    let walks = gate(frame).is_some() || frame.rax == SET_TLS || exit_registers(frame);
     let pin = if walks { k.pin(who.pid) } else { None };
     let fetched = if pin.is_some() { copied } else { Fetch::Refused };
 
     // G1: the same caller, its group, the walk under the pin, trap.
     let mut g1 = k.lock();
     let mut exit_op = None;
+    let walk = Pinned { kernel: &*k, pin: pin.as_ref() };
     let step = if K::identity(&mut g1) == Some(who) {
         // The policy is read before the table is borrowed from the guard.
         let policy = K::cpu_policy(&mut g1, who);
         let policy = call_group_policy(policy, matches!(frame.rax, THREAD_EXIT | THREAD_SELF | SET_TLS));
-        let walk = Pinned { kernel: &*k, pin: pin.as_ref() };
         let table = K::threads(&mut g1);
         let result = match table.open(who, || make_group(policy)) {
             // A spawn never runs without a process CPU policy, group or not.
@@ -345,17 +411,47 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
         Err(Fault::Stale)
     };
     // Stage E5a: a spawn's slot and size, and the retired stack record of
-    // that slot, taken under G1.
+    // that slot, taken under G1. Stage E5b: with the child's CPUs and its
+    // control word (the address the copied descriptor names, the physical
+    // word the group pinned).
     let plan = match step {
         Ok(Route::Commit(reservation)) => match K::threads(&mut g1).reserved(who.pid, reservation) {
-            Ok((start, _control)) => {
+            Ok((start, control)) => {
                 let slot_tid = policy::unpack_tid(start.id.raw());
-                Some((slot_tid, start.pages, K::take_retired_stack(&mut g1, who.pid, slot_tid)))
+                Some(Plan {
+                    slot_tid,
+                    start,
+                    control: control.map(|phys| (spawn_control_va(fetched, &scratch), phys)),
+                    retired: K::take_retired_stack(&mut g1, who.pid, slot_tid),
+                })
             }
             Err(_) => None,
         },
         _ => None,
     };
+    // Stage E5b: a thread exit that leaves other members live, strictly
+    // after `trap` accepted it. Its operation and member go to its kernel
+    // thread; a joinable child's control word is written if the walk still
+    // maps it, and woken after G1 and the pin.
+    let mut wake = None;
+    if let Ok(Route::ThreadExit(code)) = step {
+        let id = K::threads(&mut g1).caller(who);
+        let control = K::threads(&mut g1).exit_control(who);
+        match id {
+            Ok(id) => K::stash_thread_exit(&mut g1, who.tid, exit_op.take(), id),
+            Err(_) => {
+                if let Some(op) = exit_op.take() {
+                    K::threads(&mut g1).release_exit_op(who.pid, op);
+                }
+            }
+        }
+        if let Some((va, phys)) = control {
+            if control_maps(walk.leaf(va & !(PAGE_BYTES as u64 - 1)), va, phys) {
+                K::write_control_record(&mut g1, phys, policy::CONTROL_STATE_EXITED, code, None);
+                wake = Some(phys);
+            }
+        }
+    }
     drop(g1);
 
     let route = match step {
@@ -373,29 +469,77 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
         Route::Commit(reservation) => {
             // Phase 1.5: no guard, the pin held.
             let stack = match (plan, pin.as_ref()) {
-                (Some((slot_tid, pages, retired)), Some(p)) => prepare_stack(k, p, who.pid, slot_tid, pages, retired),
-                (Some((_, _, TakeRetired::Record(record))), None) => Stack::ReclaimFailed(record),
+                (Some(plan), Some(p)) => prepare_stack(k, p, who.pid, plan.slot_tid, plan.start.pages, plan.retired),
+                (Some(Plan { retired: TakeRetired::Record(record), .. }), None) => Stack::ReclaimFailed(record),
                 _ => Stack::Nothing,
             };
-            // G2, one guard and one release with no return inside: the stack
-            // goes back to the process while the reservation still owns its
-            // slot, then the reservation rolls back (Stage E5a dry run). A
-            // refused hand-back keeps the record for after G2 and refuses
-            // the spawn Stale.
+            // G2, one guard and one release with no return inside. With a
+            // mapped stack: the control word is walked again and the process
+            // checked (F3), the reservation commits `Mapped` (F4 if refused),
+            // the child is bound (F5) and made runnable. Anything else hands
+            // the stack back to the process while the reservation still owns
+            // its slot and commits `NoFrame`, or `MapFailed` after a refused
+            // map. A refused hand-back keeps the record for after G2 and
+            // refuses the spawn Stale.
             let mut g2 = k.lock();
             let (done, orphan) = {
-                let orphan = match (plan, stack.retired()) {
-                    (Some((slot_tid, _, _)), Some(record)) => {
-                        if K::put_retired_stack(&mut g2, who.pid, slot_tid, record) { None } else { Some(record) }
+                let ready = match (plan, stack) {
+                    (Some(plan), Stack::FreshMapped(_) | Stack::Reused(_)) => {
+                        let control_ok = match (plan.control, pin.as_ref()) {
+                            (None, _) => true,
+                            (Some((va, phys)), Some(p)) => control_maps(k.leaf(p, va & !(PAGE_BYTES as u64 - 1)), va, phys),
+                            (Some(_), None) => false,
+                        };
+                        K::g2_prepare_spawn(&mut g2, who, plan.start, control_ok)
                     }
                     _ => None,
                 };
-                let rolled = K::threads(&mut g2).commit(who.pid, reservation, Allocation::NoFrame);
-                let done = match (orphan, stack.fault(), rolled) {
-                    (Some(_), _, _) => Done::Refused(Fault::Stale),
-                    (None, Some(fault), _) => Done::Refused(fault),
-                    (None, None, Ok(start)) => Done::Return(start.id.raw()),
-                    (None, None, Err(fault)) => Done::Refused(fault),
+                let allocation = match (ready, stack) {
+                    (Some(_), _) => Allocation::Mapped,
+                    (None, Stack::MapFailed(_)) => Allocation::MapFailed,
+                    (None, _) => Allocation::NoFrame,
+                };
+                let committed = K::threads(&mut g2).commit(who.pid, reservation, allocation);
+                let bound = match (ready, committed, plan) {
+                    (Some((tid, tid_generation, _)), Ok(start), Some(plan)) => {
+                        let child = Caller { pid: who.pid, pid_generation: who.pid_generation, tid, tid_generation };
+                        let ok = K::threads(&mut g2).bind_control(child, start.id, plan.control).is_ok();
+                        if !ok {
+                            K::invariant_bind_failed(&mut g2, who.pid);
+                            K::threads(&mut g2).abandon(who.pid, start.id);
+                        }
+                        Some(ok)
+                    }
+                    _ => None,
+                };
+                let spawned = match (bound, ready, committed, stack.retired(), plan) {
+                    (Some(true), Some((tid, _, mask)), Ok(start), Some(record), Some(plan)) => {
+                        if K::spawn_child(&mut g2, who.pid, tid, record, start, mask) {
+                            if let Some((_, phys)) = plan.control {
+                                let words = Some((start.id.raw(), start.sp));
+                                K::write_control_record(&mut g2, phys, policy::CONTROL_STATE_RUNNING, 0, words);
+                            }
+                            Some(start.id.raw())
+                        } else {
+                            K::threads(&mut g2).abandon(who.pid, start.id);
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let orphan = match (spawned, plan, stack.retired()) {
+                    (None, Some(plan), Some(record)) => {
+                        if K::put_retired_stack(&mut g2, who.pid, plan.slot_tid, record) { None } else { Some(record) }
+                    }
+                    _ => None,
+                };
+                let done = match (spawned, orphan, stack.fault(), bound, committed) {
+                    (Some(id), _, _, _, _) => Done::Return(id),
+                    (None, Some(_), _, _, _) => Done::Refused(Fault::Stale),
+                    (None, None, Some(fault), _, _) => Done::Refused(fault),
+                    (None, None, None, Some(_), _) => Done::Refused(Fault::Invalid),
+                    (None, None, None, _, Err(fault)) => Done::Refused(fault),
+                    (None, None, None, _, Ok(_)) => Done::Refused(Fault::Stale),
                 };
                 (done, orphan)
             };
@@ -411,20 +555,14 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
             drop(pin);
             Done::Exit(code)
         }
-        Route::ThreadExit(_) => {
-            // Stage E2 until E5b: no thread may leave alone yet. Refused
-            // safely in its own G2: the held operation is released and the
-            // group sealed, as an unsealed exit was before. Never reached
-            // while every spawn rolls back.
-            let mut g2 = k.lock();
-            let table = K::threads(&mut g2);
-            if let Some(op) = exit_op {
-                table.release_exit_op(who.pid, op);
-            }
-            table.kill_process(who.pid, who.pid_generation);
-            drop(g2);
+        Route::ThreadExit(code) => {
+            // Stage E5b: no guard; the pin goes first, then the joiners are
+            // woken, then the thread leaves.
             drop(pin);
-            Done::Refused(Fault::Stale)
+            if let Some(phys) = wake {
+                k.wake_control_key(phys);
+            }
+            Done::ThreadExit(code)
         }
         Route::Refuse => {
             drop(pin);
@@ -439,6 +577,7 @@ pub fn call<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> u64 {
         Done::Return(value) => value,
         Done::Refused(fault) => fault.legacy(),
         Done::Exit(code) => k.exit(code),
+        Done::ThreadExit(code) => k.leave_thread(code),
     }
 }
 
@@ -450,7 +589,7 @@ pub(crate) mod live {
     use crate::thread_adapter::Table;
     use super::TakeRetired;
     use crate::mm::stack::ThreadStack;
-    use crate::thread_group::{Id, Op};
+    use crate::thread_group::{Id, Op, Start};
     use crate::thread_proc::{GroupCpuPolicy, ThreadStackRecord};
     use core::cell::UnsafeCell;
 
@@ -524,6 +663,45 @@ pub(crate) mod live {
         fn release_orphan_stack(&mut self, pin: Option<&AspacePin>, pid: u16, record: ThreadStackRecord) -> bool {
             ThreadStack::release_orphan(pid, pin.map(|p| p.pml4()), record)
         }
+        fn g2_prepare_spawn(guard: &mut SchedGuard, who: Caller, start: Start, control_ok: bool)
+            -> Option<(u16, u32, u32)> {
+            proc::g2_process_ready_locked(guard, who.pid, who.pid_generation, who.tid, start, control_ok)
+        }
+        fn spawn_child(guard: &mut SchedGuard, pid: u16, tid: u16, record: ThreadStackRecord, start: Start, mask: u32)
+            -> bool {
+            proc::spawn_user_thread_locked(guard, pid, tid, record, start, mask)
+        }
+        fn write_control_record(_: &mut SchedGuard, phys: u64, state: u32, code: i64, words: Option<(u64, u64)>) {
+            use crate::thread_model::{CONTROL_OFF_CODE, CONTROL_OFF_STACK_TOP, CONTROL_OFF_STATE, CONTROL_OFF_TID};
+            use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+            // SAFETY: `phys` is the control word the walk under this guard
+            // just found mapped, user and writable in the pinned address
+            // space; physical memory is identity-mapped, the word is 32-byte
+            // aligned inside one page, and the guard keeps a concurrent unmap
+            // from completing its shootdown and freeing the frame.
+            let at = |offset: usize| (phys + offset as u64) as *const u8;
+            unsafe {
+                if let Some((tid, stack_top)) = words {
+                    (*at(CONTROL_OFF_TID).cast::<AtomicU64>()).store(tid, Ordering::Relaxed);
+                    (*at(CONTROL_OFF_STACK_TOP).cast::<AtomicU64>()).store(stack_top, Ordering::Relaxed);
+                }
+                (*at(CONTROL_OFF_CODE).cast::<AtomicU64>()).store(code as u64, Ordering::Relaxed);
+                (*at(CONTROL_OFF_STATE).cast::<AtomicU32>()).store(state, Ordering::Release);
+            }
+        }
+        fn wake_control_key(&mut self, phys: u64) {
+            crate::waitq::wake_key(crate::waitq_model::WaitKey::new(phys), u64::MAX);
+        }
+        fn leave_thread(&mut self, code: i64) -> ! {
+            crate::arch::leave_syscall_window();
+            proc::exit_thread_current(code)
+        }
+        fn invariant_bind_failed(_: &mut SchedGuard, pid: u16) {
+            proc::note_thread_bind_invariant(pid)
+        }
+        fn stash_thread_exit(guard: &mut SchedGuard, tid: u16, op: Option<Op>, id: Id) {
+            proc::stash_thread_exit_locked(guard, tid, op, id)
+        }
     }
 
     /// The syscall 43-46 arm of `dispatch_syscall`. Never inlined, so the
@@ -534,13 +712,11 @@ pub(crate) mod live {
     }
 
     // Stage E4c1: the group table as `proc` sees it, under the scheduler
-    // guard `proc` already holds. Nothing calls these yet: the thread exit
-    // uses the first from Stage E4c1 (unreachable until E5b), the teardown
-    // rewrites of Stage E4c2 use all three.
+    // guard `proc` already holds: the thread exit (live from Stage E5b) and
+    // the teardown rewrites of Stage E4c2.
 
     /// Seal the group of exactly this process generation (`proc` passes
     /// the pid and `p.generation`). `false`: the table holds no such group.
-    #[allow(dead_code)]
     pub(crate) fn kill_process_locked(guard: &mut SchedGuard, pid: u16, generation: u32) -> bool {
         Live::threads(guard).kill_process(pid, generation)
     }
@@ -548,15 +724,25 @@ pub(crate) mod live {
     /// An exited member is off its CPU: release its operation, drop its
     /// published control word (Gone or Invalid is expected for a detached or
     /// sealed member) and unbind its kernel thread.
-    #[allow(dead_code)]
     pub(crate) fn finish_exited_member_locked(guard: &mut SchedGuard, pid: u16, op: Option<Op>, id: Id) -> bool {
         Live::threads(guard).finish_exited_member(pid, op, id)
     }
 
     /// The process is reaped: seal its group and free the table slot once
     /// drained. `true` when no slot holds this (pid, generation) any more.
-    #[allow(dead_code)]
     pub(crate) fn release_process_locked(guard: &mut SchedGuard, pid: u16, generation: u32) -> bool {
         Live::threads(guard).release(pid, generation)
+    }
+
+    /// Stage E5b (E4c2 review N1): a sibling killed off its CPU leaves its
+    /// group: its member is resolved from the kernel thread and unbound like
+    /// an exited one. `true` when it was not bound or is now released.
+    pub(crate) fn release_killed_member_locked(guard: &mut SchedGuard, pid: u16, pid_generation: u32, tid: u16,
+                                               tid_generation: u32) -> bool {
+        let table = Live::threads(guard);
+        match table.caller(Caller { pid, pid_generation, tid, tid_generation }) {
+            Ok(id) => table.finish_exited_member(pid, None, id),
+            Err(_) => true,
+        }
     }
 }

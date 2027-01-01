@@ -146,11 +146,26 @@ fn test_glue_releases_guard_before_exit_current() {
     once(GLUE, "crate::arch::leave_syscall_window();\n            proc::exit_current(code)");
 }
 
+/// Stage E5b: the one commit takes `Mapped` only when G2 found a mapped
+/// stack, walked the control word again and `g2_prepare_spawn` accepted;
+/// otherwise `MapFailed` after a refused map, else `NoFrame`.
 #[test]
-fn test_glue_commits_only_noframe() {
+fn test_glue_commits_mapped_only_after_checked_alloc() {
+    let run = run_body();
     once(GLUE, ".commit(");
-    once(GLUE, ".commit(who.pid, reservation, Allocation::NoFrame)");
-    once(GLUE, "Allocation::");
+    once(run, ".commit(who.pid, reservation, allocation)");
+    assert_eq!(GLUE.matches("Allocation::").count(), 3, "Mapped, MapFailed, NoFrame");
+    let g2 = once(run, "let mut g2 = k.lock();");
+    let stack = once(run, "(Some(plan), Stack::FreshMapped(_) | Stack::Reused(_)) => {");
+    let rewalk = once(run, "control_maps(k.leaf(p, va & !(PAGE_BYTES as u64 - 1)), va, phys)");
+    let ready = once(run, "K::g2_prepare_spawn(&mut g2, who, plan.start, control_ok)");
+    let mapped = once(run, "(Some(_), _) => Allocation::Mapped,");
+    let failed = once(run, "(None, Stack::MapFailed(_)) => Allocation::MapFailed,");
+    let noframe = once(run, "(None, _) => Allocation::NoFrame,");
+    let commit = once(run, ".commit(who.pid, reservation, allocation)");
+    let g2_end = once(run, "drop(g2);");
+    assert!(g2 < stack && stack < rewalk && rewalk < ready && ready < mapped && mapped < failed
+        && failed < noframe && noframe < commit && commit < g2_end, "checked, then Mapped, in one G2");
     for banned in ["pmm", "alloc_frame", "UserStack", ".r9"] {
         assert!(!GLUE.contains(banned), "the glue must not name `{banned}`");
     }
