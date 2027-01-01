@@ -3,6 +3,17 @@
 //! No `crate::` dependencies and no allocator, so `xtask/src/shm_tests.rs`
 //! compiles this exact file into the host test binary and exercises the same
 //! rules the kernel enforces.
+//!
+//! Device-memory (VRAM) admission is the one exception: `DMEM_UNIT_BYTES`,
+//! `MAX_DMEM_BYTES`, `ResourceQuotas::gpu_service_default`, the two device
+//! `QuotaError` variants, `round_dmem_bytes` and `check_dmem_alloc_quota` are
+//! `#[cfg(test)]`. They model the GPU-6 DMA path together with
+//! `kernel/src/gpu/ledger.rs`, which is host-only as well: the kernel has no
+//! device allocator and no GPU service process yet, so nothing in it can charge
+//! or refuse device memory. They are compiled and exercised only by the host
+//! tests (`xtask/src/gpu_tests.rs`). The kernel caller that lands with the DMA
+//! path removes these attributes, and `dmem_items_are_host_scoped` in that test
+//! file names exactly this set.
 
 /// Size of a 4 KiB page.
 pub const PAGE_SIZE: u64 = 4096;
@@ -36,9 +47,11 @@ pub const SHM_PMM_HEADROOM_PAGES: u64 = 1024;
 pub const MAX_PINNED_PAGES: u64 = 131_072;
 
 /// Device-memory accounting unit: `dmem_bytes` is counted in 1 MiB units.
+#[cfg(test)]
 pub const DMEM_UNIT_BYTES: u64 = 1 << 20;
 
 /// Largest single device grant: 20 GiB (`GPU_MEMORY_QUOTA.md` §4).
+#[cfg(test)]
 pub const MAX_DMEM_BYTES: u64 = 21_474_836_480;
 
 /// Per-process resource ceilings (`M2-1`, extended by GPU-6).
@@ -93,8 +106,8 @@ impl ResourceQuotas {
     /// GPU service: `Normal` plus the supervisor-issued `Device` capability.
     ///
     /// Production API (`docs/GEMINI_BUS_LEDGER.md`, `docs/plans/GPU6_DMA_BUFFERS.md`).
-    /// No kernel caller yet; left public so the unused warning stays until the
-    /// DMA path lands.
+    /// Host-only until the kernel spawns a GPU service (see the module docs).
+    #[cfg(test)]
     pub const fn gpu_service_default() -> Self {
         let mut q = Self::normal_default();
         q.max_pinned_pages = MAX_PINNED_PAGES; // 512 MiB
@@ -173,7 +186,10 @@ pub enum QuotaError {
     OpenFileQuotaExceeded,
     InsufficientPmmHeadroom,
     PinnedQuotaExceeded,
+    /// Device-memory refusals: host-only with `check_dmem_alloc_quota`.
+    #[cfg(test)]
     DmemQuotaExceeded,
+    #[cfg(test)]
     DeviceLedgerExceeded,
 }
 
@@ -186,7 +202,9 @@ impl QuotaError {
             QuotaError::OpenFileQuotaExceeded => "quota: max_open_files exceeded",
             QuotaError::InsufficientPmmHeadroom => "shared: insufficient PMM headroom",
             QuotaError::PinnedQuotaExceeded => "quota: max_pinned_pages exceeded",
+            #[cfg(test)]
             QuotaError::DmemQuotaExceeded => "quota: max_dmem_bytes exceeded",
+            #[cfg(test)]
             QuotaError::DeviceLedgerExceeded => "gpu: device ledger exhausted",
         }
     }
@@ -242,6 +260,7 @@ pub const fn check_shm_create_quota(
 }
 
 /// Round DMA/device-memory bytes up to [`DMEM_UNIT_BYTES`]; zero or overflow is `None`.
+#[cfg(test)]
 pub const fn round_dmem_bytes(bytes: u64) -> Option<u64> {
     if bytes == 0 {
         return None;
@@ -255,8 +274,8 @@ pub const fn round_dmem_bytes(bytes: u64) -> Option<u64> {
 /// Check whether `usage` may pin `pages` more host pages for DMA within
 /// `quotas`, leaving at least `headroom_pages` PMM pages free.
 ///
-/// Production API for the GPU6 DMA path. No kernel caller yet; left public
-/// so the unused warning stays until that path lands.
+/// Production API for the GPU6 DMA path. The kernel already calls it through
+/// `ShmFrameUsage::reserve` for pinned SHM creates.
 pub const fn check_pinned_alloc_quota(
     quotas: ResourceQuotas,
     usage: ResourceUsage,
@@ -281,8 +300,9 @@ pub const fn check_pinned_alloc_quota(
 /// `quotas` and the device's current grantable bytes. Bytes are rounded up to
 /// [`DMEM_UNIT_BYTES`]; the device ledger is the second, outer gate.
 ///
-/// Production API for the GPU6 DMA path. No kernel caller yet; left public
-/// so the unused warning stays until that path lands.
+/// Production API for the GPU6 DMA path. Host-only until the kernel has a
+/// device allocator to call it (see the module docs).
+#[cfg(test)]
 pub const fn check_dmem_alloc_quota(
     quotas: ResourceQuotas,
     usage: ResourceUsage,

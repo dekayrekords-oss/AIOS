@@ -197,6 +197,162 @@ fn dmem_quota_model() {
     assert_eq!(DMEM_UNIT_BYTES, MIB);
 }
 
+/// Every refusal of `check_dmem_alloc_quota`, in its fixed order (handles,
+/// then the 1 MiB rounding, then the device ledger, then the per-process
+/// ceiling), plus each boundary on both sides.
+#[test]
+fn dmem_quota_refusal_order_and_boundaries() {
+    let be = ResourceQuotas::best_effort_default();
+    let normal = ResourceQuotas::normal_default();
+    let gpu = ResourceQuotas::gpu_service_default();
+    let fresh = ResourceUsage::default();
+    let grantable = 24_064 * MIB;
+
+    // The GPU service is `Normal` apart from its pinned and device ceilings.
+    assert_eq!(
+        (gpu.max_handles, gpu.max_shm_pages, gpu.max_shm_regions, gpu.max_open_files),
+        (normal.max_handles, normal.max_shm_pages, normal.max_shm_regions, normal.max_open_files)
+    );
+    assert_eq!((gpu.max_pinned_pages, gpu.max_dmem_bytes), (MAX_PINNED_PAGES, MAX_DMEM_BYTES));
+    assert_eq!(ResourceQuotas::rt_default().max_dmem_bytes, 0);
+
+    // 1. The handle gate comes first, even for a request every later gate refuses.
+    let no_handles = ResourceUsage {
+        handles: gpu.max_handles,
+        ..Default::default()
+    };
+    assert_eq!(
+        check_dmem_alloc_quota(gpu, no_handles, 0, 0),
+        Err(QuotaError::HandleQuotaExceeded)
+    );
+    let last_handle = ResourceUsage {
+        handles: gpu.max_handles - 1,
+        ..Default::default()
+    };
+    assert!(check_dmem_alloc_quota(gpu, last_handle, MIB, grantable).is_ok());
+
+    // 2. Zero bytes and a size whose rounding overflows are ceiling refusals,
+    // before the ledger is consulted.
+    assert_eq!(check_dmem_alloc_quota(gpu, fresh, 0, 0), Err(QuotaError::DmemQuotaExceeded));
+    assert_eq!(
+        check_dmem_alloc_quota(gpu, fresh, u64::MAX, 0),
+        Err(QuotaError::DmemQuotaExceeded)
+    );
+
+    // 3. The device ledger: the rounded size, not the raw size, must fit.
+    assert!(check_dmem_alloc_quota(gpu, fresh, 1, MIB).is_ok());
+    assert!(check_dmem_alloc_quota(gpu, fresh, MIB, MIB).is_ok());
+    assert_eq!(
+        check_dmem_alloc_quota(gpu, fresh, 1, MIB - 1),
+        Err(QuotaError::DeviceLedgerExceeded)
+    );
+    assert_eq!(
+        check_dmem_alloc_quota(gpu, fresh, MIB + 1, 2 * MIB - 1),
+        Err(QuotaError::DeviceLedgerExceeded)
+    );
+    // The ledger is checked before the ceiling: a zero-ceiling process on an
+    // exhausted device is refused by the ledger, on a free device by its ceiling.
+    assert_eq!(check_dmem_alloc_quota(be, fresh, MIB, 0), Err(QuotaError::DeviceLedgerExceeded));
+    assert_eq!(
+        check_dmem_alloc_quota(be, fresh, MIB, grantable),
+        Err(QuotaError::DmemQuotaExceeded)
+    );
+
+    // 4. The per-process ceiling, exactly at and one unit past it.
+    assert!(check_dmem_alloc_quota(gpu, fresh, MAX_DMEM_BYTES, grantable).is_ok());
+    assert_eq!(
+        check_dmem_alloc_quota(gpu, fresh, MAX_DMEM_BYTES + 1, grantable),
+        Err(QuotaError::DmemQuotaExceeded)
+    );
+    let one_unit_left = ResourceUsage {
+        dmem_bytes: MAX_DMEM_BYTES - MIB,
+        ..Default::default()
+    };
+    assert!(check_dmem_alloc_quota(gpu, one_unit_left, MIB, grantable).is_ok());
+    assert!(check_dmem_alloc_quota(gpu, one_unit_left, 1, grantable).is_ok());
+    assert_eq!(
+        check_dmem_alloc_quota(gpu, one_unit_left, MIB + 1, grantable),
+        Err(QuotaError::DmemQuotaExceeded)
+    );
+    let full = ResourceUsage {
+        dmem_bytes: MAX_DMEM_BYTES,
+        ..Default::default()
+    };
+    assert_eq!(
+        check_dmem_alloc_quota(gpu, full, 1, grantable),
+        Err(QuotaError::DmemQuotaExceeded)
+    );
+    let wrapped = ResourceUsage {
+        dmem_bytes: u64::MAX,
+        ..Default::default()
+    };
+    assert_eq!(
+        check_dmem_alloc_quota(gpu, wrapped, 1, grantable),
+        Err(QuotaError::DmemQuotaExceeded)
+    );
+
+    // The rounding helper matches the ledger's at every edge, and both use 1 MiB.
+    assert_eq!(crate::shm_model::DMEM_UNIT_BYTES, DMEM_UNIT_BYTES);
+    let top = u64::MAX - (MIB - 1);
+    for bytes in [0, 1, MIB - 1, MIB, MIB + 1, MAX_DMEM_BYTES, top, top + 1, u64::MAX] {
+        assert_eq!(round_dmem_bytes(bytes), round_up(bytes).ok(), "{bytes}");
+    }
+    assert_eq!(round_dmem_bytes(MIB), Some(MIB));
+    assert_eq!(round_dmem_bytes(top), Some(top));
+    assert_eq!(round_dmem_bytes(top + 1), None);
+
+    // The two device refusals keep their syscall error strings.
+    assert_eq!(QuotaError::DmemQuotaExceeded.as_str(), "quota: max_dmem_bytes exceeded");
+    assert_eq!(QuotaError::DeviceLedgerExceeded.as_str(), "gpu: device ledger exhausted");
+}
+
+/// The kernel compiles `shm_model.rs` without `cfg(test)`. Exactly these items
+/// are host-only: the device-memory admission set (the kernel has no device
+/// allocator to call it yet) and the two test-only SHM placement wrappers.
+/// Gating anything else out of the kernel changes this list, and so does the
+/// kernel caller that will take the device set back in.
+#[test]
+fn dmem_items_are_host_scoped() {
+    let src = include_str!("../../kernel/src/mm/shm_model.rs");
+    let lines: Vec<&str> = src.lines().collect();
+    let mut gated: Vec<String> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim() != "#[cfg(test)]" {
+            continue;
+        }
+        let item = lines[i + 1..]
+            .iter()
+            .map(|l| l.trim())
+            .find(|l| !l.starts_with("#[") && !l.starts_with("///"))
+            .expect("a gated item");
+        let mut rest = item;
+        for kw in ["pub ", "const ", "fn "] {
+            rest = rest.strip_prefix(kw).unwrap_or(rest);
+        }
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':')
+            .collect();
+        gated.push(name.trim_end_matches(':').to_string());
+    }
+    assert_eq!(
+        gated,
+        [
+            "DMEM_UNIT_BYTES",
+            "MAX_DMEM_BYTES",
+            "gpu_service_default",
+            "DmemQuotaExceeded",
+            "DeviceLedgerExceeded",
+            "QuotaError::DmemQuotaExceeded",
+            "QuotaError::DeviceLedgerExceeded",
+            "round_dmem_bytes",
+            "check_dmem_alloc_quota",
+            "validate_hint_vaddr",
+            "choose_auto_vaddr",
+        ]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // GPU-7 steps 3 and 5: the IP-discovery parser and the compute MQD builder.
 // Both files are pure `no_std` with no `crate::` deps, so they compile here
