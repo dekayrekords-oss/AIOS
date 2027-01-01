@@ -10,7 +10,7 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/servo-147-native'
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/meow-control-r1'
     name: B147 host / ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -3139,7 +3139,7 @@ jobs:
           print("BUS_TEST_PASS required=3 total=" + str(len(tests)), flush=True)
           PY
   guest:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/servo-147-native'
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/meow-control-r1'
     name: B147 guest / stagee6-combined (QEMU fatfs 2 CPUs, then fatfs 1 CPU)
     runs-on: ubuntu-24.04
     timeout-minutes: 150
@@ -3514,7 +3514,7 @@ jobs:
           git status --porcelain=v1 --untracked-files=all | cmp - "$RUNNER_TEMP/guest/status"
           echo "GUEST_COMPLETE base=$SOURCE_SHA accel=$ACCEL profiles=fatfs,fatfs-smp1 thread_tests=8 guest=1 hardware=0"
   native:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/servo-147-native'
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/meow-control-r1'
     name: B147 native / C and C++ apps built with Clang/LLD, run in MEOW under QEMU TCG
     runs-on: ubuntu-24.04
     timeout-minutes: 180
