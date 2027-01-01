@@ -18,11 +18,18 @@
 //! mapped or live record, and no guard or pin is left. The [REAL] test runs
 //! the pure `thread_proc` wait decisions; its [GUARD] binds the `proc` waits
 //! to them and checks the six teardown bodies are unchanged. Host-only.
+//!
+//! Stage E6a-2 (stack): `Table::open` kills a stale group out of line and
+//! builds a new group out of line, so the kill (and any panic under it) never
+//! runs below the frame that holds a new `Group`. The [REAL + GUARD] test runs
+//! the real `open` through each branch and pins the split, the adapter's
+//! purity and the one out-of-line firmware console call.
 use groups::syscall::SyscallFrame;
 use groups::thread_adapter::{Caller, Leaf, Table};
 use groups::thread_group::entry::Fault;
 use groups::thread_group::{Id, Op, Start};
 use groups::thread_kernel::{run, Done, EvictBatch, Kernel, TakeRetired, Threads, EVICT_MAX};
+use groups::thread_kernel::{make_group, SLOTS};
 use groups::thread_model::{usable_range, PAGE_SIZE};
 use groups::thread_proc::{group_cpu_policy, initial_thread_frame, next_live_thread_target, spin_wait_poll,
                           thread_gone_decision, thread_not_resident_decision, GroupCpuPolicy, StackSlotState,
@@ -36,6 +43,7 @@ const GLUE: &str = include_str!("../../kernel/src/thread_kernel.rs");
 const PROC: &str = include_str!("../../kernel/src/proc.rs");
 const ADAPTER: &str = include_str!("../../kernel/src/thread_adapter.rs");
 const RULES: &str = include_str!("../../kernel/src/thread_proc.rs");
+const MAIN_RS: &str = include_str!("../../kernel/src/main.rs");
 
 const TEXT: u64 = 0x20_000;
 const TLS: u64 = 0x70_000;
@@ -1011,4 +1019,93 @@ fn test_e6_proc_wait_spin_model_bound_guard() {
     assert_eq!(RULES.matches("crate::").count(), 1);
     assert!(!RULES.contains("unsafe") && !RULES.contains("#!["));
     println!("STAGEE6A_PROC_WAIT_GUARD bound_helpers={bound_helpers} teardown_unchanged={teardown_unchanged}");
+}
+
+/// [REAL + GUARD] Stage E6a-2 (stack). The real `Table::open`: a new process
+/// gets one group (made once) bound to the caller; the same generation gets
+/// its bound member and nothing is made; an unbound thread of it is Stale; a
+/// later generation kills the old group first and is then replaced once
+/// drained (else Unavailable, nothing made); a full table is Exhausted and
+/// nothing is made. Pinned: the stale kill only in `retire_stale_group`, the
+/// new group only in `place_group`, both `#[inline(never)]`, the glue's
+/// `open_group` unchanged, the adapter's purity, and the one ConOut call kept
+/// out of line in `firmware_console_chunk` behind the exit latch.
+#[test]
+fn test_e6_stack_panic_and_open_group_bound_guard() {
+    let made = Cell::new(0u32);
+    let mut t: Box<Threads> = Box::new(Table::new());
+    let mut cases = 0;
+    // (a) A new process.
+    let owner = t.open(MAIN, || { made.set(made.get() + 1); make_group(policy()) }).unwrap();
+    assert_eq!(made.get(), 1);
+    assert!(t.group(MAIN.pid, MAIN.pid_generation).is_some_and(|g| g.owner() == owner));
+    cases += 1;
+    // (b) The same generation: the bound caller.
+    assert_eq!(t.open(MAIN, || { made.set(made.get() + 1); make_group(policy()) }), Ok(owner));
+    assert_eq!(made.get(), 1);
+    cases += 1;
+    // (c) An unbound thread of the same generation.
+    let unbound = Caller { tid: MAIN.tid + 1, ..MAIN };
+    assert_eq!(t.open(unbound, || { made.set(made.get() + 1); make_group(policy()) }), Err(Fault::Stale));
+    assert_eq!(made.get(), 1);
+    cases += 1;
+    // (d) A later generation of the same pid.
+    let next = Caller { pid_generation: MAIN.pid_generation + 1, ..MAIN };
+    match t.open(next, || { made.set(made.get() + 1); make_group(policy()) }) {
+        Ok(id) => {
+            assert_eq!(made.get(), 2);
+            assert!(t.group(MAIN.pid, MAIN.pid_generation).is_none());
+            assert!(t.group(next.pid, next.pid_generation).is_some_and(|g| g.owner() == id));
+        }
+        Err(fault) => {
+            assert_eq!(fault, Fault::Unavailable);
+            assert_eq!(made.get(), 1);
+            assert!(t.is_sealed(MAIN.pid));
+            assert!(t.group(MAIN.pid, MAIN.pid_generation).is_some());
+        }
+    }
+    cases += 1;
+    // (e) A full table.
+    let mut full: Box<Threads> = Box::new(Table::new());
+    for k in 0..SLOTS {
+        let who = Caller { pid: 100 + k as u16, ..MAIN };
+        assert!(full.open(who, || make_group(policy())).is_ok());
+    }
+    let late = Caller { pid: 100 + SLOTS as u16, ..MAIN };
+    let before = made.get();
+    assert_eq!(full.open(late, || { made.set(made.get() + 1); make_group(policy()) }), Err(Fault::Exhausted));
+    assert_eq!(made.get(), before);
+    cases += 1;
+    assert_eq!(cases, 5);
+    // The split.
+    let code = code_only(ADAPTER);
+    let open = between(&code, "    pub fn open(&mut self, who: Caller, make: impl FnOnce() -> Result<Group<E>, Error>)", "\n    }\n");
+    in_order(open, &["if let Some(id) = self.retire_stale_group(who)? {", "return Ok(id);", "self.place_group(who, make)"]);
+    assert!(!open.contains("kill") && !open.contains("make()"));
+    once(&code, "    #[inline(never)]\n    fn retire_stale_group(&mut self, who: Caller) -> Result<Option<Id>, Fault> {\n");
+    once(&code, "    #[inline(never)]\n    fn place_group(&mut self, who: Caller, make: impl FnOnce() -> Result<Group<E>, Error>)\n");
+    let retire = between(&code, "    fn retire_stale_group(", "\n    }\n");
+    in_order(retire, &["e.group.kill();", "if !e.group.drained() {", "return Err(Fault::Unavailable);",
+                       "return self.caller(who).map(Some);", "self.slots[i] = None;"]);
+    assert!(!retire.contains("make"));
+    let place = between(&code, "    fn place_group(", "\n    }\n");
+    in_order(place, &["let slot = self.slots.iter_mut().find(|s| s.is_none()).ok_or(Fault::Exhausted)?;",
+                      "let group = make().map_err(Fault::from)?;",
+                      "*slot = Some(Entry { pid: who.pid, evicting_mask: 0, generation: who.pid_generation, group, members });"]);
+    assert!(!place.contains("kill") && !place.contains("self.slots["));
+    once(&code, "make().map_err(Fault::from)?;");
+    let inline_never = code.matches("#[inline(never)]\n    fn ").count() - 1;
+    assert_eq!((inline_never, code.matches("#[inline(never)]").count()), (2, 3));
+    assert_eq!(ADAPTER.matches("crate::").count(), 4);
+    assert!(!ADAPTER.contains("unsafe") && !ADAPTER.contains("alloc::"));
+    once(&code_only(GLUE), "#[inline(never)]\nfn open_group(table: &mut Threads, who: Caller, policy: Option<GroupCpuPolicy>) -> Result<Id, Fault> {\n    table.open(who, || make_group(policy))\n}\n");
+    // The ConOut cut: one firmware call, out of line, behind the exit latch.
+    let main = code_only(MAIN_RS);
+    once(&main, "#[inline(never)]\nfn firmware_console_chunk(text: &[u16]) -> bool {\n");
+    once(&main, "(*output).output_string");
+    let live = between(&main, "fn console_services_live() -> bool {", "\n}\n");
+    in_order(live, &["!CONOUT_CLOSED.load(", "&& !entry_stack::AIOS_EBS_COMMITTED.load("]);
+    assert_eq!((main.matches("CONOUT_CLOSED.store(").count(), main.matches("CONOUT_CLOSED.store(true,").count()), (1, 1));
+    assert_eq!((main.matches("AIOS_EBS_COMMITTED.store(").count(), main.matches("AIOS_EBS_COMMITTED.store(true,").count()), (1, 1));
+    println!("STAGEE6A_STACK_HARDEN single_group=1 stale_kill_apart=1 inline_never={inline_never} conout_cut_guard=1 open_cases={cases}");
 }
