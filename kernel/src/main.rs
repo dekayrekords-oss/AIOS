@@ -261,6 +261,10 @@ fn raw_boot_message(msg: &[u8]) {
 
 /// Best-effort firmware text. Never dereference the system table after exit.
 /// Called only on the BSP before AP startup; no protocol handle is retained.
+/// Kept out of line so the panic-stack measurement finds the one firmware
+/// call (ConOut OutputString, unreachable once the exit latch is set) in this
+/// symbol and nowhere else.
+#[inline(never)]
 fn firmware_console_chunk(text: &[u16]) -> bool {
     if !console_services_live() { return false; }
     let Some(table) = uefi::table::system_table_raw() else { return false; };
