@@ -1041,8 +1041,10 @@ fn test_e5a_live_hooks_and_thread_stack_shootdown_before_free_guard() {
         let calls = if name == "zero_stack_frames(" { 2 } else { 1 };
         assert_eq!(glue.matches(name).count(), 2 + calls, "`{name}`");
     }
-    for name in ["take_retired_stack(", "put_retired_stack(", "release_orphan_stack("] {
-        assert_eq!(glue.matches(name).count(), 3, "`{name}`: trait, run, Live");
+    // Stage E6a: G2 also hands back the evicted records Phase 1.5 did not
+    // reclaim (`put_retired_stack(` 3 -> 4).
+    for (name, count) in [("take_retired_stack(", 3), ("put_retired_stack(", 4), ("release_orphan_stack(", 3)] {
+        assert_eq!(glue.matches(name).count(), count, "`{name}`: trait, run, Live");
     }
     let run = between(&glue, "pub fn run<K: Kernel>", "\npub fn call<");
     let g1 = once(run, "let mut g1 = k.lock();");
@@ -1056,13 +1058,13 @@ fn test_e5a_live_hooks_and_thread_stack_shootdown_before_free_guard() {
     // `Mapped` after the G2 checks, and the hand-back follows it.
     let arm = between(run, "Route::Commit(reservation) => {", "Route::ProcessExit(code) => {");
     in_order(arm, &[
-        "prepare_stack(k, p, who.pid, plan.slot_tid, plan.start.pages, plan.retired)",
+        "prepare_stack(k, p, who.pid, plan.slot_tid, plan.start.pages, plan.retired, &mut evict)",
         "let mut g2 = k.lock();",
         ".commit(who.pid, reservation, allocation)",
         "if K::put_retired_stack(&mut g2, who.pid, plan.slot_tid, record, stack.fresh()) { None } else { Some(record) }",
         "(None, Some(_), _, _, _) => Done::Refused(Fault::Stale),",
         "drop(g2);",
-        "if let Some(record) = orphan {\n                k.release_orphan_stack(pin.as_ref(), who.pid, record);\n            }",
+        "for record in evict.into_iter().chain(core::iter::once(orphan)).flatten() {\n                k.release_orphan_stack(pin.as_ref(), who.pid, record);\n            }",
         "drop(pin);\n            done",
     ]);
     let prepare = between(&glue, "fn prepare_stack<K: Kernel>(", "\n}\n");
@@ -1256,10 +1258,11 @@ fn test_e5a_stack_records_leave_only_at_spawn_or_reap_guard() {
     let code = code_only(PROC);
     // Stage E5b: the spawn's `Live` record and the quota scan (15 -> 17;
     // `thread_stacks[` 5 -> 6). Stage E5b-r2: the spawn's empty-index check
-    // (17 -> 18; `thread_stacks[` 6 -> 7).
-    assert_eq!(code.matches("thread_stacks").count(), 18);
+    // (17 -> 18; `thread_stacks[` 6 -> 7). Stage E6a: the spawn's eviction,
+    // `take_evict_stacks_locked` (18 -> 22; `thread_stacks[` 7 -> 9).
+    assert_eq!(code.matches("thread_stacks").count(), 22);
     assert_eq!(code.matches("thread_stacks = ").count(), 2);
-    assert_eq!(code.matches("thread_stacks[").count(), 7);
+    assert_eq!(code.matches("thread_stacks[").count(), 9);
     assert_eq!(code.matches("thread_stacks.iter_mut()").count(), 1);
     for banned in ["thread_stacks.take", "mem::take(&mut p.thread_stacks", "mem::replace(&mut p.thread_stacks", "thread_stacks.fill("] {
         assert!(!code.contains(banned), "`{banned}`");
@@ -1295,10 +1298,17 @@ fn test_e5a_stack_records_leave_only_at_spawn_or_reap_guard() {
     assert_eq!(glue.matches("proc::put_retired_stack_locked(").count(), 1);
     // In the glue, a taken record is reused, reclaimed or handed back.
     let prepare = between(&glue, "fn prepare_stack<K: Kernel>(", "\n}\n");
+    // Stage E6a: the evicted records and this slot's are reclaimed in one
+    // loop; a refusal stops it with nothing allocated, and every record left
+    // is handed back (`ReclaimFailed` when only this slot's is left).
     in_order(prepare, &["TakeRetired::LiveInvariant => return Stack::LiveInvariant,",
                         "k.zero_stack_frames(record.run_base, pages);\n            return Stack::Reused(record);",
-                        "if let Err(still) = k.reclaim_retired_stack(pin, pid, record) {\n                return Stack::ReclaimFailed(still);"]);
-    once(&glue, "Stack::ReclaimFailed(r) | Stack::MapFailed(Some(r)) | Stack::FreshMapped(r) | Stack::Reused(r) => Some(r),");
+                        "for item in evict.iter_mut().chain(core::iter::once(&mut slot_rec)) {",
+                        "match k.reclaim_retired_stack(pin, pid, record) {",
+                        "Err(still) => {\n                *item = Some(still);\n                failed = true;\n                break;",
+                        "Some(still) if evict.iter().all(Option::is_none) => Stack::ReclaimFailed(still),",
+                        "rest => Stack::EvictFailed(rest),"]);
+    once(&glue, "Stack::ReclaimFailed(r) | Stack::EvictFailed(Some(r)) | Stack::MapFailed(Some(r)) | Stack::FreshMapped(r)\n            | Stack::Reused(r) => Some(r),");
     once(&glue, "let orphan = match (spawned, plan, stack.retired()) {");
     once(&glue, "(None, Some(plan), Some(record)) => {");
     once(&glue, "if K::put_retired_stack(&mut g2, who.pid, plan.slot_tid, record, stack.fresh()) { None } else { Some(record) }");
