@@ -4322,6 +4322,7 @@ fn end_siblings_locked(sg: &mut SchedGuard, pid: u16, tid: u16, code: i64) -> Si
 /// Never inlined: a cold path of `exit_current` and `terminate_checked`.
 #[inline(never)]
 fn release_killed_member_locked(sg: &mut SchedGuard, pid: u16, tid: u16) {
+    KILLED_IN_PLACE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     // Stage E5b-r2 (review 1 NOTE-1, hardening): a stash, should one ever be
     // left on a thread killed where it stands, goes back with the member.
     let t = &mut threads(sg)[tid as usize];
@@ -7196,6 +7197,7 @@ pub(crate) fn take_evict_stacks_locked(sg: &mut SchedGuard, pid: u16, slot_tid: 
             out[n] = Some(r);
             n += 1;
             mask |= 1u8 << j;
+            THREAD_STACK_EVICTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             retained = retained.saturating_sub(r.run_pages);
         }
     }
@@ -7227,6 +7229,36 @@ pub fn thread_stack_counts() -> (u64, u64, u64, u64) {
     use core::sync::atomic::Ordering::Relaxed;
     (THREAD_STACK_INVARIANTS.load(Relaxed), THREAD_BIND_INVARIANTS.load(Relaxed),
      RETAINED_STACK_REFUSALS.load(Relaxed), mm::stack::orphaned_stack_frames())
+}
+
+/// Stage E6b: spawns that reused a retired stack of the same size (Branch A
+/// of the spawn's stack step). Counted only, for the guest battery.
+static THREAD_STACK_REUSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Stage E6b: retired stack records a spawn took from the process's other
+/// slots to fit the retained-stack quota. Counted only, for the guest battery.
+static THREAD_STACK_EVICTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Stage E6b: a spawn reused a retired stack (the glue's Branch A).
+pub(crate) fn note_thread_stack_reused() {
+    THREAD_STACK_REUSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Stage E6b: threads killed where they stand, off every CPU (the path of
+/// `terminate_checked` and `end_siblings_locked` that releases the member
+/// in the kill's own section). A resident thread takes the deposit instead
+/// and is not counted here. Counted only, for the guest battery.
+static KILLED_IN_PLACE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Stage E6b: the in-place kill counter.
+pub fn killed_in_place() -> u64 {
+    KILLED_IN_PLACE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Stage E6b: the reuse and eviction counters, readable.
+pub fn thread_stack_reuses_and_evicts() -> (u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (THREAD_STACK_REUSES.load(Relaxed), THREAD_STACK_EVICTS.load(Relaxed))
 }
 
 /// Stage E5b, under G2 of a spawn (`sched.runq`): may the process take a
