@@ -1065,19 +1065,15 @@ fn test_e6_stack_panic_and_open_group_bound_guard() {
     cases += 1;
     // (d) A later generation of the same pid.
     let next = Caller { pid_generation: MAIN.pid_generation + 1, ..MAIN };
-    match t.open(next, || { made.set(made.get() + 1); make_group(policy()) }) {
-        Ok(id) => {
-            assert_eq!(made.get(), 2);
-            assert!(t.group(MAIN.pid, MAIN.pid_generation).is_none());
-            assert!(t.group(next.pid, next.pid_generation).is_some_and(|g| g.owner() == id));
-        }
-        Err(fault) => {
-            assert_eq!(fault, Fault::Unavailable);
-            assert_eq!(made.get(), 1);
-            assert!(t.is_sealed(MAIN.pid));
-            assert!(t.group(MAIN.pid, MAIN.pid_generation).is_some());
-        }
-    }
+    // The old group has no waiter, operation or session, so kill drains it at
+    // once and the slot is replaced (the Unavailable arm is not taken here).
+    let replaced = t.open(next, || { made.set(made.get() + 1); make_group(policy()) });
+    assert!(replaced.is_ok(), "(d) a drained stale group is replaced: {replaced:?}");
+    let id = replaced.unwrap();
+    assert_eq!(made.get(), 2);
+    assert!(t.group(MAIN.pid, MAIN.pid_generation).is_none());
+    assert!(!t.is_sealed(MAIN.pid));
+    assert!(t.group(next.pid, next.pid_generation).is_some_and(|g| g.owner() == id));
     cases += 1;
     // (e) A full table.
     let mut full: Box<Threads> = Box::new(Table::new());
@@ -1134,7 +1130,7 @@ fn test_e6_stack_panic_and_open_group_bound_guard() {
 /// ConOut path sends bytes; the two deep-path panics carry static messages.
 #[test]
 fn test_e6_panic_line_renders_without_fmt_guard() {
-    use panic_line::{render, PanicLine, FMT_ELIDED, PANIC_LINE_BYTES};
+    use panic_line::{render, PanicLine, FMT_ELIDED, PANIC_LINE_BYTES, TRUNCATED};
     let text = |location: Option<(&str, u32, u32)>, message: Option<&str>| {
         let mut line = PanicLine::new();
         render(&mut line, location, message);
@@ -1155,7 +1151,15 @@ fn test_e6_panic_line_renders_without_fmt_guard() {
     let long = "y".repeat(2 * PANIC_LINE_BYTES);
     let cut = text(Some(at), Some(long.as_str()));
     assert_eq!(cut.len(), PANIC_LINE_BYTES);
-    assert!(long.starts_with(cut.rsplit('\n').next().unwrap()));
+    assert!(cut.as_bytes().ends_with(TRUNCATED) && TRUNCATED == b" [truncated]");
+    let kept = &cut[..PANIC_LINE_BYTES - TRUNCATED.len()];
+    assert!(long.starts_with(kept.rsplit('\n').next().unwrap()));
+    // A line that exactly fills the buffer is not marked.
+    let head = text(Some(at), Some("")).len();
+    let fill = "z".repeat(PANIC_LINE_BYTES - head);
+    let full = text(Some(at), Some(fill.as_str()));
+    assert_eq!(full.len(), PANIC_LINE_BYTES);
+    assert!(full.ends_with(fill.as_str()) && !full.contains("[truncated]"));
     cases += 1;
     assert_eq!((PANIC_LINE_BYTES, cases), (513, 5));
     // The renderer is pure and formats nothing.
