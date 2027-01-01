@@ -30,5 +30,11 @@ static inline void m_reply(const uint8_t *p,uint8_t *out,uint8_t kind,uint32_t a
     for (size_t i=8;i<24;i++) out[i]=p[i];
     for (size_t i=0;i<4;i++) out[24+i]=(uint8_t)(a>>(8*i));
 }
+#ifdef __cplusplus
+extern "C" {
+#endif
 int swatch(const uint8_t *,size_t,uint8_t *);
+#ifdef __cplusplus
+}
+#endif
 #endif
