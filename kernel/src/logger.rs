@@ -598,6 +598,19 @@ pub(crate) fn emit_fatal_bytes(line: &[u8]) {
     }
 }
 
+/// One pre-rendered line (and a newline) with ordinary admission, to serial
+/// and the input mirror: the bytes `kprintln!` would write for the same text,
+/// without `core::fmt` (Stage E6a-2 r3, the `[LOCK:*]` diagnostics).
+pub(crate) fn emit_line_bytes(line: &[u8]) {
+    let guard = lock_console(terminal::Admission::Ordinary);
+    if !guard.silent {
+        crate::arch::x86_64::serial::pump(line);
+        crate::arch::x86_64::serial::pump(b"\n");
+        crate::input::mirror::write_bytes(line);
+        crate::input::mirror::write_bytes(b"\n");
+    }
+}
+
 /// Direct ordinary formatting helper used by `kprintln!`.
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments<'_>) {

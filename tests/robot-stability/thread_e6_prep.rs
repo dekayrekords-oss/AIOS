@@ -55,6 +55,7 @@ const PANIC_LINE_RS: &str = include_str!("../../kernel/src/panic_line.rs");
 const LOGGER_RS: &str = include_str!("../../kernel/src/logger.rs");
 const SERIAL_RS: &str = include_str!("../../kernel/src/arch/x86_64/serial.rs");
 const GROUP_RS: &str = include_str!("../../kernel/src/thread_group.rs");
+const LOCK_SRC_RS: &str = include_str!("../../kernel/src/lock_src.rs");
 
 #[path = "../../kernel/src/panic_line.rs"]
 mod panic_line;
@@ -1193,6 +1194,36 @@ fn test_e6_panic_line_renders_without_fmt_guard() {
     let byte = between(&serial, "fn write_byte_fatal(byte: u8) {", "\n}\n");
     in_order(byte, &["record_absent_loss();", "record_refusal();", "out_u8(THR, byte);", "crate::logger::witness_push(byte);"]);
     assert!(!byte.contains("write_notice_if_owed") && !byte.contains("kprintln"));
+    // r3: the same writer at other sizes builds the serial refusal notice and
+    // the [LOCK:*] lines, so no serial write and no lock report formats.
+    let mut small = PanicLine::<32>::new();
+    small.push(b"lsr=0x");
+    small.push_hex2(0x6f);
+    small.push(b" n=");
+    small.push_decimal(u64::MAX);
+    small.seal();
+    assert_eq!(small.as_bytes(), b"lsr=0x6f n=18446744073709551615");
+    let mut short = PanicLine::<16>::new();
+    short.push(b"01234567890123456789");
+    short.seal();
+    assert_eq!(short.as_bytes(), b"0123 [truncated]");
+    let notice = between(&serial, "fn write_notice_if_owed() {", "\n}\n");
+    in_order(notice, &["TX_NOTICE.store(false, Ordering::Relaxed);", "line.push(b\"serial: tx refused lsr=0x\");",
+                       "line.push_hex2(", "line.push(b\" dropped\");", "pump_fatal(line.as_bytes());",
+                       "TX_NOTICE_WRITING.store(false, Ordering::Release);"]);
+    assert!(!notice.contains("kprintln") && !notice.contains("format_args"));
+    once(&serial, "#[inline(never)]\n#[cold]\nfn write_notice_if_owed() {\n");
+    let line_out = between(&logger, "pub(crate) fn emit_line_bytes(line: &[u8]) {", "\n}\n");
+    in_order(line_out, &["lock_console(terminal::Admission::Ordinary)", "serial::pump(line);", "mirror::write_bytes(line);"]);
+    assert!(!line_out.contains("fmt"));
+    let lock_src = code_only(LOCK_SRC_RS);
+    for banned in ["kprintln", "format_args", "write!", "core::fmt"] {
+        assert!(!lock_src.contains(banned), "lock_src.rs contains `{banned}`");
+    }
+    assert_eq!(lock_src.matches("emit_diag(line);").count(), 3);
+    in_order(&lock_src, &["line.push(b\"[LOCK:FATAL] recursive lock=\");", "line.push(b\"[LOCK:FATAL] poisoned lock=\");",
+                          "line.push(b\"[LOCK:FATAL] timeout lock=\");", "line.push(b\"[LOCK:FATAL] registry overflow capacity=\");",
+                          "line.push(b\"[LOCK:ORDER] acquiring=\");", "line.push(b\"[LOCK:SLEEP] \");"]);
     let fmt_free = 1;
     // ConOut: the same bytes, before exit only.
     let main = code_only(MAIN_RS);

@@ -8,7 +8,66 @@
 //! `sched.runq` and `sched.shootdown` (Lane C1).
 
 use crate::arch::x86_64::{apic, smp};
+use crate::panic_line::PanicLine;
 use crate::sync_diag::{CpuId, DiagSpinLock, FatalFailure, LockSource, OrderViolation, DIAG};
+
+/// One `[LOCK:*]` line, built without core::fmt (Stage E6a-2 r3): every lock
+/// acquisition reaches these reports, so formatting here put a formatting
+/// cycle under every lock. The bytes equal the old `kprintln!` output; a line
+/// longer than this ends in ` [truncated]`.
+type DiagLine = PanicLine<192>;
+
+#[inline(never)]
+#[cold]
+fn emit_diag(mut line: DiagLine) {
+    line.seal();
+    crate::logger::emit_line_bytes(line.as_bytes());
+}
+
+#[inline(never)]
+#[cold]
+fn report_fatal(failure: FatalFailure<'_>) {
+    let mut line = DiagLine::new();
+    match failure {
+        FatalFailure::Recursive { lock, owner } => {
+            line.push(b"[LOCK:FATAL] recursive lock=");
+            line.push(lock.as_bytes());
+            line.push(b" owner=");
+            line.push_decimal(u64::from(owner));
+        }
+        FatalFailure::Poisoned { lock } => {
+            line.push(b"[LOCK:FATAL] poisoned lock=");
+            line.push(lock.as_bytes());
+        }
+        FatalFailure::Timeout { lock, owner } => {
+            line.push(b"[LOCK:FATAL] timeout lock=");
+            line.push(lock.as_bytes());
+            line.push(b" owner=");
+            line.push_decimal(u64::from(owner));
+        }
+        FatalFailure::RegistryOverflow { capacity } => {
+            line.push(b"[LOCK:FATAL] registry overflow capacity=");
+            line.push_decimal(capacity as u64);
+        }
+    }
+    emit_diag(line);
+}
+
+#[inline(never)]
+#[cold]
+fn report_order(v: OrderViolation<'_>) {
+    let mut line = DiagLine::new();
+    line.push(b"[LOCK:ORDER] acquiring=");
+    line.push(v.acquiring.as_bytes());
+    line.push(b"(");
+    line.push_decimal(u64::from(v.acquiring_rank));
+    line.push(b") held=");
+    line.push(v.held.as_bytes());
+    line.push(b"(");
+    line.push_decimal(u64::from(v.held_rank));
+    line.push(b")");
+    emit_diag(line);
+}
 
 /// Kernel clock/CPU/fatal source for [`crate::sync_diag::DiagSpinLock`].
 pub struct KernelLock;
@@ -32,20 +91,7 @@ impl LockSource for KernelLock {
     }
 
     fn fatal(failure: FatalFailure<'_>) -> ! {
-        match failure {
-            FatalFailure::Recursive { lock, owner } => {
-                crate::kprintln!("[LOCK:FATAL] recursive lock={lock} owner={owner}");
-            }
-            FatalFailure::Poisoned { lock } => {
-                crate::kprintln!("[LOCK:FATAL] poisoned lock={lock}");
-            }
-            FatalFailure::Timeout { lock, owner } => {
-                crate::kprintln!("[LOCK:FATAL] timeout lock={lock} owner={owner}");
-            }
-            FatalFailure::RegistryOverflow { capacity } => {
-                crate::kprintln!("[LOCK:FATAL] registry overflow capacity={capacity}");
-            }
-        }
+        report_fatal(failure);
         loop {
             // SAFETY: we are not returning; interrupts off, wait for reset.
             unsafe {
@@ -68,13 +114,7 @@ impl LockSource for KernelLock {
         // from a lock-failure path exactly like `[LOCK:FATAL]` lines are — the
         // console lock is innermost and owner-re-entrant, so printing here can
         // never re-deadlock on the serial lock (see `docs/lock-context-matrix.md`).
-        crate::kprintln!(
-            "[LOCK:ORDER] acquiring={}({}) held={}({})",
-            v.acquiring,
-            v.acquiring_rank,
-            v.held,
-            v.held_rank
-        );
+        report_order(v);
     }
 }
 
@@ -92,7 +132,14 @@ pub fn assert_unlocked_for_sleep(site: &'static str) {
     }
     let cpu = KernelLock::cpu();
     if let Err(depth) = DiagSpinLock::<u8, KernelLock>::sleep_gate().check_may_sleep(cpu) {
-        crate::kprintln!("[LOCK:SLEEP] {site}: cpu={cpu} spinlock depth={depth}");
+        let mut line = DiagLine::new();
+        line.push(b"[LOCK:SLEEP] ");
+        line.push(site.as_bytes());
+        line.push(b": cpu=");
+        line.push_decimal(u64::from(cpu));
+        line.push(b" spinlock depth=");
+        line.push_decimal(depth as u64);
+        emit_diag(line);
         loop {
             unsafe {
                 core::arch::asm!("cli; hlt", options(nomem, nostack));

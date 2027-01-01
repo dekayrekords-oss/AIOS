@@ -238,6 +238,8 @@ pub fn write_byte(byte: u8) {
 /// *inside* a line: writing the notice there would splice it into the middle of
 /// the very text being reported. So it lands at the start of the next locked
 /// print, on a line of its own, after the output it describes.
+#[inline(never)]
+#[cold]
 fn write_notice_if_owed() {
     if !TX_NOTICE.load(Ordering::Relaxed)
         || !TX_AT_LINE_START.load(Ordering::Relaxed)
@@ -252,12 +254,22 @@ fn write_notice_if_owed() {
         return;
     }
     TX_NOTICE.store(false, Ordering::Relaxed);
-    crate::kprintln!(
-        "serial: tx refused lsr=0x{:02x} chars={} episodes={} dropped",
-        TX_LAST_LSR.load(Ordering::Relaxed),
-        TX_CHARS.load(Ordering::Relaxed),
-        TX_EPISODES.load(Ordering::Relaxed)
-    );
+    // Stage E6a-2 r3: the same line `kprintln!` wrote, built without core::fmt
+    // and sent the way the console holder's bytes go (no second notice), so no
+    // serial write can reach formatting.
+    let mut line = crate::panic_line::PanicLine::<96>::new();
+    line.push(b"serial: tx refused lsr=0x");
+    line.push_hex2(TX_LAST_LSR.load(Ordering::Relaxed));
+    line.push(b" chars=");
+    line.push_decimal(TX_CHARS.load(Ordering::Relaxed));
+    line.push(b" episodes=");
+    line.push_decimal(TX_EPISODES.load(Ordering::Relaxed));
+    line.push(b" dropped");
+    line.seal();
+    pump_fatal(line.as_bytes());
+    pump_fatal(b"\n");
+    crate::input::mirror::write_bytes(line.as_bytes());
+    crate::input::mirror::write_bytes(b"\n");
     TX_NOTICE_WRITING.store(false, Ordering::Release);
 }
 
@@ -319,9 +331,9 @@ pub(crate) fn pump(bytes: &[u8]) {
     }
 }
 
-/// `pump` for the panic line: the port rules and tallies of `write_byte`, but
-/// an owed refusal notice stays owed (writing it formats, and the panic path
-/// formats nothing). Called only while the console is held.
+/// `pump` for the panic line and the refusal notice itself: the port rules
+/// and tallies of `write_byte`, but no owed refusal notice is written from
+/// here (the panic path leaves it owed). Called only while the console is held.
 pub(crate) fn pump_fatal(bytes: &[u8]) {
     for &byte in bytes {
         if byte == b'\n' {
