@@ -384,3 +384,51 @@ pub fn service_status_decision(main_tid: u16, threads: &[ThreadView]) -> Service
         ServiceDecision::Dead
     }
 }
+
+// ---- Stage E6a: the bounded waits of the teardown, as pure decisions ----
+//
+// `proc` keeps the loops, the lock and the clock; each poll of a wait is
+// decided here from what it read under the scheduler guard.
+
+/// One poll of a bounded wait.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WaitPoll {
+    /// The condition holds: the wait ends with success.
+    Done,
+    /// Not yet, and the deadline has not passed: poll again.
+    Continue,
+    /// The deadline passed first: the wait gives up.
+    TimedOut,
+}
+
+/// `thread_gone_locked`: the thread that held the slot at `target_gen` is
+/// dead, or has left the slot (cleared, or reused at another generation).
+pub fn thread_gone_decision(present: bool, slot_gen: u32, target_gen: u32, is_dead: bool) -> bool {
+    !present || slot_gen != target_gen || is_dead
+}
+
+/// `wait_not_resident`: the thread that held the slot at `target_gen` is on
+/// no CPU, or has left the slot. A slot reused by a newer thread is not the
+/// thread the wait was for.
+pub fn thread_not_resident_decision(present: bool, slot_gen: u32, target_gen: u32, resident: bool) -> bool {
+    !present || slot_gen != target_gen || !resident
+}
+
+/// One poll: the condition is checked before the clock, so a condition met
+/// at the deadline still ends the wait with success.
+pub fn spin_wait_poll(condition_met: bool, now: u64, deadline: u64) -> WaitPoll {
+    if condition_met {
+        WaitPoll::Done
+    } else if now >= deadline {
+        WaitPoll::TimedOut
+    } else {
+        WaitPoll::Continue
+    }
+}
+
+/// `drive_until_all_dead`: the lowest-indexed live thread of the process
+/// (slot 0 is idle and never chosen), with the generation its slot holds,
+/// so the wait for it ends if the slot is reused. `None`: no thread is live.
+pub fn next_live_thread_target(threads: &[(ThreadView, u32)]) -> Option<(u16, u32)> {
+    (1..threads.len()).find(|&s| live(&threads[s].0)).map(|s| (s as u16, threads[s].1))
+}

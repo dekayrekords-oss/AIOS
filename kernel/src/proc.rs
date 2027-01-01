@@ -4469,22 +4469,25 @@ const TERMINATE_WAIT_PAUSES: usize = 256;
 fn wait_kill_finalized(tid: u16, generation: u32) -> bool {
     let deadline = tick_now().saturating_add(8 * (SLICE_TICKS + 2));
     loop {
-        {
+        let gone = {
             let mut sg = lock_sched();
-            if thread_gone_locked(&mut sg, tid, generation) {
-                return true;
+            thread_gone_locked(&mut sg, tid, generation)
+        };
+        // Stage E6a: the poll is the pure `spin_wait_poll`.
+        match rules::spin_wait_poll(gone, tick_now(), deadline) {
+            rules::WaitPoll::Done => return true,
+            rules::WaitPoll::TimedOut => {
+                let owner = {
+                    let mut sg = lock_sched();
+                    threads(&mut sg)[tid as usize].run_cpu
+                };
+                crate::kprintln!(
+                    "sched: tid={tid} kill not finalized within {} ticks (resident on cpu {owner:?}) — refusing to claim it",
+                    8 * (SLICE_TICKS + 2),
+                );
+                return false;
             }
-        }
-        if tick_now() >= deadline {
-            let owner = {
-                let mut sg = lock_sched();
-                threads(&mut sg)[tid as usize].run_cpu
-            };
-            crate::kprintln!(
-                "sched: tid={tid} kill not finalized within {} ticks (resident on cpu {owner:?}) — refusing to claim it",
-                8 * (SLICE_TICKS + 2),
-            );
-            return false;
+            rules::WaitPoll::Continue => {}
         }
         for _ in 0..TERMINATE_WAIT_PAUSES {
             // SAFETY: `pause` is interruptible, which is the point — a timer
@@ -4506,18 +4509,21 @@ fn wait_kill_finalized(tid: u16, generation: u32) -> bool {
 fn wait_not_resident(tid: u16, generation: u32) -> bool {
     let deadline = tick_now().saturating_add(4 * (SLICE_TICKS + 2));
     loop {
-        {
+        let gone = {
             let mut sg = lock_sched();
             let t = &threads(&mut sg)[tid as usize];
             // Stage E5b (E4c2 review S1): a slot reused by another thread
-            // is not the thread this wait was for.
-            if !t.present || t.generation != generation || t.run_cpu == NO_CPU {
-                return true;
+            // is not the thread this wait was for (Stage E6a: the pure
+            // `thread_not_resident_decision`).
+            rules::thread_not_resident_decision(t.present, t.generation, generation, t.run_cpu != NO_CPU)
+        };
+        match rules::spin_wait_poll(gone, tick_now(), deadline) {
+            rules::WaitPoll::Done => return true,
+            rules::WaitPoll::TimedOut => {
+                crate::kprintln!("sched: reap: tid={tid} still resident after wait budget");
+                return false;
             }
-        }
-        if tick_now() >= deadline {
-            crate::kprintln!("sched: reap: tid={tid} still resident after wait budget");
-            return false;
+            rules::WaitPoll::Continue => {}
         }
         for _ in 0..TERMINATE_WAIT_PAUSES {
             // SAFETY: `pause` is interruptible, which is the point — a timer
@@ -4771,7 +4777,7 @@ fn thread_gone_locked(sg: &mut SchedGuard, tid: u16, generation: u32) -> bool {
         return true;
     }
     let t = &threads(sg)[tid as usize];
-    !t.present || t.generation != generation || t.state.is_dead()
+    rules::thread_gone_decision(t.present, t.generation, generation, t.state.is_dead())
 }
 
 // ── The scheduler loop ─────────────────────────────────────────────────────
@@ -6679,15 +6685,20 @@ pub fn join(pid: u16) -> Option<i64> {
 /// Stage E4c2: drive the scheduler until no thread of `pid` is live, one
 /// live thread at a time (each wait is `drive_until_dead`'s, with its
 /// budgets). False if a wait gave up. Bounded: a process holds at most 8
-/// threads, and the loop gives up after `2 * MAX_THREADS` rounds.
+/// threads, and the loop gives up after `2 * MAX_THREADS` rounds. Stage
+/// E6a: the target is chosen by the pure `next_live_thread_target`.
 fn drive_until_all_dead(pid: u16) -> bool {
     for _ in 0..2 * MAX_THREADS {
         let next = {
             let mut sg = lock_sched();
-            (1..MAX_THREADS as u16).find(|&s| {
-                let t = &threads(&mut sg)[s as usize];
-                rules::is_live_thread(t.present, t.pid == pid, t.state.is_dead())
-            }).map(|s| (s, threads(&mut sg)[s as usize].generation))
+            let mut slots = [(rules::ThreadView::default(), 0u32); MAX_THREADS];
+            for (s, slot) in slots.iter_mut().enumerate().skip(1) {
+                let t = &threads(&mut sg)[s];
+                let view = rules::ThreadView { present: t.present, pid_matches: t.pid == pid, dead: t.state.is_dead(),
+                                               ..rules::ThreadView::default() };
+                *slot = (view, t.generation);
+            }
+            rules::next_live_thread_target(&slots)
         };
         let Some((s, generation)) = next else { return true };
         if !drive_until_dead(s, generation) {
@@ -7149,6 +7160,46 @@ pub(crate) fn put_retired_stack_locked(sg: &mut SchedGuard, pid: u16, slot_tid: 
     }
     p.thread_stacks[i] = Some(record);
     true
+}
+
+/// Stage E6a (NOTE-B), under G1 of a spawn (`sched.runq`) that will need a
+/// fresh run of `need_frames`: retired records of the process's other slots
+/// leave it until the fresh run fits the retained-stack quota, so a spawn
+/// refused after Phase 1.5 can hand its run back instead of orphaning it.
+/// Clean records (`RetiredMapped`, no owner) go first, then the ones a
+/// failed unmap or a pending flush left. The spawn reclaims them in Phase
+/// 1.5 before it allocates and hands back under G2 any it could not
+/// reclaim; meanwhile the group refuses the process's other spawns
+/// (`Table::set_evicting`). Returns the mask of the stack indexes taken.
+pub(crate) fn take_evict_stacks_locked(sg: &mut SchedGuard, pid: u16, slot_tid: u16, need_frames: u64,
+                                       out: &mut crate::thread_kernel::EvictBatch) -> u8 {
+    let Some(own) = stack_index(slot_tid) else { return 0 };
+    let p = &mut table(sg)[pid as usize];
+    if !p.present {
+        return 0;
+    }
+    let mut retained = p.thread_stacks.iter().flatten()
+        .filter(|r| r.state != rules::StackSlotState::Live)
+        .fold(0u64, |n, r| n.saturating_add(r.run_pages));
+    let (mut mask, mut n) = (0u8, 0usize);
+    for clean in [true, false] {
+        for j in 0..p.thread_stacks.len() {
+            if retained.saturating_add(need_frames) <= RETAINED_STACK_FRAMES_MAX || n == out.len() {
+                return mask;
+            }
+            let Some(r) = p.thread_stacks[j] else { continue };
+            let reusable = r.state == rules::StackSlotState::RetiredMapped && r.owner_tid == 0;
+            if j == own || r.state == rules::StackSlotState::Live || reusable != clean {
+                continue;
+            }
+            p.thread_stacks[j] = None;
+            out[n] = Some(r);
+            n += 1;
+            mask |= 1u8 << j;
+            retained = retained.saturating_sub(r.run_pages);
+        }
+    }
+    mask
 }
 
 /// Stage E5b: frames of retired thread stacks one process may keep between

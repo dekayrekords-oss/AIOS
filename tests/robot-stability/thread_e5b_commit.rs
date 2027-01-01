@@ -1458,7 +1458,8 @@ fn test_e5b_slot_reuse_generation_guard() {
     // proc.rs (S1).
     let code = code_only(PROC);
     let gone = between(&code, "fn thread_gone_locked(sg: &mut SchedGuard, tid: u16, generation: u32) -> bool {", "\n}\n");
-    once(gone, "!t.present || t.generation != generation || t.state.is_dead()");
+    // Stage E6a: the decision is the pure `thread_gone_decision`.
+    once(gone, "rules::thread_gone_decision(t.present, t.generation, generation, t.state.is_dead())");
     let waits = ["fn wait_kill_finalized(tid: u16, generation: u32) -> bool {", "fn wait_not_resident(tid: u16, generation: u32) -> bool {",
                  "fn drive_until_dead(tid: u16, generation: u32) -> bool {"];
     for head in waits {
@@ -1503,7 +1504,9 @@ fn test_e5b_d6_unmap_stuck_record_never_reused_for_a_live_child() {
     once(&stack, "pub const NOT_REUSABLE: u16 = u16::MAX;");
     assert_eq!(stack.matches("not_reusable(record)").count(), 2, "walk mismatch and stuck in reclaim_retired");
     once(&stack, "owner_tid: NOT_REUSABLE,\n                ..record(crate::thread_proc::StackSlotState::RetiredMapped, USER_GUARD_PAGES + pages)");
-    once(GLUE, "TakeRetired::Record(record) if record.state == StackSlotState::RetiredMapped && record.owner_tid == 0\n            && record.stack_pages == pages => {");
+    // Stage E6a: Branch A's test is `reusable`, shared with the G1 eviction.
+    once(GLUE, "TakeRetired::Record(record) if reusable(record, pages) => {");
+    once(GLUE, "    record.state == StackSlotState::RetiredMapped && record.owner_tid == 0 && record.stack_pages == pages\n");
     println!("STAGEE5B_D6 stuck=1 tainted_owner={tainted_owner} reused={reused} reclaimed={reclaimed} child_fresh=1 frames_out={frames_out}");
 }
 

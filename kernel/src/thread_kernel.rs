@@ -33,6 +33,13 @@
 //! - Stage E4a: with no CPU policy a thread exit (44), thread-self (45) or
 //!   set-TLS (46) opens the group without a budget, as before Stage E2; a
 //!   spawn (43) is refused (Unavailable), group or not.
+//! - Stage E6a (NOTE-B): a spawn that will allocate a fresh stack takes, under
+//!   G1, retired records of the process's other slots until the fresh run
+//!   fits the retained-stack quota, and marks its group evicting (the
+//!   process's other spawns are refused Unavailable meanwhile, a transient
+//!   refusal like Busy). Phase 1.5 reclaims them before it allocates; G2
+//!   clears the mark and hands back any it could not reclaim, and a refused
+//!   hand-back is released after G2 like the slot's own.
 #![cfg(thread_words)]
 
 use crate::sched_model::cpu_budget::Limit;
@@ -145,6 +152,15 @@ pub trait Kernel {
     /// Under G2 only, while the reservation still owns the slot: hand a
     /// retired record back to the process. `false`: the slot was taken.
     fn put_retired_stack(guard: &mut Self::Guard, pid: u16, slot_tid: u16, record: ThreadStackRecord, fresh: bool) -> bool;
+    /// Stage E6a (NOTE-B), under G1 only, for a spawn on `slot_tid` that
+    /// will allocate a run of `need_frames`: retired records of the other
+    /// slots leave the process into `out` until the run fits the quota.
+    /// Returns the mask of the stack indexes taken (0: none). The default
+    /// takes nothing.
+    fn take_evict_stacks(_guard: &mut Self::Guard, _pid: u16, _slot_tid: u16, _need_frames: u64,
+                         _out: &mut EvictBatch) -> u8 {
+        0
+    }
     /// Phase 1.5: a run of `1 + pages` frames (the first is the guard's).
     /// `None`: out of memory.
     fn alloc_stack_frames(&mut self, pages: u64) -> Option<u64>;
@@ -217,6 +233,17 @@ pub enum TakeRetired {
     LiveInvariant,
 }
 
+/// Stage E6a: the retired records one spawn took from the process's other
+/// slots (at most every slot but its own).
+pub const EVICT_MAX: usize = policy::MAX_SPAWNED_STACKS - 1;
+pub type EvictBatch = [Option<ThreadStackRecord>; EVICT_MAX];
+
+/// Branch A (Stage E5b, D6; shared with the G1 eviction in Stage E6a): a
+/// retired run known to be whole, owned by no thread, of the same size.
+fn reusable(record: ThreadStackRecord, pages: u64) -> bool {
+    record.state == StackSlotState::RetiredMapped && record.owner_tid == 0 && record.stack_pages == pages
+}
+
 /// What Phase 1.5 leaves for G2 (Stage E5a).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Stack {
@@ -228,6 +255,10 @@ enum Stack {
     Oom,
     /// Branch B refused: the record goes back unchanged, refused Unavailable.
     ReclaimFailed(ThreadStackRecord),
+    /// Stage E6a: the reclaim of an evicted record was refused. Nothing was
+    /// allocated; this slot's record (if any) and every evicted record left
+    /// go back, refused Unavailable.
+    EvictFailed(Option<ThreadStackRecord>),
     /// F2: the frames are freed, or held by a pending-flush record.
     MapFailed(Option<ThreadStackRecord>),
     /// Branch C: allocated, zeroed and mapped.
@@ -240,8 +271,9 @@ impl Stack {
     /// The record G2 hands back to the process, if any.
     fn retired(self) -> Option<ThreadStackRecord> {
         match self {
-            Stack::ReclaimFailed(r) | Stack::MapFailed(Some(r)) | Stack::FreshMapped(r) | Stack::Reused(r) => Some(r),
-            Stack::Nothing | Stack::LiveInvariant | Stack::Oom | Stack::MapFailed(None) => None,
+            Stack::ReclaimFailed(r) | Stack::EvictFailed(Some(r)) | Stack::MapFailed(Some(r)) | Stack::FreshMapped(r)
+            | Stack::Reused(r) => Some(r),
+            Stack::Nothing | Stack::LiveInvariant | Stack::Oom | Stack::EvictFailed(None) | Stack::MapFailed(None) => None,
         }
     }
     /// Stage E5b-r2: frames this spawn allocated, the only run the retained
@@ -252,7 +284,7 @@ impl Stack {
     /// A refusal that is not the rollback's own.
     fn fault(self) -> Option<Fault> {
         match self {
-            Stack::LiveInvariant | Stack::ReclaimFailed(_) => Some(Fault::Unavailable),
+            Stack::LiveInvariant | Stack::ReclaimFailed(_) | Stack::EvictFailed(_) => Some(Fault::Unavailable),
             _ => None,
         }
     }
@@ -261,23 +293,39 @@ impl Stack {
 /// Phase 1.5 (Stage E5a): no guard, the pin held. Branch A reuses a retired
 /// stack of the same size; Branch B gives any other retired record back
 /// first, and a refusal there allocates nothing; Branch C allocates, zeroes
-/// and maps a fresh stack, and a refused map is undone here.
-fn prepare_stack<K: Kernel>(k: &mut K, pin: &K::Pin, pid: u16, slot_tid: u16, pages: u64, retired: TakeRetired) -> Stack {
-    match retired {
+/// and maps a fresh stack, and a refused map is undone here. Stage E6a: the
+/// records G1 evicted are given back before this slot's, in the same loop;
+/// a refused one stops it, and whatever is left goes back in G2.
+fn prepare_stack<K: Kernel>(k: &mut K, pin: &K::Pin, pid: u16, slot_tid: u16, pages: u64, retired: TakeRetired,
+                            evict: &mut EvictBatch) -> Stack {
+    let mut slot_rec = match retired {
         TakeRetired::LiveInvariant => return Stack::LiveInvariant,
         // Stage E5b (D6): only a run known to be whole is reused; a record
         // left by a failed unmap carries a nonzero owner and is reclaimed.
-        TakeRetired::Record(record) if record.state == StackSlotState::RetiredMapped && record.owner_tid == 0
-            && record.stack_pages == pages => {
+        TakeRetired::Record(record) if reusable(record, pages) => {
             k.zero_stack_frames(record.run_base, pages);
             return Stack::Reused(record);
         }
-        TakeRetired::Record(record) => {
-            if let Err(still) = k.reclaim_retired_stack(pin, pid, record) {
-                return Stack::ReclaimFailed(still);
+        TakeRetired::Record(record) => Some(record),
+        TakeRetired::Empty => None,
+    };
+    let mut failed = false;
+    for item in evict.iter_mut().chain(core::iter::once(&mut slot_rec)) {
+        let Some(record) = *item else { continue };
+        match k.reclaim_retired_stack(pin, pid, record) {
+            Ok(()) => *item = None,
+            Err(still) => {
+                *item = Some(still);
+                failed = true;
+                break;
             }
         }
-        TakeRetired::Empty => {}
+    }
+    if failed {
+        return match slot_rec {
+            Some(still) if evict.iter().all(Option::is_none) => Stack::ReclaimFailed(still),
+            rest => Stack::EvictFailed(rest),
+        };
     }
     let Some(run_base) = k.alloc_stack_frames(pages) else { return Stack::Oom };
     k.zero_stack_frames(run_base, pages);
@@ -306,13 +354,15 @@ pub enum Done {
 
 /// A spawn as G1 planned it (Stage E5a/E5b): its slot, the reserved child,
 /// the control word (user, physical) of a joinable child, and the retired
-/// stack record taken from the slot.
+/// stack record taken from the slot. Stage E6a: whether it took records of
+/// other slots and marked its group evicting.
 #[derive(Clone, Copy)]
 struct Plan {
     slot_tid: u16,
     start: Start,
     control: Option<(u64, u64)>,
     retired: TakeRetired,
+    evicting: bool,
 }
 
 /// Stage E5b: the walk still maps the control word at `va` to `phys`, user
@@ -392,6 +442,9 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
         let result = match open_group(table, who, policy) {
             // A spawn never runs without a process CPU policy, group or not.
             Ok(_) if policy.is_none() && frame.rax == THREAD_SPAWN => Err(Fault::Unavailable),
+            // Stage E6a: another spawn of the process is reclaiming the
+            // stacks it evicted; a transient refusal.
+            Ok(_) if frame.rax == THREAD_SPAWN && table.is_evicting(who.pid, who.pid_generation) => Err(Fault::Unavailable),
             Ok(_) => {
                 exit_op = table.retain_exit(who, frame);
                 let result = table.trap(who, frame, fetched, &scratch, &walk);
@@ -427,17 +480,34 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
     // Stage E5a: a spawn's slot and size, and the retired stack record of
     // that slot, taken under G1. Stage E5b: with the child's CPUs and its
     // control word (the address the copied descriptor names, the physical
-    // word the group pinned).
+    // word the group pinned). Stage E6a: a spawn that will allocate takes
+    // records of other slots until its run fits the quota, and marks its
+    // group evicting.
+    let mut evict: EvictBatch = [None; EVICT_MAX];
     let plan = match step {
         Ok(Route::Commit(reservation)) => match K::threads(&mut g1).reserved(who.pid, reservation) {
             Ok((start, control)) => {
                 let slot_tid = policy::unpack_tid(start.id.raw());
-                Some(Plan {
+                let mut plan = Plan {
                     slot_tid,
                     start,
                     control: control.map(|phys| (spawn_control_va(fetched, &scratch), phys)),
                     retired: K::take_retired_stack(&mut g1, who.pid, slot_tid),
-                })
+                    evicting: false,
+                };
+                let fresh = match plan.retired {
+                    TakeRetired::Record(record) => !reusable(record, start.pages),
+                    TakeRetired::Empty => true,
+                    TakeRetired::LiveInvariant => false,
+                };
+                if fresh {
+                    let mask = K::take_evict_stacks(&mut g1, who.pid, slot_tid, 1 + start.pages, &mut evict);
+                    if mask != 0 {
+                        K::threads(&mut g1).set_evicting(who.pid, who.pid_generation, mask);
+                        plan.evicting = true;
+                    }
+                }
+                Some(plan)
             }
             Err(_) => None,
         },
@@ -483,7 +553,7 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
         Route::Commit(reservation) => {
             // Phase 1.5: no guard, the pin held.
             let stack = match (plan, pin.as_ref()) {
-                (Some(plan), Some(p)) => prepare_stack(k, p, who.pid, plan.slot_tid, plan.start.pages, plan.retired),
+                (Some(plan), Some(p)) => prepare_stack(k, p, who.pid, plan.slot_tid, plan.start.pages, plan.retired, &mut evict),
                 (Some(Plan { retired: TakeRetired::Record(record), .. }), None) => Stack::ReclaimFailed(record),
                 _ => Stack::Nothing,
             };
@@ -494,7 +564,9 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
             // the stack back to the process while the reservation still owns
             // its slot and commits `NoFrame`, or `MapFailed` after a refused
             // map. A refused hand-back keeps the record for after G2 and
-            // refuses the spawn Stale.
+            // refuses the spawn Stale. Stage E6a: G2 clears the evicting mark
+            // and hands back every evicted record Phase 1.5 did not reclaim
+            // (uncharged); a refused one stays in `evict` for after G2.
             let mut g2 = k.lock();
             let (done, orphan) = {
                 let ready = match (plan, stack) {
@@ -547,7 +619,18 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
                     }
                     _ => None,
                 };
-                let done = match (spawned, orphan, stack.fault(), bound, committed) {
+                if plan.is_some_and(|p| p.evicting) {
+                    K::threads(&mut g2).set_evicting(who.pid, who.pid_generation, 0);
+                }
+                for slot in evict.iter_mut() {
+                    if let Some(record) = *slot {
+                        if K::put_retired_stack(&mut g2, who.pid, record.slot_tid, record, false) {
+                            *slot = None;
+                        }
+                    }
+                }
+                let held = orphan.or(evict.iter().flatten().next().copied());
+                let done = match (spawned, held, stack.fault(), bound, committed) {
                     (Some(id), _, _, _, _) => Done::Return(id),
                     (None, Some(_), _, _, _) => Done::Refused(Fault::Stale),
                     (None, None, Some(fault), _, _) => Done::Refused(fault),
@@ -558,8 +641,10 @@ pub fn run<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> Done {
                 (done, orphan)
             };
             drop(g2);
-            // No guard, the pin still held: an orphan is reclaimed or counted.
-            if let Some(record) = orphan {
+            // No guard, the pin still held: an orphan (this slot's record or
+            // an evicted one whose hand-back was refused) is reclaimed or
+            // counted.
+            for record in evict.into_iter().chain(core::iter::once(orphan)).flatten() {
                 k.release_orphan_stack(pin.as_ref(), who.pid, record);
             }
             drop(pin);
@@ -597,7 +682,7 @@ pub fn call<K: Kernel>(k: &mut K, frame: &SyscallFrame) -> u64 {
 
 #[cfg(target_os = "uefi")]
 pub(crate) mod live {
-    use super::{call, Caller, Kernel, Leaf, Threads, SLOTS};
+    use super::{call, Caller, EvictBatch, Kernel, Leaf, Threads, SLOTS};
     use crate::proc::{self, AspacePin, SchedGuard};
     use crate::syscall::SyscallFrame;
     use crate::thread_adapter::Table;
@@ -656,6 +741,9 @@ pub(crate) mod live {
         }
         fn put_retired_stack(guard: &mut SchedGuard, pid: u16, slot_tid: u16, record: ThreadStackRecord, fresh: bool) -> bool {
             proc::put_retired_stack_locked(guard, pid, slot_tid, record, fresh)
+        }
+        fn take_evict_stacks(guard: &mut SchedGuard, pid: u16, slot_tid: u16, need_frames: u64, out: &mut EvictBatch) -> u8 {
+            proc::take_evict_stacks_locked(guard, pid, slot_tid, need_frames, out)
         }
         fn alloc_stack_frames(&mut self, pages: u64) -> Option<u64> {
             ThreadStack::allocate(pages)

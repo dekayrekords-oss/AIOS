@@ -293,10 +293,13 @@ fn test_e4c2_terminate_kill_join_reap_multi_thread_guard() {
     ]);
     assert!(!join.contains("drive_until_dead(tid)"));
     let all = body(&code, "fn drive_until_all_dead(pid: u16) -> bool {");
+    // Stage E6a: the target (a live thread and its slot's generation) is
+    // chosen by the pure `next_live_thread_target`.
     in_order(all, &[
         "for _ in 0..2 * MAX_THREADS {",
-        "rules::is_live_thread(t.present, t.pid == pid, t.state.is_dead())",
-        "}).map(|s| (s, threads(&mut sg)[s as usize].generation))",
+        "let view = rules::ThreadView { present: t.present, pid_matches: t.pid == pid, dead: t.state.is_dead(),",
+        "*slot = (view, t.generation);",
+        "rules::next_live_thread_target(&slots)",
         "let Some((s, generation)) = next else { return true };",
         "if !drive_until_dead(s, generation) {\n            return false;",
     ]);

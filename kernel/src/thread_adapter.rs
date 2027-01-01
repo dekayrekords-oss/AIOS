@@ -149,6 +149,10 @@ struct Member {
 
 struct Entry<E: Endpoint> {
     pid: u16,
+    /// Stage E6a: the stack indexes a spawn of this generation took out of
+    /// the process to reclaim before it allocates; 0 when none. While it is
+    /// not 0 the process's other spawns are refused.
+    evicting_mask: u8,
     generation: u32,
     group: Group<E>,
     /// Kernel thread bound to each group slot, indexed like the group.
@@ -343,7 +347,7 @@ impl<E: Endpoint, const N: usize> Table<E, N> {
         let owner = group.owner();
         let mut members = [None; MEMBERS];
         members[0] = Some(Member { tid: who.tid, generation: who.tid_generation, id: owner, control: None });
-        self.slots[i] = Some(Entry { pid: who.pid, generation: who.pid_generation, group, members });
+        self.slots[i] = Some(Entry { pid: who.pid, evicting_mask: 0, generation: who.pid_generation, group, members });
         Ok(owner)
     }
 
@@ -469,6 +473,21 @@ impl<E: Endpoint, const N: usize> Table<E, N> {
             }
         }
         acked
+    }
+
+    /// Stage E6a: record the stack indexes a spawn of exactly this process
+    /// generation is reclaiming (`mask`), or clear them (0). No such group:
+    /// nothing changes.
+    pub fn set_evicting(&mut self, pid: u16, generation: u32, mask: u8) {
+        if let Some(e) = self.entry_mut(pid).filter(|e| e.generation == generation) {
+            e.evicting_mask = mask;
+        }
+    }
+
+    /// Stage E6a: a spawn of exactly this process generation is reclaiming
+    /// stacks it took from the process's other slots.
+    pub fn is_evicting(&self, pid: u16, generation: u32) -> bool {
+        self.entry(pid).is_some_and(|e| e.generation == generation && e.evicting_mask != 0)
     }
 
     /// Seal the group of exactly this process generation. `false` when the

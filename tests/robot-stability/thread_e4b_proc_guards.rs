@@ -356,8 +356,10 @@ fn test_e4b_proc_fields_and_spawn_inits_guard() {
     // the thread exit stashes its operation and member (4 -> 5 each).
     // Stage E5b-r2: the spawn checks the child's record index is empty
     // (thread_stacks 17 -> 18), and a killed sibling hands back any stash
-    // (exit_group_op/id 5 -> 6 each).
-    for (name, count) in [("live_threads", 20), ("thread_stacks", 18), ("exit_group_op", 6), ("exit_group_id", 6), ("NO_THREAD_STACKS", 4)] {
+    // (exit_group_op/id 5 -> 6 each). Stage E6a: the spawn's eviction
+    // (`take_evict_stacks_locked`) sums, scans, reads and clears the other
+    // slots' records (thread_stacks 18 -> 22).
+    for (name, count) in [("live_threads", 20), ("thread_stacks", 22), ("exit_group_op", 6), ("exit_group_id", 6), ("NO_THREAD_STACKS", 4)] {
         assert_eq!(code.matches(name).count(), count, "`{name}`");
     }
     let reap = between(PROC, "\nfn reap_checked(pid: u16, owner: Option<u64>) -> Option<i64> {", "\n}\n");
