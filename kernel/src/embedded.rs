@@ -94,6 +94,22 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
             return Some(bytes);
         }
     }
+    extra(name)
+}
+
+// Stage E6b: the guest battery's thread program. It is kept out of
+// `PROGRAMS`, so the listed inventory is unchanged, and it is present only
+// when `kernel/build.rs` found its ELF and set `cfg(thread_smoke_image)`.
+#[cfg(thread_smoke_image)]
+static THREAD_SMOKE: &[u8] = include_bytes!("../embedded/thread_smoke");
+
+#[cfg(thread_smoke_image)]
+fn extra(name: &str) -> Option<&'static [u8]> {
+    (name == "thread_smoke").then_some(THREAD_SMOKE)
+}
+
+#[cfg(not(thread_smoke_image))]
+fn extra(_name: &str) -> Option<&'static [u8]> {
     None
 }
 

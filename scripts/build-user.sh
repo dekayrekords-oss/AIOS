@@ -115,6 +115,18 @@ esac
 # why this lane rebuilds and commits them rather than trusting a copy.
 export CARGO_BUILD_RUSTFLAGS="-C panic=abort -C relocation-model=static -C opt-level=3 --remap-path-prefix=${ROOT}=/aios"
 
+# Stage E6b: the thread_smoke guest program is not committed as a blob. It is
+# built and installed only when AIOS_THREAD_SMOKE=1, as the CI guest job sets.
+# Installed, it is an untracked kernel/embedded/thread_smoke, which the embedded
+# inventory of tests/robot-stability refuses; delete it before running those.
+# Without it the kernel's thread.* cases SKIP ("thread_smoke not embedded").
+THREAD_SMOKE_PKG=""
+THREAD_SMOKE_ELF=""
+if [ "${AIOS_THREAD_SMOKE:-0}" = 1 ]; then
+    THREAD_SMOKE_PKG="-p thread_smoke"
+    THREAD_SMOKE_ELF="thread_smoke"
+fi
+
 cargo build \
     -p bad_kernel_read \
     -p bad_kernel_write \
@@ -151,11 +163,12 @@ cargo build \
     -p syscall_safe \
     -p syscall_second_page \
     -p syscall_unmapped \
+    $THREAD_SMOKE_PKG \
     -p userlib \
     --target x86_64-unknown-none --release --target-dir "$TARGET_DIR"
 
 OUT="$TARGET_DIR/x86_64-unknown-none/release"
-for p in hello irq_probe primes echo entry_gprs badcap bus_pub bus_registry bus_sub m1_ai_worker m1_rt_ctrl m2_llm_worker llm_bridge world_projector bad_kernel_read bad_kernel_write bad_pointer bad_pointer_write bad_syscall privileged_instruction divide_by_zero invalid_opcode noncanonical_pointer nx_execution ro_text_write syscall_safe syscall_null syscall_unmapped syscall_second_page syscall_ro_write syscall_bad_rsp schedtask imgfilter; do
+for p in hello irq_probe primes echo entry_gprs badcap bus_pub bus_registry bus_sub m1_ai_worker m1_rt_ctrl m2_llm_worker llm_bridge world_projector bad_kernel_read bad_kernel_write bad_pointer bad_pointer_write bad_syscall privileged_instruction divide_by_zero invalid_opcode noncanonical_pointer nx_execution ro_text_write syscall_safe syscall_null syscall_unmapped syscall_second_page syscall_ro_write syscall_bad_rsp schedtask imgfilter $THREAD_SMOKE_ELF; do
     [ -f "$OUT/$p" ] || { echo "error: user/$p did not produce an ELF" >&2; exit 1; }
     if ! cmp -s "$OUT/$p" "$ROOT/kernel/embedded/$p"; then
         cp -f "$OUT/$p" "$ROOT/kernel/embedded/$p"
