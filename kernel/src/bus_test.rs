@@ -44,8 +44,12 @@ impl Outcome {
             detail: why,
         }
     }
-    fn report(&self) {
-        crate::kprintln!("[TEST:BEGIN] {}", self.name);
+    /// `begun`: the name `run_all` already opened with `[TEST:BEGIN]` before
+    /// this test's body ran. Only a matching name skips the BEGIN here.
+    fn report(&self, begun: Option<&'static str>) {
+        if begun != Some(self.name) {
+            crate::kprintln!("[TEST:BEGIN] {}", self.name);
+        }
         if self.skip {
             crate::kprintln!("[TEST:SKIP] {} reason=\"{}\"", self.name, self.detail);
         } else if self.ok {
@@ -58,8 +62,10 @@ impl Outcome {
 
 pub fn run_all() -> (u32, u32, u32) {
     let (mut passed, mut failed, mut skipped) = (0u32, 0u32, 0u32);
+    // Set just before a test whose body must run inside its own window.
+    let begun: core::cell::Cell<Option<&'static str>> = core::cell::Cell::new(None);
     let mut run = |o: Outcome| {
-        o.report();
+        o.report(begun.take());
         if o.skip {
             skipped += 1;
         } else if o.ok {
@@ -91,8 +97,16 @@ pub fn run_all() -> (u32, u32, u32) {
     run(test_shm_handle_rejects_high_alias());
     run(test_shm_info_reports_kernel_size());
     run(test_shm_info_requires_read());
+    // These two children each print one half of an M1 record alone
+    // (`m1: ai_inferences=N`, or `m1: rt_ctrl ticks=...`). The test is opened
+    // before the body, so that half falls inside its own window instead of
+    // being read as a standalone bare-metal capture cut by the next marker.
+    crate::kprintln!("[TEST:BEGIN] m1.ai_worker_coexist");
+    begun.set(Some("m1.ai_worker_coexist"));
     run(test_m1_ai_worker_coexist());
     run(test_m1_ai_worker_rogue_write());
+    crate::kprintln!("[TEST:BEGIN] m1.rt_ctrl_standalone");
+    begun.set(Some("m1.rt_ctrl_standalone"));
     run(test_m1_rt_ctrl_standalone());
     run(test_m1_rt_ctrl_coexist_with_ai_worker());
     run(test_m2_llm_request_response());
