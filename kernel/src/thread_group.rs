@@ -400,7 +400,7 @@ impl<E: Endpoint> Group<E> {
             me.waiting=None;
             true
         });
-        assert_eq!(woke,1);
+        assert!(woke == 1, "a published waiter wakes exactly once");
         self.counts.wakes += woke;
     }
 
@@ -434,8 +434,10 @@ impl<E: Endpoint> Group<E> {
         for i in 0..COUNT {
             if let Some(t) = self.slots[i] {
                 if let Some((id, state)) = t.waiting {
-                    self.stop_wait(Park(t.id(), id, state.gen), CompletionEvent::Kill)
-                        .expect("registered waiter has exactly one queue entry");
+                    // A static message: the panic line prints plain strings only.
+                    if self.stop_wait(Park(t.id(), id, state.gen), CompletionEvent::Kill).is_err() {
+                        panic!("registered waiter has exactly one queue entry");
+                    }
                 }
             }
         }

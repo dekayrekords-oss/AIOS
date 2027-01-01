@@ -303,12 +303,10 @@ pub fn paint_fatal_refusal_bytes(bytes: &[u8]) {
     );
 }
 
-/// Paint a bounded kernel panic diagnostic once in `K` phase after UART emission.
-pub fn paint_fatal_panic(info: &core::panic::PanicInfo<'_>) {
-    let mut buf = [0u8; refusal::MAX_MESSAGE_BYTES + 1];
-    let used = refusal::format_bounded(&mut buf, format_args!("!! KERNEL PANIC: {info}"));
-    paint_fatal_refusal_bytes(&buf[..used]);
-}
+// The panic line (painted by the panic handler through
+// `paint_fatal_refusal_bytes`) is one byte longer than the screen's message
+// limit, so a line that does not fit is still marked as truncated.
+const _: () = assert!(crate::panic_line::PANIC_LINE_BYTES == refusal::MAX_MESSAGE_BYTES + 1);
 
 /// Paint a bounded fatal kernel exception once in `K` phase when safe to touch MMIO.
 pub fn paint_fatal_exception(vector: u64, cr2: u64, args: core::fmt::Arguments<'_>) {

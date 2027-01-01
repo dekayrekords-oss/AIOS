@@ -319,6 +319,32 @@ pub(crate) fn pump(bytes: &[u8]) {
     }
 }
 
+/// `pump` for the panic line: the port rules and tallies of `write_byte`, but
+/// an owed refusal notice stays owed (writing it formats, and the panic path
+/// formats nothing). Called only while the console is held.
+pub(crate) fn pump_fatal(bytes: &[u8]) {
+    for &byte in bytes {
+        if byte == b'\n' {
+            write_byte_fatal(b'\r');
+        }
+        write_byte_fatal(byte);
+    }
+}
+
+fn write_byte_fatal(byte: u8) {
+    if serial_probe::port_absent(SERIAL_PORT.load(Ordering::Relaxed)) {
+        record_absent_loss();
+        return;
+    }
+    if !transmitter_ready() {
+        record_refusal();
+        return;
+    }
+    out_u8(THR, byte);
+    TX_AT_LINE_START.store(byte == b'\n', Ordering::Relaxed);
+    crate::logger::witness_push(byte);
+}
+
 pub fn write_str(s: &str) {
     // One lock around the whole string. Callers that already built a line
     // (the logger) pump directly so the lock is not taken twice.

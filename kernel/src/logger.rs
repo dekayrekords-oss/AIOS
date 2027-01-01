@@ -584,6 +584,20 @@ pub(crate) fn emit_fatal(args: fmt::Arguments<'_>) {
     print_with_admission(args, terminal::Admission::Fatal);
 }
 
+/// Emit the pre-rendered panic line (and a newline) with the same bounded
+/// takeover permission as `emit_fatal`, for this call only. Nothing here
+/// formats: the serial bytes go out through `serial::pump_fatal`, which leaves
+/// an owed transmit-refusal notice owed instead of formatting it.
+pub(crate) fn emit_fatal_bytes(line: &[u8]) {
+    let guard = lock_console(terminal::Admission::Fatal);
+    if !guard.silent {
+        crate::arch::x86_64::serial::pump_fatal(line);
+        crate::arch::x86_64::serial::pump_fatal(b"\n");
+        crate::input::mirror::write_bytes(line);
+        crate::input::mirror::write_bytes(b"\n");
+    }
+}
+
 /// Direct ordinary formatting helper used by `kprintln!`.
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments<'_>) {
