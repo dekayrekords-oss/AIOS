@@ -15,6 +15,8 @@
 //!   (`robot/ctrl/telemetry`, Kind 2 16-slot ring).
 //! - Prints parseable exit statistics (`misses`, `min_jitter_ns`, `p50_jitter_ns`,
 //!   `p99_jitter_ns`, `max_jitter_ns`, `vetoes`, `stale_fallbacks`, `torn`).
+//! - Between scenario decisions, publish a zero-velocity hold every release.
+//!   The simulation's 16-step trace and the command-grid counts are distinct.
 //! - The opt-in trace mode exports only scripted telemetry after the timed loop.
 
 use aios_bus::m1::{
@@ -39,7 +41,7 @@ use userlib::{out, sleep_ticks, write, SHM_PROT_READ, SHM_PROT_RW};
 
 mod timing;
 mod trace;
-use timing::{Release, Totals, PERIOD_NS as RT_PERIOD_NS};
+use timing::{wait_release, Grid, Totals, PERIOD_NS as RT_PERIOD_NS};
 const PLANT_DT_MS: i64 = 2;
 const STALL_HOLD_CYCLES_PER_TICK: u32 = 4;
 const MAX_WAIT_CYCLES_PER_TICK: u32 = 4_000;
@@ -51,7 +53,7 @@ const _: () = {
     assert!(DEFAULT_DEADLINE_NS == trace::WORK_LIMIT_NS);
 };
 
-/// Recheck after early wakes. The caller advances the absolute schedule.
+/// Post-loop serial quiet window only. There is no reason to spin here.
 fn wait_until(target_ns: u64) -> u64 {
     loop {
         let now = clock_ns();
@@ -91,6 +93,7 @@ fn parse_u64(s: &str) -> Option<u64> {
 
 #[derive(Clone, Copy)]
 struct LoopStats {
+    grid: Grid,
     timing: Totals,
     first_due_ns: u64,
     waits_by_tick: [u32; TICK_DONE as usize],
@@ -146,7 +149,25 @@ fn push_u64(buf: &mut [u8], pos: &mut usize, mut val: u64) {
     push_bytes(buf, pos, &digits[i..]);
 }
 
+struct ActiveGrid {
+    measured: Grid,
+    complete: bool,
+}
+
+impl Drop for ActiveGrid {
+    fn drop(&mut self) {
+        if !self.complete {
+            // On a returned error retain prior completed slots, explicitly
+            // labelled partial. Do not replace the original error status.
+            let _ = trace::print_grid(&self.measured, false, |b| write(1, b) == b.len() as i64);
+        }
+    }
+}
+
 fn print_stats(stats: &LoopStats) -> bool {
+    if !trace::print_grid(&stats.grid, true, |bytes| write(1, bytes) == bytes.len() as i64) {
+        return false;
+    }
     // Format into a single stack buffer and emit in one `SYS_WRITE` call so the
     // stat line is atomic under the kernel serial lock on SMP runs.
     let mut buf = [0u8; 256];
@@ -294,10 +315,18 @@ where
     let first_due_ns = next_target_ns;
     let mut waits_by_tick = [0u32; TICK_DONE as usize];
     let mut timing = Totals::default();
+    let mut active = ActiveGrid { measured: Grid::default(), complete: false };
+    let grid = &mut active.measured;
 
     while plant_tick < TICK_DONE {
-        let wakeup_ns = wait_until(next_target_ns);
-        let release = Release::at(next_target_ns, wakeup_ns).ok_or(17isize)?;
+        let release = wait_release(
+            next_target_ns,
+            clock_ns,
+            || sleep_ticks(1),
+            core::hint::spin_loop,
+        )
+        .ok_or(17isize)?;
+        let wakeup_ns = release.wake_ns;
         next_target_ns = release.next_ns;
         feed_standalone(plant_tick, &plant, wakeup_ns)?;
 
@@ -305,6 +334,7 @@ where
             .latest(wakeup_ns, &mut advisor_buf)
             .map_err(|_| 8isize)?;
 
+        let advisor_trace = sample.info().map_or(0, |info| info.trace_id);
         let in_stall_window = plant_tick >= TICK_UNSAFE_END && plant_tick < TICK_STALL_END;
         let commit_decision: Option<(i64, bool, bool, u64)> = if in_stall_window {
             match sample {
@@ -346,13 +376,34 @@ where
             }
         };
 
-        let Some((v_safe, vetoed, stale_fallback, trace_id)) = commit_decision else {
+        // A missing or unmatched advisor reply cannot leave the previous
+        // motion command active. The fixture advances only on a decision.
+        // Zero is within the nonnegative CBF speed limit, even at d_min.
+        let hold = commit_decision.is_none();
+        let (v_safe, vetoed, stale_fallback, trace_id) =
+            commit_decision.unwrap_or((0, false, true, advisor_trace));
+        let jitter_ns = release.wake_lateness_ns();
+        let cmd = ControlCmd {
+            tick: plant_tick,
+            applied_vel_mm_s: v_safe,
+            vetoed: u8::from(vetoed),
+            stale_fallback: u8::from(stale_fallback),
+            _pad: [0u8; 6],
+            loop_jitter_ns: jitter_ns,
+        };
+        // Publish the command before computing the next simulated state.
+        // Measure completion after the actual bus write and wake syscall.
+        publish_cmd(cmd_pub, &cmd, clock_ns(), trace_id)?;
+        let publish_ns = clock_ns();
+        if hold {
             timing.record(release, None).ok_or(17isize)?;
+            grid.finish_slot(release, publish_ns, clock_ns(), plant_tick, true)
+                .ok_or(17isize)?;
             if wait_cycles > MAX_WAIT_CYCLES_PER_TICK {
                 return Err(7);
             }
             continue;
-        };
+        }
         waits_by_tick[plant_tick as usize] = wait_cycles;
         wait_cycles = 0;
         stale_cycles = 0;
@@ -366,18 +417,6 @@ where
         );
         publish_plant(plant_pub, &next_plant)?;
 
-        let jitter_ns = release.wake_lateness_ns();
-
-        let cmd = ControlCmd {
-            tick: plant_tick,
-            applied_vel_mm_s: v_safe,
-            vetoed: u8::from(vetoed),
-            stale_fallback: u8::from(stale_fallback),
-            _pad: [0u8; 6],
-            loop_jitter_ns: jitter_ns,
-        };
-        publish_cmd(cmd_pub, &cmd, clock_ns(), trace_id)?;
-        let publish_ns = clock_ns();
         timing.record(release, Some(publish_ns)).ok_or(17isize)?;
         // Preserve the functional work-time limit. The hardware gate separately
         // requires one completed output per slot and bounded release lateness.
@@ -407,15 +446,22 @@ where
             _pad: 0,
         };
         publish_telemetry(telem_pub, &telem)?;
+        grid.finish_slot(release, publish_ns, clock_ns(), plant_tick, false)
+            .ok_or(17isize)?;
 
         jitter_samples[plant_tick as usize] = jitter_ns;
         plant = next_plant;
         plant_tick += 1;
     }
 
+    if !grid.reconciles(first_due_ns, next_target_ns, plant_tick, timing) {
+        return Err(17);
+    }
     let (min_jitter_ns, p50_jitter_ns, p99_jitter_ns, max_jitter_ns) =
         summarize_jitter(&mut jitter_samples);
+    active.complete = true;
     Ok(LoopStats {
+        grid: *grid,
         timing,
         first_due_ns,
         waits_by_tick,
@@ -581,6 +627,7 @@ fn standalone_self(capture: bool) -> isize {
 
     // Verify all 16 telemetry records from the Kind 2 ring.
     let failed = stats.misses != 0
+        || stats.grid.peak_work_ns > DEFAULT_DEADLINE_NS
         || stats.vetoes != 4
         || stats.stale_fallbacks != 4
         || stats.torn != 0;
@@ -922,7 +969,9 @@ fn coexist_granted(argc: isize, argv: *const *const u8) -> isize {
     if !print_stats(&stats) {
         return 16;
     }
-    if stats.misses != 0 || stats.vetoes != 4 || stats.stale_fallbacks != 4 || stats.torn != 0 {
+    if stats.misses != 0 || stats.grid.peak_work_ns > DEFAULT_DEADLINE_NS
+        || stats.vetoes != 4 || stats.stale_fallbacks != 4 || stats.torn != 0
+    {
         return 15;
     }
     0

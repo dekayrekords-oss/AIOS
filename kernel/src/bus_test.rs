@@ -123,18 +123,33 @@ pub fn run_all() -> (u32, u32, u32) {
     (passed, failed, skipped)
 }
 
+// Match the scheduler's live AP eligibility. Install masks at spawn so
+// the first control release cannot race a later set_affinity call.
+fn split_control_cpus() -> bool {
+    cpus() >= 2 && crate::percpu::online_count() >= 2
+        && crate::percpu::cpu_slot(1).is_scheduling()
+}
+
 /// Spawn `m1_ai_worker` in `SchedClass::BestEffort` (non-RT cores).
 fn spawn_m1_ai_worker(args: &[&str], grants: &[HandleGrant]) -> Result<u16, &'static str> {
-    proc::spawn_with_grants_and_class("m1_ai_worker", args, grants, proc::SchedClass::BestEffort)
+    let mask = (args.first() == Some(&"coexist") && !grants.is_empty() && split_control_cpus())
+        .then_some(1u32);
+    proc::spawn_with_grants_affinity_and_class(
+        "m1_ai_worker", args, grants, mask, proc::SchedClass::BestEffort,
+    )
         .map(|(pid, _)| pid)
 }
 
-/// Spawn `m1_rt_ctrl`.
-///
-/// M1-2: this is the place to pass `SchedClass::Rt` (pinned RT core).
-/// Until that class exists, the controller runs at the default class.
+/// Leave region setup at normal priority. Use RT for the measured controller.
 fn spawn_m1_rt_ctrl(args: &[&str], grants: &[HandleGrant]) -> Result<u16, &'static str> {
-    proc::spawn_with_grants("m1_rt_ctrl", args, grants).map(|(pid, _)| pid)
+    if args.first() == Some(&"init") {
+        return proc::spawn_with_grants("m1_rt_ctrl", args, grants).map(|(pid, _)| pid);
+    }
+    let mask = (args.first() == Some(&"coexist") && split_control_cpus()).then_some(1u32 << 1);
+    proc::spawn_with_grants_affinity_and_class(
+        "m1_rt_ctrl", args, grants, mask, proc::SchedClass::Rt,
+    )
+    .map(|(pid, _)| pid)
 }
 
 /// Spawn the M2 worker in `SchedClass::BestEffort` (non-RT cores).
@@ -661,6 +676,7 @@ fn test_m2_m1_coexist_with_m2_worker() -> Outcome {
         grant(regions.resp_tail, Rights::READ | Rights::WRITE),
     ];
 
+    crate::kprintln!("M1_WINDOW begin test={name} split={}", split_control_cpus());
     let rt_pid = match spawn_m1_rt_ctrl(&["coexist", "$0", "$1", "$2", "$3", "$4"], &rt_grants) {
         Ok(pid) => pid,
         Err(e) => {
@@ -727,15 +743,11 @@ fn test_m2_m1_coexist_with_m2_worker() -> Outcome {
             return Outcome::fail(name, e);
         }
     };
-    if cpus() >= 2 {
-        let _ = proc::set_affinity(rt_pid, 1u32 << 1);
-        let _ = proc::set_affinity(ai_pid, 1u32 << 0);
-    }
-
     let rt_rc = proc::wait(rt_pid);
     let ai_rc = proc::wait(ai_pid);
     let proj_rc = proc::wait(proj_pid);
     let worker_rc = proc::wait(worker_pid);
+    crate::kprintln!("M1_WINDOW end test={name} rt={rt_rc:?} ai={ai_rc:?} projector={proj_rc:?} worker={worker_rc:?}");
 
     // Cross-process check: a separate worker verifier reads the response
     // ring. Context deltas are consumed by the worker (SPSC ring), so the
@@ -931,12 +943,6 @@ fn test_m1_rt_ctrl_coexist_with_ai_worker() -> Outcome {
             return Outcome::fail(name, e);
         }
     };
-
-    let ncpus = cpus();
-    if ncpus >= 2 {
-        let _ = proc::set_affinity(rt_pid, 1u32 << 1);
-        let _ = proc::set_affinity(ai_pid, 1u32 << 0);
-    }
 
     release_all();
     let rt_rc = proc::wait(rt_pid);

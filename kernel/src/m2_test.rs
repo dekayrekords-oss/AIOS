@@ -752,11 +752,17 @@ fn test_gguf_inference_under_rt_load() -> Outcome {
         regions.grant(10, Rights::READ | Rights::WRITE),
         regions.grant(11, Rights::READ | Rights::WRITE),
     ];
+    // Set both affinities before either child can run. A second configured
+    // CPU is usable only after its scheduler has actually started. This is
+    // placement, not isolation: the projector and LLM still share the CPUs.
+    let split = scheduler::active_cpus() >= 2
+        && crate::percpu::online_count() >= 2
+        && crate::percpu::cpu_slot(1).is_scheduling();
     let rt_pid = match proc::spawn_with_grants_quotas_and_class(
         "m1_rt_ctrl",
         &["coexist", "$0", "$1", "$2", "$3", "$4"],
         &rt_grants,
-        None,
+        split.then_some(1u32 << 1),
         proc::SchedClass::Rt,
         shm_model::ResourceQuotas::normal_default(),
     ) {
@@ -767,20 +773,17 @@ fn test_gguf_inference_under_rt_load() -> Outcome {
             return Outcome::fail(name, e);
         }
     };
-    if scheduler::active_cpus() >= 3 {
-        let _ = proc::set_affinity(rt_pid, 1u32 << 1);
-    }
-
     // The RT loop needs an advisor publisher to drive its CBF decisions; keep
-    // it off the isolated RT core while the LLM worker loads from disk.
+    // it off the RT core while the LLM worker loads from disk.
     let ai_grants = [
         regions.grant(7, Rights::READ),
         regions.grant(8, Rights::READ | Rights::WRITE),
     ];
-    let ai_pid = match proc::spawn_with_grants_and_class(
+    let ai_pid = match proc::spawn_with_grants_affinity_and_class(
         "m1_ai_worker",
         &["coexist", "$0", "$1"],
         &ai_grants,
+        split.then_some(1u32),
         proc::SchedClass::BestEffort,
     ) {
         Ok((pid, _)) => pid,
@@ -791,10 +794,6 @@ fn test_gguf_inference_under_rt_load() -> Outcome {
             return Outcome::fail(name, e);
         }
     };
-    if scheduler::active_cpus() >= 2 {
-        let _ = proc::set_affinity(ai_pid, 1u32 << 0);
-    }
-
     let projector_grants = [
         regions.grant(7, Rights::READ),
         regions.grant(9, Rights::READ),

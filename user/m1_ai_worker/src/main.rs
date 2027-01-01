@@ -66,14 +66,32 @@ fn view_of(plant: &PlantState) -> PlantView {
     }
 }
 
-fn report(inferences: u64) {
+// Do not hold up a fresh target with seven console syscalls per inference.
+// One entry per observed plant tick. Flush the original lines after the loop.
+type Activity = [(u64, u32, bool); TICK_DONE as usize];
+
+fn report(inferences: u64, activity: &Activity) {
+    for &(tick, phase, published) in &activity[..inferences as usize] {
+        out("m1: tick=");
+        out_dec(tick);
+        out(" phase=");
+        out_dec(phase as u64);
+        out(" publish=");
+        out_dec(u64::from(published));
+        out("\n");
+    }
     out("m1: ai_inferences=");
     out_dec(inferences);
     out("\n");
 }
 
 /// One live sample: optional stall, then the GEMV, then a publish outside the stall window.
-fn consume<F>(plant: &PlantState, slept: &mut bool, mut publish: F) -> Result<(), isize>
+fn consume<F>(
+    plant: &PlantState,
+    slept: &mut bool,
+    entry: &mut (u64, u32, bool),
+    mut publish: F,
+) -> Result<(), isize>
 where
     F: FnMut(&AdvisorTarget) -> Result<(), isize>,
 {
@@ -82,13 +100,6 @@ where
         *slept = true;
     }
     let advice = infer(view_of(plant));
-    out("m1: tick=");
-    out_dec(plant.tick);
-    out(" phase=");
-    out_dec(advice.phase_flags as u64);
-    out(" publish=");
-    out_dec(if advice.publish { 1 } else { 0 });
-    out("\n");
     if advice.publish {
         let target = AdvisorTarget {
             inference_seq: plant.tick,
@@ -99,6 +110,7 @@ where
         };
         publish(&target)?;
     }
+    *entry = (plant.tick, advice.phase_flags, advice.publish);
     Ok(())
 }
 
@@ -172,6 +184,7 @@ fn coexist_self() -> isize {
 
     out("m1: mode=coexist\n");
     let mut inferences = 0u64;
+    let mut activity = [(0, 0, false); TICK_DONE as usize];
     let mut slept = false;
     for tick in 0..TICK_DONE {
         let view = scripted_plant(tick);
@@ -203,7 +216,7 @@ fn coexist_self() -> isize {
         if read != rec {
             return 5;
         }
-        if let Err(code) = consume(&read, &mut slept, |target| {
+        if let Err(code) = consume(&read, &mut slept, &mut activity[inferences as usize], |target| {
             publish_owned(&mut advisor, target, read.tick)
         }) {
             return code;
@@ -213,7 +226,7 @@ fn coexist_self() -> isize {
     if inferences < 10 {
         return 9;
     }
-    report(inferences);
+    report(inferences, &activity);
     0
 }
 
@@ -264,6 +277,7 @@ fn coexist_granted(plant_h: u64, advisor_h: u64) -> isize {
     };
 
     out("m1: mode=coexist-ro\n");
+    let mut activity = [(0, 0, false); TICK_DONE as usize];
     let mut inferences = 0u64;
     let mut slept = false;
     let mut last_tick = u64::MAX;
@@ -294,14 +308,14 @@ fn coexist_granted(plant_h: u64, advisor_h: u64) -> isize {
         if rec.tick >= TICK_DONE {
             break;
         }
-        if let Err(code) = consume(&rec, &mut slept, |target| {
+        if let Err(code) = consume(&rec, &mut slept, &mut activity[inferences as usize], |target| {
             publish_advisor(&mut advisor, target, rec.tick)
         }) {
             return code;
         }
         inferences += 1;
     }
-    report(inferences);
+    report(inferences, &activity);
     0
 }
 
