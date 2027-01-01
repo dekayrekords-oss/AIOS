@@ -38,6 +38,7 @@ members = [
     "user/syscall_safe",
     "user/syscall_second_page",
     "user/syscall_unmapped",
+    "user/thread_smoke",
     "user/userlib",
     "kernel",
     "kernel/mm-heap",

@@ -166,6 +166,9 @@ pub trait Kernel {
     fn alloc_stack_frames(&mut self, pages: u64) -> Option<u64>;
     /// Phase 1.5: zero the `pages` usable frames after the guard frame.
     fn zero_stack_frames(&mut self, run_base: u64, pages: u64);
+    /// Stage E6b, Phase 1.5: a spawn is about to reuse a retired stack of
+    /// the same size (Branch A). Counted only; the default counts nothing.
+    fn note_stack_reused(&mut self) {}
     /// Phase 1.5: map the usable frames at the slot's usable range, after
     /// checking that the slot's guard and usable range are absent, and check
     /// the guard is still absent after. `Err(k)`: refused with `k` pages
@@ -303,6 +306,7 @@ fn prepare_stack<K: Kernel>(k: &mut K, pin: &K::Pin, pid: u16, slot_tid: u16, pa
         // Stage E5b (D6): only a run known to be whole is reused; a record
         // left by a failed unmap carries a nonzero owner and is reclaimed.
         TakeRetired::Record(record) if reusable(record, pages) => {
+            k.note_stack_reused();
             k.zero_stack_frames(record.run_base, pages);
             return Stack::Reused(record);
         }
@@ -750,6 +754,9 @@ pub(crate) mod live {
         }
         fn zero_stack_frames(&mut self, run_base: u64, pages: u64) {
             ThreadStack::zero_frames(run_base, pages)
+        }
+        fn note_stack_reused(&mut self) {
+            proc::note_thread_stack_reused()
         }
         fn map_stack_pages(&mut self, pin: &AspacePin, slot_tid: u16, run_base: u64, pages: u64) -> Result<(), u64> {
             ThreadStack::map_pages(pin.pml4(), slot_tid, run_base, pages)
