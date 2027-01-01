@@ -51,6 +51,10 @@ const EXIT_EVICT: i64 = 0x6E68;
 const EXIT_SLEEP_KILL_UNEXPECTED: i64 = 0x6E06;
 const CHILD_CODE: i64 = 0x2A6E;
 const FAIL_BASE: i64 = 0x6EF0;
+/// The check id for a line the console would not take whole. No parent
+/// assertion uses 15. In a child it also ends the case: the child does not
+/// return `CHILD_CODE`, so the parent's join checks fail if the process lives.
+const CHECK_LINE: i64 = 15;
 const MAIN_LEAVES_DETACHED: i64 = 0x6E12;
 const MAIN_LEAVES_FIRST: i64 = 0x6E13;
 
@@ -201,23 +205,34 @@ fn entry() -> u64 {
     thread_smoke_child_start as *const () as usize as u64
 }
 
+/// The longest line the console takes, newline included. The kernel refuses
+/// a longer `write` whole (`CONSOLE_MAX`) and cuts its per-thread line there
+/// (`USER_LINE_CAP`); both are 256.
+const LINE_MAX: usize = 256;
+
 /// A line written with one `write` call, so threads on two CPUs never
 /// interleave inside it.
 struct Line {
-    buf: [u8; 400],
+    buf: [u8; LINE_MAX],
     len: usize,
+    over: bool,
 }
 
 impl Line {
     fn new() -> Self {
-        Self { buf: [0; 400], len: 0 }
+        Self { buf: [0; LINE_MAX], len: 0, over: false }
+    }
+    fn put(&mut self, b: u8) {
+        if self.len < self.buf.len() {
+            self.buf[self.len] = b;
+            self.len += 1;
+        } else {
+            self.over = true;
+        }
     }
     fn s(&mut self, text: &str) -> &mut Self {
         for &b in text.as_bytes() {
-            if self.len < self.buf.len() {
-                self.buf[self.len] = b;
-                self.len += 1;
-            }
+            self.put(b);
         }
         self
     }
@@ -229,10 +244,7 @@ impl Line {
             let d = ((v >> (shift * 4)) & 0xF) as usize;
             if d != 0 || started || shift == 0 {
                 started = true;
-                if self.len < self.buf.len() {
-                    self.buf[self.len] = HEX[d];
-                    self.len += 1;
-                }
+                self.put(HEX[d]);
             }
         }
         self
@@ -240,9 +252,13 @@ impl Line {
     fn kv(&mut self, key: &str, v: u64) -> &mut Self {
         self.s(" ").s(key).s("=").hex(v)
     }
+    /// A line that did not fit, or that the console did not take whole, fails
+    /// the program: the verifier needs every line, so none may vanish quietly.
     fn emit(&mut self) {
         self.s("\n");
-        let _ = write(STDOUT_FD, &self.buf[..self.len]);
+        if self.over || write(STDOUT_FD, &self.buf[..self.len]) != self.len as i64 {
+            fail(CHECK_LINE);
+        }
     }
 }
 
@@ -595,7 +611,7 @@ fn run_basic() -> i64 {
     line.kv("parent", me).kv("child1", c1).kv("child2", c2);
     line.kv("rsp1", AREA.rsp[1].load(Ordering::Relaxed)).kv("rsp2", AREA.rsp[2].load(Ordering::Relaxed));
     line.kv("witness1", AREA.witness[1].load(Ordering::Relaxed)).kv("witness2", AREA.witness[2].load(Ordering::Relaxed));
-    line.kv("code1", CHILD_CODE as u64).kv("code2", CHILD_CODE as u64).kv("wait2", wait2);
+    line.kv("wait2", wait2);
     line.s(" tls_intact=1 self_distinct=1");
     line.emit();
     EXIT_BASIC
