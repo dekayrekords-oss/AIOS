@@ -1231,7 +1231,7 @@ fn test_e5b_live_spawn_exit_hooks_exact_body_guard() {
                       "(*at(CONTROL_OFF_CODE)", "(*at(CONTROL_OFF_STATE)"]);
     assert_eq!(write.matches("Ordering::Release").count(), 1);
     // Both re-walks through `Kernel::leaf`, no walk of the glue's own.
-    let run = between(&glue, "pub fn run<K: Kernel>", "\npub fn call<");
+    let run = between(&glue, "fn stage<K: Kernel>", "\npub fn call<");
     let g1_walk = once(run, "if control_maps(walk.leaf(va & !(PAGE_BYTES as u64 - 1)), va, phys) {");
     let g2_walk = once(run, "(Some((va, phys)), Some(p)) => control_maps(k.leaf(p, va & !(PAGE_BYTES as u64 - 1)), va, phys),");
     let leaf_sites = 2;
@@ -1332,7 +1332,7 @@ fn test_e5b_spawn_user_thread_uses_resume_user_and_initial_frame_guard() {
 #[test]
 fn test_e5b_thread_exit_live_wake_outside_sched_guard() {
     let glue = code_only(GLUE);
-    let run = between(&glue, "pub fn run<K: Kernel>", "\npub fn call<");
+    let run = between(&glue, "fn stage<K: Kernel>", "\npub fn call<");
     let g1_end = once(run, "drop(g1);");
     let arm = once(run, "Route::ThreadExit(code) => {");
     assert!(g1_end < arm);

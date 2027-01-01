@@ -1046,7 +1046,7 @@ fn test_e5a_live_hooks_and_thread_stack_shootdown_before_free_guard() {
     for (name, count) in [("take_retired_stack(", 3), ("put_retired_stack(", 4), ("release_orphan_stack(", 3)] {
         assert_eq!(glue.matches(name).count(), count, "`{name}`: trait, run, Live");
     }
-    let run = between(&glue, "pub fn run<K: Kernel>", "\npub fn call<");
+    let run = between(&glue, "fn stage<K: Kernel>", "\npub fn call<");
     let g1 = once(run, "let mut g1 = k.lock();");
     let take = once(run, "K::take_retired_stack(&mut g1, who.pid, slot_tid)");
     let g1_end = once(run, "drop(g1);");
@@ -1171,7 +1171,7 @@ fn test_e5a_glue_single_noframe_commit_guard() {
     once(GLUE, "Allocation::NoFrame");
     assert_eq!(GLUE.matches("Allocation::").count(), 3);
     let code = code_only(GLUE);
-    let run = between(&code, "pub fn run<K: Kernel>", "\npub fn call<");
+    let run = between(&code, "fn stage<K: Kernel>", "\npub fn call<");
     let arm = between(run, "Route::Commit(reservation) => {", "Route::ProcessExit(code) => {");
     assert_eq!(arm.matches("let mut g2 = k.lock();").count(), 1);
     assert_eq!(arm.matches("k.lock()").count(), 1);
