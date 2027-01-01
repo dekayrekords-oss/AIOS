@@ -321,8 +321,24 @@ impl<E: Endpoint, const N: usize> Table<E, N> {
     /// to `owner()`. A slot of another generation is killed and replaced only
     /// once drained, else Unavailable. A full table is Exhausted. `make` runs
     /// only when a slot is created.
+    ///
+    /// Stage E6a-2 (stack): two out-of-line steps. The stale group is killed
+    /// in `retire_stale_group`, whose frame is small, and the new group is
+    /// built only in `place_group`, which kills nothing. So the kill (and any
+    /// panic under it) never runs below the frame that holds a new `Group`.
     pub fn open(&mut self, who: Caller, make: impl FnOnce() -> Result<Group<E>, Error>)
         -> Result<Id, Fault> {
+        if let Some(id) = self.retire_stale_group(who)? {
+            return Ok(id);
+        }
+        self.place_group(who, make)
+    }
+
+    /// The caller's member if its generation already holds a slot; else
+    /// `None` once a slot of another generation is killed, drained and
+    /// emptied. Not drained: Unavailable.
+    #[inline(never)]
+    fn retire_stale_group(&mut self, who: Caller) -> Result<Option<Id>, Fault> {
         let found = self.slots.iter()
             .position(|s| s.as_ref().is_some_and(|e| e.pid == who.pid));
         if let Some(i) = found {
@@ -338,16 +354,24 @@ impl<E: Endpoint, const N: usize> Table<E, N> {
                 None => true,
             };
             if !replace {
-                return self.caller(who);
+                return self.caller(who).map(Some);
             }
             self.slots[i] = None;
         }
-        let i = self.slots.iter().position(Option::is_none).ok_or(Fault::Exhausted)?;
+        Ok(None)
+    }
+
+    /// Build the new group into the first empty slot, the caller bound to
+    /// its owner. A full table is Exhausted and `make` does not run.
+    #[inline(never)]
+    fn place_group(&mut self, who: Caller, make: impl FnOnce() -> Result<Group<E>, Error>)
+        -> Result<Id, Fault> {
+        let slot = self.slots.iter_mut().find(|s| s.is_none()).ok_or(Fault::Exhausted)?;
         let group = make().map_err(Fault::from)?;
         let owner = group.owner();
         let mut members = [None; MEMBERS];
         members[0] = Some(Member { tid: who.tid, generation: who.tid_generation, id: owner, control: None });
-        self.slots[i] = Some(Entry { pid: who.pid, evicting_mask: 0, generation: who.pid_generation, group, members });
+        *slot = Some(Entry { pid: who.pid, evicting_mask: 0, generation: who.pid_generation, group, members });
         Ok(owner)
     }
 
