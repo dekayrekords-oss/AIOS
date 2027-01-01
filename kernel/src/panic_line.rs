@@ -17,20 +17,28 @@ pub const PANIC_LINE_BYTES: usize = 513;
 /// Stands in for a message that has arguments.
 pub const FMT_ELIDED: &[u8] = b"[fmt_elided]";
 
-/// A fixed line that stops, without a marker, at its capacity.
+/// Ends a line that did not fit: it overwrites the last bytes of the full
+/// line, which stays `PANIC_LINE_BYTES` long, so the screen marks it too.
+pub const TRUNCATED: &[u8] = b" [truncated]";
+
+/// A fixed line that stops at its capacity and remembers that it was cut.
 pub struct PanicLine {
     buf: [u8; PANIC_LINE_BYTES],
     len: usize,
+    cut: bool,
 }
 
 impl PanicLine {
     pub const fn new() -> Self {
-        Self { buf: [0; PANIC_LINE_BYTES], len: 0 }
+        Self { buf: [0; PANIC_LINE_BYTES], len: 0, cut: false }
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
         for &byte in bytes {
-            let Some(slot) = self.buf.get_mut(self.len) else { return };
+            let Some(slot) = self.buf.get_mut(self.len) else {
+                self.cut = true;
+                return;
+            };
             *slot = byte;
             self.len += 1;
         }
@@ -51,6 +59,17 @@ impl PanicLine {
         self.push(digits.get(digits.len() - used..).unwrap_or(&[]));
     }
 
+    /// Mark a cut line: its last bytes become `TRUNCATED`.
+    pub fn seal(&mut self) {
+        if !self.cut {
+            return;
+        }
+        let from = self.len.saturating_sub(TRUNCATED.len());
+        for (slot, &byte) in self.buf.iter_mut().skip(from).zip(TRUNCATED) {
+            *slot = byte;
+        }
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         self.buf.get(..self.len).unwrap_or(&[])
     }
@@ -58,7 +77,8 @@ impl PanicLine {
 
 /// `!! KERNEL PANIC: panicked at <file>:<line>:<column>:` and, on the next
 /// line, the message if it is a plain string, else `[fmt_elided]`. No trailing
-/// newline. Without a location: `!! KERNEL PANIC: panicked:`.
+/// newline. Without a location: `!! KERNEL PANIC: panicked:`. A line longer
+/// than `PANIC_LINE_BYTES` ends in `TRUNCATED`.
 pub fn render(line: &mut PanicLine, location: Option<(&str, u32, u32)>, message: Option<&str>) {
     line.push(b"!! KERNEL PANIC: panicked");
     if let Some((file, at_line, at_column)) = location {
@@ -71,4 +91,5 @@ pub fn render(line: &mut PanicLine, location: Option<(&str, u32, u32)>, message:
     }
     line.push(b":\n");
     line.push(message.map_or(FMT_ELIDED, str::as_bytes));
+    line.seal();
 }
