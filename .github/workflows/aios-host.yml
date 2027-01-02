@@ -1,35 +1,23 @@
-name: AIOS public host checks
-run-name: B141G · Recheck the camera age fix and cross build the controller
+name: AIOS motion R4
+run-name: motion r4 - 1 kHz simulated motion soak on a public GitHub-hosted runner
 'on':
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: aios-desktop-boot
-  cancel-in-progress: false
 
 jobs:
-  check:
-    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/robot-b141g-clock-20261227'
-    name: B141G host / ${{ matrix.check }}
+  motion:
+    if: github.repository == 'dekayrekords-oss/AIOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/meow-motion-r4'
+    name: motion r4 / host soak
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      max-parallel: 4
-      matrix:
-        check: [host-tests, bridge-worker-kernel, physical-ranges, reservations]
+    timeout-minutes: 55
     env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '3'
-      CARGO_TERM_COLOR: never
-      SOURCE_SHA: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
-      REVISION: desktop-boot
+      SOURCE_SHA: '0339c5a9057cefb6530f539333d47c6869155bc5'
     steps:
       - name: Fetch the selected public source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: '502e708e9fcd37bd11b3c0c4e713be133ef6ec3a'
+          ref: '0339c5a9057cefb6530f539333d47c6869155bc5'
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the source and compiler
@@ -37,40 +25,20 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = 00744e37b39523d81e4db8cf5499dda4806a1335
+          test "$(git ls-files | wc -l)" = 1194
+          test "$(git ls-tree -r --name-only HEAD | wc -l)" = 1194
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
           test "$(uname -m)" = x86_64
           rustup show active-toolchain
           rustc -Vv
           test "$(rustc -V | cut -d' ' -f2)" = 1.98.0
-          echo "B141G portable host evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Exercise 3024 timing traces and all 97 controller, vision and desktop tests
-        if: matrix.check == 'host-tests'
+          sha256sum -c - <<'PINS'
+          4727aa101fe745db8f0d7b8578fe7644e0d3ef26cbb1aa47aa4972ae1e461e57  tests/robot-stability/motion.sha256
+          2d3076ccb6345e7cdb919a0fc506fcbd16f44e795a8b37be0972a9a3c8fa99f3  tests/robot-stability/motion_ci.sh
+          75585e108965e5814d65b73e172312ca28ca5e67654e4810b8d51b52bf2f7efc  tests/robot-stability/motion_infer.rs
+          PINS
+          echo "motion r4 evidence for $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Run the pinned motion soak
         shell: bash
-        run: |
-          set -euo pipefail
-          for part in receipt-age host-tests; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Compile 33 programs, link UEFI and verify all 34 embeddings
-        if: matrix.check == 'bridge-worker-kernel'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in bridge-worker-kernel; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Train on procedural images and test 3480 obstruction sequences
-        if: matrix.check == 'physical-ranges'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in physical-ranges; do
-            bash tests/robot-stability/run.sh "$part"
-          done
-      - name: Exercise concurrent inference and ROS plus two simulated hours
-        if: matrix.check == 'reservations'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for part in concurrent endurance; do
-            bash tests/robot-stability/run.sh "$part"
-          done
+        run: bash tests/robot-stability/motion_ci.sh endurance
