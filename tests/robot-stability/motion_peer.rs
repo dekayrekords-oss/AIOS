@@ -7,6 +7,9 @@ use std::sync::atomic::AtomicU8;
 const GUARD_NS: u64 = if cfg!(motion_hour) { 40_000 } else { 220_000 };
 const WITHHOLD: std::ops::RangeInclusive<u64> = 20_001..=20_003;
 fn withhold(tick: u64) -> bool {
+    // Repeat only the injected AI fault pattern. Never reset the live grid.
+    #[cfg(motion_two_hour)]
+    let tick = if tick > 3_600_000 { tick - 3_600_000 } else { tick };
     WITHHOLD.contains(&tick) || (cfg!(motion_endurance) && matches!(tick,
         500_001..=500_003 | 1_000_001..=1_000_003 | 1_500_001..=1_500_003 |
         1_999_997..=1_999_999)) || (cfg!(motion_hour) && matches!(tick,
@@ -38,7 +41,9 @@ pub(super) fn reserve_cpu(lanes: &[usize]) -> usize {
     println!("PEER_INJECT primary_withheld=20001..20003 live=true");
     #[cfg(all(motion_endurance, not(motion_hour)))]
     println!("PEER_INJECT starts=20001,500001,1000001,1500001,1999997 length=3 live=true");
-    #[cfg(motion_hour)]
+    #[cfg(motion_two_hour)]
+    println!("PEER_INJECT starts=20001,500001,1000001,1500001,1999997,2500001,3000001,3599997,3620001,4100001,4600001,5100001,5599997,6100001,6600001,7199997 length=3 live=true");
+    #[cfg(all(motion_hour, not(motion_two_hour)))]
     println!("PEER_INJECT starts=20001,500001,1000001,1500001,1999997,2500001,3000001,3599997 length=3 live=true");
     cpu
 }
@@ -225,8 +230,9 @@ fn controls() {
         assert_eq!(next_watch(t, t+2*p-1, t+p), Some(t+2*p+g));
         assert_eq!(next_watch(t, t+2*p, t+p), None);
         assert_eq!(next_watch(t, t+8*p+g, t+8*p), Some(t+9*p+g));
-        assert_eq!((1..=WINDOWS as u64).filter(|&i| withhold(i)).count(), 24);
-        println!("PEER_WATCH_CONTROLS windows=9 withheld=24 guard_ns=40000");
+        let withheld = if cfg!(motion_two_hour) { 48 } else { 24 };
+        assert_eq!((1..=WINDOWS as u64).filter(|&i| withhold(i)).count(), withheld);
+        println!("PEER_WATCH_CONTROLS windows=9 withheld={withheld} guard_ns=40000");
     }
     let (mut a, mut b) = (Ram::new(), Ram::new());
     let p = Pair::new(a.page(), b.page());

@@ -1,22 +1,37 @@
 """Independent audit of all releases and the physical-time overlap on the host."""
 from pathlib import Path
-from struct import iter_unpack, pack
+from struct import iter_unpack, pack, unpack_from
 from collections import Counter
 import base64, hashlib, math, zlib
 
 PERIOD=1_000_000
 import sys
-if sys.argv[1:] not in ([],["minute"],["complete"],["soak"],["endurance"],["hour"]): raise ValueError("profile")
-SECONDS=3600 if sys.argv[1:]==["hour"] else 2000 if sys.argv[1:]==["endurance"] else 300 if sys.argv[1:]==["soak"] else 60 if sys.argv[1:] else 10
-COMPLETE=sys.argv[1:] in (["complete"],["soak"],["endurance"],["hour"])
+if sys.argv[1:] not in ([],["minute"],["complete"],["soak"],["endurance"],["hour"],["two-hour"]): raise ValueError("profile")
+TWO_HOUR=sys.argv[1:]==["two-hour"]
+SECONDS=7200 if TWO_HOUR else 3600 if sys.argv[1:]==["hour"] else 2000 if sys.argv[1:]==["endurance"] else 300 if sys.argv[1:]==["soak"] else 60 if sys.argv[1:] else 10
+COMPLETE=TWO_HOUR or sys.argv[1:] in (["complete"],["soak"],["endurance"],["hour"])
 WINDOWS=SECONDS*1000
 
 def need(valid, message):
     if not valid: raise ValueError(message)
 
+class Trace:
+    # Full scans and cross-links must both see the same immutable raw records.
+    def __init__(self,data,width):
+        self.data, self.stride, self.fmt = data, 8*width, f"<{width}Q"
+        need(len(data)%self.stride==0, "incomplete trace")
+    def __len__(self):
+        return len(self.data)//self.stride
+    def __iter__(self):
+        return iter_unpack(self.fmt,self.data)
+    def __getitem__(self,k):
+        if not 0<=k<len(self): raise IndexError(k)
+        return unpack_from(self.fmt,self.data,k*self.stride)
+
 def read(name,width):
     data=Path("servo-"+name+".bin").read_bytes()
     print("RAW_SHA256",name,hashlib.sha256(data).hexdigest(),len(data))
+    if TWO_HOUR: return Trace(data,width)
     return list(iter_unpack("<"+"Q"*width,data))
 
 def signed(x):

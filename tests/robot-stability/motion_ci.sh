@@ -8,12 +8,21 @@ duration=300
 replay_limit=180
 cfg=()
 extra=()
-if [[ "$#" = 1 && "$1" = hour ]]; then
-    profile=hour
+if [[ "$#" = 1 && ( "$1" = hour || "$1" = two-hour ) ]]; then
+    profile=$1
     duration=3600
     replay_limit=900
     cfg=(--cfg motion_endurance --cfg motion_hour --cfg motion_relief)
-    extra=(hour)
+    extra=("$profile")
+    injected=24
+    starts=20001,500001,1000001,1500001,1999997,2500001,3000001,3599997
+    if [[ "$profile" = two-hour ]]; then
+        duration=7200
+        replay_limit=1800
+        cfg+=(--cfg motion_two_hour)
+        injected=48
+        starts=20001,500001,1000001,1500001,1999997,2500001,3000001,3599997,3620001,4100001,4600001,5100001,5599997,6100001,6600001,7199997
+    fi
 elif [[ "$#" = 1 && "$1" = endurance ]]; then
     profile=endurance
     duration=2000
@@ -79,7 +88,7 @@ cd "$out"
 echo "MOTION_ARM seconds=$duration hz=1000 camera_hz=30 unprivileged=true hardware=false"
 python3 -I -B -u "$work/servo_lanes.py" "$out/servo" "$profile" | tee live.log
 sha256sum servo-{control,window,eyes,brain,report,choices}.bin | tee retired.sha256
-if [[ "$profile" = hour ]]; then
+if [[ "$profile" = hour || "$profile" = two-hour ]]; then
     sha256sum servo-owners.bin | tee -a retired.sha256
 fi
 # Keep all diagnostics on failures. Raw dumps stay private to this run.
@@ -108,19 +117,20 @@ test "$replay" = 0
 test "$(grep -c '^MOTION_SELECT ' live.log)" = 1
 grep -Fqx 'PEER_CONTROLS isolated=true primary_gap=3 duplicates_refused=2 stale_refused=2' live.log
 grep -Eq '^PEER_RESULT primary=[0-9]+ reserve=[0-9]+ absent=0 duplicates_discarded=[0-9]+ confirmed_late=0 ' live.log
-if [[ "$profile" = hour ]]; then
+if [[ "$profile" = hour || "$profile" = two-hour ]]; then
+    ticks=$((duration * 1000))
     grep -Fqx 'PEER_RELAY_TESTS start_guard=true forced=7 second_required=2' live.log
-    grep -Eq '^MOTION_RELAY commands=3600000 lead=[0-9]+ first=[0-9]+ second=[0-9]+$' motion.log
+    grep -Eq "^MOTION_RELAY commands=$ticks lead=[0-9]+ first=[0-9]+ second=[0-9]+$" motion.log
     grep -Eq '^MOTION_COVER forced=7 other=[0-9]+ peak_ns=[0-9]+$' motion.log
     test "$(sed -n 's/^PEER_RELAY //p' live.log)" = "$(sed -n 's/^MOTION_RELAY //p' motion.log)"
-    grep -Fqx 'PEER_WATCH_CONTROLS windows=9 withheld=24 guard_ns=40000' live.log
-    grep -Fqx 'PEER_INJECT starts=20001,500001,1000001,1500001,1999997,2500001,3000001,3599997 length=3 live=true' live.log
-    grep -Eq '^MOTION_ELECTION ticks=3600000 .* late=0$' motion.log
-    grep -Eq '^MOTION_LOAD .* overlap_blocks 360 ' motion.log
-    grep -Eq '^MOTION_RECOVERY injected=24 standby_live=24 other_standby=[0-9]+$' motion.log
-    grep -Fqx 'SERVO_PASS 1000Hz windows=3600000 missed=0 late=0 simulated_plant=true' strict.log
-    grep -Fqx 'M1_REPLAY decisions=3600000 votes=14400000 offsets=3600000 exposures=108000 refused=16 retired=true' replay.log
-    test "$(grep -c '^MOTION_MINUTE ' motion.log)" = 60
+    grep -Fqx "PEER_WATCH_CONTROLS windows=9 withheld=$injected guard_ns=40000" live.log
+    grep -Fqx "PEER_INJECT starts=$starts length=3 live=true" live.log
+    grep -Eq "^MOTION_ELECTION ticks=$ticks .* late=0$" motion.log
+    grep -Eq "^MOTION_LOAD .* overlap_blocks $((duration / 10)) " motion.log
+    grep -Eq "^MOTION_RECOVERY injected=$injected standby_live=$injected other_standby=[0-9]+$" motion.log
+    grep -Fqx "SERVO_PASS 1000Hz windows=$ticks missed=0 late=0 simulated_plant=true" strict.log
+    grep -Fqx "M1_REPLAY decisions=$ticks votes=$((ticks * 4)) offsets=$ticks exposures=$((duration * 30)) refused=16 retired=true" replay.log
+    test "$(grep -c '^MOTION_MINUTE ' motion.log)" = "$((duration / 60))"
     test "$(grep -c '^PEER_MARGIN ' live.log)" = 1
     test "$(grep -c '^MOTION_MARGIN ' motion.log)" = 1
     test "$(sed -n 's/^PEER_MARGIN //p' live.log)" = "$(sed -n 's/^MOTION_MARGIN //p' motion.log)"

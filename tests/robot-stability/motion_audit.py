@@ -2,16 +2,17 @@
 from bisect import bisect_right
 from collections import Counter
 from pathlib import Path
-from struct import iter_unpack
+from struct import iter_unpack, Struct
 import sys
 
 MS = 1_000_000
 SEC = 1000 * MS
-if sys.argv[1:] not in ([], ["endurance"], ["hour"]):
+if sys.argv[1:] not in ([], ["endurance"], ["hour"], ["two-hour"]):
     raise ValueError("profile")
-HOUR = sys.argv[1:] == ["hour"]
+TWO_HOUR = sys.argv[1:] == ["two-hour"]
+HOUR = TWO_HOUR or sys.argv[1:] == ["hour"]
 EXTENDED = HOUR or sys.argv[1:] == ["endurance"]
-SECONDS = 3600 if HOUR else 2000 if EXTENDED else 300
+SECONDS = 7200 if TWO_HOUR else 3600 if HOUR else 2000 if EXTENDED else 300
 
 
 def need(condition, field):
@@ -19,8 +20,29 @@ def need(condition, field):
         raise ValueError(field)
 
 
+class PackedRows:
+    """Keep the exact bytes. Do not retain millions of expanded Python tuples."""
+    def __init__(self, payload, width):
+        self.record = Struct("<" + "Q" * width)
+        self.payload = payload
+        need(len(payload) % self.record.size == 0, "partial row")
+
+    def __len__(self):
+        return len(self.payload) // self.record.size
+
+    def __iter__(self):
+        return self.record.iter_unpack(self.payload)
+
+    def __getitem__(self, index):
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        return self.record.unpack_from(self.payload, index * self.record.size)
+
+
 def rows(name, width):
     payload = Path("servo-" + name + ".bin").read_bytes()
+    if TWO_HOUR:
+        return PackedRows(payload, width)
     return list(iter_unpack("<" + "Q" * width, payload))
 
 
@@ -211,7 +233,7 @@ def measure():
     if slowest:
         print("MOTION_OVERRUN tick_lane_begin_cost_confirmed", slowest, flush=True)
     if HOUR:
-        need(minute_count == 60 and worst, "whole-hour coverage")
+        need(minute_count == SECONDS // 60 and worst, "whole-hour coverage")
         print("MOTION_MARGIN tick=%d lane=%d worst_ns=%d slack_ns=%d" %
               (*worst, peak, MS-peak), flush=True)
         print("MOTION_TAIL previous_ns=925753 improvement_ns=%d over_250us=%d over_500us=%d" %
@@ -220,6 +242,8 @@ def measure():
     starts = [20001, 500001, 1000001, 1500001, 1999997] if EXTENDED else [20001]
     if HOUR:
         starts.extend([2_500_001, 3_000_001, 3_599_997])
+    if TWO_HOUR:
+        starts += [3_600_000 + i for i in starts]
     expected = {i+k for i in starts for k in range(3)}
     need(expected.issubset(recoveries), "standby handoff")
     print("MOTION_RECOVERY injected=%d standby_live=%d other_standby=%d" %

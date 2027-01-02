@@ -28,11 +28,11 @@ fi
 cd "$GITHUB_WORKSPACE"
 echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/robot-stability/run.sh" | sha256sum --check
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
-echo "1ecf1d580e6e5544cf1b98c063dd9daa5ad0232b1d3732ed76aad70e03998e4c  servo.rs" | sha256sum --check
+echo "40c8ba851b8ed82f2b2950b653cadcdeb13ac0c21537d5bc8ff94102837dae5f  servo.rs" | sha256sum --check
 echo "47049337f141b882f75b5813f6bce95f7d5e3c4ad60787f7964ae50cb5d10a44  servo_infer.rs" | sha256sum --check
 echo "00a509e627411ab678c98ba0a57b553fe8dd4fbf98f11652cd3fcf4a46ea041e  servo_host.rs" | sha256sum --check
-echo "d5eff032790ac12b7074786d89a2553c90c3786e4fd1617f88f33ac72dd8bd3a  servo_check.py" | sha256sum --check
-echo "363320e006f145793dc243e99a441bdd698189e8b68d1d0f118376c06e91f436  servo_lanes.py" | sha256sum --check
+echo "4e5014f5690fbffe61917925abf322e440c5874b5e293913b5c8f5764cc21d89  servo_check.py" | sha256sum --check
+echo "4a6f271519eed08509cb041a56a6c5d1d7132c2c6b937a99e0a4f4939235f19e  servo_lanes.py" | sha256sum --check
 echo "bfc8aea0fefbb5ad606176168686aacea173a619c48d6bc77fa7ea431a64ca4c  fixtures.py" | sha256sum --check
 echo "2e1f30b8d14557f2a8c6911ff9bc87a82982ef0afaccffec722b1745b31fdf26  revision-f/checks/check.rs" | sha256sum --check
 echo "98fd0c3348b84151601e04b9302858ded74301ee9ff3b76a359c8d7333bd6041  $source_dir/sdk/m1_infer/weights.bin" | sha256sum --check
