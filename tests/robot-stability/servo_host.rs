@@ -267,18 +267,35 @@ fn eyes(clock:&Clock,cpu:usize,topic:&ResultPage,camera:&Camera,view:&ResultPage
     let mut due = start;
     let mut used = 0usize;
     while due < end {
-        let spare = due.saturating_sub(clock.now());
+        // Keep the original exposure grid for its independent gap check.
+        // For the paired profile align every third classifier dispatch
+        // with a control edge. Sensor readout has a 100 us lead time.
+        // Calculate 30 Hz from the epoch so fractional ns cannot drift.
+        #[cfg(motion_peer)]
+        let classify_at = start + PERIOD_NS
+            + ((due-start) / vision_wire::PERIOD) * 1_000_000_000 / 30;
+        #[cfg(motion_peer)]
+        let capture_at = classify_at - 100_000;
+        #[cfg(not(motion_peer))]
+        let capture_at = due;
+        if capture_at >= end { break; }
+        let spare = capture_at.saturating_sub(clock.now());
         if spare > 1_000_000 { thread::sleep(Duration::from_nanos(spare-600_000)); }
-        let now = clock.wait(due);
+        let now = clock.wait(capture_at);
         if now >= end { break; }
         let seq = used as u64+1;
         let (source,_,um,speed) = topic.read().and_then(observation).unwrap_or((0,0,130_000,0));
         let stamp=clock.now();
         vision_scene::snapshot(&mut img,seq,um,false);
         let written = camera.publish(seq,stamp,&img).unwrap();
+        #[cfg(not(motion_peer))]
         let begin = clock.now();
         let id=camera.newer(seq-1,&mut buf).unwrap();
         assert_eq!(written,id);
+        // Never credit camera transport or waiting as classification.
+        // On a slow readout proceed immediately and record the true time.
+        #[cfg(motion_peer)]
+        let begin = clock.wait(classify_at);
         let pred=vision_pixels::classify(&buf,MODEL);
         let r=Reading{id,start:begin,end:clock.now(),pred};
         let mut packet=[0;12];

@@ -87,6 +87,9 @@ test "$(grep -c '^MOTION_SELECT ' live.log)" = 1
 grep -Fqx 'PEER_CONTROLS isolated=true primary_gap=3 duplicates_refused=2 stale_refused=2' live.log
 grep -Eq '^PEER_RESULT primary=[0-9]+ reserve=[0-9]+ absent=0 duplicates_discarded=[0-9]+ confirmed_late=0 ' live.log
 grep -Eq '^MOTION_ELECTION ticks=300000 .* late=0$' motion.log
+grep -Fqx 'PEER_INJECT primary_withheld=20001..20003 live=true' live.log
+grep -Eq '^MOTION_LOAD .* overlap_blocks 30 ' motion.log
+grep -Eq '^MOTION_RECOVERY injected=3 standby_live=3 other_standby=[0-9]+$' motion.log
 grep -Fqx 'SERVO_PASS 1000Hz windows=300000 missed=0 late=0 simulated_plant=true' strict.log
 grep -Eq '^M1_REPLAY decisions=300000 votes=1200000 offsets=300000 exposures=900[01] refused=16 retired=true$' replay.log
 grep -Fqx 'MOTION_CROSSCHECK matched=true synthetic=true hardware=false' motion.log

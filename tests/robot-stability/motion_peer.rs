@@ -5,6 +5,7 @@ use super::*;
 use std::sync::atomic::AtomicU8;
 
 const GUARD_NS: u64 = 220_000;
+const WITHHOLD: std::ops::RangeInclusive<u64> = 20_001..=20_003;
 const _: () = assert!(GUARD_NS < PERIOD_NS && cfg!(servo_soak) && !cfg!(servo_watch));
 type Record = [u64; 10];
 
@@ -19,6 +20,7 @@ pub(super) fn reserve_cpu(lanes: &[usize]) -> usize {
         mask[n / 64] & (1u64 << (n % 64)) != 0).expect("four allowed logical CPUs");
     controls();
     println!("PEER_CPU reserve={cpu} threshold_ns={GUARD_NS}");
+    println!("PEER_INJECT primary_withheld=20001..20003 live=true");
     cpu
 }
 
@@ -103,6 +105,9 @@ impl<'a> Pair<'a> {
             };
             let state = observation(packet).unwrap();
             last = state.0;
+            // Exercise the actual standby input path in second 21.
+            // The reserve gets no signal and no special wake-up.
+            if lane == 0 && WITHHOLD.contains(&last) { continue; }
             let i = last as usize - 1;
             if self.winner[i].load(Ordering::Acquire) != 0 { continue; }
             let begun = clock.now();

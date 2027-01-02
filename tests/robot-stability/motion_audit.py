@@ -85,7 +85,14 @@ def measure():
             in_motion += bool(ctrl[n[1]-1][7])
     moving_frames = simultaneous = overlap_ns = 0
     simultaneous_blocks = set()
-    for f in eyes:
+    peak_readout = peak_response = 0
+    for index, f in enumerate(eyes):
+        release = start + MS + index * SEC // 30
+        need(f[11] == start + index * 33_333_333 and f[11] <= release - 100_000 <= f[1],
+             "exposure phase")
+        need(max(f[1], release) <= f[3] < f[4] < stop, "classifier phase")
+        peak_readout = max(peak_readout, f[3]-f[1])
+        peak_response = max(peak_response, f[4]-f[1])
         if f[4] < stop:
             frames[(f[4] - start) // SEC] += 1
         if not f[10] or f[4] >= stop:
@@ -115,12 +122,14 @@ def measure():
           "peak_classify_ns", max(f[4]-f[3] for f in eyes), flush=True)
     need(forward and reverse and halted and all(travel[k] > 0 for k in range(SECONDS//10)),
          "bidirectional motion, blocking and sustained distance")
-    need(in_motion and moving_frames and simultaneous, "concurrent vision, AI and motion")
+    print("MOTION_SENSOR frames=%d max_to_classify_ns=%d max_response_ns=%d" %
+          (len(eyes), peak_readout, peak_response), flush=True)
     # The worker records the completion timestamp and a second timestamp
     # after the atomic selection, both outside any retrospective replay.
     elect = rows("choices", 3)
     need(len(elect) == len(brain) == len(ctrl) == total, "one elected inference per tick")
     selected = Counter()
+    recoveries = []
     peer_late = 0
     peak = 0
     slowest = []
@@ -130,6 +139,8 @@ def measure():
         need(tick == i == n[0] == n[1] == r[5] and lane in (1, 2), "election identity")
         need(r[0] == due <= r[2] == n[2] <= n[3] <= n[4] <= published, "election order")
         selected[lane] += 1
+        if lane == 2:
+            recoveries.append(i)
         peak = max(peak, published - due)
         if published >= due + MS:
             peer_late += 1
@@ -140,6 +151,12 @@ def measure():
     if slowest:
         print("MOTION_OVERRUN tick_lane_begin_cost_confirmed", slowest, flush=True)
     need(peer_late == 0, "late inference confirmation")
+    need(all(i in recoveries for i in (20001, 20002, 20003)), "standby handoff")
+    print("MOTION_RECOVERY injected=3 standby_live=3 other_standby=%d" %
+          (selected[2]-3), flush=True)
+    need(in_motion and moving_frames and simultaneous, "concurrent vision, AI and motion")
+    need(len(eyes) == 30*SECONDS and simultaneous_blocks == set(range(SECONDS//10)),
+         "three-way overlap in every ten-second block")
     print("MOTION_CROSSCHECK matched=true synthetic=true hardware=false")
 
 
