@@ -1,0 +1,123 @@
+"""Additional time and motion evidence. The original full auditor runs separately."""
+from bisect import bisect_right
+from collections import Counter
+from pathlib import Path
+from struct import iter_unpack
+
+MS = 1_000_000
+SEC = 1000 * MS
+SECONDS = 300
+
+
+def need(condition, field):
+    if not condition:
+        raise ValueError(field)
+
+
+def rows(name, width):
+    payload = Path("servo-" + name + ".bin").read_bytes()
+    return list(iter_unpack("<" + "Q" * width, payload))
+
+
+def measure():
+    [(start, period, total)] = rows("window", 3)
+    need(start > 0 and period == MS and total == 1000 * SECONDS, "mission size")
+    stop = start + total * MS
+    ctrl, report = rows("control", 19), rows("report", 7)
+    eyes, brain = rows("eyes", 12), rows("brain", 10)
+    need(0 < len(ctrl) == len(report) <= total and eyes and brain, "logs")
+    prev = 130_000
+    distance = forward = reverse = halted = changed = 0
+    travel = Counter()
+    misses = late = 0
+    due = start
+    delays, costs = [], []
+    for i, (r, p) in enumerate(zip(ctrl, report), 1):
+        planned, wake, decide, done, skipped, tick, um, speed = r[:8]
+        slot = (wake - start) // MS
+        need(planned == due and due <= wake <= decide <= p[1] <= done
+             and wake < stop and p[0] == tick == i, "time order")
+        need((wake - due) // MS == skipped, "lost releases")
+        due = start + (slot + 1) * MS
+        misses += skipped
+        late += done >= due
+        delays.append(wake - planned)
+        costs.append(done - wake)
+        delta = um - prev
+        if delta:
+            need(speed and not skipped and not (r[8] & 1) and
+                 (speed < 1 << 63) == (delta > 0), "move direction")
+            distance += abs(delta)
+            forward += delta > 0
+            reverse += delta < 0
+            changed += 1
+            travel[slot // 10000] += abs(delta)
+        if r[17] == 3:
+            need(speed == 0 and r[16] == 0, "blocked motion")
+            halted += 1
+        prev = um
+    misses += (stop - due) // MS
+    need(misses == total - len(ctrl), "tail")
+    print("MOTION_GRID seconds", SECONDS, "slots", total, "written", len(ctrl),
+          "missed", misses, "late", late, "max_wake_ns", max(delays),
+          "p99_wake_ns", sorted(delays)[(99 * len(delays) - 1) // 100],
+          "max_work_ns", max(costs), "max_finish_from_due_ns",
+          max(r[3]-r[0] for r in ctrl), flush=True)
+    print("MOTION_PATH travel_um", distance, "moving_steps", changed, "positive", forward,
+          "negative", reverse, "min_um", min(r[6] for r in ctrl),
+          "max_um", max(r[6] for r in ctrl), "blocked_steps", halted,
+          "ten_second_travel_um", *(travel[k] for k in range(SECONDS // 10)), flush=True)
+
+    # Intersect measured inference and classifier intervals with a confirmed
+    # moving command, ending conservatively at the next decision. An interval
+    # overlap is not proof that both vCPUs executed every nanosecond.
+    neural = Counter()
+    frames = Counter()
+    in_motion = 0
+    starts = []
+    for seq, n in enumerate(brain, 1):
+        need(n[0] == seq and 1 <= n[1] <= len(ctrl) and
+             ctrl[n[1]-1][2] == n[2] <= n[3] <= n[4] and
+             (seq == 1 or brain[seq-2][4] <= n[3]), "advice order")
+        starts.append(n[3])
+        if n[4] < stop:
+            neural[(n[4] - start) // SEC] += 1
+            in_motion += bool(ctrl[n[1]-1][7])
+    moving_frames = simultaneous = overlap_ns = 0
+    simultaneous_blocks = set()
+    for f in eyes:
+        if f[4] < stop:
+            frames[(f[4] - start) // SEC] += 1
+        if not f[10] or f[4] >= stop:
+            continue
+        need(0 < f[8] <= len(ctrl) and ctrl[f[8]-1][6:8] == f[9:11], "moving image")
+        moving_frames += 1
+        j = max(0, bisect_right(starts, f[3]) - 1)
+        while j < len(brain) and starts[j] < f[4]:
+            n = brain[j]
+            k = n[1] - 1
+            right = ctrl[k+1][2] if k+1 < len(ctrl) else stop
+            lo = max(n[3], f[3], report[k][1])
+            hi = min(n[4], f[4], right, stop)
+            if hi > lo and ctrl[k][7]:
+                simultaneous += 1
+                overlap_ns += hi - lo
+                simultaneous_blocks.add((lo-start) // (10*SEC))
+                break
+            j += 1
+    print("MOTION_LOAD inferences", len(brain), "vision", len(eyes),
+          "neural_moving", in_motion, "camera_moving", moving_frames,
+          "overlapping_moving_frames", simultaneous, "overlap_ns_lower", overlap_ns,
+          "overlap_blocks", len(simultaneous_blocks),
+          "min_neural_hz", min(neural[k] for k in range(SECONDS)),
+          "min_camera_hz", min(frames[k] for k in range(SECONDS)),
+          "peak_infer_ns", max(n[4]-n[3] for n in brain),
+          "peak_classify_ns", max(f[4]-f[3] for f in eyes), flush=True)
+    need(forward and reverse and halted and all(travel[k] > 0 for k in range(SECONDS//10)),
+         "bidirectional motion, blocking and sustained distance")
+    need(in_motion and moving_frames and simultaneous, "concurrent vision, AI and motion")
+    print("MOTION_CROSSCHECK matched=true synthetic=true hardware=false")
+
+
+if __name__ == "__main__":
+    measure()
