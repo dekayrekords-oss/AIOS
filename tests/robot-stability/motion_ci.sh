@@ -8,7 +8,13 @@ duration=300
 replay_limit=180
 cfg=()
 extra=()
-if [[ "$#" = 1 && "$1" = endurance ]]; then
+if [[ "$#" = 1 && "$1" = hour ]]; then
+    profile=hour
+    duration=3600
+    replay_limit=900
+    cfg=(--cfg motion_endurance --cfg motion_hour)
+    extra=(hour)
+elif [[ "$#" = 1 && "$1" = endurance ]]; then
     profile=endurance
     duration=2000
     replay_limit=480
@@ -99,7 +105,20 @@ test "$replay" = 0
 test "$(grep -c '^MOTION_SELECT ' live.log)" = 1
 grep -Fqx 'PEER_CONTROLS isolated=true primary_gap=3 duplicates_refused=2 stale_refused=2' live.log
 grep -Eq '^PEER_RESULT primary=[0-9]+ reserve=[0-9]+ absent=0 duplicates_discarded=[0-9]+ confirmed_late=0 ' live.log
-if [[ "$profile" = endurance ]]; then
+if [[ "$profile" = hour ]]; then
+    grep -Fqx 'PEER_WATCH_CONTROLS windows=9 withheld=24 guard_ns=40000' live.log
+    grep -Fqx 'PEER_INJECT starts=20001,500001,1000001,1500001,1999997,2500001,3000001,3599997 length=3 live=true' live.log
+    grep -Eq '^MOTION_ELECTION ticks=3600000 .* late=0$' motion.log
+    grep -Eq '^MOTION_LOAD .* overlap_blocks 360 ' motion.log
+    grep -Eq '^MOTION_RECOVERY injected=24 standby_live=24 other_standby=[0-9]+$' motion.log
+    grep -Fqx 'SERVO_PASS 1000Hz windows=3600000 missed=0 late=0 simulated_plant=true' strict.log
+    grep -Fqx 'M1_REPLAY decisions=3600000 votes=14400000 offsets=3600000 exposures=108000 refused=16 retired=true' replay.log
+    test "$(grep -c '^MOTION_MINUTE ' motion.log)" = 60
+    test "$(grep -c '^PEER_MARGIN ' live.log)" = 1
+    test "$(grep -c '^MOTION_MARGIN ' motion.log)" = 1
+    test "$(sed -n 's/^PEER_MARGIN //p' live.log)" = "$(sed -n 's/^MOTION_MARGIN //p' motion.log)"
+    grep -Eq '^MOTION_TAIL previous_ns=925753 improvement_ns=[1-9][0-9]* ' motion.log
+elif [[ "$profile" = endurance ]]; then
     grep -Eq '^MOTION_ELECTION ticks=2000000 .* late=0$' motion.log
     grep -Fqx 'PEER_INJECT starts=20001,500001,1000001,1500001,1999997 length=3 live=true' live.log
     grep -Eq '^MOTION_LOAD .* overlap_blocks 200 ' motion.log

@@ -10,7 +10,9 @@ use crate::{
 #[cfg(not(motion_endurance))]
 pub const WINDOWS: usize = if cfg!(servo_soak) { 300_000 } else if cfg!(servo_minute) { 60_000 } else { 10_000 };
 #[cfg(motion_endurance)]
-pub const WINDOWS: usize = 2_000_000;
+pub const WINDOWS: usize = if cfg!(motion_hour) { 3_600_000 } else { 2_000_000 };
+#[cfg(motion_hour)]
+const _: () = assert!(cfg!(motion_endurance));
 #[cfg(motion_endurance)]
 const _: () = assert!(cfg!(all(servo_soak, servo_complete, motion_peer, target_os="linux")));
 pub const DURATION: u64 = PERIOD_NS * WINDOWS as u64;

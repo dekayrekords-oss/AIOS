@@ -7,10 +7,11 @@ import sys
 
 MS = 1_000_000
 SEC = 1000 * MS
-if sys.argv[1:] not in ([], ["endurance"]):
+if sys.argv[1:] not in ([], ["endurance"], ["hour"]):
     raise ValueError("profile")
-EXTENDED = sys.argv[1:] == ["endurance"]
-SECONDS = 2000 if EXTENDED else 300
+HOUR = sys.argv[1:] == ["hour"]
+EXTENDED = HOUR or sys.argv[1:] == ["endurance"]
+SECONDS = 3600 if HOUR else 2000 if EXTENDED else 300
 
 
 def need(condition, field):
@@ -142,6 +143,9 @@ def measure():
     peer_late = 0
     peak = 0
     slowest = []
+    minute_peak = worst = 0
+    minute_count = over_250 = over_500 = 0
+    minute_ctrl = minute_standby = 0
     for i, (r, n, e) in enumerate(zip(ctrl, brain, elect), 1):
         tick, lane, published = e
         due = start + (i - 1) * MS
@@ -150,6 +154,26 @@ def measure():
         selected[lane] += 1
         if lane == 2:
             recoveries.append(i)
+        if HOUR:
+            elapsed = published - due
+            need(lane == 1 or n[3] - due >= 40_000, "early standby")
+            if elapsed > peak:
+                worst = (tick, lane)
+            if elapsed > minute_peak:
+                minute_peak = elapsed
+                detail = (tick, lane, n[2]-due, n[3]-n[2], n[4]-n[3], published-n[4])
+            minute_standby += lane == 2
+            minute_ctrl = max(minute_ctrl, r[3]-due)
+            over_250 += elapsed > 250_000
+            over_500 += elapsed > 500_000
+            if i % 60_000 == 0:
+                minute_count += 1
+                need(minute_peak > 0 and sum(detail[2:]) == minute_peak, "timing parts")
+                print(("MOTION_MINUTE minute=%d ticks=60000 peak_ns=%d tick=%d lane=%d "
+                       "sample_ns=%d pickup_ns=%d compute_ns=%d confirm_ns=%d "
+                       "control_peak_ns=%d standby=%d") %
+                      (minute_count, minute_peak, *detail, minute_ctrl, minute_standby))
+                minute_peak = minute_ctrl = minute_standby = 0
         peak = max(peak, published - due)
         if published >= due + MS:
             peer_late += 1
@@ -159,8 +183,16 @@ def measure():
           (total, selected[1], selected[2], peak, peer_late), flush=True)
     if slowest:
         print("MOTION_OVERRUN tick_lane_begin_cost_confirmed", slowest, flush=True)
+    if HOUR:
+        need(minute_count == 60 and worst, "whole-hour coverage")
+        print("MOTION_MARGIN tick=%d lane=%d worst_ns=%d slack_ns=%d" %
+              (*worst, peak, MS-peak), flush=True)
+        print("MOTION_TAIL previous_ns=925753 improvement_ns=%d over_250us=%d over_500us=%d" %
+              (925_753-peak, over_250, over_500), flush=True)
     need(peer_late == 0, "late inference confirmation")
     starts = [20001, 500001, 1000001, 1500001, 1999997] if EXTENDED else [20001]
+    if HOUR:
+        starts.extend([2_500_001, 3_000_001, 3_599_997])
     expected = {i+k for i in starts for k in range(3)}
     need(expected.issubset(recoveries), "standby handoff")
     print("MOTION_RECOVERY injected=%d standby_live=%d other_standby=%d" %
@@ -168,6 +200,8 @@ def measure():
     need(in_motion and moving_frames and simultaneous, "concurrent vision, AI and motion")
     need(len(eyes) == 30*SECONDS and simultaneous_blocks == set(range(SECONDS//10)),
          "three-way overlap in every ten-second block")
+    if HOUR:
+        need(peak < 925_753, "did not improve the prior worst AI confirmation")
     print("MOTION_CROSSCHECK matched=true synthetic=true hardware=false")
 
 

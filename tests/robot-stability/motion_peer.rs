@@ -4,15 +4,24 @@
 use super::*;
 use std::sync::atomic::AtomicU8;
 
-const GUARD_NS: u64 = 220_000;
+const GUARD_NS: u64 = if cfg!(motion_hour) { 40_000 } else { 220_000 };
 const WITHHOLD: std::ops::RangeInclusive<u64> = 20_001..=20_003;
 fn withhold(tick: u64) -> bool {
     WITHHOLD.contains(&tick) || (cfg!(motion_endurance) && matches!(tick,
         500_001..=500_003 | 1_000_001..=1_000_003 | 1_500_001..=1_500_003 |
-        1_999_997..=1_999_999))
+        1_999_997..=1_999_999)) || (cfg!(motion_hour) && matches!(tick,
+        2_500_001..=2_500_003 | 3_000_001..=3_000_003 | 3_599_997..=3_599_999))
 }
 const _: () = assert!(GUARD_NS < PERIOD_NS && cfg!(servo_soak) && !cfg!(servo_watch));
 type Record = [u64; 10];
+
+// Only retire this period's watch after a snapshot of THIS period is available.
+// A late observation is still eligible up to its original deadline. Never replay.
+fn next_watch(start: u64, now: u64, sensed: u64) -> Option<u64> {
+    let due = start + now.checked_sub(start)? / PERIOD_NS * PERIOD_NS;
+    (now >= due + GUARD_NS && sensed >= due && sensed <= now)
+        .then_some(due + PERIOD_NS + GUARD_NS)
+}
 
 pub(super) fn reserve_cpu(lanes: &[usize]) -> usize {
     assert_eq!(lanes.len(), 3);
@@ -27,8 +36,10 @@ pub(super) fn reserve_cpu(lanes: &[usize]) -> usize {
     println!("PEER_CPU reserve={cpu} threshold_ns={GUARD_NS}");
     #[cfg(not(motion_endurance))]
     println!("PEER_INJECT primary_withheld=20001..20003 live=true");
-    #[cfg(motion_endurance)]
+    #[cfg(all(motion_endurance, not(motion_hour)))]
     println!("PEER_INJECT starts=20001,500001,1000001,1500001,1999997 length=3 live=true");
+    #[cfg(motion_hour)]
+    println!("PEER_INJECT starts=20001,500001,1000001,1500001,1999997,2500001,3000001,3599997 length=3 live=true");
     cpu
 }
 
@@ -87,7 +98,14 @@ impl<'a> Pair<'a> {
         loop {
             let now = clock.now();
             if now >= end { break; }
-            if lane == 1 {
+            if lane == 1 && cfg!(motion_hour) {
+                // Already pinned to the fourth allowed CPU. Avoid depending on
+                // a single timed sleep or assuming that the servo woke first.
+                if now < alarm {
+                    std::hint::spin_loop();
+                    continue;
+                }
+            } else if lane == 1 {
                 if now < alarm {
                     thread::sleep(Duration::from_nanos(alarm - now));
                     continue;
@@ -112,6 +130,13 @@ impl<'a> Pair<'a> {
                 continue;
             };
             let state = observation(packet).unwrap();
+            if lane == 1 && cfg!(motion_hour) {
+                let Some(next) = next_watch(start, clock.now(), state.1) else {
+                    std::hint::spin_loop();
+                    continue;
+                };
+                alarm = next;
+            }
             last = state.0;
             // Exercise the actual standby input path at predeclared ticks.
             // The reserve gets no signal and no special wake-up.
@@ -119,7 +144,8 @@ impl<'a> Pair<'a> {
             let i = last as usize - 1;
             if self.winner[i].load(Ordering::Acquire) != 0 { continue; }
             let begun = clock.now();
-            if begun >= end || (lane == 1 && state.1 < alarm - PERIOD_NS - GUARD_NS) {
+            if begun >= end || (lane == 1 && (state.1 < alarm - PERIOD_NS - GUARD_NS ||
+                    (cfg!(motion_hour) && begun >= alarm - GUARD_NS))) {
                 continue;
             }
             let (mut a, votes) = model.propose(last, state);
@@ -146,6 +172,7 @@ impl<'a> Pair<'a> {
         let mut counts = [0usize; 3];
         let mut late = 0;
         let mut peak = 0;
+        let mut worst = (0usize, 0usize);
         for (i, r) in ctrl.iter().enumerate() {
             let tag = self.winner[i].load(Ordering::Acquire) as usize;
             counts[tag] += 1;
@@ -158,7 +185,10 @@ impl<'a> Pair<'a> {
             assert!(row[4] <= observed);
             let due = start + (r[1] - start) / PERIOD_NS * PERIOD_NS;
             if observed >= due + PERIOD_NS { late += 1; }
-            peak = peak.max(observed - due);
+            if observed - due > peak {
+                peak = observed - due;
+                worst = (i + 1, tag);
+            }
             rows.push(row);
             receipts.push([row[0], tag as u64, observed]);
         }
@@ -166,12 +196,33 @@ impl<'a> Pair<'a> {
         println!("PEER_RESULT primary={} reserve={} absent={} duplicates_discarded={} confirmed_late={} peak_ns={} primary_gap_ns={} reserve_gap_ns={}",
             counts[1], counts[2], counts[0], a.conflicts+b.conflicts, late, peak,
             a.max_read_gap, b.max_read_gap);
+        if cfg!(motion_hour) {
+            println!("PEER_MARGIN tick={} lane={} worst_ns={} slack_ns={}",
+                worst.0, worst.1, peak, PERIOD_NS as i128 - peak as i128);
+        }
         save("servo-choices.bin", &receipts);
         (rows, Watch::prepare())
     }
 }
 
 fn controls() {
+    if cfg!(motion_hour) {
+        let t = 17 * PERIOD_NS + 71;
+        let g = GUARD_NS;
+        let p = PERIOD_NS;
+        assert_eq!(g, 40_000);
+        assert_eq!(next_watch(t, t-1, t-1), None);
+        assert_eq!(next_watch(t, t+g-1, t), None);
+        assert_eq!(next_watch(t, t+g, t), Some(t+p+g));
+        assert_eq!(next_watch(t, t+g, t+g+1), None);
+        assert_eq!(next_watch(t, t+p+g, t+p-1), None);
+        assert_eq!(next_watch(t, t+p+300_000, t+p+290_000), Some(t+2*p+g));
+        assert_eq!(next_watch(t, t+2*p-1, t+p), Some(t+2*p+g));
+        assert_eq!(next_watch(t, t+2*p, t+p), None);
+        assert_eq!(next_watch(t, t+8*p+g, t+8*p), Some(t+9*p+g));
+        assert_eq!((1..=WINDOWS as u64).filter(|&i| withhold(i)).count(), 24);
+        println!("PEER_WATCH_CONTROLS windows=9 withheld=24 guard_ns=40000");
+    }
     let (mut a, mut b) = (Ram::new(), Ram::new());
     let p = Pair::new(a.page(), b.page());
     let msg = |tick: u64, value: u64| {
