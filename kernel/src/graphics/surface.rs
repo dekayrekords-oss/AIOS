@@ -102,6 +102,12 @@ impl<'a> FramebufferSurface<'a> {
         Self { desc, buffer }
     }
 
+    /// Return a copy of the validated descriptor backing this surface.
+    #[allow(dead_code)]
+    pub fn work_descriptor(&self) -> FramebufferDescriptor {
+        *self.desc
+    }
+
     /// Write a single pixel with strict bounds checking.
     #[cfg(test)]
     #[inline]

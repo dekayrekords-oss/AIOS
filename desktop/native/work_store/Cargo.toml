@@ -1,0 +1,15 @@
+[package]
+name = "work_store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "../../../kernel/src/desktop/work_store.rs"
+test = false
+doctest = false
+
+[dependencies]
+aios-storage-block = { path = "../../../storage/block" }
+vault = { path = "../vault" }

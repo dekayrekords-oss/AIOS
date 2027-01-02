@@ -122,6 +122,8 @@ mod thread_proc;
 mod entry_stack;
 mod lock_src;
 mod sync_diag;
+#[cfg(feature = "unified-desktop")]
+mod unified_desktop;
 
 use log::info;
 use uefi::boot::MemoryType;
@@ -551,10 +553,21 @@ extern "C" fn boot_tail(passed: *const core::ffi::c_void) -> ! {
     // under a later timeout. The shell still runs either way.
     input::init();
 
-    // Which boot the machine asked for (DESKTOP-boot). `xtask` puts
-    // `-fw_cfg name=opt/aios.boot,string=desktop` on the command line of a
-    // profile whose `boot` is `desktop` and nothing on every other profile, so
-    // a machine that was not asked runs the battery exactly as it did before.
+    // Which boot the machine asked for (DESKTOP-boot). Under `unified-desktop`
+    // normal QEMU boots (no `opt/aios.boot` selector) and explicit `desktop`
+    // enter the unified native workspace directly, while explicit `selftest`
+    // or any unknown/invalid explicit selector preserves the legacy self-test
+    // battery and original session. Without `unified-desktop`, `bootcfg::boot_mode`
+    // keeps the diagnostic battery-first default.
+    #[cfg(feature = "unified-desktop")]
+    let boot_mode = {
+        let selection = bootcfg::boot_selector();
+        if selection == bootcfg::BootSelector::Invalid {
+            crate::kprintln!("[BOOTMODE] invalid opt/aios.boot selector; running selftest");
+        }
+        selection.resolve(bootcfg::BootMode::Desktop)
+    };
+    #[cfg(not(feature = "unified-desktop"))]
     let boot_mode = bootcfg::boot_mode();
     crate::kprintln!("[BOOTMODE] {}", boot_mode.name());
 
@@ -575,6 +588,17 @@ extern "C" fn boot_tail(passed: *const core::ffi::c_void) -> ! {
     // Drain any AP halt reasons latched after the SMP summary before presenting
     // the first desktop frame.
     arch::x86_64::smp::report_latched_ap_halts();
+
+    // Unified MEOW native workspace (under `unified-desktop`): runs only on
+    // desktop boots (never on explicit/fallback selftest). Returns only on
+    // safe preflight fallback (before touching input) or after verified clean
+    // Ctrl+Q -> confirm exit with clear and exclusive input reset; any
+    // post-acquisition fault or partial transfer parks inside `run`.
+    #[cfg(feature = "unified-desktop")]
+    if !boot_mode.runs_the_battery() {
+        unified_desktop::run();
+        arch::x86_64::smp::report_latched_ap_halts();
+    }
 
     // The desktop session (DESKTOP-3): a framebuffer brings up the window
     // manager, the top bar, the terminal window that hosts this shell and the

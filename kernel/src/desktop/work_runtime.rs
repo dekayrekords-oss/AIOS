@@ -9,8 +9,10 @@ use aios_text_render::{PixelFormat,Surface};
 use aios_vfs::selected::{Grant,Right};
 use desktop_apps::{
     clients::MAX_BYTES,files_client::Intent as Pick,notes_client::{CTRL,SHIFT,Destination,Issue},
-    wm::PixelAllocator,look::draw_text,app_surface::{band,brand,text,NIGHT,SIDE,INK,MINT,PANEL,SELECT,SOFT,AMBER}
+    wm::PixelAllocator,look::draw_text,app_surface::{band,text,NIGHT,SIDE,INK,MINT,PANEL,SOFT,AMBER}
 };
+#[cfg(not(feature = "startup"))]
+use desktop_apps::app_surface::{brand,SELECT};
 use vault::Vault;
 use work_input::Handoff;
 use work_shell::{App,Desk,Effect,Fault,Input,W,H};
@@ -67,15 +69,44 @@ pub struct Session {
     last:u64, frames:u64, stop:Option<Stop>, shown:bool, quiet:bool,
     sampled:Option<u64>,
     project:Option<Project>,
-    tap:Option<u16>, held:bool, muted:bool, pointer:bool, status:State,
+    #[cfg(not(feature = "startup"))]
+    tap:Option<u16>,
+    held:bool, muted:bool, pointer:bool, status:State,
     #[cfg(read_card)]
     lookup:Option<answers::Lookup>,
     #[cfg(all(read_card, local_link))]
     reader_link:Option<answers::link::Controller>,
 }
 impl Session {
+    #[cfg(not(feature = "startup"))]
     pub fn start(neutral:InputAudit,pixels:&'static dyn PixelAllocator)->Result<Self>{
         Self::open(neutral,pixels,None)
+    }
+    #[cfg(feature = "startup")]
+    pub fn start(neutral:InputAudit,pixels:&'static dyn PixelAllocator)->Result<Self>{
+        let mut session=Self::open(neutral,pixels,None)?;
+        if let Err(e)=session.enter_startup(){
+            session.retire();
+            return Err(e);
+        }
+        Ok(session)
+    }
+    #[cfg(feature = "startup")]
+    fn enter_startup(&mut self)->Result<()>{
+        if self.desk.input(&mut self.volume,0,Input::Press(u16::from(b'1'),work_shell::ALT))
+            != Ok(Effect::Open(App::Files))
+            || self.desk.input(&mut self.volume,0,Input::Press(13,0))
+                != Ok(Effect::Received(App::Files))
+            || !self.volume.live()
+            || self.desk.focus()!=Some(App::Files)
+            || self.desk.files().and_then(|f|f.location()).is_none()
+        {
+            return Err(Stop::Integrity);
+        }
+        if self.volume.complete_turn().map_err(|_|Stop::Integrity)?!=0{
+            return Err(Stop::Integrity);
+        }
+        Ok(())
     }
     pub fn resume(neutral:InputAudit,pixels:&'static dyn PixelAllocator,project:Project)->Result<Self>{
         Self::open(neutral,pixels,Some(project))
@@ -104,7 +135,10 @@ impl Session {
             #[cfg(all(read_card, local_link))]
             reader_link:None,
             sampled:None,project,
-            stop:None,shown:false,quiet:false,tap:None,held:false,muted:false,pointer:false,status:State::Ready})
+            stop:None,shown:false,quiet:false,
+            #[cfg(not(feature = "startup"))]
+            tap:None,
+            held:false,muted:false,pointer:false,status:State::Ready})
     }
     /// Account of the current demonstration volume. This is not authentication.
     pub fn workspace_user() -> u64 { USER }
@@ -319,6 +353,7 @@ impl Session {
     fn draw(&mut self,send:impl FnOnce(&[u32])->usize)->Result<()>{
         let (x,y)=self.source.position();
         let pointer=self.pointer && !self.decision();
+        #[cfg(not(feature = "startup"))]
         let empty=self.focus().is_none();
         let mounted=self.project.is_some();
         let layer=&mut self.layer;
@@ -335,6 +370,7 @@ impl Session {
         let r=self.desk.present(&mut self.volume,self.last,|frame|{
             layer.copy_from_slice(frame);
             let Ok(mut s)=Surface::new(layer,W,H,W,PixelFormat::GOP_BGR)else{return 0};
+            #[cfg(not(feature = "startup"))]
             if empty {welcome(&mut s,mounted);}
             if let Some(q)=c{
                 card(&mut s,q,mounted,leaving);
@@ -343,7 +379,7 @@ impl Session {
                     Request::Save(Destination::Replace(_),_)=>"Review the file name. Esc keeps the current revision.",
                     Request::Save(..)=>"Choose a new name. Esc cancels without saving.",
                     Request::Read(_)=>"Review the selected file. Esc keeps it closed.",
-                    Request::Leave=>"Review your changes. Esc returns to your workspace.",
+                    Request::Leave=>leave_hint(mounted),
                 };
                 text(&mut s,20,H-27,W-40,hint,AMBER);
             }
@@ -379,6 +415,37 @@ impl Session {
     pub fn supervised(&mut self,now_ms:u64,input:&[SequencedInput],audit:InputAudit,
         neutral:bool,packet:Option<&[u8;48]>,send:impl FnOnce(&[u32])->usize)->Result<State>{
         self.advance(now_ms,input,audit,Some((neutral,packet)),send)
+    }
+
+    #[cfg(not(feature = "startup"))]
+    fn pointer_event(&mut self,x:i32,y:i32,down:bool,tail:bool,dirty:&mut bool)->Option<Input>{
+        let rising=down && !self.held;
+        self.held=down;
+        self.pointer=true;
+        if tail || self.muted || self.decision(){
+            self.muted=down;
+            self.tap=None;
+            return None;
+        }
+        if self.focus().is_none() && rising {self.tap=shortcut(x,y);}
+        if let Some(code)=self.tap{
+            *dirty=true;
+            if down{return None;}
+            self.tap=None;
+            if shortcut(x,y)!=Some(code){return None;}
+            return Some(Input::Press(code,work_shell::ALT));
+        }
+        Some(Input::Pointer(x,y,down))
+    }
+    #[cfg(feature = "startup")]
+    fn pointer_event(&mut self,x:i32,y:i32,down:bool,tail:bool,_dirty:&mut bool)->Option<Input>{
+        self.held=down;
+        self.pointer=true;
+        if tail || self.muted || self.decision(){
+            self.muted=down;
+            return None;
+        }
+        Some(Input::Pointer(x,y,down))
     }
 
     fn advance(&mut self,now_ms:u64,input:&[SequencedInput],audit:InputAudit,
@@ -423,26 +490,12 @@ impl Session {
         let mut dirty=update || paint || self.frames==0;
         let mut changed=false;
         while let Some(t)=self.source.next(){
-            let Some(mut i)=t.input else{continue};
+            let Some(i)=t.input else{continue};
             if i==Input::Disconnect{return Err(self.fail(Stop::Input));}
-            if let Input::Pointer(x,y,down)=i {
-                let rising=down && !self.held;
-                self.held=down;
-                self.pointer=true;
-                if tail || self.muted || self.decision(){
-                    self.muted=down;
-                    self.tap=None;
-                    continue;
-                }
-                if self.focus().is_none() && rising {self.tap=shortcut(x,y);}
-                if let Some(code)=self.tap{
-                    dirty=true;
-                    if down{continue;}
-                    self.tap=None;
-                    if shortcut(x,y)!=Some(code){continue;}
-                    i=Input::Press(code,work_shell::ALT);
-                }
-            }else{self.pointer=false;}
+            let i=if let Input::Pointer(x,y,down)=i {
+                let Some(ev)=self.pointer_event(x,y,down,tail,&mut dirty)else{continue};
+                ev
+            }else{self.pointer=false;i};
             if tail{continue;}
             dirty=true;
             match self.dispatch(i){
@@ -481,10 +534,12 @@ fn cursor(s:&mut Surface<'_>,x:usize,y:usize){
     }
     for r in 0..5 {band(s,x+4+r/2,y+14+r,3,1,INK);}
 }
+#[cfg(not(feature = "startup"))]
 fn shortcut(x:i32,y:i32)->Option<u16>{
     if !(318..442).contains(&y){return None;}
     (0..3).find(|i| (152+i*276..410+i*276).contains(&x)).map(|i|49+i as u16)
 }
+#[cfg(not(feature = "startup"))]
 fn welcome(s:&mut Surface<'_>,mounted:bool){
     band(s,0,66,W,H-112,NIGHT);
     let x=152;
@@ -533,6 +588,28 @@ impl ExitSummary {
     }
 }
 
+#[cfg(feature = "startup")]
+fn leave_hint(mounted:bool)->&'static str{
+    if mounted{"Review your changes. Confirm switches to Console. Esc stays."}
+    else{"Confirm clears session memory and switches to Console. Esc stays."}
+}
+#[cfg(not(feature = "startup"))]
+fn leave_hint(_mounted:bool)->&'static str{
+    "Review your changes. Esc returns to your workspace."
+}
+#[cfg(feature = "startup")]
+const LEAVE_DETAIL:&str="Clears temporary workspace and switches to Console.";
+#[cfg(not(feature = "startup"))]
+const LEAVE_DETAIL:&str="This action clears the entire temporary workspace.";
+#[cfg(feature = "startup")]
+const CARD_X:usize=(W-628)/2;
+#[cfg(feature = "startup")]
+const CARD_Y:usize=(H-286)/2-5;
+#[cfg(not(feature = "startup"))]
+const CARD_X:usize=246;
+#[cfg(not(feature = "startup"))]
+const CARD_Y:usize=202;
+
 fn card(s:&mut Surface<'_>,q:&Choice,mounted:bool,leaving:Option<ExitSummary>){
     let (title,detail,confirm)=match &q.request{
         Request::Read(_)=>("Open selected file?","Only this file will be opened.","Open"),
@@ -547,32 +624,32 @@ fn card(s:&mut Surface<'_>,q:&Choice,mounted:bool,leaving:Option<ExitSummary>){
     let danger=matches!(q.request,Request::Save(Destination::Replace(_),_))
         || (matches!(q.request,Request::Leave) && leaving.is_none_or(|x|x.at_risk));
     let accent=if danger{AMBER}else{MINT};
-    band(s,255,212,630,288,NIGHT);
-    band(s,246,202,628,286,PANEL);
-    band(s,246,202,628,4,accent);
-    text(s,282,232,533,if mounted{"MEOW OS     /     PROJECT VOLUME"}else{"MEOW OS     /     SESSION MEMORY"},accent);
-    draw_text(s,282,263,title,INK,2);
-    text(s,282,303,553,detail,SOFT);
-    band(s,282,330,556,48,NIGHT);
+    band(s,CARD_X+9,CARD_Y+10,630,288,NIGHT);
+    band(s,CARD_X,CARD_Y,628,286,PANEL);
+    band(s,CARD_X,CARD_Y,628,4,accent);
+    text(s,CARD_X+36,CARD_Y+30,533,if mounted{"MEOW OS     /     PROJECT VOLUME"}else{"MEOW OS     /     SESSION MEMORY"},accent);
+    draw_text(s,CARD_X+36,CARD_Y+61,title,INK,2);
+    text(s,CARD_X+36,CARD_Y+101,553,detail,SOFT);
+    band(s,CARD_X+36,CARD_Y+128,556,48,NIGHT);
     let line=if let Some(summary)=leaving{String::from(summary.drawing)}
-        else if matches!(q.request,Request::Leave){String::from("This action clears the entire temporary workspace.")}
+        else if matches!(q.request,Request::Leave){String::from(LEAVE_DETAIL)}
         else if q.editing() && q.name.is_empty(){String::from("Type a name here")}
         else {format!("Projects  /  {}",q.target())};
     let tone=if leaving.is_some_and(|x|x.at_risk){AMBER}else{INK};
-    text(s,298,350,521,&line,tone);
+    text(s,CARD_X+52,CARD_Y+148,521,&line,tone);
     if q.refused{
-        text(s,282,393,553,"Invalid or too long. Backspace clears this warning.",AMBER);
+        text(s,CARD_X+36,CARD_Y+191,553,"Invalid or too long. Backspace clears this warning.",AMBER);
     }else if q.editing(){
-        text(s,282,393,553,"Start with a letter or digit. Up to 24 characters, - or _.",SOFT);
+        text(s,CARD_X+36,CARD_Y+191,553,"Start with a letter or digit. Up to 24 characters, - or _.",SOFT);
     }
-    text(s,282,439,231,"Esc   Cancel",INK);
+    text(s,CARD_X+36,CARD_Y+237,231,"Esc   Cancel",INK);
     let c=if q.editing() && q.name.is_empty(){SOFT}else{accent};
-    band(s,571,421,267,42,SIDE);
+    band(s,CARD_X+325,CARD_Y+219,267,42,SIDE);
     if q.refused{
-        text(s,592,439,235,"Check the name",AMBER);
+        text(s,CARD_X+346,CARD_Y+237,235,"Check the name",AMBER);
     }else if q.editing() && q.name.is_empty(){
-        text(s,592,439,235,"Waiting for a name",c);
+        text(s,CARD_X+346,CARD_Y+237,235,"Waiting for a name",c);
     }else{
-        text(s,592,439,235,&format!("Ctrl Enter   {confirm}"),c);
+        text(s,CARD_X+346,CARD_Y+237,235,&format!("Ctrl Enter   {confirm}"),c);
     }
 }

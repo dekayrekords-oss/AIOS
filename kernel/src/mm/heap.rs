@@ -19,6 +19,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::lock_src::KernelLock;
 use crate::sync_diag::{AbandonedRelease, CpuId, IrqDiagSpinLock};
 
+#[cfg(feature = "unified-desktop")]
+const HEAP_SIZE: usize = 48 * 1024 * 1024;
+#[cfg(not(feature = "unified-desktop"))]
 const HEAP_SIZE: usize = 8 * 1024 * 1024;
 
 #[repr(C, align(4096))]

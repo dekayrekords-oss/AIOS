@@ -329,3 +329,241 @@ fn the_mode_reports_itself_the_way_the_boot_path_uses_it() {
     assert_eq!(BootMode::parse(b"desktop"), BootMode::Desktop);
     assert_eq!(BootMode::parse(b"selftest"), BootMode::Selftest);
 }
+
+/// Normal QEMU without `opt/aios.boot` (or with an empty directory) produces
+/// `BootSelector::Normal`, which selects desktop under unified-desktop while
+/// keeping selftest under the legacy default.
+#[test]
+fn normal_qemu_without_boot_item_follows_caller_default() {
+    let mut port = FakePort::new(
+        vec![
+            Item::new("etc/reserved/endianness", 0x20, b"little"),
+            Item::new("opt/org.qemu/boot", 0x21, b"ok"),
+        ],
+        64,
+    );
+    assert_eq!(bootcfg::read_selector(&mut port), bootcfg::BootSelector::Normal);
+    assert_eq!(
+        bootcfg::read_mode_with_default(&mut port, BootMode::Desktop),
+        BootMode::Desktop
+    );
+    assert_eq!(
+        bootcfg::read_mode_with_default(&mut port, BootMode::Selftest),
+        BootMode::Selftest
+    );
+
+    let mut empty = FakePort::new(Vec::new(), 64);
+    assert_eq!(
+        bootcfg::read_selector(&mut empty),
+        bootcfg::BootSelector::Normal
+    );
+    assert_eq!(
+        bootcfg::read_mode_with_default(&mut empty, BootMode::Desktop),
+        BootMode::Desktop
+    );
+    assert_eq!(bootcfg::read_mode(&mut empty), BootMode::Selftest);
+}
+
+/// Hardware without QEMU's `fw_cfg` signature is still touched only once (for
+/// the signature) and resolves as a normal boot without walking the directory.
+#[test]
+fn selector_without_qemu_signature_stops_after_signature_and_uses_default() {
+    let mut port = FakePort::with_boot_item(b"selftest").without_signature();
+    assert_eq!(
+        bootcfg::read_mode_with_default(&mut port, BootMode::Desktop),
+        BootMode::Desktop
+    );
+    assert_eq!(port.selects(), &[bootcfg::SIGNATURE_SELECT]);
+
+    for other in [*b"qemu", *b"BIOS", [0u8; 4]] {
+        let mut port = FakePort::with_boot_item(b"selftest");
+        port.signature = Some(other);
+        assert_eq!(
+            bootcfg::read_selector(&mut port),
+            bootcfg::BootSelector::Normal
+        );
+        assert_eq!(port.selects(), &[bootcfg::SIGNATURE_SELECT]);
+        assert_eq!(bootcfg::read_mode(&mut port), BootMode::Selftest);
+    }
+}
+
+/// Explicit `desktop` and `selftest` tokens always override the normal default
+/// regardless of ASCII case, padding, or entry stride.
+#[test]
+fn explicit_desktop_and_selftest_override_normal_default() {
+    for value in [
+        &b"desktop"[..],
+        b"desktop\0",
+        b"\0desktop\0",
+        b"  desktop\n",
+        b"DESKTOP",
+        b"Desktop",
+    ] {
+        let mut port = FakePort::with_boot_item(value);
+        assert_eq!(
+            bootcfg::read_selector(&mut port),
+            bootcfg::BootSelector::Explicit(BootMode::Desktop),
+            "{value:?} must parse as explicit desktop"
+        );
+        assert_eq!(
+            bootcfg::read_mode_with_default(&mut port, BootMode::Desktop),
+            BootMode::Desktop
+        );
+        assert_eq!(
+            bootcfg::read_mode_with_default(&mut port, BootMode::Selftest),
+            BootMode::Desktop
+        );
+    }
+
+    for value in [
+        &b"selftest"[..],
+        b"selftest\0",
+        b"\0selftest\0",
+        b"  selftest\n",
+        b"SELFTEST",
+        b"Selftest",
+    ] {
+        let mut port = FakePort::with_boot_item(value);
+        assert_eq!(
+            bootcfg::read_selector(&mut port),
+            bootcfg::BootSelector::Explicit(BootMode::Selftest),
+            "{value:?} must parse as explicit selftest"
+        );
+        assert_eq!(
+            bootcfg::read_mode_with_default(&mut port, BootMode::Desktop),
+            BootMode::Selftest
+        );
+        assert_eq!(
+            bootcfg::read_mode_with_default(&mut port, BootMode::Selftest),
+            BootMode::Selftest
+        );
+    }
+
+    for stride in [64usize, 72, 128] {
+        let mut port = FakePort::new(
+            vec![
+                Item::new("etc/e820", 0x20, &[0u8; 4]),
+                Item::new(BOOT_ITEM, 0x21, b"selftest"),
+                Item::new("opt/org.qemu/boot", 0x22, b"ok"),
+            ],
+            stride,
+        );
+        assert_eq!(
+            bootcfg::read_mode_with_default(&mut port, BootMode::Desktop),
+            BootMode::Selftest,
+            "stride {stride} must preserve explicit selftest"
+        );
+    }
+}
+
+/// Unknown, empty, truncated, or malformed explicit selectors always fail
+/// closed to `BootMode::Selftest`, even when the normal default is `Desktop`.
+#[test]
+fn unknown_explicit_or_unreadable_selector_fails_closed_to_selftest() {
+    for value in [
+        &b""[..],
+        b"   \0\n",
+        b"deskt",
+        b"desktopx",
+        b"selftestx",
+        b"desk top",
+        b"selftest desktop",
+        b"unknown",
+        b"\xff\xfe",
+    ] {
+        let mut port = FakePort::with_boot_item(value);
+        assert_eq!(
+            bootcfg::read_selector(&mut port),
+            bootcfg::BootSelector::Invalid,
+            "{value:?} must classify as invalid"
+        );
+        assert_eq!(
+            bootcfg::read_mode_with_default(&mut port, BootMode::Desktop),
+            BootMode::Selftest,
+            "{value:?} must fail closed to selftest"
+        );
+        assert_eq!(bootcfg::read_mode(&mut port), BootMode::Selftest);
+    }
+
+    // Unreadable directory (> MAX_FILES) fails closed even under desktop default.
+    let mut too_many = FakePort::with_boot_item(b"desktop");
+    too_many.directory[0..4].copy_from_slice(&(bootcfg::MAX_FILES + 1).to_be_bytes());
+    assert_eq!(
+        bootcfg::read_selector(&mut too_many),
+        bootcfg::BootSelector::Invalid
+    );
+    assert_eq!(
+        bootcfg::read_mode_with_default(&mut too_many, BootMode::Desktop),
+        BootMode::Selftest
+    );
+
+    // Oversized explicit `opt/aios.boot` entry is never read and fails closed.
+    let mut oversized = FakePort::new(vec![Item::new(BOOT_ITEM, 0x20, &vec![b'd'; 200])], 64);
+    assert_eq!(
+        bootcfg::read_selector(&mut oversized),
+        bootcfg::BootSelector::Invalid
+    );
+    assert!(!oversized.selects().contains(&0x20));
+    assert_eq!(
+        bootcfg::read_mode_with_default(&mut oversized, BootMode::Desktop),
+        BootMode::Selftest
+    );
+}
+
+/// Suffix-only names never impersonate `opt/aios.boot` or hide a real selector.
+#[test]
+fn suffix_only_name_does_not_trigger_invalid_or_hide_explicit_selftest() {
+    let mut suffix_only = FakePort::new(vec![Item::new("xopt/aios.boot", 0x20, b"desktop")], 64);
+    assert_eq!(
+        bootcfg::read_selector(&mut suffix_only),
+        bootcfg::BootSelector::Normal
+    );
+    assert_eq!(
+        bootcfg::read_mode_with_default(&mut suffix_only, BootMode::Desktop),
+        BootMode::Desktop
+    );
+
+    let mut suffix_empty = FakePort::new(vec![Item::new("xopt/aios.boot", 0x20, b"")], 64);
+    assert_eq!(
+        bootcfg::read_selector(&mut suffix_empty),
+        bootcfg::BootSelector::Normal
+    );
+    assert_eq!(
+        bootcfg::read_mode_with_default(&mut suffix_empty, BootMode::Desktop),
+        BootMode::Desktop
+    );
+
+    let mut followed = FakePort::new(
+        vec![
+            Item::new("xopt/aios.boot", 0x20, b"desktop"),
+            Item::new(BOOT_ITEM, 0x21, b"selftest"),
+        ],
+        64,
+    );
+    assert_eq!(
+        bootcfg::read_selector(&mut followed),
+        bootcfg::BootSelector::Explicit(BootMode::Selftest)
+    );
+    assert_eq!(
+        bootcfg::read_mode_with_default(&mut followed, BootMode::Desktop),
+        BootMode::Selftest
+    );
+}
+
+/// Resolution table for `BootSelector`.
+#[test]
+fn boot_selector_resolve_table() {
+    use bootcfg::BootSelector;
+    assert_eq!(BootSelector::Normal.resolve(BootMode::Desktop), BootMode::Desktop);
+    assert_eq!(BootSelector::Normal.resolve(BootMode::Selftest), BootMode::Selftest);
+    assert_eq!(
+        BootSelector::Explicit(BootMode::Desktop).resolve(BootMode::Selftest),
+        BootMode::Desktop
+    );
+    assert_eq!(
+        BootSelector::Explicit(BootMode::Selftest).resolve(BootMode::Desktop),
+        BootMode::Selftest
+    );
+    assert_eq!(BootSelector::Invalid.resolve(BootMode::Desktop), BootMode::Selftest);
+    assert_eq!(BootSelector::Invalid.resolve(BootMode::Selftest), BootMode::Selftest);
+}

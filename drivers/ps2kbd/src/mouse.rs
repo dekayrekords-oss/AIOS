@@ -914,6 +914,10 @@ impl MouseDecoder {
     pub fn overflow_dropped(&self) -> u32 {
         self.overflow_dropped
     }
+
+    pub const fn work_aligned(&self) -> bool {
+        self.len == 0
+    }
 }
 
 impl Default for MouseDecoder {

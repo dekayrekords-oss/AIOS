@@ -1,6 +1,15 @@
 [workspace]
 resolver = "2"
 members = [
+    "desktop/native/desktop_apps",
+    "desktop/native/publication",
+    "desktop/native/vault",
+    "desktop/native/work_input",
+    "desktop/native/work_owner",
+    "desktop/native/work_path",
+    "desktop/native/work_runtime",
+    "desktop/native/work_shell",
+    "desktop/native/work_store",
     "system/decision-engine/contracts",
     "user/bad_kernel_read",
     "user/bad_kernel_write",

@@ -1,0 +1,16 @@
+[package]
+name = "work_input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "../../../kernel/src/desktop/work_input.rs"
+test = false
+doctest = false
+
+[dependencies]
+aios-ps2kbd = { path = "../../../drivers/ps2kbd" }
+desktop_apps = { path = "../desktop_apps" }
+work_shell = { path = "../work_shell" }

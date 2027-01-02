@@ -82,6 +82,10 @@ impl Decoder {
         !matches!(self.prefix, Prefix::None)
     }
 
+    pub fn work_released(&self) -> bool {
+        !self.pending_prefix() && !self.down.iter().any(|p| *p)
+    }
+
     pub fn malformed(&self) -> u32 {
         self.malformed
     }

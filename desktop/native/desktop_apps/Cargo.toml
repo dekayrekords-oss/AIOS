@@ -1,0 +1,16 @@
+[package]
+name = "desktop_apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+
+[dependencies]
+aios-ps2kbd = { path = "../../../drivers/ps2kbd" }
+aios-text-render = { path = "../../../desktop/text" }
+aios-vfs = { path = "../../../storage/vfs" }

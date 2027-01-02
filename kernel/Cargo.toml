@@ -6,6 +6,16 @@ license.workspace = true
 description = "AIOS kernel (x86_64 UEFI, Phase 0-2)"
 
 [features]
+default = ["unified-desktop"]
+# The normal boot owns a single desktop. The diagnostics build can opt out.
+unified-desktop = [
+    "dep:desktop_apps",
+    "dep:work_owner",
+    "dep:work_path",
+    "dep:work_runtime",
+    "dep:work_shell",
+]
+
 # Guest keyboard timing. Off unless `KBD_TELEMETRY=1` is passed to scripts/build.sh.
 # The recorder still starts disabled; the shell command `kbdtime on` arms it.
 kbd-telemetry = []
@@ -15,6 +25,11 @@ name = "aios-kernel"
 path = "src/main.rs"
 
 [dependencies]
+desktop_apps = { path = "../desktop/native/desktop_apps", optional = true }
+work_owner = { path = "../desktop/native/work_owner", optional = true }
+work_path = { path = "../desktop/native/work_path", optional = true }
+work_runtime = { path = "../desktop/native/work_runtime", optional = true, features = ["startup"] }
+work_shell = { path = "../desktop/native/work_shell", optional = true }
 aios-mm-heap = { path = "mm-heap" }
 aios-text-render = { path = "../desktop/text" }
 aios-ps2kbd = { path = "../drivers/ps2kbd" }

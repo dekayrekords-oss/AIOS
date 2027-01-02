@@ -77,6 +77,10 @@ impl ButtonLatch {
         self.0 &= observed;
         observed & !self.0
     }
+
+    pub const fn work_released(&self) -> bool {
+        self.0 == 0
+    }
 }
 
 

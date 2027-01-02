@@ -1,0 +1,32 @@
+[package]
+name = "work_owner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "../../../tests/robot-stability/work_owner.rs"
+test = false
+doctest = false
+
+[dependencies]
+aios-ps2kbd = { path = "../../../drivers/ps2kbd" }
+desktop_apps = { path = "../desktop_apps" }
+work_path = { path = "../work_path" }
+work_runtime = { path = "../work_runtime" }
+work_shell = { path = "../work_shell" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(owner_link)'] }
+
+[features]
+startup = ["work_runtime/startup"]
+
+[dev-dependencies]
+aios-text-render = { path = "../../text" }
+
+[[test]]
+name = "meow_startup"
+path = "../../../tests/robot-stability/meow_startup.rs"
+required-features = ["startup"]

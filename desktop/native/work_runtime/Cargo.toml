@@ -1,0 +1,33 @@
+[package]
+name = "work_runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "../../../kernel/src/desktop/work_runtime.rs"
+test = false
+doctest = false
+
+[features]
+startup = ["work_shell/startup"]
+
+[dependencies]
+aios-ps2kbd = { path = "../../../drivers/ps2kbd" }
+aios-storage-block = { path = "../../../storage/block" }
+aios-text-render = { path = "../../../desktop/text" }
+aios-vfs = { path = "../../../storage/vfs" }
+desktop_apps = { path = "../desktop_apps" }
+vault = { path = "../vault" }
+work_input = { path = "../work_input" }
+work_shell = { path = "../work_shell" }
+work_store = { path = "../work_store" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(owner_link)', 'cfg(runtime_test)', 'cfg(local_link)', 'cfg(read_card)'] }
+
+[[test]]
+name = "boot_reference"
+path = "boot_reference.rs"
+required-features = ["startup"]

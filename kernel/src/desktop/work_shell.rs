@@ -32,8 +32,14 @@ use desktop_apps::{
     notes_client::{Home,Editor,Notes,Issue,Intent as Note,Destination,CTRL,LEFT,RIGHT,UP,DOWN},
     wm::{Rect,PixelAllocator,ScreenInfo,client_rect},
 };
+#[cfg(not(feature = "startup"))]
 pub const W:usize=1120;
+#[cfg(not(feature = "startup"))]
 pub const H:usize=700;
+#[cfg(feature = "startup")]
+pub const W:usize=1280;
+#[cfg(feature = "startup")]
+pub const H:usize=800;
 pub const ALT:u8=4;
 const FORMAT:PixelFormat=PixelFormat::GOP_BGR;
 const LAUNCH:usize=144;
@@ -652,7 +658,7 @@ impl Desk {
         let active=self.focus();
         let modal=self.modal();
         let mut s=Surface::new(&mut self.image,W,H,W,FORMAT).map_err(|_|Fault::Transfer)?;
-        bar(&mut s,items,active,self.message,modal,self.picker.is_some(),self.panel.enabled());
+        bar(&mut s,items,active,self.message,modal,self.picker.is_some(),self.panel.enabled(),self.mounted);
         if send(Some(self),&self.image)!=self.image.len(){
             self.cancel_press();self.message=Some(Fault::Transfer);return Err(Fault::Transfer);
         }
@@ -755,7 +761,7 @@ fn app_icon(s:&mut Surface<'_>,app:App,x:usize,y:usize,disabled:bool){
 }
 
 fn bar(s:&mut Surface<'_>,items:[Item;5],active:Option<App>,issue:Option<Fault>,
-       modal:bool,picker:bool,on:bool){
+       modal:bool,picker:bool,on:bool,_mounted:bool){
     const SHORTCUTS:[&str;5]=["Alt 1","Alt 2","Alt 3","Alt 4","Alt 5"];
     band(s,0,0,W,66,RAIL);
     band(s,0,0,W,1,RIM);
@@ -834,6 +840,18 @@ fn bar(s:&mut Surface<'_>,items:[Item;5],active:Option<App>,issue:Option<Fault>,
         frame(s,1047,30,6,6,MUTED);
         text(s,1057,29,50,"AI off",SOFT);
     }
+    #[cfg(feature = "startup")]
+    {
+        let (bg,border,accent,title,detail)=if _mounted{
+            (OK_SOFT,MINT,MINT,"PROJECT VOLUME","Mounted storage")
+        }else{
+            (WARN_SOFT,AMBER,AMBER,"MEMORY SESSION","No disk save")
+        };
+        card(s,1118,9,154,48,bg,border);
+        band(s,1119,12,3,42,accent);
+        text(s,1128,19,136,title,accent);
+        text(s,1128,37,136,detail,INK);
+    }
     band(s,0,H-46,W,46,RAIL);
     band(s,0,H-46,W,1,BORDER);
     band(s,0,H-45,W,1,RIM);
@@ -877,5 +895,20 @@ fn bar(s:&mut Surface<'_>,items:[Item;5],active:Option<App>,issue:Option<Fault>,
         text(s,823,H-27,114,"Alt M  Hide",DISABLED_INK);
         card(s,958,H-40,146,34,DISABLED_BG,BORDER);
         text(s,971,H-27,120,"Ctrl W  Close",DISABLED_INK);
+    }
+    #[cfg(feature = "startup")]
+    {
+        band(s,1112,H-40,1,34,BORDER);
+        if !modal{
+            card(s,1120,H-39,56,14,ELEVATED,BORDER_STRONG);
+            text(s,1124,H-36,48,"Ctrl Q",INK);
+            text(s,1182,H-36,88,"Leave desk",SOFT);
+            text(s,1120,H-19,152,"Switch to Console",MUTED);
+        }else{
+            card(s,1120,H-39,56,14,DISABLED_BG,BORDER);
+            text(s,1124,H-36,48,"Ctrl Q",DISABLED_INK);
+            text(s,1182,H-36,88,"Leave desk",DISABLED_INK);
+            text(s,1120,H-19,152,"Switch to Console",DISABLED_INK);
+        }
     }
 }

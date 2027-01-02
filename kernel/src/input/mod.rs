@@ -35,6 +35,26 @@ pub(crate) fn on_mouse_irq() {
     i8042::on_mouse_irq();
 }
 
+#[cfg(feature = "unified-desktop")]
+pub(crate) fn work_controller_check() -> Result<(), (&'static str, &'static str)> {
+    i8042::work_controller_check()
+}
+
+#[cfg(feature = "unified-desktop")]
+pub(crate) fn work_reset() {
+    i8042::work_reset();
+}
+
+#[cfg(feature = "unified-desktop")]
+pub(crate) fn work_acquire() -> bool {
+    i8042::work_acquire()
+}
+
+#[cfg(feature = "unified-desktop")]
+pub(crate) fn work_read(buf: &mut work_owner::Batch) -> Option<(usize, work_path::Drain)> {
+    i8042::work_read(buf)
+}
+
 /// Host-shared decoder fixture, plus the controller probe, as guest markers.
 ///
 /// Both open a `[TEST:BEGIN]` window before they report. The runner treats an

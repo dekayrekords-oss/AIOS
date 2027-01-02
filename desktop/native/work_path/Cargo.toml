@@ -1,0 +1,20 @@
+[package]
+name = "work_path"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "../../../kernel/src/desktop/work_path.rs"
+test = false
+doctest = false
+
+[dependencies]
+aios-ps2kbd = { path = "../../../drivers/ps2kbd" }
+desktop_apps = { path = "../desktop_apps" }
+work_runtime = { path = "../work_runtime" }
+work_shell = { path = "../work_shell" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(owner_link)'] }

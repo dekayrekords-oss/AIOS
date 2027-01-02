@@ -5,6 +5,9 @@ use crate::mm::{audit::Range, vmm::{self, flags}};
 
 pub const PAGE_BYTES: usize = 4096;
 pub const GUARD_PAGES: usize = 1;
+#[cfg(feature = "unified-desktop")]
+pub const ENTRY_STACK_PAGES: usize = 256;
+#[cfg(not(feature = "unified-desktop"))]
 pub const ENTRY_STACK_PAGES: usize = 32;
 pub const REGION_BYTES: usize = (GUARD_PAGES + ENTRY_STACK_PAGES) * PAGE_BYTES;
 pub const CALL_OFFSET: usize = REGION_BYTES - 64;

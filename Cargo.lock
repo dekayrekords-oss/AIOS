@@ -52,8 +52,13 @@ dependencies = [
  "aios-text-render",
  "aios-vfs",
  "aios-virtio-block",
+ "desktop_apps",
  "log",
  "uefi",
+ "work_owner",
+ "work_path",
+ "work_runtime",
+ "work_shell",
 ]
 
 [[package]]
@@ -238,6 +243,15 @@ name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
+
+[[package]]
+name = "desktop_apps"
+version = "0.1.0"
+dependencies = [
+ "aios-ps2kbd",
+ "aios-text-render",
+ "aios-vfs",
+]
 
 [[package]]
 name = "divide_by_zero"
@@ -577,6 +591,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "publication"
+version = "0.1.0"
+dependencies = [
+ "aios-storage-block",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -889,6 +910,16 @@ name = "userlib"
 version = "0.1.0"
 
 [[package]]
+name = "vault"
+version = "0.1.0"
+dependencies = [
+ "aios-vfs",
+ "desktop_apps",
+ "publication",
+ "work_shell",
+]
+
+[[package]]
 name = "wasm-bindgen"
 version = "0.2.127"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1093,6 +1124,69 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "work_input"
+version = "0.1.0"
+dependencies = [
+ "aios-ps2kbd",
+ "desktop_apps",
+ "work_shell",
+]
+
+[[package]]
+name = "work_owner"
+version = "0.1.0"
+dependencies = [
+ "aios-ps2kbd",
+ "aios-text-render",
+ "desktop_apps",
+ "work_path",
+ "work_runtime",
+ "work_shell",
+]
+
+[[package]]
+name = "work_path"
+version = "0.1.0"
+dependencies = [
+ "aios-ps2kbd",
+ "desktop_apps",
+ "work_runtime",
+ "work_shell",
+]
+
+[[package]]
+name = "work_runtime"
+version = "0.1.0"
+dependencies = [
+ "aios-ps2kbd",
+ "aios-storage-block",
+ "aios-text-render",
+ "aios-vfs",
+ "desktop_apps",
+ "vault",
+ "work_input",
+ "work_shell",
+ "work_store",
+]
+
+[[package]]
+name = "work_shell"
+version = "0.1.0"
+dependencies = [
+ "aios-text-render",
+ "aios-vfs",
+ "desktop_apps",
+]
+
+[[package]]
+name = "work_store"
+version = "0.1.0"
+dependencies = [
+ "aios-storage-block",
+ "vault",
 ]
 
 [[package]]

@@ -1,0 +1,18 @@
+[package]
+name = "publication"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "../volatile.rs"
+
+[lib]
+path = "../../../tests/robot-stability/atomic_publication.rs"
+test = false
+doctest = false
+
+[dependencies]
+aios-storage-block = { path = "../../../storage/block" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(volatile_turn)'] }

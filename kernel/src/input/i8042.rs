@@ -644,3 +644,21 @@ fn in_u8(port: u16) -> u8 {
     }
     value
 }
+
+#[cfg(feature = "unified-desktop")]
+include!("../../../tests/robot-stability/work_events.rs");
+
+#[cfg(feature = "unified-desktop")]
+pub(crate) fn work_controller_check() -> Result<(), (&'static str, &'static str)> {
+    let d = driver();
+    if !d.ready {
+        return Err(("keyboard", d.reason));
+    }
+    if !d.mouse_ready {
+        return Err(("mouse", d.mouse_reason));
+    }
+    if d.post_unmask_fault.is_some() {
+        return Err(("irq12", "post-unmask fault"));
+    }
+    Ok(())
+}

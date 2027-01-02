@@ -1,0 +1,21 @@
+[package]
+name = "vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "../volatile.rs"
+
+[lib]
+path = "../../../tests/robot-stability/notes_service.rs"
+test = false
+doctest = false
+
+[dependencies]
+aios-vfs = { path = "../../../storage/vfs" }
+desktop_apps = { path = "../desktop_apps" }
+publication = { path = "../publication" }
+work_shell = { path = "../work_shell" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(volatile_turn)', 'cfg(work_profile)', 'cfg(review_control)'] }
