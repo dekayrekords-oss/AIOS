@@ -24,6 +24,31 @@ def rows(name, width):
     return list(iter_unpack("<" + "Q" * width, payload))
 
 
+def check_relay(ctrl, start):
+    owners = Path("servo-owners.bin").read_bytes()
+    need(len(owners) == 8 * len(ctrl), "one owner per command")
+    counts = [0, 0, 0]
+    misses = set(range(736983, 736988)) | {2616287, 2616288}
+    covered = set()
+    peak = 0
+    for row, (owner,) in zip(ctrl, iter_unpack("<Q", owners)):
+        due, wake, _, done, skip = row[:5]
+        slot = (due - start) // MS
+        need(owner in (0, 1, 2) and wake - due >= 60_000 * owner, "owner timing")
+        counts[owner] += 1
+        if owner:
+            peak = max(peak, done - due)
+        if slot in misses:
+            need(owner == 2 if slot >= 2616287 else owner > 0, "withheld lead")
+            if not skip and done - due < MS:
+                covered.add(slot)
+    print("MOTION_RELAY commands=%d lead=%d first=%d second=%d" %
+          (len(ctrl), *counts), flush=True)
+    print("MOTION_COVER forced=%d other=%d peak_ns=%d" %
+          (len(covered), counts[1]+counts[2]-len(covered), peak), flush=True)
+    need(covered == misses, "previous hole coverage")
+
+
 def measure():
     [(start, period, total)] = rows("window", 3)
     need(start > 0 and period == MS and total == 1000 * SECONDS, "mission size")
@@ -134,6 +159,8 @@ def measure():
          "bidirectional motion, blocking and sustained distance")
     print("MOTION_SENSOR frames=%d max_to_classify_ns=%d max_response_ns=%d" %
           (len(eyes), peak_readout, peak_response), flush=True)
+    if HOUR:
+        check_relay(ctrl, start)
     # The worker records the completion timestamp and a second timestamp
     # after the atomic selection, both outside any retrospective replay.
     elect = rows("choices", 3)

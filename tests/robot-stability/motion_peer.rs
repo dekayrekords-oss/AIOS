@@ -82,7 +82,8 @@ impl<'a> Pair<'a> {
         page.read().filter(|r| r[0] == tick as u64 && r[1] == tick as u64)
     }
 
-    pub(super) fn run(&self, clock: &Clock, cpu: usize, topic: &ResultPage, lane: usize) -> Worker {
+    pub(super) fn run(&self, clock: &Clock, cpu: usize, topic: &ResultPage, lane: usize,
+                      #[cfg(motion_relief)] relay: &motion_relief::Relay<'_>) -> Worker {
         pin(cpu);
         let mut model = Inference::new();
         std::hint::black_box(model.propose(1, (1, 1, 130_000, 0)));
@@ -98,6 +99,10 @@ impl<'a> Pair<'a> {
         loop {
             let now = clock.now();
             if now >= end { break; }
+            // Assist only a due, still-unclaimed release. The exclusive
+            // controller guard is dropped before any inference begins.
+            #[cfg(motion_relief)]
+            relay.poll(start, now, lane + 1, self);
             if lane == 1 && cfg!(motion_hour) {
                 // Already pinned to the fourth allowed CPU. Avoid depending on
                 // a single timed sleep or assuming that the servo woke first.

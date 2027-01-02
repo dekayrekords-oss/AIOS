@@ -12,6 +12,8 @@ mod servo;
 mod servo_infer;
 #[cfg(motion_peer)]
 mod motion_peer;
+#[cfg(motion_relief)]
+mod motion_relief;
 use servo::{Controller,Words,WINDOWS,DURATION,pack,observation};
 use servo_infer::Inference;
 use timing::{Release,PERIOD_NS};
@@ -503,20 +505,36 @@ fn main() {
     let pair_ai = motion_peer::Pair::new(reply, extra.page());
     let mut trace = ready_rows::<19>(WINDOWS);
     let mut sensor=Watch::prepare();
+    #[cfg(not(motion_relief))]
     let mut timing=pair.map(|_|ready_rows::<4>(WINDOWS));
+    #[cfg(motion_relief)]
+    let timing: Option<Vec<[u64;4]>> = None;
     #[cfg(servo_complete)]
     let mut reports = ready_rows::<7>(WINDOWS);
+    #[cfg(motion_relief)]
+    let mut relay_bank = Ram::new();
+    #[cfg(motion_relief)]
+    let relay = {
+        assert!(pair.is_none());
+        motion_relief::checks();
+        motion_relief::Relay::new(clock,topic,view,camera,relay_bank.journal(),
+            std::mem::take(&mut trace),std::mem::take(&mut reports))
+    };
     let (start,(inference,model_sensor),objects) = thread::scope(|scope| {
-        #[cfg(servo_complete)]
+        #[cfg(all(servo_complete,not(motion_relief)))]
         let mut bank = Ram::new();
-        #[cfg(servo_complete)]
+        #[cfg(all(servo_complete,not(motion_relief)))]
         let (page, history) = bank.journal();
         #[cfg(not(motion_peer))]
         let model=scope.spawn(||brain(clock,lanes[1],topic,reply));
-        #[cfg(motion_peer)]
+        #[cfg(all(motion_peer,not(motion_relief)))]
         let first = scope.spawn(|| pair_ai.run(clock,lanes[1],topic,0));
-        #[cfg(motion_peer)]
+        #[cfg(all(motion_peer,not(motion_relief)))]
         let second = scope.spawn(|| pair_ai.run(clock,reserve,topic,1));
+        #[cfg(motion_relief)]
+        let first = scope.spawn(|| pair_ai.run(clock,lanes[1],topic,0,&relay));
+        #[cfg(motion_relief)]
+        let second = scope.spawn(|| pair_ai.run(clock,reserve,topic,1,&relay));
         let vision=scope.spawn(||eyes(clock,lanes[2],topic,camera,view));
         pin(lanes[0]);
         if let Some(other)=pair {
@@ -531,11 +549,19 @@ fn main() {
         clock.ready.wait();
         let arm=clock.now()+120_000_000;
         let end=arm+DURATION;
+        #[cfg(not(motion_relief))]
         let mut ctrl = Controller::new(arm);
+        #[cfg(motion_relief)]
+        relay.arm(arm);
         sensor.arm(arm);
         clock.epoch.store(arm,Ordering::Release);
+        #[cfg(motion_relief)]
+        relay.lead(arm,&pair_ai);
+        #[cfg(not(motion_relief))]
         let mut due=arm;
+        #[cfg(not(motion_relief))]
         let mut n=0usize;
+        #[cfg(not(motion_relief))]
         while due<end {
             let wake=sensor.wait(clock,due);
             if wake>=end { break; }
@@ -566,11 +592,18 @@ fn main() {
             due=edge.next_ns;
         }
         if cfg!(servo_watch) {sensor.wait(clock,end);}
+        #[cfg(not(motion_relief))]
         trace.truncate(n);
         #[cfg(not(motion_peer))]
         let answers = model.join().unwrap();
         #[cfg(motion_peer)]
-        let answers = pair_ai.retire(arm,&trace,first.join().unwrap(),second.join().unwrap());
+        let workers = (first.join().unwrap(),second.join().unwrap());
+        #[cfg(motion_relief)]
+        {
+            (trace,reports) = relay.finish();
+        }
+        #[cfg(motion_peer)]
+        let answers = pair_ai.retire(arm,&trace,workers.0,workers.1);
         (arm,answers,vision.join().unwrap())
     });
     if let (Some(other),Some(log))=(pair,timing) {

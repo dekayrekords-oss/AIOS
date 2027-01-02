@@ -30,7 +30,7 @@ echo "c2beaf70888ebe91aafe77412ec6d05c11c5add380f99b38983eadf2715a5623  tests/ro
 source <(sed -n '1,51p' tests/robot-stability/run.sh)
 echo "1ecf1d580e6e5544cf1b98c063dd9daa5ad0232b1d3732ed76aad70e03998e4c  servo.rs" | sha256sum --check
 echo "47049337f141b882f75b5813f6bce95f7d5e3c4ad60787f7964ae50cb5d10a44  servo_infer.rs" | sha256sum --check
-echo "6abaffbfb4afe2641638c6af7206ea2546330d604d5037db538b69cc17870583  servo_host.rs" | sha256sum --check
+echo "00a509e627411ab678c98ba0a57b553fe8dd4fbf98f11652cd3fcf4a46ea041e  servo_host.rs" | sha256sum --check
 echo "d5eff032790ac12b7074786d89a2553c90c3786e4fd1617f88f33ac72dd8bd3a  servo_check.py" | sha256sum --check
 echo "363320e006f145793dc243e99a441bdd698189e8b68d1d0f118376c06e91f436  servo_lanes.py" | sha256sum --check
 echo "bfc8aea0fefbb5ad606176168686aacea173a619c48d6bc77fa7ea431a64ca4c  fixtures.py" | sha256sum --check

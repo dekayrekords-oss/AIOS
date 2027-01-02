@@ -12,7 +12,7 @@ if [[ "$#" = 1 && "$1" = hour ]]; then
     profile=hour
     duration=3600
     replay_limit=900
-    cfg=(--cfg motion_endurance --cfg motion_hour)
+    cfg=(--cfg motion_endurance --cfg motion_hour --cfg motion_relief)
     extra=(hour)
 elif [[ "$#" = 1 && "$1" = endurance ]]; then
     profile=endurance
@@ -79,6 +79,9 @@ cd "$out"
 echo "MOTION_ARM seconds=$duration hz=1000 camera_hz=30 unprivileged=true hardware=false"
 python3 -I -B -u "$work/servo_lanes.py" "$out/servo" "$profile" | tee live.log
 sha256sum servo-{control,window,eyes,brain,report,choices}.bin | tee retired.sha256
+if [[ "$profile" = hour ]]; then
+    sha256sum servo-owners.bin | tee -a retired.sha256
+fi
 # Keep all diagnostics on failures. Raw dumps stay private to this run.
 audit=0
 python3 -I -B -u "$work/motion_audit.py" "${extra[@]}" | tee motion.log || audit=$?
@@ -106,6 +109,10 @@ test "$(grep -c '^MOTION_SELECT ' live.log)" = 1
 grep -Fqx 'PEER_CONTROLS isolated=true primary_gap=3 duplicates_refused=2 stale_refused=2' live.log
 grep -Eq '^PEER_RESULT primary=[0-9]+ reserve=[0-9]+ absent=0 duplicates_discarded=[0-9]+ confirmed_late=0 ' live.log
 if [[ "$profile" = hour ]]; then
+    grep -Fqx 'PEER_RELAY_TESTS start_guard=true forced=7 second_required=2' live.log
+    grep -Eq '^MOTION_RELAY commands=3600000 lead=[0-9]+ first=[0-9]+ second=[0-9]+$' motion.log
+    grep -Eq '^MOTION_COVER forced=7 other=[0-9]+ peak_ns=[0-9]+$' motion.log
+    test "$(sed -n 's/^PEER_RELAY //p' live.log)" = "$(sed -n 's/^MOTION_RELAY //p' motion.log)"
     grep -Fqx 'PEER_WATCH_CONTROLS windows=9 withheld=24 guard_ns=40000' live.log
     grep -Fqx 'PEER_INJECT starts=20001,500001,1000001,1500001,1999997,2500001,3000001,3599997 length=3 live=true' live.log
     grep -Eq '^MOTION_ELECTION ticks=3600000 .* late=0$' motion.log
