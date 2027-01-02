@@ -123,6 +123,8 @@ mod entry_stack;
 mod lock_src;
 mod sync_diag;
 #[cfg(feature = "unified-desktop")]
+mod project_boot;
+#[cfg(feature = "unified-desktop")]
 mod unified_desktop;
 
 use log::info;
@@ -541,12 +543,35 @@ extern "C" fn boot_tail(passed: *const core::ffi::c_void) -> ! {
     // display qualification script can require zero pattern pixels off-band.
     graphics::clear_screen(graphics::Color::BLACK);
 
+    // Under `unified-desktop`, perform two-pass firmware service admission
+    // before any generic block or filesystem probe can touch storage. Normal
+    // unified desktop boots (memory, project, and/or assistant) skip generic
+    // probes; only selftest boots with no new services keep them. Refusals log
+    // `[MEOW] SERVICES REFUSED` and park permanently with no storage fallback.
+    #[cfg(feature = "unified-desktop")]
+    let (boot_selection, boot_mode, project_ticket) = {
+        let pending = project_boot::inspect();
+        let selection = bootcfg::boot_selector();
+        let mode = selection.resolve(bootcfg::BootMode::Desktop);
+        let ticket = project_boot::confirm(pending, mode);
+        (selection, mode, ticket)
+    };
+
     // Block storage bring-up. Diagnostics only: the block probe prints
     // `[BLK]` lines and the filesystem gate prints `[FS]` lines, and neither
     // emits the [TEST:*] markers the runner tallies, so a machine without a
-    // virtio-blk device is still a clean run.
-    let fixture_devices = storage::probe::run();
-    storage::fsprobe::run(fixture_devices);
+    // virtio-blk device is still a clean run. Under `unified-desktop`, skip
+    // generic probes on unified desktop boots so they never touch user media.
+    #[cfg(feature = "unified-desktop")]
+    if project_ticket.is_none() && boot_mode.runs_the_battery() {
+        let fixture_devices = storage::probe::run();
+        storage::fsprobe::run(fixture_devices);
+    }
+    #[cfg(not(feature = "unified-desktop"))]
+    {
+        let fixture_devices = storage::probe::run();
+        storage::fsprobe::run(fixture_devices);
+    }
 
     // Keyboard source. Failure leaves COM1 as the only console input.
     // Markers are emitted before the suite so a probe fault is not buried
@@ -560,13 +585,9 @@ extern "C" fn boot_tail(passed: *const core::ffi::c_void) -> ! {
     // battery and original session. Without `unified-desktop`, `bootcfg::boot_mode`
     // keeps the diagnostic battery-first default.
     #[cfg(feature = "unified-desktop")]
-    let boot_mode = {
-        let selection = bootcfg::boot_selector();
-        if selection == bootcfg::BootSelector::Invalid {
-            crate::kprintln!("[BOOTMODE] invalid opt/aios.boot selector; running selftest");
-        }
-        selection.resolve(bootcfg::BootMode::Desktop)
-    };
+    if boot_selection == bootcfg::BootSelector::Invalid {
+        crate::kprintln!("[BOOTMODE] invalid opt/aios.boot selector; running selftest");
+    }
     #[cfg(not(feature = "unified-desktop"))]
     let boot_mode = bootcfg::boot_mode();
     crate::kprintln!("[BOOTMODE] {}", boot_mode.name());
@@ -596,8 +617,17 @@ extern "C" fn boot_tail(passed: *const core::ffi::c_void) -> ! {
     // post-acquisition fault or partial transfer parks inside `run`.
     #[cfg(feature = "unified-desktop")]
     if !boot_mode.runs_the_battery() {
-        unified_desktop::run();
-        arch::x86_64::smp::report_latched_ap_halts();
+        if let Some(ticket) = project_ticket {
+            let mounted = ticket.mounted();
+            unified_desktop::run(ticket);
+            if mounted {
+                crate::arch::disable_interrupts();
+                loop {
+                    crate::arch::halt();
+                }
+            }
+            arch::x86_64::smp::report_latched_ap_halts();
+        }
     }
 
     // The desktop session (DESKTOP-3): a framebuffer brings up the window

@@ -186,7 +186,7 @@ impl Desk {
             image:page()?,painted:false,charge:quota})
     }
     pub fn observe(&mut self,now:u64,reading:Option<gauges::Reading>)->bool {
-        if self.focus()!=Some(App::Monitor) || self.modal() || self.down || self.local() ||
+        if self.focus()!=Some(App::Monitor) || self.modal() || self.down || (!cfg!(feature="startup") && self.local()) ||
             self.metrics().is_some() || now<self.panel.observed_at(){return false;}
         if self.board.is_some_and(|b|now<b.stamp()){return false;}
         self.board=Some(gauges::Board::new(now,reading));
@@ -196,7 +196,7 @@ impl Desk {
         self.board.map(|b|b.view(self.panel.observed_at()))
     }
     pub fn refresh(&mut self,now:u64,data:&[u8])->bool {
-        self.board=None;
+        if !cfg!(feature="startup") || !data.starts_with(b"AIP1") {self.board=None;}
         let ok=self.panel.offer(now,data);
         if (!ok || self.panel.health()!=Health::Ready) && matches!(self.held,Target::Button(_)){self.cancel_press();}
         ok
@@ -898,17 +898,18 @@ fn bar(s:&mut Surface<'_>,items:[Item;5],active:Option<App>,issue:Option<Fault>,
     }
     #[cfg(feature = "startup")]
     {
+        let leave_sub=if _mounted{"Parks on exit"}else{"Switch to Console"};
         band(s,1112,H-40,1,34,BORDER);
         if !modal{
             card(s,1120,H-39,56,14,ELEVATED,BORDER_STRONG);
             text(s,1124,H-36,48,"Ctrl Q",INK);
             text(s,1182,H-36,88,"Leave desk",SOFT);
-            text(s,1120,H-19,152,"Switch to Console",MUTED);
+            text(s,1120,H-19,152,leave_sub,MUTED);
         }else{
             card(s,1120,H-39,56,14,DISABLED_BG,BORDER);
             text(s,1124,H-36,48,"Ctrl Q",DISABLED_INK);
             text(s,1182,H-36,88,"Leave desk",DISABLED_INK);
-            text(s,1120,H-19,152,"Switch to Console",DISABLED_INK);
+            text(s,1120,H-19,152,leave_sub,DISABLED_INK);
         }
     }
 }

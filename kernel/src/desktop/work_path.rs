@@ -79,6 +79,9 @@ pub struct Mode{
     pub identity:u64,pub format:Format,
 }
 pub trait Output{
+    // Only the startup owner may provide a private, polled companion.
+    #[cfg(feature="startup")]
+    fn assistant(&mut self)->Option<&mut dyn work_runtime::AssistantLink>{None}
     fn mode(&self)->Option<Mode>;
     /// The caller must revalidate the same descriptor inside its display lock.
     fn write(&mut self,expected:Mode,x:usize,y:usize,words:&[u32])->usize;
@@ -229,6 +232,8 @@ impl Path{
             #[cfg(not(owner_link))]
             return Ok(self.state());
         }
+        #[cfg(all(feature="startup",not(owner_link)))]
+        if let Some(link)=o.assistant(){self.session.assistant_tick(ms,link);}
         let plane=self.plane;
         #[cfg(owner_link)]
         let next=self.session.supervised(ms,batch,d.audit,d.neutral,_status,|buf|plane.transfer(o,buf));

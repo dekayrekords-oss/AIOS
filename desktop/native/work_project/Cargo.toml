@@ -1,0 +1,26 @@
+[package]
+name = "work_project"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+
+[dependencies]
+aios-storage-block = { path = "../../../storage/block" }
+work_path = { path = "../work_path" }
+work_runtime = { path = "../work_runtime" }
+work_store = { path = "../work_store" }
+
+[dev-dependencies]
+aios-vfs = { path = "../../../storage/vfs" }
+desktop_apps = { path = "../desktop_apps" }
+vault = { path = "../vault" }
+
+[[test]]
+name = "meow_project"
+path = "../../../tests/robot-stability/meow_project.rs"

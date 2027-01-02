@@ -63,12 +63,32 @@ impl Controls {
     pub fn tick(&mut self,now:u64)->bool {
         if now<self.now {self.invalidate(Health::Clock);return false;}
         self.now=now;
-        if self.data.is_some() && now-self.stamp>TTL {self.invalidate(Health::Stale);}
+        if (self.data.is_some() || self.reason==Health::Ready) && now-self.stamp>TTL {self.invalidate(Health::Stale);}
         if self.prompt.as_ref().is_some_and(|p|now-p.born>10_000) {self.cancel();}
         true
     }
     pub fn offer(&mut self,now:u64,raw:&[u8])->bool{
         if !self.tick(now){return false;}
+        // A private UART heartbeat carries only liveness. Never invent CPU
+        // usage or disk capacity, and never read counters from the model.
+        #[cfg(feature="startup")]
+        if raw.len()==48 && &raw[..4]==b"AIP1" {
+            let seq=u64::from_le_bytes(raw[4..12].try_into().unwrap());
+            let stamp=u64::from_le_bytes(raw[12..20].try_into().unwrap());
+            if raw[20..].iter().any(|&b|b!=0) {
+                self.invalidate(Health::Invalid);
+                return false;
+            }
+            if seq<=self.seq || stamp<self.stamp || stamp>now || now-stamp>TTL {
+                self.invalidate(Health::Stale);
+                return false;
+            }
+            self.stamp=stamp;
+            self.seq=seq;
+            self.data=None;
+            self.reason=Health::Ready;
+            return true;
+        }
         let Some(next)=Sample::parse(raw) else {self.invalidate(Health::Invalid);return false;};
         if next.sequence<=self.seq || next.stamp_ms<self.stamp || next.stamp_ms>now ||
             now-next.stamp_ms>TTL { self.invalidate(Health::Stale);return false; }
@@ -127,6 +147,11 @@ impl Controls {
         band(s,0,0,w,62,SIDE);
         text(s,26,26,280,"SYSTEM MONITOR",INK);
         text(s,w-235,26,208,"OFFLINE   /   WORKSPACE",SOFT);
+        #[cfg(feature="startup")]
+        if self.data.is_none() && self.reason==Health::Ready {
+            text(s,26,94,w-52,"Local model connected. Waiting for desktop counters.",INK);
+            return;
+        }
         let Some(d)=self.data else{
             text(s,26,94,w-52,&format!("Metrics unavailable   /   {:?}",self.reason),RED);
             text(s,26,142,w-52,"No current sample. Values and worker status are unknown.",INK);
@@ -168,6 +193,10 @@ impl Controls {
             let label=if !ready{"Unavailable   /   Waiting for a healthy worker"}
                 else if on{"Enter    Review turning off local inference"}else{"Enter    Review allowing local inference"};
             text(s,44,243,398,label,if ready{MINT}else{AMBER});
+            #[cfg(feature = "startup")]
+            if on {
+                text(s,26,296,578,"Press Alt A to open the Local AI assistant.",MINT);
+            }
             let (msg,tone)=match self.verdict {
                 Some(Verdict::Denied)=>("Request unavailable. Check Monitor before retrying.",RED),
                 Some(Verdict::Kept)=>("Setting unchanged.",SOFT),

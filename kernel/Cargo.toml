@@ -12,6 +12,7 @@ unified-desktop = [
     "dep:desktop_apps",
     "dep:work_owner",
     "dep:work_path",
+    "dep:work_project",
     "dep:work_runtime",
     "dep:work_shell",
 ]
@@ -27,7 +28,8 @@ path = "src/main.rs"
 [dependencies]
 desktop_apps = { path = "../desktop/native/desktop_apps", optional = true }
 work_owner = { path = "../desktop/native/work_owner", optional = true }
-work_path = { path = "../desktop/native/work_path", optional = true }
+work_path = { path = "../desktop/native/work_path", optional = true, features = ["startup"] }
+work_project = { path = "../desktop/native/work_project", optional = true }
 work_runtime = { path = "../desktop/native/work_runtime", optional = true, features = ["startup"] }
 work_shell = { path = "../desktop/native/work_shell", optional = true }
 aios-mm-heap = { path = "mm-heap" }

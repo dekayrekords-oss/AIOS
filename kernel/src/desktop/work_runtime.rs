@@ -20,6 +20,11 @@ use work_shell::{App,Desk,Effect,Fault,Input,W,H};
 #[cfg(read_card)]
 #[path="work_answers.rs"]
 pub mod answers;
+#[cfg(feature = "startup")]
+#[path="work_chat.rs"]
+mod chat;
+#[cfg(feature = "startup")]
+pub use chat::AssistantLink;
 const USER:u64=7;
 const FIELD:&[u8]=b"FIELD NOTES\n\nKeep changes in this session only.\n";
 const GUIDE:&[u8]=b"KEYBOARD GUIDE\n\nAlt 1 through 5   Open an app\nAlt Tab   Switch apps\nCtrl S   Save in memory\nCtrl W   Close an app\nCtrl Q   Leave the session\n\nFiles   J / K to move, Enter to open, R to refresh\nCanvas   Arrow keys and Space to draw\n";
@@ -76,6 +81,8 @@ pub struct Session {
     lookup:Option<answers::Lookup>,
     #[cfg(all(read_card, local_link))]
     reader_link:Option<answers::link::Controller>,
+    #[cfg(feature = "startup")]
+    chat:chat::Chat,
 }
 impl Session {
     #[cfg(not(feature = "startup"))]
@@ -84,7 +91,11 @@ impl Session {
     }
     #[cfg(feature = "startup")]
     pub fn start(neutral:InputAudit,pixels:&'static dyn PixelAllocator)->Result<Self>{
-        let mut session=Self::open(neutral,pixels,None)?;
+        Self::boot(neutral,pixels,None)
+    }
+    #[cfg(feature = "startup")]
+    fn boot(neutral:InputAudit,pixels:&'static dyn PixelAllocator,project:Option<Project>)->Result<Self>{
+        let mut session=Self::open(neutral,pixels,project)?;
         if let Err(e)=session.enter_startup(){
             session.retire();
             return Err(e);
@@ -108,8 +119,13 @@ impl Session {
         }
         Ok(())
     }
+    #[cfg(not(feature = "startup"))]
     pub fn resume(neutral:InputAudit,pixels:&'static dyn PixelAllocator,project:Project)->Result<Self>{
         Self::open(neutral,pixels,Some(project))
+    }
+    #[cfg(feature = "startup")]
+    pub fn resume(neutral:InputAudit,pixels:&'static dyn PixelAllocator,project:Project)->Result<Self>{
+        Self::boot(neutral,pixels,Some(project))
     }
     fn open(neutral:InputAudit,pixels:&'static dyn PixelAllocator,project:Option<Project>)->Result<Self>{
         let source=Handoff::attach(neutral).ok_or(Stop::Input)?;
@@ -134,6 +150,8 @@ impl Session {
             lookup:None,
             #[cfg(all(read_card, local_link))]
             reader_link:None,
+            #[cfg(feature = "startup")]
+            chat:chat::Chat::new(),
             sampled:None,project,
             stop:None,shown:false,quiet:false,
             #[cfg(not(feature = "startup"))]
@@ -173,7 +191,7 @@ impl Session {
     }
     pub fn counter_due(&self)->bool{
         self.stop.is_none() && self.status==State::Ready && self.frames>0 &&
-            self.focus()==Some(App::Monitor) && !self.decision() && !self.held && !self.muted &&
+            self.focus()==Some(App::Monitor) && !self.decision() && !self.chat_open() && !self.held && !self.muted &&
             self.sampled.is_none_or(|s|self.last.saturating_sub(s)>=work_shell::gauges::INTERVAL_MS)
     }
     pub fn measure(&mut self,raw:Option<work_shell::gauges::Counters>,
@@ -202,6 +220,10 @@ impl Session {
         if self.lookup.is_some(){return true;}
         self.ask.is_some() || self.desk.modal()
     }
+    #[cfg(feature = "startup")]
+    fn chat_open(&self)->bool{self.chat.is_open()}
+    #[cfg(not(feature = "startup"))]
+    fn chat_open(&self)->bool{false}
     fn invalidate(&mut self){self.shown=false;self.quiet=false;}
     fn fail(&mut self,why:Stop)->Stop{
         if let Some(old)=self.stop{return old;}
@@ -210,6 +232,8 @@ impl Session {
         {self.lookup=None;}
         #[cfg(all(read_card, local_link))]
         {self.reader_link=None;}
+        #[cfg(feature = "startup")]
+        self.chat.reset_on_stop();
         self.ask=None;self.invalidate();
         let _=self.desk.input(&mut self.volume,self.last,Input::Disconnect);
         if let Some(g)=self.drawing.take(){let _=self.volume.release(g);}
@@ -287,12 +311,53 @@ impl Session {
         self.ask=Some(c);
         Ok(false)
     }
+    #[cfg(feature = "startup")]
+    fn chat_key(&mut self,k:u16,m:u8)->Result<bool>{
+        if (k,m)==(27,0) || (k,m)==(u16::from(b'a'),work_shell::ALT){
+            self.chat.close_and_cancel();
+            return Ok(true);
+        }
+        if !self.chat.was_painted(){return Ok(false);}
+        let active=self.chat.linked()
+            && self.volume.live()
+            && self.desk.health()==work_shell::Health::Ready
+            && self.desk.local();
+        if !active || self.chat.is_busy(){return Ok(false);}
+        if (k,m)==(13,0){
+            if !self.chat.can_submit_input(){
+                self.chat.mark_empty_warn();
+                return Ok(false);
+            }
+            let Some(permit)=self.desk.issue(&self.volume,self.last) else {
+                self.chat.on_consent_revoked(None,"Local AI permission ended. Enable in Settings.");
+                return Ok(true);
+            };
+            if self.desk.health()!=work_shell::Health::Ready || !self.desk.local(){
+                self.chat.on_consent_revoked(None,"Local AI worker became unavailable.");
+                return Ok(true);
+            }
+            self.chat.queue_submit(permit,self.last);
+            return Ok(true);
+        }
+        let _=self.chat.edit_key(k,m);
+        Ok(false)
+    }
     // Returns true when the rest of this snapshot belongs to an old context.
     fn dispatch(&mut self,i:Input)->Result<bool>{
         self.message=None;
         let modal=self.decision();
+        #[cfg(feature = "startup")]
+        let was_local=self.desk.local();
         if let Input::Press(k,m)=i {
             if self.held{return Ok(false);}
+            #[cfg(feature = "startup")]
+            {
+                if self.chat.is_open(){return self.chat_key(k,m);}
+                if !modal && (k,m)==(u16::from(b'a'),work_shell::ALT){
+                    self.chat.open();
+                    return Ok(true);
+                }
+            }
             #[cfg(read_card)]
             {
                 if self.lookup.is_some(){return self.lookup_key(k,m);}
@@ -310,6 +375,10 @@ impl Session {
         }
         let result=self.desk.input(&mut self.volume,self.last,i);
         if !self.volume.live(){return Err(Stop::Integrity);}
+        #[cfg(feature = "startup")]
+        if was_local && !self.desk.local(){
+            self.chat.on_consent_revoked(None,"Local AI was turned off in Settings.");
+        }
         if let Some(grant)=self.drawing{
             if !self.desk.modal(){
                 self.drawing=None;
@@ -352,7 +421,7 @@ impl Session {
     }
     fn draw(&mut self,send:impl FnOnce(&[u32])->usize)->Result<()>{
         let (x,y)=self.source.position();
-        let pointer=self.pointer && !self.decision();
+        let pointer=self.pointer && !self.decision() && !self.chat_open();
         #[cfg(not(feature = "startup"))]
         let empty=self.focus().is_none();
         let mounted=self.project.is_some();
@@ -366,6 +435,19 @@ impl Session {
         let lookup=self.lookup.as_ref();
         #[cfg(read_card)]
         let show_lookup_hint=self.desk.focus()==Some(App::Notes) && !self.desk.modal() && self.desk.notice().is_none();
+        #[cfg(all(feature = "startup", read_card))]
+        let lookup_open=lookup.is_some();
+        #[cfg(all(feature = "startup", not(read_card)))]
+        let lookup_open=false;
+        #[cfg(feature = "startup")]
+        let (ai_health,ai_on,desk_modal,desk_notice)=(
+            self.desk.health(),
+            self.desk.local(),
+            self.desk.modal(),
+            self.desk.notice().is_some(),
+        );
+        #[cfg(feature = "startup")]
+        let chat=&self.chat;
         let count=self.frames.checked_add(1).ok_or(Stop::Integrity)?;
         let r=self.desk.present(&mut self.volume,self.last,|frame|{
             layer.copy_from_slice(frame);
@@ -392,6 +474,12 @@ impl Session {
             else if c.is_none() && message.is_none() && show_lookup_hint{
                 text(&mut s,614,H-27,188,"Ctrl I   Ask note",MINT);
             }
+            #[cfg(feature = "startup")]
+            if chat.is_open(){
+                chat.paint(&mut s,ai_health,ai_on);
+            }else if chat.linked() && c.is_none() && message.is_none() && !desk_modal && !desk_notice && !lookup_open{
+                chat::paint_footer_hint(&mut s,ai_on);
+            }
             if pointer{cursor(&mut s,x as usize,y as usize);}
             send(layer)
         });
@@ -399,8 +487,152 @@ impl Session {
         self.frames=count;
         self.shown=self.decision();
         self.status=if self.shown{State::Question}else{State::Ready};
+        #[cfg(feature = "startup")]
+        self.chat.on_painted();
         Ok(())
     }
+    #[cfg(feature = "startup")]
+    fn record_assistant_paint(
+        &mut self,
+        link_appeared: bool,
+        before: (work_shell::Health, bool, bool, bool, u64),
+    ) {
+        let after = (
+            self.desk.health(),
+            self.desk.local(),
+            self.desk.awaiting(),
+            self.desk.metrics().is_some(),
+            self.chat.visual_rev(),
+        );
+        let consent_changed = before.1 != after.1;
+        let awaiting_changed = before.2 != after.2;
+        let health_changed = before.0 != after.0 || before.3 != after.3;
+        let chat_changed = before.4 != after.4;
+        let settings_visible = matches!(
+            self.desk.tile(App::Settings).state,
+            work_shell::LaunchState::Active | work_shell::LaunchState::Open
+        );
+        let monitor_visible = matches!(
+            self.desk.tile(App::Monitor).state,
+            work_shell::LaunchState::Active | work_shell::LaunchState::Open
+        );
+        if awaiting_changed {
+            self.invalidate();
+        }
+        if link_appeared
+            || consent_changed
+            || awaiting_changed
+            || (self.chat.is_open() && (chat_changed || health_changed))
+            || (health_changed && (settings_visible || monitor_visible))
+        {
+            self.chat.request_paint();
+        }
+    }
+
+    #[cfg(feature = "startup")]
+    fn revalidate_assistant(&mut self, now_ms: u64, mut link: Option<&mut dyn AssistantLink>) {
+        let live = self.volume.live();
+        let ready = self.desk.health() == work_shell::Health::Ready;
+        let local = self.desk.local();
+        let active_ok = if let Some(permit) = self.chat.active_permit() {
+            live && ready && local && self.desk.valid(&self.volume, now_ms, permit)
+        } else {
+            live && ready && local
+        };
+        if !active_ok {
+            let reason = if !ready {
+                "Local AI worker became unavailable. Request cancelled."
+            } else {
+                "Local AI permission ended. Enable in Settings."
+            };
+            let forward = match link.as_mut() {
+                Some(r) => Some(&mut **r),
+                None => None,
+            };
+            self.chat.on_consent_revoked(forward, reason);
+        }
+        self.chat.check_timeout(now_ms, link);
+    }
+
+    /// Poll a configured non-blocking local AI link immediately before `turn()`
+    /// with the same monotonic timestamp. Never blocks, never weakens Settings
+    /// opt-in, and marks a repaint only on actual visible state changes.
+    #[cfg(feature = "startup")]
+    pub fn assistant_tick(&mut self, now_ms: u64, link: &mut dyn AssistantLink) {
+        if self.stop.is_some() {
+            if let Some(id) = self.chat.take_pending_cancel() {
+                link.cancel(id);
+            }
+            return;
+        }
+        if now_ms < self.last {
+            self.chat.reset_on_stop();
+            if let Some(id) = self.chat.take_pending_cancel() {
+                link.cancel(id);
+            }
+            return;
+        }
+        let link_appeared = !self.chat.linked();
+        self.chat.mark_linked();
+        let before = (
+            self.desk.health(),
+            self.desk.local(),
+            self.desk.awaiting(),
+            self.desk.metrics().is_some(),
+            self.chat.visual_rev(),
+        );
+        if let Some(id) = self.chat.take_pending_cancel() {
+            link.cancel(id);
+        }
+        match link.health(now_ms) {
+            Some(packet) => {
+                let _ = self.desk.refresh(now_ms, &packet);
+            }
+            None => {
+                let _ = self.desk.issue(&self.volume, now_ms);
+            }
+        }
+        self.revalidate_assistant(now_ms, Some(link));
+        {
+            let volume = &self.volume;
+            let desk = &mut self.desk;
+            self.chat.drain_replies(link, |permit| {
+                volume.live()
+                    && desk.health() == work_shell::Health::Ready
+                    && desk.local()
+                    && desk.valid(volume, now_ms, permit)
+            });
+        }
+        {
+            let volume = &self.volume;
+            let desk = &mut self.desk;
+            self.chat.try_deliver(now_ms, link, |permit| {
+                volume.live()
+                    && desk.health() == work_shell::Health::Ready
+                    && desk.local()
+                    && desk.valid(volume, now_ms, permit)
+            });
+        }
+        self.record_assistant_paint(link_appeared, before);
+    }
+
+    #[cfg(feature = "startup")]
+    fn sync_assistant_clock(&mut self, now_ms: u64) {
+        if !self.chat.linked() {
+            return;
+        }
+        let before = (
+            self.desk.health(),
+            self.desk.local(),
+            self.desk.awaiting(),
+            self.desk.metrics().is_some(),
+            self.chat.visual_rev(),
+        );
+        let _ = self.desk.issue(&self.volume, now_ms);
+        self.revalidate_assistant(now_ms, None);
+        self.record_assistant_paint(false, before);
+    }
+
     /// Call with an empty initial snapshot. After a visible choice, a subsequent
     /// empty drain must separate the paint from confirmation. The producer
     /// owns decoder loss detection and must supply a complete ordered batch.
@@ -441,7 +673,7 @@ impl Session {
     fn pointer_event(&mut self,x:i32,y:i32,down:bool,tail:bool,_dirty:&mut bool)->Option<Input>{
         self.held=down;
         self.pointer=true;
-        if tail || self.muted || self.decision(){
+        if tail || self.muted || self.decision() || self.chat_open(){
             self.muted=down;
             return None;
         }
@@ -457,6 +689,18 @@ impl Session {
             return Err(self.fail(Stop::Input));
         }
         let before=self.decision();
+        #[cfg(feature = "startup")]
+        let assistant_drop={
+            let was_modal=self.decision();
+            self.sync_assistant_clock(now_ms);
+            was_modal && !self.decision()
+        };
+        #[cfg(not(feature = "startup"))]
+        let assistant_drop=false;
+        #[cfg(feature = "startup")]
+        let chat_paint=self.chat.paint_needed();
+        #[cfg(not(feature = "startup"))]
+        let chat_paint=false;
         #[cfg(read_card)]
         let update=self.lookup_tick();
         #[cfg(not(read_card))]
@@ -474,7 +718,7 @@ impl Session {
             // Never create a quiet boundary from a partial input. Preserve a
             // previous genuine boundary across a held Ctrl modifier.
             if update { self.quiet=false; }
-            if update||paint { self.draw(send).map_err(|e|self.fail(e))?; }
+            if update||paint||chat_paint { self.draw(send).map_err(|e|self.fail(e))?; }
             return Ok(self.status);
         }
         if input.is_empty() && self.frames>0{
@@ -483,11 +727,11 @@ impl Session {
                 self.pump_reader().map_err(|e|self.fail(e))?
             }else{update};
             if self.shown && !self.held {self.quiet=true;}
-            if update||paint{self.draw(send).map_err(|e|self.fail(e))?;}
+            if update||paint||chat_paint{self.draw(send).map_err(|e|self.fail(e))?;}
             return Ok(self.status);
         }
-        let mut tail=update && before;
-        let mut dirty=update || paint || self.frames==0;
+        let mut tail=(update && before) || assistant_drop;
+        let mut dirty=update || paint || chat_paint || self.frames==0;
         let mut changed=false;
         while let Some(t)=self.source.next(){
             let Some(i)=t.input else{continue};
@@ -516,6 +760,8 @@ impl Session {
         if self.status==State::Exited{
             #[cfg(all(read_card, local_link))]
             {self.reader_link=None;}
+            #[cfg(feature = "startup")]
+            self.chat.reset_on_stop();
             self.stop=Some(Stop::Ended);
             return Ok(self.status);
         }
@@ -590,7 +836,7 @@ impl ExitSummary {
 
 #[cfg(feature = "startup")]
 fn leave_hint(mounted:bool)->&'static str{
-    if mounted{"Review your changes. Confirm switches to Console. Esc stays."}
+    if mounted{"Review your changes. Confirm ends and parks this session. Esc stays."}
     else{"Confirm clears session memory and switches to Console. Esc stays."}
 }
 #[cfg(not(feature = "startup"))]
@@ -641,6 +887,10 @@ fn card(s:&mut Surface<'_>,q:&Choice,mounted:bool,leaving:Option<ExitSummary>){
         text(s,CARD_X+36,CARD_Y+191,553,"Invalid or too long. Backspace clears this warning.",AMBER);
     }else if q.editing(){
         text(s,CARD_X+36,CARD_Y+191,553,"Start with a letter or digit. Up to 24 characters, - or _.",SOFT);
+    }
+    #[cfg(feature = "startup")]
+    if mounted && matches!(q.request,Request::Leave){
+        text(s,CARD_X+36,CARD_Y+191,553,"Confirming ends this mounted session and parks the system.",SOFT);
     }
     text(s,CARD_X+36,CARD_Y+237,231,"Esc   Cancel",INK);
     let c=if q.editing() && q.name.is_empty(){SOFT}else{accent};
