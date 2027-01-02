@@ -18,9 +18,17 @@ use alloc::{format,vec::Vec};
 use aios_text_render::{PixelFormat,Surface};
 use aios_vfs::selected::{Channel,Grant,Right};
 use desktop_apps::{
-    app_surface::{Window,Event,band,brand,text,INK,SOFT,MINT,AMBER,RED,SELECT,SIDE,PANEL,NIGHT},
+    app_surface::{
+        Window,Event,band,brand,card,frame,mix,text,
+        INK,SOFT,MUTED,MINT,AMBER,RED,SELECT,SIDE,NIGHT,
+        ELEVATED,RAIL,BORDER,BORDER_STRONG,RIM,
+        ACCENT,ACCENT_TEXT,ACCENT_RING,
+        WARN_SOFT,DANGER_SOFT,DANGER_DARK,OK_SOFT,
+        DISABLED_BG,DISABLED_INK,
+    },
     clients::{Server,Receipt,Principal,Error,MAX_BYTES},
     files_client::{Files,Place,Intent as Pick},
+    look::{Look,Rgb},
     notes_client::{Home,Editor,Notes,Issue,Intent as Note,Destination,CTRL,LEFT,RIGHT,UP,DOWN},
     wm::{Rect,PixelAllocator,ScreenInfo,client_rect},
 };
@@ -111,19 +119,29 @@ impl Sketch {
     }
     fn draw(&self,s:&mut Surface<'_>,portable:bool){
         s.clear(NIGHT.to_pixel(s.format()));
-        if !portable{text(s,14,24,492,"SCRATCH CANVAS   /   Temporary marks",INK);}
-        band(s,12,62,512,256,PANEL);
+        if !portable{
+            band(s,0,0,s.width(),48,RAIL);
+            band(s,0,48,s.width(),1,BORDER);
+            text(s,14,20,64,"CANVAS",ACCENT_TEXT);
+            text(s,78,20,428,"/   Scratch pad (temporary marks)",SOFT);
+        }
+        frame(s,11,61,514,258,BORDER_STRONG);
+        band(s,12,62,512,256,ELEVATED);
         for (i,&row) in self.pixels.iter().enumerate(){
             let mut active=row;
             while active!=0{
                 let j=active.trailing_zeros()as usize;
-                band(s,12+j*8,62+i*8,8,8,MINT);
+                band(s,12+j*8,62+i*8,8,8,INK);
                 active&=active-1;
             }
         }
-        band(s,14+self.x*8,64+self.y*8,4,4,AMBER);
+        band(s,14+self.x*8,64+self.y*8,4,4,ACCENT);
         if portable {self.doc.draw(s,&self.pixels);}
-        else {text(s,14,348,502,"Drag or use arrows and Space. Closing clears this sketch.",SOFT);}
+        else {
+            band(s,0,334,s.width(),s.height().saturating_sub(334),RAIL);
+            band(s,0,334,s.width(),1,BORDER);
+            text(s,14,348,502,"Drag or use arrows and Space. Closing clears this sketch.",SOFT);
+        }
     }
 }
 
@@ -150,7 +168,9 @@ impl Desk {
                         quota:usize,mounted:bool)->Answer<Self>{
         let room=home.identity()?;
         if !(1..=MAX_BYTES).contains(&quota){return Err(Error::Invalid.into());}
-        Ok(Self{server:Server::new(ScreenInfo::new(W,H,FORMAT),alloc)?,room,list,
+        let mut server=Server::new(ScreenInfo::new(W,H,FORMAT),alloc)?;
+        server.set_appearance(Look::DEFAULT.wm_theme(),Look::DEFAULT.wm_wallpaper());
+        Ok(Self{server,room,list,
             watched:None,
             entries:core::array::from_fn(|_|None),order:Vec::with_capacity(5),
             drawings:false,
@@ -619,7 +639,7 @@ impl Desk {
             self.message=Some(e);self.cancel_press();
             self.image.fill(0);
             let mut s=Surface::new(&mut self.image,W,H,W,FORMAT).map_err(|_|Fault::Transfer)?;
-            text(&mut s,48,82,900,"Workspace unavailable. Reopen your session to continue.",RED);
+            text(&mut s,48,82,900,"Workspace unavailable. Reopen your session to continue.",DANGER_DARK);
             if send(None,&self.image)!=self.image.len(){return Err(Fault::Transfer);}
             return Err(e);
         }
@@ -648,35 +668,214 @@ impl Desk {
     }
 }
 
+fn app_icon(s:&mut Surface<'_>,app:App,x:usize,y:usize,disabled:bool){
+    let tint=|c:Rgb|if disabled{mix(c,DISABLED_BG,55)}else{c};
+    match app {
+        App::Files=>{
+            let back=tint(Rgb::rgb(184,107,53));
+            let front=tint(Rgb::rgb(223,145,78));
+            let lip=tint(Rgb::rgb(247,196,136));
+            let clasp=tint(Rgb::rgb(138,76,33));
+            let sheet=tint(ELEVATED);
+            band(s,x+2,y+4,8,3,back);
+            band(s,x+2,y+6,20,14,back);
+            band(s,x+5,y+7,14,4,sheet);
+            band(s,x+2,y+10,20,10,front);
+            band(s,x+3,y+10,18,2,lip);
+            band(s,x+8,y+14,8,2,clasp);
+            band(s,x+3,y+20,18,1,clasp);
+        }
+        App::Notes=>{
+            let paper=tint(ELEVATED);
+            let edge=tint(BORDER_STRONG);
+            let head=tint(ACCENT);
+            card(s,x+3,y+2,18,20,paper,edge);
+            band(s,x+4,y+3,16,4,head);
+            band(s,x+6,y+10,10,2,tint(INK));
+            band(s,x+6,y+14,11,1,tint(SOFT));
+            band(s,x+6,y+17,7,1,tint(MUTED));
+            band(s,x+15,y+17,2,2,head);
+            band(s,x+17,y+15,2,2,head);
+            band(s,x+14,y+19,1,1,head);
+        }
+        App::Canvas=>{
+            let outer=tint(Rgb::rgb(56,70,91));
+            let paper=tint(NIGHT);
+            let stroke=tint(ACCENT);
+            let sage=tint(MINT);
+            let sun=tint(Rgb::rgb(224,148,72));
+            card(s,x+1,y+2,22,19,paper,outer);
+            frame(s,x+2,y+3,20,17,outer);
+            band(s,x+5,y+6,3,3,sun);
+            band(s,x+5,y+14,3,2,stroke);
+            band(s,x+7,y+12,3,2,stroke);
+            band(s,x+9,y+10,3,2,stroke);
+            band(s,x+11,y+8,3,2,stroke);
+            band(s,x+12,y+15,6,2,sage);
+            band(s,x+14,y+13,3,2,sage);
+            band(s,x+17,y+18,2,2,stroke);
+            band(s,x+19,y+20,3,2,tint(INK));
+        }
+        App::Monitor=>{
+            let bezel=tint(Rgb::rgb(36,48,64));
+            let screen=tint(Rgb::rgb(22,30,42));
+            let stand=tint(Rgb::rgb(82,97,121));
+            let pulse=tint(Rgb::rgb(108,201,159));
+            let peak=tint(Rgb::rgb(240,178,84));
+            card(s,x+1,y+2,22,16,bezel,screen);
+            band(s,x+3,y+4,18,12,screen);
+            band(s,x+4,y+11,4,1,pulse);
+            band(s,x+8,y+11,1,3,pulse);
+            band(s,x+9,y+6,2,7,pulse);
+            band(s,x+11,y+11,2,3,pulse);
+            band(s,x+13,y+8,2,4,peak);
+            band(s,x+15,y+11,5,1,pulse);
+            band(s,x+10,y+18,4,2,stand);
+            band(s,x+7,y+20,10,2,stand);
+        }
+        App::Settings=>{
+            let bg=tint(Rgb::rgb(44,62,85));
+            let edge=tint(Rgb::rgb(30,42,58));
+            let dawn=tint(Rgb::rgb(247,227,196));
+            let sky=tint(Rgb::rgb(107,143,184));
+            let core=tint(Rgb::rgb(223,120,79));
+            card(s,x+1,y+1,22,22,bg,edge);
+            band(s,x+10,y+4,2,2,dawn);
+            band(s,x+12,y+4,2,2,sky);
+            band(s,x+10,y+18,2,2,dawn);
+            band(s,x+12,y+18,2,2,sky);
+            band(s,x+4,y+10,2,4,dawn);
+            band(s,x+18,y+10,2,4,sky);
+            band(s,x+6,y+6,6,12,dawn);
+            band(s,x+12,y+6,6,12,sky);
+            band(s,x+9,y+9,6,6,bg);
+            band(s,x+10,y+10,4,4,core);
+        }
+    }
+}
+
 fn bar(s:&mut Surface<'_>,items:[Item;5],active:Option<App>,issue:Option<Fault>,
        modal:bool,picker:bool,on:bool){
-    band(s,0,0,W,66,SIDE);
-    brand(s,20,25);
+    const SHORTCUTS:[&str;5]=["Alt 1","Alt 2","Alt 3","Alt 4","Alt 5"];
+    band(s,0,0,W,66,RAIL);
+    band(s,0,0,W,1,RIM);
+    band(s,0,65,W,1,BORDER);
+    brand(s,24,25);
+    band(s,126,14,1,38,BORDER);
+    // Cohesive light dock tray framing the 5 active app tiles.
+    card(s,138,5,896,56,SIDE,BORDER);
+    band(s,140,6,892,1,RIM);
     for item in items{
         let i=item.app as usize;
         let x=LAUNCH+i*TILE;
-        let (tag,bg,c)=match item.state{
-            LaunchState::Closed=>("Launch",SIDE,SOFT),LaunchState::Active=>("Active",SELECT,MINT),
-            LaunchState::Open=>("Running",PANEL,SOFT),LaunchState::Hidden=>("Restore",PANEL,AMBER),
+        let w=TILE-INSET;
+        let focused=item.state==LaunchState::Active;
+        let disabled=modal && !focused;
+        let (tile_bg,tile_border)=if focused{
+            (ELEVATED,ACCENT)
+        }else if disabled{
+            (DISABLED_BG,BORDER)
+        }else{
+            match item.state{
+                LaunchState::Closed=>(RAIL,BORDER),
+                LaunchState::Open=>(NIGHT,BORDER_STRONG),
+                LaunchState::Hidden=>(NIGHT,BORDER),
+                LaunchState::Active=>(ELEVATED,ACCENT),
+            }
         };
-        band(s,x,9,TILE-INSET,48,bg);
-        text(s,x+14,19,TILE-26,&format!("Alt {}   {}",i+1,item.app.title()),INK);
-        text(s,x+14,38,TILE-24,if item.dirty{"Unsaved"}else{tag},if item.dirty{AMBER}else{c});
-        if item.state==LaunchState::Active {band(s,x,54,TILE-INSET,3,MINT);}
+        card(s,x,9,w,48,tile_bg,tile_border);
+        if focused {band(s,x+2,10,w-4,1,RIM);}
+        app_icon(s,item.app,x+9,18,disabled);
+        text(s,x+40,17,72,item.app.title(),if disabled{DISABLED_INK}else{INK});
+        let (key_bg,key_bd,key_fg)=if focused{
+            (SELECT,ACCENT_RING,ACCENT_TEXT)
+        }else if disabled{
+            (SIDE,BORDER,DISABLED_INK)
+        }else{
+            (SIDE,BORDER_STRONG,SOFT)
+        };
+        card(s,x+118,14,48,14,key_bg,key_bd);
+        text(s,x+122,17,40,SHORTCUTS[i],key_fg);
+        let (status,status_fg)=if disabled{
+            (if item.dirty{"Locked"}else{"Disabled"},DISABLED_INK)
+        }else{
+            match item.state{
+                LaunchState::Active=>("Focused",ACCENT_TEXT),
+                LaunchState::Open=>("Running",SOFT),
+                LaunchState::Hidden=>("Hidden",AMBER),
+                LaunchState::Closed=>("Launch",MUTED),
+            }
+        };
+        text(s,x+40,35,if item.dirty{58}else{124},status,status_fg);
+        if item.dirty {
+            let (db_bg,db_bd,db_fg)=if disabled{
+                (mix(WARN_SOFT,DISABLED_BG,45),mix(AMBER,BORDER,45),mix(AMBER,DISABLED_INK,40))
+            }else{
+                (WARN_SOFT,AMBER,AMBER)
+            };
+            card(s,x+102,32,64,14,db_bg,db_bd);
+            text(s,x+106,35,56,"Unsaved",db_fg);
+        }
+        match item.state {
+            LaunchState::Active=>band(s,x+68,52,36,3,ACCENT),
+            LaunchState::Open=>band(s,x+81,52,10,3,if disabled{DISABLED_INK}else{SOFT}),
+            LaunchState::Hidden=>card(s,x+79,51,14,4,
+                if disabled{DISABLED_BG}else{ELEVATED},
+                if disabled{DISABLED_INK}else{AMBER}),
+            LaunchState::Closed=>{}
+        }
     }
-    text(s,W-75,29,70,if on{"AI on"}else{"AI off"},if on{MINT}else{SOFT});
-    band(s,0,H-46,W,46,SIDE);
-    if let Some(e)=issue {
-        text(s,20,H-27,770,&format!("Workspace   /   {e:?}   /   Check the selection and retry."),RED);
-    }else if picker{
-        text(s,20,H-27,770,"Waiting for a file selection. Esc cancels without saving.",AMBER);
-    }else if modal{
-        text(s,20,H-27,770,"Finish this choice before switching windows. Esc keeps the current state.",AMBER);
+    if on {
+        card(s,1040,17,72,32,OK_SOFT,MINT);
+        band(s,1049,30,6,6,MINT);
+        text(s,1060,29,44,"AI on",MINT);
     }else{
-        text(s,20,H-27,770,"Alt + number   Open or return       Alt + Tab   Switch windows",SOFT);
+        card(s,1040,17,72,32,SIDE,BORDER);
+        frame(s,1047,30,6,6,MUTED);
+        text(s,1057,29,50,"AI off",SOFT);
+    }
+    band(s,0,H-46,W,46,RAIL);
+    band(s,0,H-46,W,1,BORDER);
+    band(s,0,H-45,W,1,RIM);
+    if let Some(e)=issue {
+        card(s,14,H-40,782,34,DANGER_SOFT,RED);
+        band(s,15,H-39,4,32,RED);
+        card(s,26,H-31,52,16,RED,RED);
+        text(s,32,H-27,40,"ERROR",ELEVATED);
+        text(s,88,H-27,700,&format!("{e:?}   /   Check the selection and retry."),RED);
+    }else if picker{
+        card(s,14,H-40,782,34,WARN_SOFT,AMBER);
+        band(s,15,H-39,4,32,AMBER);
+        card(s,26,H-31,60,16,AMBER,AMBER);
+        text(s,32,H-27,48,"PICKER",ELEVATED);
+        text(s,96,H-27,692,"Waiting for a file selection. Esc cancels without saving.",AMBER);
+    }else if modal{
+        card(s,14,H-40,782,34,WARN_SOFT,AMBER);
+        band(s,15,H-39,4,32,AMBER);
+        card(s,26,H-31,60,16,AMBER,AMBER);
+        text(s,32,H-27,48,"ACTION",ELEVATED);
+        text(s,96,H-27,692,"Finish this choice before switching windows. Esc keeps the current state.",AMBER);
+    }else{
+        card(s,20,H-31,68,16,ELEVATED,BORDER_STRONG);
+        text(s,26,H-27,56,"Alt 1-5",INK);
+        text(s,96,H-27,136,"Open or focus",SOFT);
+        card(s,224,H-31,68,16,ELEVATED,BORDER_STRONG);
+        text(s,230,H-27,56,"Alt Tab",INK);
+        text(s,300,H-27,144,"Switch windows",SOFT);
     }
     if active.is_some() && !modal{
-        band(s,810,H-40,140,34,PANEL); band(s,958,H-40,146,34,PANEL);
-        text(s,823,H-27,119,"Alt M   Hide",INK);text(s,974,H-27,120,"Ctrl W   Close",INK);
+        card(s,810,H-40,140,34,ELEVATED,BORDER_STRONG);
+        card(s,818,H-31,50,16,SIDE,BORDER);
+        text(s,823,H-27,40,"Alt M",SOFT);
+        text(s,878,H-27,56,"Hide",INK);
+        card(s,958,H-40,146,34,DANGER_SOFT,BORDER_STRONG);
+        card(s,966,H-31,58,16,ELEVATED,BORDER);
+        text(s,971,H-27,48,"Ctrl W",RED);
+        text(s,1034,H-27,56,"Close",RED);
+    }else if active.is_some(){
+        card(s,810,H-40,140,34,DISABLED_BG,BORDER);
+        text(s,823,H-27,114,"Alt M  Hide",DISABLED_INK);
+        card(s,958,H-40,146,34,DISABLED_BG,BORDER);
+        text(s,971,H-27,120,"Ctrl W  Close",DISABLED_INK);
     }
 }

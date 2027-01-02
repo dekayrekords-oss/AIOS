@@ -344,7 +344,10 @@ impl Notes {
         Ok(())
     }
     fn draw(&self,s:&mut Surface<'_>) {
-        use ui::{band,text,INK,NIGHT,SIDE,PANEL,SOFT,MINT,SELECT,AMBER,RED};
+        use ui::{
+            band,card,text,INK,NIGHT,SIDE,RAIL,ELEVATED,BORDER,BORDER_STRONG,
+            SOFT,MUTED,MINT,SELECT,ACCENT,ACCENT_TEXT,WARN_SOFT,DANGER_SOFT,AMBER,RED,
+        };
         let (w,h)=(s.width(),s.height());
         band(s,0,0,w,h,NIGHT);
         if w<192 || h<96 {
@@ -356,14 +359,19 @@ impl Notes {
         let (start,_)=p.line();
         let line=p.text[..start].bytes().filter(|&c|c==10).count();
         let col=p.text[start..p.point].chars().count();
-        band(s,0,0,w,41,SIDE);
+        band(s,0,0,w,41,RAIL);
+        band(s,0,40,w,1,BORDER);
         ui::brand(s,18,12);
-        text(s,126,16,w.saturating_sub(144),"NOTES",MINT);
+        text(s,126,16,w.saturating_sub(144),"NOTES",ACCENT_TEXT);
         if w>592 {text(s,w-434,16,418,"Ctrl+S  Save   Ctrl+Shift+S  Save as   Ctrl+Z  Undo",SOFT);}
-        band(s,0,41,w,39,PANEL);
+        band(s,0,41,w,39,SIDE);
+        band(s,0,79,w,1,BORDER);
         let name=e.file().map_or("Untitled",|f|f.name.as_str());
         text(s,18,56,w.saturating_sub(214),name,INK);
-        if e.dirty() {text(s,w.saturating_sub(146),56,132,"Unsaved changes",AMBER);}
+        if e.dirty() {
+            card(s,w.saturating_sub(154),51,138,18,WARN_SOFT,AMBER);
+            text(s,w.saturating_sub(146),56,124,"Unsaved changes",AMBER);
+        }
         let rows=h.saturating_sub(134)/22;
         let cols=w.saturating_sub(94)/8;
         let top=(line+1).saturating_sub(rows);
@@ -371,12 +379,13 @@ impl Notes {
         let (a,b)=p.range();
         let mut offset=0;
         band(s,0,80,50,h.saturating_sub(114),SIDE);
+        band(s,50,80,1,h.saturating_sub(114),BORDER);
         for (i,row) in p.text.split('\n').enumerate() {
             if i>=top+rows {break;}
             if i>=top {
                 let y=98+22*(i-top);
-                if i==line {band(s,50,y-6,w-50,21,SIDE);}
-                text(s,6,y,38,&format!("{:4}",i+1),if i==line {MINT}else{SOFT});
+                if i==line {band(s,51,y-6,w-51,21,RAIL);}
+                text(s,6,y,38,&format!("{:4}",i+1),if i==line {ACCENT_TEXT}else{MUTED});
                 for (j,(n,c)) in row.char_indices().enumerate().skip(left).take(cols) {
                     let x=68+8*(j-left);
                     if (a..b).contains(&(n+offset)) {band(s,x,y-5,8,19,SELECT);}
@@ -386,11 +395,12 @@ impl Notes {
                     let end=row.chars().count();
                     if (left..left+cols).contains(&end) {band(s,68+8*(end-left),y-5,8,19,SELECT);}
                 }
-                if i==line {band(s,67+(col-left)*8,y-4,2,16,MINT);}
+                if i==line {band(s,67+(col-left)*8,y-4,2,16,ACCENT);}
             }
             offset+=row.len()+1;
         }
-        band(s,0,h-34,w,34,PANEL);
+        band(s,0,h-34,w,34,RAIL);
+        band(s,0,h-34,w,1,BORDER);
         let (status,color)=match (self.state,e.notice()) {
             (Dialog::Picker(Destination::Create),_)=>("Choose a new name in Files. Esc cancels.",AMBER),
             (Dialog::Picker(_),_)=>("Confirm the revision in Files. Esc cancels.",AMBER),
@@ -405,17 +415,18 @@ impl Notes {
             (_,Notice::Failed(Issue::Full | Issue::Storage(Fault::Capacity)))=>("Out of space. Keep this window open.",RED),
             (_,Notice::Failed(_))=>("Operation failed. Check access and retry.",RED),
         };
+        if color!=SOFT {band(s,9,h-20,4,6,color);}
         text(s,18,h-21,w.saturating_sub(if w>=660 {272}else{34}),status,color);
         if w>=660 {text(s,w-246,h-21,236,&format!("Ln {}   Col {}    UTF-8",line+1,col+1),SOFT);}
         if self.confirming() && w>=432 && h>=156 {
             let (x,y)=((w-432)/2,(h-144)/2);
-            band(s,x,y,432,144,SOFT);
-            band(s,x+1,y+1,430,142,PANEL);
-            band(s,x+1,y+1,430,3,AMBER);
+            card(s,x,y,432,144,ELEVATED,BORDER_STRONG);
+            band(s,x+2,y+1,428,4,AMBER);
             text(s,x+20,y+23,392,"BEFORE YOU CLOSE",AMBER);
             text(s,x+20,y+51,392,"Save changes or discard the private draft?",INK);
             text(s,x+20,y+83,392,"Esc  Keep editing       Ctrl+S  Save",MINT);
-            text(s,x+20,y+111,392,"Ctrl+Enter  Discard and close",RED);
+            card(s,x+14,y+106,260,18,DANGER_SOFT,RED);
+            text(s,x+20,y+111,248,"Ctrl+Enter  Discard and close",RED);
         }
     }
 }

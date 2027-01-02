@@ -308,37 +308,52 @@ impl Files {
     }
 
     fn draw(&self,s:&mut Surface<'_>,places:&[Option<Folder>],body:Option<&str>,mounted:bool) {
-        use ui::{band,text,NIGHT,SIDE,PANEL,SELECT,INK,SOFT,MINT,RED,AMBER};
+        use super::look::Rgb;
+        use ui::{
+            band,card,frame,text,NIGHT,SIDE,RAIL,ELEVATED,BORDER,BORDER_STRONG,
+            SELECT,ACCENT,ACCENT_TEXT,ACCENT_RING,INK,SOFT,MUTED,MINT,OK_SOFT,WARN_SOFT,RED,AMBER,
+        };
         let (w,h)=(s.width(),s.height());
         let rows=visible(self.receipt().area);
         let x=SIDEBAR+18;
         let col=w-x-16;
         band(s,0,0,w,h,NIGHT);
         band(s,0,0,SIDEBAR,h,SIDE);
-        band(s,0,0,w,46,PANEL);
+        band(s,SIDEBAR,46,1,h.saturating_sub(46+FOOT),BORDER);
+        band(s,0,0,w,46,RAIL);
+        band(s,0,46,w,1,BORDER);
         ui::brand(s,16,15);
-        text(s,16,58,126,"LOCATIONS",SOFT);
-        for (i,p) in places.iter().enumerate().skip(top(Some(self.place),places.len(),rows)).take(rows) {
-            let y=START+(i-top(Some(self.place),places.len(),rows))*ROW;
-            if i==self.place {
-                band(s,8,y,SIDEBAR-16,ROW-2,SELECT);
-                band(s,8,y,3,ROW-2,MINT);
+        text(s,16,58,126,"LOCATIONS",MUTED);
+        let place_start=top(Some(self.place),places.len(),rows);
+        for (i,p) in places.iter().enumerate().skip(place_start).take(rows) {
+            let y=START+(i-place_start)*ROW;
+            let chosen=i==self.place;
+            if chosen {
+                card(s,8,y,SIDEBAR-16,ROW-2,SELECT,ACCENT_RING);
+                band(s,9,y+3,3,ROW-8,ACCENT);
             }
             if let Some(folder)=p {
-                band(s,18,y+7,5,3,MINT);
-                band(s,18,y+9,12,8,MINT);
-                text(s,38,y+8,104,&named(&folder.name),INK);
+                band(s,18,y+6,5,2,Rgb::rgb(184,107,53));
+                band(s,18,y+8,12,9,Rgb::rgb(223,145,78));
+                band(s,19,y+8,10,1,Rgb::rgb(246,196,138));
+                text(s,38,y+8,104,&named(&folder.name),if chosen{ACCENT_TEXT}else{INK});
             } else {
                 text(s,18,y+8,124,"Unavailable",RED);
             }
         }
         if let Some(l)=&self.active {
             let path=format!("Places  /  {}",named(&l.folder.name));
-            text(s,x,19,col-125,&path,INK);
-            let (label,color)=if l.folder.read_only {("READ ONLY",AMBER)} else {("SCOPED ACCESS",MINT)};
-            text(s,w-120,19,112,label,color);
+            text(s,x,19,col.saturating_sub(132),&path,INK);
+            if l.folder.read_only {
+                card(s,w-128,14,116,18,WARN_SOFT,AMBER);
+                text(s,w-106,19,80,"READ ONLY",AMBER);
+            } else {
+                card(s,w-128,14,116,18,OK_SOFT,MINT);
+                text(s,w-122,19,104,"SCOPED ACCESS",MINT);
+            }
             if let (Some(entry),Some(body))=(self.selected(),body) {
-                text(s,x,58,col,&format!("PREVIEW   {}",named(&entry.name)),MINT);
+                text(s,x,58,col,&format!("PREVIEW   {}",named(&entry.name)),ACCENT_TEXT);
+                band(s,x-8,72,col+8,1,BORDER);
                 let preview_rows=(h-START-FOOT)/16;
                 for (row,line) in body.lines().take(preview_rows).enumerate() {
                     let safe:String=line.chars().map(|c|if c.is_control(){' '}else{c}).collect();
@@ -346,31 +361,34 @@ impl Files {
                 }
             } else {
                 let sort_order=match self.order {Order::Name=>"NAME  +",Order::Size=>"SIZE  +",Order::Largest=>"SIZE  -"};
-                text(s,x,58,col-128,&format!("{}     {} FILES",sort_order,l.rows.len()),SOFT);
-                text(s,w-92,58,80,"BYTES",SOFT);
+                text(s,x,58,col-128,&format!("{}     {} FILES",sort_order,l.rows.len()),MUTED);
+                text(s,w-92,58,80,"BYTES",MUTED);
+                band(s,x-8,72,col+8,1,BORDER);
                 let start=top(l.selected,l.rows.len(),rows);
                 for (i,item) in l.rows.iter().enumerate().skip(start).take(rows) {
                     let y=START+(i-start)*ROW;
                     let active=Some(i)==l.selected;
                     if active {
-                        band(s,x-8,y,col+8,ROW-2,SELECT);
-                        band(s,x-8,y,3,ROW-2,MINT);
+                        card(s,x-8,y,col+8,ROW-2,SELECT,ACCENT_RING);
+                        band(s,x-7,y+3,3,ROW-8,ACCENT);
                     }
-                    let color=if active {MINT}else{SOFT};
-                    band(s,x+2,y+6,10,12,color);
-                    band(s,x+5,y+10,6,1,NIGHT);
-                    band(s,x+5,y+13,4,1,NIGHT);
+                    band(s,x+2,y+5,11,13,ELEVATED);
+                    frame(s,x+2,y+5,11,13,if active{ACCENT}else{BORDER_STRONG});
+                    band(s,x+4,y+9,7,1,if active{ACCENT_TEXT}else{SOFT});
+                    band(s,x+4,y+12,5,1,MUTED);
+                    band(s,x+4,y+15,6,1,MUTED);
                     text(s,x+23,y+8,col-125,&named(&item.name),INK);
-                    text(s,w-92,y+8,76,&item.revision.bytes.to_string(),color);
+                    text(s,w-92,y+8,76,&item.revision.bytes.to_string(),if active{ACCENT_TEXT}else{SOFT});
                 }
             }
         } else {
             text(s,x,19,col,"Places",INK);
-            text(s,x,58,col,"SELECT A LOCATION",MINT);
+            text(s,x,58,col,"SELECT A LOCATION",ACCENT_TEXT);
             text(s,x,START+10,col,"Only approved folders appear here.",SOFT);
             text(s,x,START+34,col,"Enter opens the selected folder.",INK);
         }
-        band(s,0,h-FOOT,w,FOOT,PANEL);
+        band(s,0,h-FOOT,w,FOOT,RAIL);
+        band(s,0,h-FOOT,w,1,BORDER);
         let (status,color)=match self.notice {
             Some(Notice::Problem(Fault::Stale | Fault::Conflict | Fault::Expired))=>("Listing changed or expired. Refresh with a new grant.",AMBER),
             Some(Notice::Problem(Fault::ReadOnly))=>("Read-only mount. Changes are unavailable.",AMBER),
@@ -386,6 +404,7 @@ impl Files {
             None if self.active.is_some()=>("Local memory   /   Unsaved on disk",SOFT),
             None=>("Choose a folder to start.",SOFT),
         };
+        if color!=SOFT {band(s,8,h-36,3,10,color);}
         text(s,16,h-35,w-32,status,color);
         let hint=if body.is_some() {"Backspace  Return to files"}
             else if self.active.is_some() {"J/K Move   S Sort   Enter View   W Edit   Backspace Back"}

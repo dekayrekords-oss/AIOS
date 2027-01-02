@@ -74,6 +74,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use aios_ps2kbd::{EventQueue, Key, KeyEvent};
 use aios_text_render::{glyph_or_fallback, PixelFormat, Surface, GLYPH_H, GLYPH_W};
 
+#[path = "dawn_wallpaper.rs"]
+mod dawn_wallpaper;
+
 /// Windows the table can hold at once. The 16th `create_window` is refused.
 pub const MAX_WINDOWS: usize = 16;
 
@@ -407,6 +410,9 @@ pub enum Wallpaper {
         /// Colour of the bottom row.
         bottom: Rgb,
     },
+    /// Multi-layered warm dawn mountain-lake landscape with sun, ridges,
+    /// mirror reflection, foreground pines, and perched geometric cat.
+    DawnLandscape,
     /// A `cell`-pixel checkerboard of two colours.
     #[cfg(test)]
     Checker {
@@ -874,6 +880,22 @@ impl<'a> Canvas<'a> {
                     self.buf[idx] = px;
                 }
             }
+        }
+    }
+
+    /// Fill the horizontal span `[x0, x1)` on row `y`, clipped to `[cx0, cx1)`.
+    #[inline]
+    fn fill_span(&mut self, y: usize, x0: i32, x1: i32, cx0: i32, cx1: i32, px: u32) {
+        let sx = x0.max(cx0).max(0);
+        let ex = x1.min(cx1).min(self.width as i32);
+        if sx >= ex || y >= self.height {
+            return;
+        }
+        let row_start = y * self.width;
+        let start = row_start + sx as usize;
+        let end = row_start + ex as usize;
+        if end <= self.buf.len() {
+            self.buf[start..end].fill(px);
         }
     }
 
@@ -1574,6 +1596,9 @@ impl Compositor {
                     canvas.fill(Rect::new(clip.x, y, clip.w, 1), clip, px);
                 }
             }
+            Wallpaper::DawnLandscape => {
+                dawn_wallpaper::paint(&mut canvas, screen.width, screen.height, format, clip);
+            }
             #[cfg(test)]
             Wallpaper::Checker { a, b, cell } => {
                 let cell = cell.max(1) as i32;
@@ -1607,6 +1632,20 @@ impl Compositor {
                 canvas.fill(window.frame, clip, border.to_pixel(format));
                 let bar = window.title_bar();
                 canvas.fill(bar, clip, title_bg.to_pixel(format));
+                // Subtle bottom rule separating title chrome from client area;
+                // starts past the left inset so `(bar.x, bar.bottom() - 1)` stays `title_bg`.
+                if matches!(wallpaper, Wallpaper::DawnLandscape) && bar.w >= 12 && bar.h >= 6 {
+                    let rule = if focused {
+                        theme.border_focused
+                    } else {
+                        title_bg.lerp(theme.border, 96)
+                    };
+                    canvas.fill(
+                        Rect::new(bar.x + 4, bar.bottom().saturating_sub(1), bar.w - 8, 1),
+                        clip,
+                        rule.to_pixel(format),
+                    );
+                }
                 // 8x8 glyphs at scale 2 are 16 px tall inside a 20 px bar.
                 let scale = if window.title_bar_h >= 2 * GLYPH_H as i32 + 4 {
                     2
@@ -1626,6 +1665,33 @@ impl Compositor {
                         title_clip,
                         theme.title_fg.to_pixel(format),
                     );
+                }
+                // Non-interactive focus indicator on the right of the title bar
+                // (terracotta active bar vs quiet slate pip) when clear of title text.
+                let title_end_x = text_x.saturating_add(
+                    (window.title.chars().count() as i32).saturating_mul((GLYPH_W as i32) * scale),
+                );
+                if matches!(wallpaper, Wallpaper::DawnLandscape)
+                    && bar.h >= 12
+                    && bar.right().saturating_sub(18) > title_end_x.saturating_add(8)
+                {
+                    let pip_h = 4;
+                    let pip_y = bar.y.saturating_add((bar.h as i32 - pip_h) / 2);
+                    if focused {
+                        let accent = theme.border_focused.to_pixel(format);
+                        canvas.fill(
+                            Rect::new(bar.right().saturating_sub(18), pip_y, 12, pip_h as u32),
+                            clip,
+                            accent,
+                        );
+                    } else {
+                        let muted = title_bg.lerp(theme.border, 140).to_pixel(format);
+                        canvas.fill(
+                            Rect::new(bar.right().saturating_sub(12), pip_y, 6, pip_h as u32),
+                            clip,
+                            muted,
+                        );
+                    }
                 }
             }
             let client = window.client_rect();

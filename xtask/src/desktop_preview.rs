@@ -109,6 +109,9 @@ pub fn render_desktop(format: PixelFormat, data: &BarData) -> Vec<u32> {
     comp.with_window_surface(info, |s| sysinfo::paint(s, data, &look));
 
     comp.focus(term);
+    // The compositor starts hidden. Match the session's pointer setup before
+    // placing the preview arrow over the black terminal.
+    comp.set_cursor_visible(true);
     comp.set_pointer(CURSOR_AT.0, CURSOR_AT.1);
     comp.damage_all();
     comp.compose();
@@ -177,11 +180,17 @@ mod tests {
         assert_eq!(theme.client_bg, look.client_bg.to_wm());
         assert_eq!(theme.cursor_outline, look.cursor_outline.to_wm());
         assert_eq!(theme.cursor_fill, look.cursor_fill.to_wm());
+        assert_eq!(look.wm_wallpaper(), wm::Wallpaper::DawnLandscape);
+        let custom = Look {
+            wallpaper_top: Rgb::rgb(12, 34, 56),
+            wallpaper_bottom: Rgb::rgb(78, 90, 12),
+            ..look
+        };
         assert_eq!(
-            look.wm_wallpaper(),
+            custom.wm_wallpaper(),
             wm::Wallpaper::VerticalGradient {
-                top: look.wallpaper_top.to_wm(),
-                bottom: look.wallpaper_bottom.to_wm(),
+                top: custom.wallpaper_top.to_wm(),
+                bottom: custom.wallpaper_bottom.to_wm(),
             }
         );
         // The conversion keeps the channels: a red stays red.
@@ -755,7 +764,7 @@ mod tests {
 
         // The bar covers the top of the screen.
         assert_eq!(at(0, 0), px(look.bar_bg));
-        // Wallpaper below everything: the bottom row is the gradient's end.
+        // The bottom row is the dark foreground of the landscape.
         assert_eq!(at(SCREEN_W - 1, SCREEN_H - 1), px(look.wallpaper_bottom));
         // The terminal frame is focused, the info frame is not.
         let layout = layout::compute(SCREEN_W, SCREEN_H).expect("fits");
@@ -771,6 +780,21 @@ mod tests {
     }
 
     #[test]
+    fn preview_shows_the_cursor_body_in_both_framebuffer_orders() {
+        let look = Look::DEFAULT;
+        let (x, y) = (CURSOR_AT.0 as usize, CURSOR_AT.1 as usize);
+        for format in [PixelFormat::GOP_BGR, PixelFormat::GOP_RGB] {
+            let frame = render_desktop(format, &SAMPLE_DATA);
+            let tip = frame[y * SCREEN_W + x];
+            let body = frame[(y + 2) * SCREEN_W + x + 1];
+            assert_eq!(tip, look.cursor_outline.to_pixel(format));
+            assert_eq!(body, look.cursor_fill.to_pixel(format));
+            assert_ne!(body, tip);
+            assert_ne!(body, look.term_bg.to_pixel(format));
+        }
+    }
+
+    #[test]
     fn preview_is_deterministic() {
         let a = render_desktop(FMT, &SAMPLE_DATA);
         let b = render_desktop(FMT, &SAMPLE_DATA);
@@ -780,6 +804,201 @@ mod tests {
         assert_eq!(rgb.len(), SCREEN_W * SCREEN_H * 3);
         let (r, g, b, _) = FMT.unpack(a[0]);
         assert_eq!(&rgb[..3], &[r, g, b]);
+    }
+
+    fn srgb_luminance(c: Rgb) -> f64 {
+        let chan = |v: u8| {
+            let s = v as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * chan(c.r) + 0.7152 * chan(c.g) + 0.0722 * chan(c.b)
+    }
+
+    fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
+        let (la, lb) = (srgb_luminance(a), srgb_luminance(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn look_default_has_readable_contrast_and_active_inactive_distinction() {
+        let look = Look::DEFAULT;
+        assert_eq!(look.term_bg, Rgb::BLACK, "terminal keeps true black background");
+        assert!(contrast_ratio(look.bar_fg, look.bar_bg) >= 10.0);
+        assert!(contrast_ratio(look.bar_dim, look.bar_bg) >= 4.5);
+        assert!(contrast_ratio(look.bar_accent, look.bar_bg) >= 4.5);
+        assert!(contrast_ratio(look::art::OPEN_SAGE, look.bar_bg) >= 4.5);
+        assert!(contrast_ratio(look.bar_accent, look::art::KEYCAP_BG) >= 4.5);
+        assert!(contrast_ratio(look.title_fg, look.title_bg_focused) >= 10.0);
+        assert!(contrast_ratio(look.title_fg, look.title_bg) >= 7.0);
+        assert!(contrast_ratio(look.text_fg, look.client_bg) >= 10.0);
+        assert!(contrast_ratio(look.text_dim, look.client_bg) >= 4.5);
+        assert!(contrast_ratio(look.bar_accent, look.client_bg) >= 4.5);
+        assert!(contrast_ratio(look.prompt_fg, look.term_bg) >= 7.0);
+        // Active vs inactive window chrome must be clearly distinguishable.
+        assert_ne!(look.border_focused, look.border);
+        assert!(
+            (srgb_luminance(look.title_bg_focused) - srgb_luminance(look.title_bg)).abs() >= 0.15,
+            "active and inactive title bars need clear luminance separation"
+        );
+    }
+
+    #[test]
+    fn topbar_cat_emblem_and_meow_brand_match_independent_bitmap() {
+        const CAT_ROWS: [&str; 8] = [
+            ".#....#.",
+            "###..###",
+            "########",
+            "##.##.##",
+            "########",
+            "###..###",
+            ".######.",
+            "..####..",
+        ];
+        assert_eq!(topbar::SESSION_NAME, "MEOW");
+        assert_eq!(topbar::WIDE_W, 964);
+        let look = Look::DEFAULT;
+        let h = look::BAR_H;
+        for fmt in [PixelFormat::GOP_BGR, PixelFormat::GOP_RGB] {
+            for (w, scale) in [(800usize, 1usize), (964, 2), (1280, 2)] {
+                assert_eq!(topbar::scale_for(w, h), scale);
+                let mut buf = surface_buf(w, h);
+                {
+                    let mut s = aios_text_render::Surface::new(&mut buf, w, h, w, fmt).unwrap();
+                    topbar::paint(&mut s, &SAMPLE_DATA, &look);
+                }
+                let mark_y = (h - topbar::MARK * scale) / 2;
+                let bg = look.bar_bg.to_pixel(fmt);
+                let accent = look.bar_accent.to_pixel(fmt);
+                for (ry, row_str) in CAT_ROWS.iter().enumerate() {
+                    for (rx, ch) in row_str.bytes().enumerate() {
+                        let expected = if ch == b'#' { accent } else { bg };
+                        for dy in 0..scale {
+                            for dx in 0..scale {
+                                let x = topbar::PAD_X + rx * scale + dx;
+                                let y = mark_y + ry * scale + dy;
+                                assert_eq!(
+                                    buf[y * w + x],
+                                    expected,
+                                    "cat mark mismatch at ({rx},{ry}) w={w} fmt={fmt:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+                // Confirm corners & eyes are cutouts (not the old solid square).
+                assert_eq!(buf[mark_y * w + topbar::PAD_X], bg);
+                assert_eq!(buf[(mark_y + 3 * scale) * w + topbar::PAD_X + 2 * scale], bg);
+                assert_eq!(buf[(mark_y + 3 * scale) * w + topbar::PAD_X + 5 * scale], bg);
+                // Confirm ear tips & mid-cheek are accent.
+                assert_eq!(buf[mark_y * w + topbar::PAD_X + scale], accent);
+                assert_eq!(buf[mark_y * w + topbar::PAD_X + 6 * scale], accent);
+                assert_eq!(buf[(h / 2) * w + topbar::PAD_X], accent);
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_and_large_data_topbar_keeps_clock_and_truthful_unavailable_state() {
+        let look = Look::DEFAULT;
+        let h = look::BAR_H;
+        let fg = px(look.bar_fg);
+        let bg = px(look.bar_bg);
+
+        // Huge values at narrow, boundary (963/964), and wide bars must never
+        // obscure the clock or draw over the left session brand.
+        let huge = BarData {
+            clock: Some((23, 59, 59)),
+            uptime_secs: 999_999,
+            cpu_online: 128,
+            cpu_total: 128,
+            mem_used_kb: 131_072 * 1024,
+            mem_total_kb: 524_288 * 1024,
+        };
+        for w in [138usize, 140, 200, 512, 963, 964, 1280] {
+            let scale = topbar::scale_for(w, h);
+            let mut buf = surface_buf(w, h);
+            {
+                let mut s = aios_text_render::Surface::new(&mut buf, w, h, w, FMT).unwrap();
+                topbar::paint(&mut s, &huge, &look);
+            }
+            let clock_w = look::text_width("23:59:59", scale);
+            let clock_x = w - topbar::PAD_X - clock_w;
+            assert!(
+                (clock_x..w - topbar::PAD_X).any(|x| (0..h).any(|y| buf[y * w + x] == fg)),
+                "clock must remain visible at w={w}"
+            );
+            assert!((0..topbar::PAD_X).all(|x| (0..h).all(|y| buf[y * w + x] == bg)));
+        }
+
+        // Unavailable snapshot prints dashes and differs visually from live data.
+        let mut unavail = surface_buf(1280, h);
+        let mut live = surface_buf(1280, h);
+        {
+            let mut s = aios_text_render::Surface::new(&mut unavail, 1280, h, 1280, FMT).unwrap();
+            topbar::paint(&mut s, &BarData::UNAVAILABLE, &look);
+            let mut s2 = aios_text_render::Surface::new(&mut live, 1280, h, 1280, FMT).unwrap();
+            topbar::paint(&mut s2, &SAMPLE_DATA, &look);
+        }
+        assert_ne!(unavail, live);
+    }
+
+    #[test]
+    fn preview_dawn_landscape_sun_lake_and_cat_are_visible_around_default_windows() {
+        let bgr = render_desktop(PixelFormat::GOP_BGR, &SAMPLE_DATA);
+        let rgb = render_desktop(PixelFormat::GOP_RGB, &SAMPLE_DATA);
+        // Channel order invariance: unpacking RGB vs BGR yields identical RGB triples.
+        assert_eq!(
+            render_desktop_rgb(PixelFormat::GOP_BGR, &SAMPLE_DATA),
+            render_desktop_rgb(PixelFormat::GOP_RGB, &SAMPLE_DATA)
+        );
+        let unpack = |buf: &[u32], fmt: PixelFormat, x: usize, y: usize| -> (u8, u8, u8) {
+            let (r, g, b, _) = fmt.unpack(buf[y * SCREEN_W + x]);
+            (r, g, b)
+        };
+        let layout = layout::compute(SCREEN_W, SCREEN_H).expect("fits");
+        let term_right = (layout.terminal.0 + layout.terminal.2 as i32) as usize;
+        let info_bottom = (layout.info.1 + layout.info.3 as i32) as usize;
+
+        // Open right sky: cool blue zenith above, warm luminous sun core at (1120, 348).
+        assert!(1120 > term_right, "sun centre must sit clear of terminal/info stack");
+        let (sr, sg, sb) = unpack(&bgr, PixelFormat::GOP_BGR, 1120, 32);
+        assert!(sb > sr && sb > sg, "upper dawn sky should be cool slate-blue, got ({sr},{sg},{sb})");
+        let (cr, cg, cb) = unpack(&bgr, PixelFormat::GOP_BGR, 1120, 348);
+        assert!(cr >= 250 && cg >= 240 && cb >= 220, "sun core must be luminous dawn gold, got ({cr},{cg},{cb})");
+        assert_eq!(
+            unpack(&bgr, PixelFormat::GOP_BGR, 1120, 348),
+            unpack(&rgb, PixelFormat::GOP_RGB, 1120, 348)
+        );
+
+        // Open lower panorama below System info: mirror lake, reflection, and perched cat.
+        assert!(668 > info_bottom, "cat silhouette must sit clear below System info");
+        let (lr, _lg, lb) = unpack(&bgr, PixelFormat::GOP_BGR, 600, 640);
+        assert!(lb > lr, "open mirror lake should carry cool slate reflection");
+        let (rr, _rg, rb) = unpack(&bgr, PixelFormat::GOP_BGR, 1120, 590);
+        assert!(rr > rb, "sun reflection on lake should be warm gold");
+
+        // Cat silhouette (#0f151e) and warm dawn rim light (#ffd9a0) in open lower-centre-right
+        // (also strictly left of the assistant window x=994).
+        let mut saw_cat = false;
+        let mut saw_rim = false;
+        for y in 665..725 {
+            for x in 725..780 {
+                let c = unpack(&bgr, PixelFormat::GOP_BGR, x, y);
+                if c == (15, 21, 30) {
+                    saw_cat = true;
+                }
+                if c == (255, 217, 160) {
+                    saw_rim = true;
+                }
+            }
+        }
+        assert!(saw_cat, "perched geometric cat silhouette must be visible below default windows");
+        assert!(saw_rim, "warm dawn rim light on cat must be visible below default windows");
     }
 }
 
@@ -872,7 +1091,7 @@ mod launcher_tests {
                         for dy in 0..8 * scale {
                             let row = glyph[dy / scale].as_bytes();
                             for dx in 0..8 * scale {
-                                let x = (26 + j * 8) * scale + dx;
+                                let x = (launcher::LABEL_X + j * 8) * scale + dx;
                                 let y = (12 + 12 * i) * scale + dy;
                                 let expected = if row.get(dx / scale) == Some(&b'#') {
                                     look.bar_fg
@@ -1053,5 +1272,76 @@ mod launcher_tests {
         assert_eq!(launcher::state_word(Entry::Terminal, false), "closed");
         assert_eq!(launcher::state_word(Entry::Files, false), "not installed");
         assert_eq!(launcher::state_word(Entry::Files, true), "not installed");
+    }
+
+    #[test]
+    fn launcher_draws_distinct_dock_icons_keycaps_and_truthful_state_indicators() {
+        let look = Look::DEFAULT;
+        for fmt in [PixelFormat::GOP_BGR, PixelFormat::GOP_RGB] {
+            for scale in [1usize, 2] {
+                let w = launcher::MENU_W * scale;
+                let h = launcher::MENU_H * scale;
+                let open = [true, false, true, false];
+                let mut buf = vec![0u32; w * h];
+                {
+                    let mut s = aios_text_render::Surface::new(&mut buf, w, h, w, fmt).unwrap();
+                    launcher::paint(&mut s, &open, &look);
+                }
+                let at = |x: usize, y: usize| buf[y * w + x];
+                let bg = look.bar_bg.to_pixel(fmt);
+                let accent = look.bar_accent.to_pixel(fmt);
+                let sage = super::look::art::OPEN_SAGE.to_pixel(fmt);
+                let dim = look.bar_dim.to_pixel(fmt);
+                let border = super::look::art::DOCK_BORDER.to_pixel(fmt);
+
+                // Floating dock outer border.
+                assert_eq!(at(0, 0), border);
+                assert_eq!(at(w - 1, h - 1), border);
+
+                // Extract each row's 10x10 dock icon tile and verify all 4 icons
+                // are non-blank, chamfered at corners, and pairwise distinct.
+                let mut tiles: Vec<Vec<u32>> = Vec::new();
+                for row in 0..4 {
+                    let row_y = (launcher::PAD + row * launcher::ROW_H) * scale;
+                    let tx0 = 18 * scale;
+                    let ty0 = row_y + scale;
+                    // Chamfered top-left corner stays bar_bg; interior has icon art.
+                    assert_eq!(at(tx0, ty0), bg, "dock tile corner should be chamfered");
+                    let mut tile = Vec::new();
+                    for dy in 0..10 * scale {
+                        for dx in 0..10 * scale {
+                            tile.push(at(tx0 + dx, ty0 + dy));
+                        }
+                    }
+                    let distinct: std::collections::HashSet<u32> = tile.iter().copied().collect();
+                    assert!(distinct.len() >= 3, "icon row {row} must carry multi-colour art");
+                    tiles.push(tile);
+                }
+                for a in 0..4 {
+                    for b in (a + 1)..4 {
+                        assert_ne!(tiles[a], tiles[b], "icons {a} and {b} must be distinct");
+                    }
+                }
+
+                // Row 0 (Terminal, installed + open): terracotta left rail + filled sage dot.
+                let r0 = launcher::PAD * scale;
+                assert_eq!(at(3 * scale, r0 + 2 * scale), accent);
+                assert_eq!(at(110 * scale, r0 + 4 * scale), sage);
+                assert_eq!(at(111 * scale, r0 + 5 * scale), sage);
+
+                // Row 1 (Assistant, installed + closed): no left rail, hollow slate ring.
+                let r1 = (launcher::PAD + launcher::ROW_H) * scale;
+                assert_eq!(at(3 * scale, r1 + 2 * scale), bg);
+                assert_eq!(at(110 * scale, r1 + 4 * scale), dim);
+                assert_eq!(at(111 * scale, r1 + 5 * scale), bg);
+
+                // Row 2 (Files, NOT installed even though open[2] == true): no open rail,
+                // no sage indicator — truthful muted dash instead.
+                let r2 = (launcher::PAD + 2 * launcher::ROW_H) * scale;
+                assert_eq!(at(3 * scale, r2 + 2 * scale), bg);
+                assert_eq!(at(110 * scale, r2 + 4 * scale), bg);
+                assert_eq!(at(110 * scale, r2 + 5 * scale), dim);
+            }
+        }
     }
 }
