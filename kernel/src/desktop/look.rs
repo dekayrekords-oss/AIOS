@@ -23,6 +23,9 @@ use aios_text_render::{glyph_or_fallback, PixelFormat, Surface, GLYPH_W};
 
 use super::wm;
 
+#[path = "meow_art.rs"]
+pub mod art;
+
 /// A 24-bit colour, independent of the pixel format.
 ///
 /// The same three channels as `wm::Rgb`; [`Look::wm_theme`] converts.
@@ -127,29 +130,30 @@ pub struct Look {
 }
 
 impl Look {
-    /// The look the desktop boots with: a deep navy-to-violet wallpaper, cool
-    /// greys for chrome, one blue accent.
+    /// The look MEOW OS boots with: warm alabaster paper surfaces, slate
+    /// inactive chrome, terracotta focus/accent, black terminal with sage
+    /// cursor, and the multi-layered warm dawn mountain-lake wallpaper.
     pub const DEFAULT: Look = Look {
-        wallpaper_top: Rgb::rgb(14, 20, 36),
-        wallpaper_bottom: Rgb::rgb(58, 38, 88),
-        bar_bg: Rgb::rgb(10, 12, 18),
-        bar_fg: Rgb::rgb(232, 236, 244),
-        bar_dim: Rgb::rgb(150, 160, 178),
-        bar_accent: Rgb::rgb(96, 176, 255),
-        title_bg: Rgb::rgb(48, 54, 68),
-        title_bg_focused: Rgb::rgb(38, 108, 196),
-        title_fg: Rgb::rgb(244, 246, 250),
-        border: Rgb::rgb(74, 80, 96),
-        border_focused: Rgb::rgb(124, 184, 252),
-        client_bg: Rgb::rgb(18, 20, 26),
-        text_fg: Rgb::rgb(214, 220, 230),
-        text_dim: Rgb::rgb(140, 148, 164),
+        wallpaper_top: Rgb::rgb(61, 93, 126),
+        wallpaper_bottom: Rgb::rgb(19, 27, 38),
+        bar_bg: Rgb::rgb(250, 247, 242),
+        bar_fg: Rgb::rgb(28, 27, 25),
+        bar_dim: Rgb::rgb(84, 80, 73),
+        bar_accent: Rgb::rgb(184, 74, 39),
+        title_bg: Rgb::rgb(205, 211, 220),
+        title_bg_focused: Rgb::rgb(244, 239, 230),
+        title_fg: Rgb::rgb(28, 27, 25),
+        border: Rgb::rgb(98, 112, 132),
+        border_focused: Rgb::rgb(184, 74, 39),
+        client_bg: Rgb::rgb(251, 249, 245),
+        text_fg: Rgb::rgb(28, 27, 25),
+        text_dim: Rgb::rgb(88, 83, 76),
         term_bg: Rgb::BLACK,
-        prompt_fg: Rgb::rgb(112, 222, 152),
-        gauge_bg: Rgb::rgb(44, 48, 60),
-        gauge_fg: Rgb::rgb(96, 176, 255),
-        cursor_outline: Rgb::BLACK,
-        cursor_fill: Rgb::WHITE,
+        prompt_fg: Rgb::rgb(108, 201, 159),
+        gauge_bg: Rgb::rgb(228, 221, 210),
+        gauge_fg: Rgb::rgb(184, 74, 39),
+        cursor_outline: Rgb::rgb(19, 27, 38),
+        cursor_fill: Rgb::rgb(251, 249, 245),
     };
 
     /// The window manager's theme for this look.
@@ -166,12 +170,23 @@ impl Look {
         }
     }
 
-    /// The window manager's wallpaper for this look: the gradient from
-    /// [`Look::wallpaper_top`] to [`Look::wallpaper_bottom`].
+    /// The window manager's wallpaper for this look: the warm dawn landscape
+    /// for [`Look::DEFAULT`], or a vertical gradient from
+    /// [`Look::wallpaper_top`] to [`Look::wallpaper_bottom`] when customised.
     pub const fn wm_wallpaper(&self) -> wm::Wallpaper {
-        wm::Wallpaper::VerticalGradient {
-            top: self.wallpaper_top.to_wm(),
-            bottom: self.wallpaper_bottom.to_wm(),
+        if self.wallpaper_top.r == Self::DEFAULT.wallpaper_top.r
+            && self.wallpaper_top.g == Self::DEFAULT.wallpaper_top.g
+            && self.wallpaper_top.b == Self::DEFAULT.wallpaper_top.b
+            && self.wallpaper_bottom.r == Self::DEFAULT.wallpaper_bottom.r
+            && self.wallpaper_bottom.g == Self::DEFAULT.wallpaper_bottom.g
+            && self.wallpaper_bottom.b == Self::DEFAULT.wallpaper_bottom.b
+        {
+            wm::Wallpaper::DawnLandscape
+        } else {
+            wm::Wallpaper::VerticalGradient {
+                top: self.wallpaper_top.to_wm(),
+                bottom: self.wallpaper_bottom.to_wm(),
+            }
         }
     }
 }

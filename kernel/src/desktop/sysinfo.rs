@@ -113,6 +113,13 @@ pub fn paint(surface: &mut Surface<'_>, data: &BarData, look: &Look) {
         return;
     }
     look::draw_text(surface, PAD, y, HEADING, look.bar_accent, scale);
+    let rule_y = y + text_h + 3;
+    let rule_w = w.saturating_sub(2 * PAD);
+    if rule_w > 0 && rule_y < h {
+        surface.fill_rect(PAD, rule_y, rule_w, 1, look::art::DOCK_DIVIDER.to_pixel(format));
+        let accent_w = look::text_width(HEADING, scale).min(rule_w);
+        surface.fill_rect(PAD, rule_y, accent_w, 1, look.bar_accent.to_pixel(format));
+    }
     y += line_h(scale) + 2;
 
     let uptime = uptime_text(data);
@@ -136,9 +143,16 @@ pub fn paint(surface: &mut Surface<'_>, data: &BarData, look: &Look) {
     if gauge_w == 0 || y + GAUGE_H > h {
         return;
     }
+    let frame_px = look::art::KEYCAP_BORDER.to_pixel(format);
+    if y > 0 {
+        surface.fill_rect(PAD, y - 1, gauge_w, 1, frame_px);
+    }
     surface.fill_rect(PAD, y, gauge_w, GAUGE_H, look.gauge_bg.to_pixel(format));
     if let Some(pct) = data.mem_used_percent() {
         let fill = gauge_w * pct as usize / 100;
         surface.fill_rect(PAD, y, fill, GAUGE_H, look.gauge_fg.to_pixel(format));
+    }
+    if y + GAUGE_H < h {
+        surface.fill_rect(PAD, y + GAUGE_H, gauge_w, 1, frame_px);
     }
 }

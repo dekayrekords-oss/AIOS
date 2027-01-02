@@ -169,7 +169,7 @@ struct Plane {
 }
 
 impl Plane {
-    fn allocate(screen: ScreenInfo, frame: Rect, remaining: usize) -> Result<Self> {
+    fn allocate(screen: ScreenInfo, frame: Rect, remaining: usize, bg_rgb: wm::Rgb) -> Result<Self> {
         // Reject before signed conversion or any WM geometry operation.
         if frame.x < 0 || frame.y < 0 || frame.w < wm::MIN_FRAME_W as u32
             || frame.h < (wm::TITLE_BAR_H + 2 * wm::BORDER + 1) as u32
@@ -186,7 +186,7 @@ impl Plane {
         let stride = (w + 15) & !15;
         let charge = (stride * h + 2 * count) * 4 + PAGE;
         if charge > remaining { return Err(Error::Exhausted); }
-        let bg = wm::Theme::DEFAULT.client_bg.to_pixel(screen.format);
+        let bg = bg_rgb.to_pixel(screen.format);
         Ok(Self { area, stride, charge, staging: words(stride * h, bg)?, committed: words(count, bg)? })
     }
 
@@ -244,6 +244,7 @@ impl Entry {
 pub struct Server {
     wm: Option<Compositor>,
     screen: ScreenInfo,
+    client_bg: wm::Rgb,
     users: [Option<Account>; MAX_WINDOWS],
     windows: [Option<Entry>; MAX_WINDOWS],
     pending: usize,
@@ -261,10 +262,20 @@ impl Server {
         wm.set_cursor_visible(false);
         wm.set_wallpaper(wm::Wallpaper::Solid(wm::Rgb::BLACK));
         Ok(Self {
-            wm: Some(wm), screen, pending: 0,
+            wm: Some(wm), screen, client_bg: wm::Theme::DEFAULT.client_bg, pending: 0,
             users: core::array::from_fn(|_| None),
             windows: core::array::from_fn(|_| None),
         })
+    }
+
+    /// Supervisor-only appearance override for a hosted workspace shell.
+    /// Leaves `Server::new`'s default black backdrop unchanged for other callers.
+    pub fn set_appearance(&mut self, theme: wm::Theme, wallpaper: wm::Wallpaper) {
+        self.client_bg = theme.client_bg;
+        let wm = self.wm.as_mut().unwrap();
+        wm.set_theme(theme);
+        wm.set_wallpaper(wallpaper);
+        wm.damage_all();
     }
 
     /// Only the supervisor may authenticate a PID and grant a desktop budget.
@@ -442,7 +453,7 @@ impl Endpoint<'_> {
         if name.as_bytes().contains(&0) { return Err(Error::Invalid); }
         let s = &mut *self.server;
         let slot = s.windows.iter().position(Option::is_none).ok_or(Error::Exhausted)?;
-        let plane = Plane::allocate(s.screen, frame, s.available(self.who)?)?;
+        let plane = Plane::allocate(s.screen, frame, s.available(self.who)?, s.client_bg)?;
         let receipt = Receipt {
             window: fresh(slot)?, area: plane.area, pixels: fresh(slot)?, input: fresh(slot)?,
             pitch: (plane.stride * 4) as u32,
@@ -516,7 +527,7 @@ impl Endpoint<'_> {
     pub fn resize(&mut self, window: u64, frame: Rect) -> Result<Receipt> {
         let i = self.index(window, |r| r.window)?;
         let s = &mut *self.server;
-        let mut next = Plane::allocate(s.screen, frame, s.available(self.who)?)?;
+        let mut next = Plane::allocate(s.screen, frame, s.available(self.who)?, s.client_bg)?;
         let e = s.windows[i].as_mut().unwrap();
         let old = e.view.ok_or(Error::Unavailable)?;
         let pixels = fresh(i)?;

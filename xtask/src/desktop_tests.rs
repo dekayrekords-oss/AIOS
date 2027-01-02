@@ -7012,13 +7012,31 @@ fn topbar_keeps_live_memory_visible_by_sharing_spare_space_between_items() {
         let clock = w - 12 - 8 * glyph;
         let cpu = clock - gap - 9 * glyph;
         for fmt in [PixelFormat::GOP_BGR, PixelFormat::GOP_RGB] {
+            const CAT_MARK_ART: [&str; 8] = [
+                ".#....#.",
+                "###..###",
+                "########",
+                "##.##.##",
+                "########",
+                "###..###",
+                ".######.",
+                "..####..",
+            ];
             let mut expected = vec![0x1234_5678; stride * h + 5];
             let mut actual = expected.clone();
             {
                 let mut s = aios_text_render::Surface::new(&mut expected, w, h, stride, fmt).unwrap();
-                s.fill_rect(0, 0, w, h, theme.bar_bg.to_pixel(fmt));
-                s.fill_rect(12, y, glyph, glyph, theme.bar_accent.to_pixel(fmt));
-                look::draw_text(&mut s, name, y, "AIOS", theme.bar_fg, scale);
+                let bg = theme.bar_bg.to_pixel(fmt);
+                let accent = theme.bar_accent.to_pixel(fmt);
+                s.fill_rect(0, 0, w, h, bg);
+                for (ry, row_art) in CAT_MARK_ART.iter().enumerate() {
+                    for (rx, ch) in row_art.bytes().enumerate() {
+                        if ch == b'#' {
+                            s.fill_rect(12 + rx * scale, y + ry * scale, scale, scale, accent);
+                        }
+                    }
+                }
+                look::draw_text(&mut s, name, y, "MEOW", theme.bar_fg, scale);
                 look::draw_text(&mut s, clock, y, "--:--:--", theme.bar_fg, scale);
                 if w != 200 {
                     look::draw_text(&mut s, hint, y, "Tab: menu", theme.bar_dim, scale);
@@ -7034,6 +7052,10 @@ fn topbar_keeps_live_memory_visible_by_sharing_spare_space_between_items() {
             topbar::paint(&mut s, &data, &theme);
             let mismatch = actual.iter().zip(&expected).position(|(a, b)| a != b);
             assert_eq!(mismatch, None, "width {w}, {mem}, format {fmt:?}");
+            // Verify the brand mark is the shaped cat silhouette, not a filled square.
+            assert_eq!(actual[y * stride + 12], theme.bar_bg.to_pixel(fmt));
+            assert_eq!(actual[y * stride + 12 + scale], theme.bar_accent.to_pixel(fmt));
+            assert_eq!(actual[(y + 4 * scale) * stride + 12], theme.bar_accent.to_pixel(fmt));
         }
     }
 }
@@ -8431,4 +8453,265 @@ fn driver_handoff_has_one_owner_and_an_exclusive_fallback() {
     assert!(!focused.contains("or_else(i8042::poll_shell_byte)"));
     assert!(rest.contains("or_else(i8042::poll_shell_byte)"));
     assert!(focused.find("wm::is_focus_chord").unwrap() < focused.find("session::route_key").unwrap());
+}
+
+#[test]
+fn dawn_landscape_multi_resolution_clip_consistency_and_channel_orders() {
+    let look = look::Look::DEFAULT;
+    assert_eq!(look.wm_wallpaper(), Wallpaper::DawnLandscape);
+
+    // 1. Multi-resolution full vs damaged-clip bit-for-bit consistency.
+    for (w, h) in [
+        (64usize, 48usize),
+        (233, 147),
+        (320, 200),
+        (640, 480),
+        (800, 600),
+        (1024, 768),
+        (1280, 800),
+    ] {
+        for fmt in [PixelFormat::GOP_BGR, PixelFormat::GOP_RGB, PixelFormat::Bgra8888] {
+            let scr = ScreenInfo::new(w, h, fmt);
+            let mut full_c = Compositor::new(scr).expect("full compositor");
+            full_c.set_wallpaper(look.wm_wallpaper());
+            let full_rep = full_c.compose();
+            assert!(full_rep.full && full_rep.pixels == w * h);
+            let expected = full_c.back_buffer().to_vec();
+
+            // Exact top sky zenith and bottom foreground endpoints.
+            assert_eq!(
+                expected[0],
+                look.wallpaper_top.to_pixel(fmt),
+                "top row zenith at {w}x{h} {fmt:?}"
+            );
+            assert_eq!(
+                expected[(h - 1) * w + (w - 1)],
+                look.wallpaper_bottom.to_pixel(fmt),
+                "bottom row foreground at {w}x{h} {fmt:?}"
+            );
+
+            // Second compositor exercises real partial clips over DawnLandscape
+            // (1x1, thin strips, corners, sun, lake, pines, and cat offsets).
+            let mut part_c = Compositor::new(scr).expect("partial compositor");
+            let sentinel = Rgb::rgb(255, 0, 255).to_pixel(fmt);
+            part_c.set_wallpaper(look.wm_wallpaper());
+            part_c.compose();
+            assert_eq!(part_c.back_buffer(), expected.as_slice());
+
+            let probes = [
+                Rect::new(0, 0, 1, 1),
+                Rect::new(w as i32 - 1, h as i32 - 1, 1, 1),
+                Rect::new((w * 875 / 1000) as i32, (h * 435 / 1000) as i32, 1, 1),
+                Rect::new((w * 588 / 1000) as i32, (h * 880 / 1000) as i32, 1, 1),
+                Rect::new((w * 560 / 1000) as i32, (h * 830 / 1000) as i32, 17, 19),
+                Rect::new((w * 840 / 1000) as i32, (h * 410 / 1000) as i32, 23, 13),
+                Rect::new(0, (h * 720 / 1000) as i32, w as u32, 1),
+                Rect::new((w * 150 / 1000) as i32, 0, 1, h as u32),
+            ];
+            for raw in probes {
+                let Some(clip) = raw.clip_to_screen(&scr) else {
+                    continue;
+                };
+                // Cover `clip` with an opaque panel, then remove it so compose
+                // repaints ONLY `clip` of DawnLandscape into the back buffer.
+                let patch = part_c
+                    .create_window_with("patch", clip, WindowKind::Panel)
+                    .expect("patch panel");
+                part_c.with_window_surface(patch, |s| {
+                    s.fill_rect(0, 0, s.width(), s.height(), sentinel);
+                });
+                let cov = part_c.compose();
+                assert!(!cov.full);
+                assert_eq!(
+                    part_c.back_buffer_pixel(clip.x as usize, clip.y as usize),
+                    Some(sentinel)
+                );
+                assert!(part_c.destroy_window(patch));
+                let rep = part_c.compose();
+                assert!(!rep.full, "destroying patch must trigger partial compose only");
+                assert_eq!(rep.rect_count, 1);
+                assert_eq!(
+                    part_c.back_buffer(),
+                    expected.as_slice(),
+                    "partial clip {clip:?} diverged from full compose at {w}x{h} {fmt:?}"
+                );
+            }
+        }
+    }
+
+    // 2. Dragging a framed window across DawnLandscape restores exact background pixels.
+    let mut drag_c = comp(800, 600);
+    drag_c.set_wallpaper(Wallpaper::DawnLandscape);
+    drag_c.compose();
+    let clean_bg = drag_c.back_buffer().to_vec();
+    let win = drag_c
+        .create_window("Drag", Rect::new(420, 440, 160, 100))
+        .expect("drag window");
+    drag_c.compose();
+    drag_c.set_pointer(450, 450);
+    assert_eq!(drag_c.handle_pointer(0, 0, BUTTON_LEFT).drag, Some(win));
+    drag_c.handle_pointer(120, -140, BUTTON_LEFT);
+    drag_c.handle_pointer(0, 0, 0);
+    let drag_rep = drag_c.compose();
+    assert!(!drag_rep.full);
+    assert!(drag_c.destroy_window(win));
+    let clear_rep = drag_c.compose();
+    assert!(!clear_rep.full);
+    assert_eq!(drag_c.back_buffer(), clean_bg.as_slice());
+
+    // 3. RGB vs BGR vs BGRA channel-order invariance across all major scene regions.
+    let (w, h) = (800usize, 600usize);
+    let render_fmt = |fmt: PixelFormat| -> Vec<u32> {
+        let mut c = Compositor::new(ScreenInfo::new(w, h, fmt)).expect("screen");
+        c.set_wallpaper(Wallpaper::DawnLandscape);
+        c.compose();
+        c.back_buffer().to_vec()
+    };
+    let bgr = render_fmt(PixelFormat::GOP_BGR);
+    let rgb = render_fmt(PixelFormat::GOP_RGB);
+    let bgra = render_fmt(PixelFormat::Bgra8888);
+    let sample_pts = [
+        (10, 0),    // zenith sky
+        (700, 261), // sun core
+        (700, 310), // sun halo
+        (264, 300), // alpine ridge
+        (400, 460), // mirror lake
+        (700, 445), // sun reflection on lake
+        (118, 468), // left pine cluster
+        (470, 526), // perched cat silhouette
+        (799, 599), // foreground silhouette
+    ];
+    for (x, y) in sample_pts {
+        let (r1, g1, b1, a1) = PixelFormat::GOP_BGR.unpack(bgr[y * w + x]);
+        let (r2, g2, b2, a2) = PixelFormat::GOP_RGB.unpack(rgb[y * w + x]);
+        let (r3, g3, b3, a3) = PixelFormat::Bgra8888.unpack(bgra[y * w + x]);
+        assert_eq!((r1, g1, b1), (r2, g2, b2), "BGR vs RGB mismatch at ({x},{y})");
+        assert_eq!((r1, g1, b1), (r3, g3, b3), "BGR vs BGRA mismatch at ({x},{y})");
+        assert_eq!(a1, PixelFormat::GOP_BGR.reserved_byte());
+        assert_eq!(a2, PixelFormat::GOP_RGB.reserved_byte());
+        assert_eq!(a3, PixelFormat::Bgra8888.reserved_byte());
+    }
+    // Verify the actual packed words differ when R != B (sun core has R=255, B=238).
+    assert_ne!(bgr[261 * w + 700], rgb[261 * w + 700]);
+}
+
+#[test]
+fn window_chrome_focus_details_clip_cleanly_and_distinguish_active_from_inactive() {
+    let look = look::Look::DEFAULT;
+    let mut c = comp(480, 240);
+    c.set_theme(look.wm_theme());
+    c.set_wallpaper(look.wm_wallpaper());
+
+    let left = c.create_window("Terminal", Rect::new(12, 20, 210, 120)).unwrap();
+    let right = c.create_window("System info", Rect::new(240, 20, 220, 120)).unwrap();
+    assert!(c.focus(left));
+    c.compose();
+
+    // Right-side focus capsule on focused `left` vs quiet resting pip on unfocused `right`.
+    let lbar = title_bar_rect(Rect::new(12, 20, 210, 120));
+    let rbar = title_bar_rect(Rect::new(240, 20, 220, 120));
+    let lmid_y = (lbar.y + lbar.h as i32 / 2) as usize;
+    let rmid_y = (rbar.y + rbar.h as i32 / 2) as usize;
+    assert_eq!(
+        c.back_buffer_pixel((lbar.right() - 14) as usize, lmid_y),
+        Some(look.border_focused.to_pixel(FMT)),
+        "focused title bar should draw terracotta focus capsule"
+    );
+    assert_ne!(
+        c.back_buffer_pixel((rbar.right() - 9) as usize, rmid_y),
+        Some(look.title_bg.to_pixel(FMT)),
+        "unfocused title bar should draw quiet resting slate pip"
+    );
+    assert_ne!(
+        c.back_buffer_pixel((rbar.right() - 9) as usize, rmid_y),
+        Some(look.border_focused.to_pixel(FMT)),
+        "unfocused title bar must not use focused terracotta accent"
+    );
+    // Bottom hairline rule under focused title bar starts past left inset.
+    assert_eq!(
+        c.back_buffer_pixel((lbar.x + 8) as usize, (lbar.bottom() - 1) as usize),
+        Some(look.border_focused.to_pixel(FMT))
+    );
+    assert_eq!(
+        c.back_buffer_pixel(lbar.x as usize, (lbar.bottom() - 1) as usize),
+        Some(look.title_bg_focused.to_pixel(FMT))
+    );
+
+    // Partial damage cutting through the focus capsule matches full compose bit-for-bit.
+    let full = c.back_buffer().to_vec();
+    let clip = Rect::new(lbar.right() - 15, lbar.y, 10, lbar.h);
+    c.damage_rect(clip);
+    let rep = c.compose();
+    assert!(!rep.full && rep.rect_count == 1);
+    assert_eq!(c.back_buffer(), full.as_slice());
+
+    // Moving focus to `right` swaps active/inactive chrome cleanly.
+    assert!(c.focus(right));
+    c.compose();
+    assert_eq!(
+        c.back_buffer_pixel((rbar.right() - 14) as usize, rmid_y),
+        Some(look.border_focused.to_pixel(FMT))
+    );
+    assert_ne!(
+        c.back_buffer_pixel((lbar.x + 8) as usize, (lbar.bottom() - 1) as usize),
+        Some(look.border_focused.to_pixel(FMT))
+    );
+    assert_ne!(
+        c.back_buffer_pixel((lbar.x + 8) as usize, (lbar.bottom() - 1) as usize),
+        Some(look.title_bg.to_pixel(FMT))
+    );
+}
+
+#[test]
+fn session_boot_wires_dawn_landscape_meow_bar_and_dock_launcher() {
+    let lock = host_lock();
+    let cleanup = SessionCleanup;
+    boot_test_session();
+
+    let look = look::Look::DEFAULT;
+    // Reference full DawnLandscape rendered by production Compositor.
+    let mut wp_ref = Compositor::new(screen(1280, 800)).expect("ref screen");
+    wp_ref.set_wallpaper(look.wm_wallpaper());
+    wp_ref.compose();
+
+    // Unoccluded lower wallpaper band in real session (below info y=552, left of
+    // assistant x=994) must match DawnLandscape bit-for-bit, including the cat perch.
+    for y in [570usize, 620, 680, 705, 750, 799] {
+        for x in [20usize, 150, 600, 753, 761, 900] {
+            assert_eq!(
+                wm::back_buffer_pixel(x, y),
+                wp_ref.back_buffer_pixel(x, y),
+                "real session exposed wallpaper mismatch at ({x},{y})"
+            );
+        }
+    }
+
+    // Opening the launcher via Tab renders the dock border and active terracotta rail.
+    assert_eq!(session::route_key(b'\t'), None);
+    let menu = session::menu_window();
+    assert!(menu.is_valid());
+    let menu_px = wm::with_window_surface(menu, |s| s.words().to_vec()).expect("menu surface");
+    let menu_rect = wm::window_client_rect(menu).expect("menu rect");
+    let mw = menu_rect.w as usize;
+    assert_eq!(menu_px[0], look::art::DOCK_BORDER.to_pixel(FMT));
+    assert_eq!(
+        menu_px[(launcher::PAD * 2 + 4) * mw + 6],
+        look.bar_accent.to_pixel(FMT),
+        "open Terminal row in real session menu should show terracotta active rail"
+    );
+
+    // Toggle assistant closed ('2') and verify the dawn sun shines through at (1120, 348).
+    assert_eq!(session::route_key(b'2'), None);
+    assert!(assistant_window::win().is_none());
+    assert_eq!(
+        wm::back_buffer_pixel(1120, 348),
+        wp_ref.back_buffer_pixel(1120, 348),
+        "closing assistant must reveal the dawn sun in the live session back buffer"
+    );
+    let sun_px = wm::back_buffer_pixel(1120, 348).expect("sun pixel");
+    let (r, g, b, _) = FMT.unpack(sun_px);
+    assert!(r >= 250 && g >= 240 && b >= 220, "expected luminous sun core, got ({r},{g},{b})");
+
+    drop(cleanup);
+    drop(lock);
 }

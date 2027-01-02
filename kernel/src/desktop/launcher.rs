@@ -222,34 +222,121 @@ pub const fn state_word(entry: Entry, open: bool) -> &'static str {
     }
 }
 
-/// Draw the menu: one row per entry, its digit, its name and whether its
-/// window is open.
+/// Left x offset of the entry label column at scale 1, in pixels.
+pub const LABEL_X: usize = 32;
+
+/// Map a launcher entry to its original dock bitmap icon.
+const fn icon_of(entry: Entry) -> look::art::AppIcon {
+    match entry {
+        Entry::Terminal => look::art::AppIcon::Terminal,
+        Entry::Assistant => look::art::AppIcon::Assistant,
+        Entry::Files => look::art::AppIcon::Files,
+        Entry::Monitor => look::art::AppIcon::Monitor,
+    }
+}
+
+/// Draw the dock-inspired launcher menu: floating warm-paper frame, shortcut
+/// keycap, original small bitmap app icon, name, and truthful state badge.
 pub fn paint(surface: &mut Surface<'_>, open: &[bool; 4], look: &Look) {
     let (w, h) = (surface.width(), surface.height());
     let format = surface.format();
-    surface.fill_rect(0, 0, w, h, look.bar_bg.to_pixel(format));
+    let bg_px = look.bar_bg.to_pixel(format);
+    surface.fill_rect(0, 0, w, h, bg_px);
 
     let scale = scale_for(w, h);
     let text_h = look::GLYPH_PX * scale;
     let row_h = ROW_H * scale;
     let pad = PAD * scale;
+
+    // Floating dock panel border, warm top rim, and subtle terracotta crown.
+    if w >= 4 && h >= 4 {
+        let border_px = look::art::DOCK_BORDER.to_pixel(format);
+        surface.fill_rect(0, 0, w, 1, border_px);
+        surface.fill_rect(0, h - 1, w, 1, border_px);
+        surface.fill_rect(0, 0, 1, h, border_px);
+        surface.fill_rect(w - 1, 0, 1, h, border_px);
+        surface.fill_rect(1, 1, w - 2, 1, look::art::DOCK_RIM.to_pixel(format));
+
+        let crown_w = 32 * scale;
+        let crown_h = 2 * scale;
+        let crown_y = 3 * scale;
+        if crown_y + crown_h < pad && w >= crown_w + 8 * scale {
+            surface.fill_rect(
+                (w - crown_w) / 2,
+                crown_y,
+                crown_w,
+                crown_h,
+                look.bar_accent.to_pixel(format),
+            );
+        }
+        if pad >= 4 * scale && w > 12 * scale {
+            surface.fill_rect(
+                6 * scale,
+                pad - 2 * scale,
+                w - 12 * scale,
+                1,
+                look::art::DOCK_DIVIDER.to_pixel(format),
+            );
+        }
+    }
+
+    let keycap_bg_px = look::art::KEYCAP_BG.to_pixel(format);
+    let keycap_border_px = look::art::KEYCAP_BORDER.to_pixel(format);
+    let accent_px = look.bar_accent.to_pixel(format);
+    let dim_px = look.bar_dim.to_pixel(format);
+    let sage_px = look::art::OPEN_SAGE.to_pixel(format);
+
     for (row, entry) in ENTRIES.iter().enumerate() {
-        let y = pad + row * row_h + (row_h.saturating_sub(text_h)) / 2;
+        let row_y = pad + row * row_h;
+        let y = row_y + (row_h.saturating_sub(text_h)) / 2;
+        let installed = entry.installed();
+        let is_open = installed && open[row];
+
+        // Active terracotta dock rail on the left edge of open windows.
+        if is_open {
+            surface.fill_rect(3 * scale, row_y + 2 * scale, 2 * scale, 8 * scale, accent_px);
+        }
+
+        // Tactile shortcut keycap badge (`1`..`4`).
+        let cap_x = 6 * scale;
+        let cap_y = row_y + scale;
+        let cap_w = 9 * scale;
+        let cap_h = 10 * scale;
+        surface.fill_rect(cap_x, cap_y, cap_w, cap_h, keycap_border_px);
+        if cap_w > 2 && cap_h > 2 {
+            surface.fill_rect(cap_x + 1, cap_y + 1, cap_w - 2, cap_h - 2, keycap_bg_px);
+        }
         let digit = [entry.digit()];
         // A digit is ASCII, so this cannot fail; the fallback keeps the row
         // drawn rather than panicking on a byte this module itself produced.
         let digit = core::str::from_utf8(&digit).unwrap_or("?");
-        look::draw_text(surface, pad, y, digit, look.bar_accent, scale);
+        let digit_color = if installed { look.bar_accent } else { look.bar_dim };
+        look::draw_text(surface, 8 * scale, y, digit, digit_color, scale);
 
-        let label_x = pad + 2 * look::GLYPH_PX * scale;
+        // Original 10x10 dock tile with 8x8 bitmap app icon.
+        look::art::draw_app_icon_tile(surface, 18 * scale, row_y + scale, icon_of(*entry), scale);
+
+        // App name directly on warm paper background for crisp legibility.
+        let label_x = LABEL_X * scale;
         look::draw_text(surface, label_x, y, entry.label(), look.bar_fg, scale);
 
-        let state_x = label_x + (LABEL_CHARS + 1) * look::GLYPH_PX * scale;
+        // Truthful dock status pip: filled alpine-sage (open), hollow slate
+        // ring (closed), or quiet horizontal dash (not installed).
+        let dot_x = 110 * scale;
+        let dot_y = row_y + 4 * scale;
+        if !installed {
+            surface.fill_rect(dot_x, row_y + 5 * scale, 4 * scale, 2 * scale, dim_px);
+        } else if is_open {
+            surface.fill_rect(dot_x, dot_y, 4 * scale, 4 * scale, sage_px);
+        } else {
+            surface.fill_rect(dot_x, dot_y, 4 * scale, 4 * scale, dim_px);
+            surface.fill_rect(dot_x + scale, dot_y + scale, 2 * scale, 2 * scale, bg_px);
+        }
+
+        let state_x = 118 * scale;
         let word = state_word(*entry, open[row]);
-        let color = if !entry.installed() {
-            look.bar_dim
-        } else if open[row] {
-            look.prompt_fg
+        let color = if is_open {
+            look::art::OPEN_SAGE
         } else {
             look.bar_dim
         };

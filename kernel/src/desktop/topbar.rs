@@ -19,7 +19,7 @@ use aios_text_render::Surface;
 use super::look::{self, Look, Rgb, TextBuf};
 
 /// The session name shown at the left of the bar.
-pub const SESSION_NAME: &str = "AIOS";
+pub const SESSION_NAME: &str = "MEOW";
 
 /// What the bar prints so the launcher's key is discoverable. Dropped rather
 /// than drawn over the clock on a narrow bar.
@@ -31,7 +31,7 @@ pub const PAD_X: usize = 12;
 /// Gap between two items on the bar, in pixels.
 pub const ITEM_GAP: usize = 18;
 
-/// Side of the accent square that marks the session name, in pixels.
+/// Side of the bitmap cat emblem that marks the session name, in pixels.
 pub const MARK: usize = 8;
 
 /// Gap between the accent square and the session name, in pixels.
@@ -183,7 +183,7 @@ pub fn paint(surface: &mut Surface<'_>, data: &BarData, look: &Look) {
     let mark = MARK * scale;
     let text_y = h.saturating_sub(text_h) / 2;
     let mark_y = h.saturating_sub(mark) / 2;
-    surface.fill_rect(PAD_X, mark_y, mark, mark, look.bar_accent.to_pixel(format));
+    look::art::draw_cat_mark(surface, PAD_X, mark_y, look.bar_accent, scale);
     let name_x = PAD_X + mark + MARK_GAP * scale;
     look::draw_text(surface, name_x, text_y, SESSION_NAME, look.bar_fg, scale);
     let name_end = name_x + look::text_width(SESSION_NAME, scale);
@@ -221,12 +221,20 @@ pub fn paint(surface: &mut Surface<'_>, data: &BarData, look: &Look) {
         (mem.as_str(), look.bar_dim, mem_w),
     ];
     let mut right = w.saturating_sub(PAD_X);
-    for (text, color, tw) in items {
+    for (index, (text, color, tw)) in items.into_iter().enumerate() {
         if tw == 0 || right < tw {
             break;
         }
         let x = right - tw;
-        if x < left_end + gap {
+        // Once the hint is gone the clock may use the last few pixels of
+        // spare space. Leave half a glyph clear of the name. Lower-priority
+        // items still need the full inter-item gap.
+        let clearance = if index == 0 && left_end == name_end {
+            text_h / 2
+        } else {
+            gap
+        };
+        if x < left_end + clearance {
             break;
         }
         look::draw_text(surface, x, text_y, text, color, scale);
