@@ -1,18 +1,13 @@
-//! Unified MEOW native desktop workspace startup and exclusive ownership.
-//!
-//! Runs the volatile 1280x800 workspace via `work_owner::run` (using the
-//! default `Device::project()` with no mounts, tickets, or storage devices)
-//! only when preflight verifies no existing display owner, a supported GOP
-//! display (`work_path::Plane::bind`), ready i8042 keyboard+mouse input, and a
-//! calibrated TSC. Any preflight failure logs an unambiguous refusal and
-//! returns before touching input so boot falls back to the original desktop
-//! session and shell.
-//!
-//! Once input is acquired, only a verified clean exit (`Ctrl+Q` -> confirm)
-//! with verified clear and exclusive input reset hands off to the original
-//! session and shell. Any post-acquisition fault or partial transfer clears
-//! safely (only while the bound display identity matches), disarms input,
-//! emits end stats, and parks permanently.
+//! The standard workspace uses memory. Only admitted, explicit QEMU profiles
+//! can claim a pre-provisioned project disk or virtual assistant port.
+//! A mounted session never falls back or relinquishes its disk to the shell.
+//! Display loss, input loss, and partial transfers clear only the bound
+//! plane, reset exclusive input and park the machine.
+
+#[path="desktop_link.rs"]
+mod desktop_link;
+use desktop_link::Link;
+use work_project::Ticket;
 
 use crate::arch::x86_64::apic;
 use crate::graphics::{self, FramebufferDescriptor, PixelFormat};
@@ -40,6 +35,8 @@ fn mode(desc: FramebufferDescriptor) -> Option<Mode> {
 }
 
 struct Owner {
+    ticket: Option<Ticket>,
+    link: Option<Link>,
     bound: Option<Mode>,
     acquired: bool,
     ready_emitted: bool,
@@ -48,6 +45,10 @@ struct Owner {
 }
 
 impl Output for Owner {
+    fn assistant(&mut self) -> Option<&mut dyn work_runtime::AssistantLink> {
+        self.link.as_mut().map(|l| l as &mut dyn work_runtime::AssistantLink)
+    }
+
     fn mode(&self) -> Option<Mode> {
         let current = graphics::descriptor().and_then(mode);
         current.filter(|m| Some(*m) == self.bound)
@@ -78,6 +79,20 @@ impl Output for Owner {
 }
 
 impl Device for Owner {
+    fn project(&mut self) -> Result<Option<work_runtime::Project>,work_path::Reason> {
+        let ticket=self.ticket.take().ok_or(work_path::Reason::Loss)?;
+        let requested=ticket.mounted();
+        let project=crate::project_boot::open(ticket).map_err(|e|{
+            crate::kprintln!("[MEOW] PROJECT REFUSED {:?}",e);
+            work_path::Reason::Session(work_runtime::Stop::Volume)
+        })?;
+        if requested!=project.is_some(){ return Err(work_path::Reason::Loss); }
+        if let Some(disk)=project.as_ref(){
+            crate::kprintln!("[MEOW] PROJECT MOUNTED version={}",disk.version());
+        }
+        Ok(project)
+    }
+
     fn counters(&mut self) -> Option<work_shell::gauges::Counters> {
         let (total_pages, allocated_pages) = crate::mm::pmm::counters_lockfree();
         Some(work_shell::gauges::Counters {
@@ -127,6 +142,7 @@ impl Device for Owner {
     }
 
     fn disarm(&mut self) {
+        if let Some(link)=&mut self.link { link.close(); }
         input::work_reset();
     }
 }
@@ -139,27 +155,38 @@ impl Device for Owner {
 /// fault or partial transfer clears safely (only on the bound display),
 /// disarms input exclusively, logs `[MEOW] END`, and parks permanently.
 #[inline(never)]
-pub(crate) fn run() {
+pub(crate) fn run(ticket: Ticket) {
+    let project=ticket.mounted();
+    start(ticket);
+    if project {
+        crate::kprintln!("[MEOW] PROJECT PARK");
+        crate::arch::disable_interrupts();
+        loop { crate::arch::halt(); }
+    }
+}
+
+#[inline(never)]
+fn start(ticket: Ticket) {
     if !crate::desktop::session::display_available() {
-        crate::kprintln!("[MEOW] REFUSED display owner already active; falling back");
+        crate::kprintln!("[MEOW] REFUSED display owner already active");
         return;
     }
 
     let Some(desc) = graphics::descriptor() else {
         if let Some(reason) = graphics::fallback_reason() {
             crate::kprintln!(
-                "[MEOW] REFUSED display unavailable ({}); falling back",
+                "[MEOW] REFUSED display unavailable ({})",
                 reason
             );
         } else {
-            crate::kprintln!("[MEOW] REFUSED display unavailable (no framebuffer); falling back");
+            crate::kprintln!("[MEOW] REFUSED display unavailable (no framebuffer)");
         }
         return;
     };
 
     let Some(bound) = mode(desc) else {
         crate::kprintln!(
-            "[MEOW] REFUSED display invalid ({}x{} stride={} bytes={}); falling back",
+            "[MEOW] REFUSED display invalid ({}x{} stride={} bytes={})",
             desc.width,
             desc.height,
             desc.stride,
@@ -170,7 +197,7 @@ pub(crate) fn run() {
 
     if Plane::bind(bound).is_none() {
         crate::kprintln!(
-            "[MEOW] REFUSED display unsupported ({}x{} stride={} fmt={}); falling back",
+            "[MEOW] REFUSED display unsupported ({}x{} stride={} fmt={})",
             desc.width,
             desc.height,
             desc.stride,
@@ -181,7 +208,7 @@ pub(crate) fn run() {
 
     if let Err((device, reason)) = input::work_controller_check() {
         crate::kprintln!(
-            "[MEOW] REFUSED controller unavailable ({}: {}); falling back",
+            "[MEOW] REFUSED controller unavailable ({}: {})",
             device,
             reason
         );
@@ -190,7 +217,7 @@ pub(crate) fn run() {
 
     let hz = apic::tsc_hz();
     if hz == 0 {
-        crate::kprintln!("[MEOW] REFUSED tsc unavailable (hz=0); falling back");
+        crate::kprintln!("[MEOW] REFUSED tsc unavailable (hz=0)");
         return;
     }
 
@@ -199,6 +226,8 @@ pub(crate) fn run() {
     input::stop_console();
 
     let mut dev = Owner {
+        link: if ticket.assistant() { Link::connect() } else { None },
+        ticket: Some(ticket),
         bound: Some(bound),
         acquired: false,
         ready_emitted: false,

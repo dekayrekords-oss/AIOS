@@ -21,7 +21,7 @@ work_shell = { path = "../work_shell" }
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(owner_link)'] }
 
 [features]
-startup = ["work_runtime/startup"]
+startup = ["work_runtime/startup", "work_path/startup"]
 
 [dev-dependencies]
 aios-text-render = { path = "../../text" }
@@ -29,4 +29,9 @@ aios-text-render = { path = "../../text" }
 [[test]]
 name = "meow_startup"
 path = "../../../tests/robot-stability/meow_startup.rs"
+required-features = ["startup"]
+
+[[test]]
+name = "meow_assistant"
+path = "../../../tests/robot-stability/meow_assistant.rs"
 required-features = ["startup"]

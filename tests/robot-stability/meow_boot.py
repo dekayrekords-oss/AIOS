@@ -46,8 +46,8 @@ class Guest:
         self.conn.settimeout(8)
         self.stream = None
 
-    def start(self):
-        args = [
+    def command(self):
+        return [
             "/usr/bin/qemu-system-x86_64", "-no-user-config", "-machine", "pc",
             "-accel", "tcg,thread=multi", "-smp", "4", "-m", "1024",
             "-display", "none", "-vga", "std", "-serial", "file:serial.log",
@@ -58,6 +58,9 @@ class Guest:
             "-drive", "if=pflash,format=raw,file=vars.fd",
             "-drive", "if=ide,format=raw,snapshot=on,file=boot.img",
         ]
+
+    def start(self):
+        args = self.command()
         print("MEOW_TCG", *args)
         self.process = subprocess.Popen(args, cwd=self.root, stdin=subprocess.DEVNULL,
                                         env={"PATH": "/usr/bin:/bin", "HOME": str(self.root)})

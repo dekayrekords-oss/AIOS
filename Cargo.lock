@@ -57,6 +57,7 @@ dependencies = [
  "uefi",
  "work_owner",
  "work_path",
+ "work_project",
  "work_runtime",
  "work_shell",
 ]
@@ -1155,6 +1156,19 @@ dependencies = [
  "desktop_apps",
  "work_runtime",
  "work_shell",
+]
+
+[[package]]
+name = "work_project"
+version = "0.1.0"
+dependencies = [
+ "aios-storage-block",
+ "aios-vfs",
+ "desktop_apps",
+ "vault",
+ "work_path",
+ "work_runtime",
+ "work_store",
 ]
 
 [[package]]

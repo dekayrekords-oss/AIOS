@@ -284,3 +284,23 @@ impl VirtioPciDevice {
         })
     }
 }
+
+#[cfg(feature = "unified-desktop")]
+impl VirtioPciDevice {
+    /// Resolve only the fixed modern virtio-blk project slot (`00:05.0`).
+    ///
+    /// Caller has already verified bus 0 inventory and only authorizes this
+    /// exact function.
+    pub(crate) fn project_slot() -> Option<Self> {
+        let dev = work_project::SLOT;
+        let expected = (u32::from(VIRTIO_BLK_MODERN) << 16) | u32::from(VIRTIO_VENDOR);
+        let id = pci::read_config_u32(0, dev, 0, 0);
+        if id != expected {
+            return None;
+        }
+        let device = Self::resolve(0, dev, 0)?;
+        ((device.bus, device.dev, device.func) == (0, dev, 0)
+            && pci::read_config_u32(0, dev, 0, 0) == expected)
+            .then_some(device)
+    }
+}

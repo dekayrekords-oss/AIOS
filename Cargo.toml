@@ -7,6 +7,7 @@ members = [
     "desktop/native/work_input",
     "desktop/native/work_owner",
     "desktop/native/work_path",
+    "desktop/native/work_project",
     "desktop/native/work_runtime",
     "desktop/native/work_shell",
     "desktop/native/work_store",
