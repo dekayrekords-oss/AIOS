@@ -116,6 +116,30 @@ def measure():
     need(forward and reverse and halted and all(travel[k] > 0 for k in range(SECONDS//10)),
          "bidirectional motion, blocking and sustained distance")
     need(in_motion and moving_frames and simultaneous, "concurrent vision, AI and motion")
+    # The worker records the completion timestamp and a second timestamp
+    # after the atomic selection, both outside any retrospective replay.
+    elect = rows("choices", 3)
+    need(len(elect) == len(brain) == len(ctrl) == total, "one elected inference per tick")
+    selected = Counter()
+    peer_late = 0
+    peak = 0
+    slowest = []
+    for i, (r, n, e) in enumerate(zip(ctrl, brain, elect), 1):
+        tick, lane, published = e
+        due = start + (i - 1) * MS
+        need(tick == i == n[0] == n[1] == r[5] and lane in (1, 2), "election identity")
+        need(r[0] == due <= r[2] == n[2] <= n[3] <= n[4] <= published, "election order")
+        selected[lane] += 1
+        peak = max(peak, published - due)
+        if published >= due + MS:
+            peer_late += 1
+            if len(slowest) < 10:
+                slowest.append((i, lane, n[3]-due, n[4]-n[3], published-due))
+    print("MOTION_ELECTION ticks=%d primary=%d backup=%d latest_ns=%d late=%d" %
+          (total, selected[1], selected[2], peak, peer_late), flush=True)
+    if slowest:
+        print("MOTION_OVERRUN tick_lane_begin_cost_confirmed", slowest, flush=True)
+    need(peer_late == 0, "late inference confirmation")
     print("MOTION_CROSSCHECK matched=true synthetic=true hardware=false")
 
 

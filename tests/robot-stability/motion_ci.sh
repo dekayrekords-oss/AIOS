@@ -53,13 +53,13 @@ sha256sum --check "$out/models.sha256"
 "${r[@]}" --crate-type rlib --crate-name m1_infer --extern m1_sdk="$out/libm1_sdk.rlib" \
     motion_infer.rs -o "$out/libm1_infer.rlib"
 "${r[@]}" --extern aios_bus="$out/libaios_bus.rlib" --extern m1_infer="$out/libm1_infer.rlib" \
-    -L dependency="$out" --cfg servo_soak --cfg servo_complete servo_host.rs -o "$out/servo"
+    -L dependency="$out" --cfg servo_soak --cfg servo_complete --cfg motion_peer servo_host.rs -o "$out/servo"
 sha256sum "$out/servo" "$out"/*.rlib > "$out/products.sha256"
 sha256sum --check --quiet "$out/source.sha256" "$out/models.sha256" "$out/products.sha256"
 cd "$out"
 echo 'MOTION_ARM seconds=300 hz=1000 camera_hz=30 unprivileged=true hardware=false'
 python3 -I -B -u "$work/servo_lanes.py" "$out/servo" soak | tee live.log
-sha256sum servo-{control,window,eyes,brain,report}.bin | tee retired.sha256
+sha256sum servo-{control,window,eyes,brain,report,choices}.bin | tee retired.sha256
 # Keep all diagnostics on failures. Raw dumps stay private to this run.
 audit=0
 python3 -I -B -u "$work/motion_audit.py" | tee motion.log || audit=$?
@@ -78,12 +78,15 @@ sha256sum --check --quiet "$list"
 git diff --exit-code HEAD --
 cd "$out"
 echo "MOTION_RESULT audit=$audit strict=$strict replay=$replay original_inputs_preserved=true"
-grep -hE '^(MOTION_|SERVO_(GRID|RAW|REPORT_GRID|POLICY|PASS)|M1_REPLAY )' \
+grep -hE '^(PEER_|MOTION_|SERVO_(GRID|RAW|REPORT_GRID|POLICY|PASS)|M1_REPLAY )' \
     live.log motion.log strict.log replay.log >> "$GITHUB_STEP_SUMMARY"
 test "$audit" = 0
 test "$strict" = 0
 test "$replay" = 0
 test "$(grep -c '^MOTION_SELECT ' live.log)" = 1
+grep -Fqx 'PEER_CONTROLS isolated=true primary_gap=3 duplicates_refused=2 stale_refused=2' live.log
+grep -Eq '^PEER_RESULT primary=[0-9]+ reserve=[0-9]+ absent=0 duplicates_discarded=[0-9]+ confirmed_late=0 ' live.log
+grep -Eq '^MOTION_ELECTION ticks=300000 .* late=0$' motion.log
 grep -Fqx 'SERVO_PASS 1000Hz windows=300000 missed=0 late=0 simulated_plant=true' strict.log
 grep -Eq '^M1_REPLAY decisions=300000 votes=1200000 offsets=300000 exposures=900[01] refused=16 retired=true$' replay.log
 grep -Fqx 'MOTION_CROSSCHECK matched=true synthetic=true hardware=false' motion.log

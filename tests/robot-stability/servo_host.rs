@@ -10,6 +10,8 @@
 #[path="revision-f/source/user/m1_rt_ctrl/src/timing.rs"] pub mod timing;
 mod servo;
 mod servo_infer;
+#[cfg(motion_peer)]
+mod motion_peer;
 use servo::{Controller,Words,WINDOWS,DURATION,pack,observation};
 use servo_infer::Inference;
 use timing::{Release,PERIOD_NS};
@@ -211,6 +213,7 @@ fn watch_controls() {
     println!("OBS_CONTROLS valid=4 gaps=2 threshold_ns={}",OBSERVATION_NS);
 }
 
+#[cfg(not(motion_peer))]
 fn brain(clock:&Clock,cpu:usize,topic:&ResultPage,reply:&ResultPage)->(Vec<[u64;10]>,Watch) {
     pin(cpu);
     let mut model = Inference::new();
@@ -471,9 +474,16 @@ fn main() {
     assert!(lanes.len()==3 || lanes.len()==4);
     for (i,&v) in lanes.iter().enumerate() { assert!(v<1024 && !lanes[..i].contains(&v)); }
     let pair=lanes.get(3).copied();
-    let clock = &Clock{t:Instant::now(),ready:Barrier::new(3),epoch:AtomicU64::new(0)};
+    #[cfg(motion_peer)]
+    let reserve = motion_peer::reserve_cpu(&lanes);
+    let workers = if cfg!(motion_peer) { 4 } else { 3 };
+    let clock = &Clock{t:Instant::now(),ready:Barrier::new(workers),epoch:AtomicU64::new(0)};
     let (mut a,mut b,mut c,mut d)=(Ram::new(),Ram::new(),Ram::new(),Ram::new());
     let (camera,topic,reply,view)=(a.camera(),b.page(),c.page(),d.page());
+    #[cfg(motion_peer)]
+    let mut extra = Ram::new();
+    #[cfg(motion_peer)]
+    let pair_ai = motion_peer::Pair::new(reply, extra.page());
     let mut trace = ready_rows::<19>(WINDOWS);
     let mut sensor=Watch::prepare();
     let mut timing=pair.map(|_|ready_rows::<4>(WINDOWS));
@@ -484,7 +494,12 @@ fn main() {
         let mut bank = Ram::new();
         #[cfg(servo_complete)]
         let (page, history) = bank.journal();
+        #[cfg(not(motion_peer))]
         let model=scope.spawn(||brain(clock,lanes[1],topic,reply));
+        #[cfg(motion_peer)]
+        let first = scope.spawn(|| pair_ai.run(clock,lanes[1],topic,0));
+        #[cfg(motion_peer)]
+        let second = scope.spawn(|| pair_ai.run(clock,reserve,topic,1));
         let vision=scope.spawn(||eyes(clock,lanes[2],topic,camera,view));
         pin(lanes[0]);
         if let Some(other)=pair {
@@ -510,7 +525,10 @@ fn main() {
             if let Some(log)=&mut timing { log[n]=probe_cpu(clock); }
             let edge=Release::at(due,wake).unwrap();
             let sample=view.read();
+            #[cfg(not(motion_peer))]
             let proposal=reply.read();
+            #[cfg(motion_peer)]
+            let proposal=pair_ai.read(n);
             let decide=clock.now();
             ctrl.issue(edge,decide,sample,proposal,camera,topic).unwrap();
             #[cfg(servo_complete)]
@@ -532,7 +550,11 @@ fn main() {
         }
         if cfg!(servo_watch) {sensor.wait(clock,end);}
         trace.truncate(n);
-        (arm,model.join().unwrap(),vision.join().unwrap())
+        #[cfg(not(motion_peer))]
+        let answers = model.join().unwrap();
+        #[cfg(motion_peer)]
+        let answers = pair_ai.retire(arm,&trace,first.join().unwrap(),second.join().unwrap());
+        (arm,answers,vision.join().unwrap())
     });
     if let (Some(other),Some(log))=(pair,timing) {
         summarize_cpu(&log[..trace.len()],&trace,lanes[0],other);
