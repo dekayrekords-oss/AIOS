@@ -3,10 +3,14 @@ from bisect import bisect_right
 from collections import Counter
 from pathlib import Path
 from struct import iter_unpack
+import sys
 
 MS = 1_000_000
 SEC = 1000 * MS
-SECONDS = 300
+if sys.argv[1:] not in ([], ["endurance"]):
+    raise ValueError("profile")
+EXTENDED = sys.argv[1:] == ["endurance"]
+SECONDS = 2000 if EXTENDED else 300
 
 
 def need(condition, field):
@@ -30,6 +34,7 @@ def measure():
     distance = forward = reverse = halted = changed = 0
     travel = Counter()
     misses = late = 0
+    stalls = []
     due = start
     delays, costs = [], []
     for i, (r, p) in enumerate(zip(ctrl, report), 1):
@@ -41,6 +46,8 @@ def measure():
         due = start + (slot + 1) * MS
         misses += skipped
         late += done >= due
+        if (skipped or done >= due) and len(stalls) < 12:
+            stalls.append((slot, skipped, wake-planned, decide-wake, p[1]-decide, done-p[1]))
         delays.append(wake - planned)
         costs.append(done - wake)
         delta = um - prev
@@ -58,6 +65,8 @@ def measure():
         prev = um
     misses += (stop - due) // MS
     need(misses == total - len(ctrl), "tail")
+    if stalls:
+        print("MOTION_STALL slot_skip_wake_sample_send_readback_ns", stalls, flush=True)
     print("MOTION_GRID seconds", SECONDS, "slots", total, "written", len(ctrl),
           "missed", misses, "late", late, "max_wake_ns", max(delays),
           "p99_wake_ns", sorted(delays)[(99 * len(delays) - 1) // 100],
@@ -151,9 +160,11 @@ def measure():
     if slowest:
         print("MOTION_OVERRUN tick_lane_begin_cost_confirmed", slowest, flush=True)
     need(peer_late == 0, "late inference confirmation")
-    need(all(i in recoveries for i in (20001, 20002, 20003)), "standby handoff")
-    print("MOTION_RECOVERY injected=3 standby_live=3 other_standby=%d" %
-          (selected[2]-3), flush=True)
+    starts = [20001, 500001, 1000001, 1500001, 1999997] if EXTENDED else [20001]
+    expected = {i+k for i in starts for k in range(3)}
+    need(expected.issubset(recoveries), "standby handoff")
+    print("MOTION_RECOVERY injected=%d standby_live=%d other_standby=%d" %
+          (len(expected), len(expected), selected[2]-len(expected)), flush=True)
     need(in_motion and moving_frames and simultaneous, "concurrent vision, AI and motion")
     need(len(eyes) == 30*SECONDS and simultaneous_blocks == set(range(SECONDS//10)),
          "three-way overlap in every ten-second block")

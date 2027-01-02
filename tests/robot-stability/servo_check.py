@@ -6,9 +6,9 @@ import base64, hashlib, math, zlib
 
 PERIOD=1_000_000
 import sys
-if sys.argv[1:] not in ([],["minute"],["complete"],["soak"]): raise ValueError("profile")
-SECONDS=300 if sys.argv[1:]==["soak"] else 60 if sys.argv[1:] else 10
-COMPLETE=sys.argv[1:] in (["complete"],["soak"])
+if sys.argv[1:] not in ([],["minute"],["complete"],["soak"],["endurance"]): raise ValueError("profile")
+SECONDS=2000 if sys.argv[1:]==["endurance"] else 300 if sys.argv[1:]==["soak"] else 60 if sys.argv[1:] else 10
+COMPLETE=sys.argv[1:] in (["complete"],["soak"],["endurance"])
 WINDOWS=SECONDS*1000
 
 def need(valid, message):

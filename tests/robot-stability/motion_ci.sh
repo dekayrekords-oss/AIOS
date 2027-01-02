@@ -3,7 +3,20 @@
 # network installers, guest, launch retries or hardware interfaces.
 set -euo pipefail
 umask 077
-test "$#" = 0
+profile=soak
+duration=300
+replay_limit=180
+cfg=()
+extra=()
+if [[ "$#" = 1 && "$1" = endurance ]]; then
+    profile=endurance
+    duration=2000
+    replay_limit=480
+    cfg=(--cfg motion_endurance)
+    extra=(endurance)
+else
+    test "$#" = 0
+fi
 test "$GITHUB_ACTIONS" = true
 test "$GITHUB_EVENT_NAME" = workflow_dispatch
 test "$GITHUB_REPOSITORY" = dekayrekords-oss/AIOS
@@ -53,23 +66,23 @@ sha256sum --check "$out/models.sha256"
 "${r[@]}" --crate-type rlib --crate-name m1_infer --extern m1_sdk="$out/libm1_sdk.rlib" \
     motion_infer.rs -o "$out/libm1_infer.rlib"
 "${r[@]}" --extern aios_bus="$out/libaios_bus.rlib" --extern m1_infer="$out/libm1_infer.rlib" \
-    -L dependency="$out" --cfg servo_soak --cfg servo_complete --cfg motion_peer servo_host.rs -o "$out/servo"
+    -L dependency="$out" --cfg servo_soak --cfg servo_complete --cfg motion_peer "${cfg[@]}" servo_host.rs -o "$out/servo"
 sha256sum "$out/servo" "$out"/*.rlib > "$out/products.sha256"
 sha256sum --check --quiet "$out/source.sha256" "$out/models.sha256" "$out/products.sha256"
 cd "$out"
-echo 'MOTION_ARM seconds=300 hz=1000 camera_hz=30 unprivileged=true hardware=false'
-python3 -I -B -u "$work/servo_lanes.py" "$out/servo" soak | tee live.log
+echo "MOTION_ARM seconds=$duration hz=1000 camera_hz=30 unprivileged=true hardware=false"
+python3 -I -B -u "$work/servo_lanes.py" "$out/servo" "$profile" | tee live.log
 sha256sum servo-{control,window,eyes,brain,report,choices}.bin | tee retired.sha256
 # Keep all diagnostics on failures. Raw dumps stay private to this run.
 audit=0
-python3 -I -B -u "$work/motion_audit.py" | tee motion.log || audit=$?
+python3 -I -B -u "$work/motion_audit.py" "${extra[@]}" | tee motion.log || audit=$?
 strict=0
-python3 -I -B -u "$work/servo_check.py" soak > strict.log || strict=$?
+python3 -I -B -u "$work/servo_check.py" "$profile" > strict.log || strict=$?
 grep -vE '^SERVO_(REPORT_)?CHUNK ' strict.log || true
 sha256sum strict.log
 sha256sum --check --quiet retired.sha256
 replay=0
-timeout 180 "$out/servo" --verify-retired | tee replay.log || replay=$?
+timeout "$replay_limit" "$out/servo" --verify-retired | tee replay.log || replay=$?
 sha256sum --check --quiet retired.sha256 products.sha256
 cd "$work"
 sha256sum --check --quiet "$out/source.sha256" "$out/models.sha256"
@@ -86,11 +99,20 @@ test "$replay" = 0
 test "$(grep -c '^MOTION_SELECT ' live.log)" = 1
 grep -Fqx 'PEER_CONTROLS isolated=true primary_gap=3 duplicates_refused=2 stale_refused=2' live.log
 grep -Eq '^PEER_RESULT primary=[0-9]+ reserve=[0-9]+ absent=0 duplicates_discarded=[0-9]+ confirmed_late=0 ' live.log
-grep -Eq '^MOTION_ELECTION ticks=300000 .* late=0$' motion.log
-grep -Fqx 'PEER_INJECT primary_withheld=20001..20003 live=true' live.log
-grep -Eq '^MOTION_LOAD .* overlap_blocks 30 ' motion.log
-grep -Eq '^MOTION_RECOVERY injected=3 standby_live=3 other_standby=[0-9]+$' motion.log
-grep -Fqx 'SERVO_PASS 1000Hz windows=300000 missed=0 late=0 simulated_plant=true' strict.log
-grep -Eq '^M1_REPLAY decisions=300000 votes=1200000 offsets=300000 exposures=900[01] refused=16 retired=true$' replay.log
+if [[ "$profile" = endurance ]]; then
+    grep -Eq '^MOTION_ELECTION ticks=2000000 .* late=0$' motion.log
+    grep -Fqx 'PEER_INJECT starts=20001,500001,1000001,1500001,1999997 length=3 live=true' live.log
+    grep -Eq '^MOTION_LOAD .* overlap_blocks 200 ' motion.log
+    grep -Eq '^MOTION_RECOVERY injected=15 standby_live=15 other_standby=[0-9]+$' motion.log
+    grep -Fqx 'SERVO_PASS 1000Hz windows=2000000 missed=0 late=0 simulated_plant=true' strict.log
+    grep -Fqx 'M1_REPLAY decisions=2000000 votes=8000000 offsets=2000000 exposures=60000 refused=16 retired=true' replay.log
+else
+    grep -Eq '^MOTION_ELECTION ticks=300000 .* late=0$' motion.log
+    grep -Fqx 'PEER_INJECT primary_withheld=20001..20003 live=true' live.log
+    grep -Eq '^MOTION_LOAD .* overlap_blocks 30 ' motion.log
+    grep -Eq '^MOTION_RECOVERY injected=3 standby_live=3 other_standby=[0-9]+$' motion.log
+    grep -Fqx 'SERVO_PASS 1000Hz windows=300000 missed=0 late=0 simulated_plant=true' strict.log
+    grep -Eq '^M1_REPLAY decisions=300000 votes=1200000 offsets=300000 exposures=900[01] refused=16 retired=true$' replay.log
+fi
 grep -Fqx 'MOTION_CROSSCHECK matched=true synthetic=true hardware=false' motion.log
-echo 'MOTION_PASS complete_seconds=300 missed=0 late=0'
+echo "MOTION_PASS complete_seconds=$duration missed=0 late=0"

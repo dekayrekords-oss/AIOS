@@ -6,6 +6,11 @@ use std::sync::atomic::AtomicU8;
 
 const GUARD_NS: u64 = 220_000;
 const WITHHOLD: std::ops::RangeInclusive<u64> = 20_001..=20_003;
+fn withhold(tick: u64) -> bool {
+    WITHHOLD.contains(&tick) || (cfg!(motion_endurance) && matches!(tick,
+        500_001..=500_003 | 1_000_001..=1_000_003 | 1_500_001..=1_500_003 |
+        1_999_997..=1_999_999))
+}
 const _: () = assert!(GUARD_NS < PERIOD_NS && cfg!(servo_soak) && !cfg!(servo_watch));
 type Record = [u64; 10];
 
@@ -20,7 +25,10 @@ pub(super) fn reserve_cpu(lanes: &[usize]) -> usize {
         mask[n / 64] & (1u64 << (n % 64)) != 0).expect("four allowed logical CPUs");
     controls();
     println!("PEER_CPU reserve={cpu} threshold_ns={GUARD_NS}");
+    #[cfg(not(motion_endurance))]
     println!("PEER_INJECT primary_withheld=20001..20003 live=true");
+    #[cfg(motion_endurance)]
+    println!("PEER_INJECT starts=20001,500001,1000001,1500001,1999997 length=3 live=true");
     cpu
 }
 
@@ -105,9 +113,9 @@ impl<'a> Pair<'a> {
             };
             let state = observation(packet).unwrap();
             last = state.0;
-            // Exercise the actual standby input path in second 21.
+            // Exercise the actual standby input path at predeclared ticks.
             // The reserve gets no signal and no special wake-up.
-            if lane == 0 && WITHHOLD.contains(&last) { continue; }
+            if lane == 0 && withhold(last) { continue; }
             let i = last as usize - 1;
             if self.winner[i].load(Ordering::Acquire) != 0 { continue; }
             let begun = clock.now();
